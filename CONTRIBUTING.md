@@ -16,13 +16,34 @@ For document/storage changes also run `bash scripts/check-p2.sh` (including the
 retained dependency probes and all-feature document/storage/crash tests). This
 does not replace the separate P1/oracle, browser, audit and deny checks. See the
 [implemented experimental scope](docs/architecture/p2-local-state.md); passing
-these tests does not complete the missing sync/deletion/durable-reset lifecycle.
-The in-memory epoch/shallow and strict no-silent-loss recovery tests are in
-`crates/privatale-core/tests/epochs_p2.rs`; they do not prove durable epoch
-installation, notification delivery, or erasure of old DB/outbox/backup bytes.
-The core tombstone/review, simulated purge recovery, attachment and privacy tests
-are in `crates/privatale-core/tests/lifecycle_p2.rs` and run in the same P2 script.
-Their typed notices are not UI delivery, durable queue retirement or server tests. Vendored backports require the
+these tests does not establish a production server, UI delivery, physical erase,
+or complete project acceptance. Core epoch, lifecycle and HLC scenarios are in
+`tests/epochs_p2.rs`, `tests/lifecycle_p2.rs` and `tests/hlc_p2.rs` under
+`crates/privatale-core`. The native store's `sync::tests` cover durable inbox/ack,
+complete authenticated-checkpoint installation, copy+notice/quarantine/retirement,
+three clients with the deterministic relay, and real child-process crashes.
+`tests/properties_p2.rs` adds randomized 2/3-replica changes with all six delivery
+orders. The separate runtime harness executes the same synthetic scenarios in
+native Rust and actual WASM/Node and exchanges snapshot/delta/shallow packets
+both ways; a WASM compiler check alone is not runtime parity.
+
+Before the P2 script install its test-only official glue generator, matching the
+already locked library version (no production dependency graph change):
+
+```sh
+cargo install --locked --version 0.2.130 --root .tools wasm-bindgen-cli
+node scripts/check-p2-runtime.mjs
+```
+
+The runtime script requires Cargo on PATH. It builds optimized native/WASM
+examples, generates official Node glue under ignored `target/`, and exposes only
+the generated instance to a synthetic raw-pointer test ABI. It does not stub
+entropy or clocks, ship that ABI, or alter the frozen P1 bridge. CI also audits
+the tool's own Cargo.lock; its upstream unmaintained-package warnings are not
+suppressed or turned into advisory exceptions. P1/oracle, actual browser and
+root audit/deny remain separate mandatory checks.
+
+Vendored backports require the
 [recorded provenance and integrity checks](vendor/README.md); never regenerate
 vendor hashes or fixture bytes just to make a failing check pass. Preserve
 third-party headers rather than replacing them with the project's header.

@@ -37,6 +37,8 @@ use std::{
     path::Path,
 };
 use zeroize::Zeroizing;
+mod sync;
+pub use sync::*;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -55,6 +57,8 @@ pub enum Error {
     Crypto,
     EntropyUnavailable,
     CounterExhausted,
+    InvalidSequence,
+    QueueFull,
 }
 
 pub struct StoredEntry {
@@ -65,6 +69,7 @@ pub struct Commit {
     pub revision: u64,
     pub item_id: [u8; 16],
 }
+#[derive(Clone)]
 pub struct EncryptedItem {
     pub context: sync_item_v1::Context,
     pub ciphertext: Vec<u8>,
@@ -289,6 +294,9 @@ impl Store {
         cursor(&self.db)
     }
     pub fn load(&self, id: DocumentId) -> Result<Option<StoredEntry>, Error> {
+        if sync::is_retired(&self.db, id)? {
+            return Ok(None);
+        }
         let Some((epoch, bytes, revision)) = row(&self.db, id)? else {
             return Ok(None);
         };
@@ -348,6 +356,13 @@ impl Store {
             return Err(Error::RestoreRequired);
         }
         check_pair(&tx, current_identity.pair_id)?;
+        if sync::is_retired(&tx, entry.id())? {
+            return Err(Error::WrongEpoch);
+        }
+        sync::check_suspect(&tx, self.replica.peer_id)?;
+        if sync::enabled(&tx)? && applied_cursor != cursor(&tx)? {
+            return Err(Error::InvalidSequence);
+        }
         let old = row(&tx, entry.id())?;
         if old.as_ref().map(|(_, _, revision)| *revision) != expected {
             return Err(Error::StaleRevision);
@@ -420,6 +435,20 @@ impl Store {
             ],
         )
         .map_err(|_| Error::Database)?;
+        if sync::enabled(&tx)? {
+            sync::check_outbox(&tx)?;
+            tx.execute(
+                "INSERT INTO sync_pending VALUES(?1,?2,?3,?4,?5,0)",
+                params![
+                    item_id.as_slice(),
+                    entry.id().as_slice(),
+                    revision.to_be_bytes().as_slice(),
+                    entry.epoch().to_be_bytes().as_slice(),
+                    &snapshot.bytes
+                ],
+            )
+            .map_err(|_| Error::Database)?;
+        }
         stage(Stage::Outbox);
         tx.execute(
             "UPDATE identity SET cursor=?1 WHERE id=1",
@@ -475,6 +504,7 @@ impl LockedMailbox {
             if version == 0 || !ciphertext.starts_with(b"PTI1") {
                 return Err(Error::InvalidSchema);
             }
+            let kind = sync::outbox_kind(&self.db, array(item.clone())?)?;
             result.push(EncryptedItem {
                 context: sync_item_v1::Context {
                     owner_id: self.owner,
@@ -482,7 +512,7 @@ impl LockedMailbox {
                     item_id: array(item)?,
                     device_id: array(device)?,
                     key_version: version,
-                    kind: sync_item_v1::Kind::Change,
+                    kind,
                     epoch: number(epoch)?,
                     covers_up_to_seq: None,
                 },

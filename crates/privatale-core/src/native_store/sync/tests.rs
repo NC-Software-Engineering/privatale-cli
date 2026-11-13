@@ -1,0 +1,1049 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 NC Software Engineering
+//
+// This file is part of privatale-cli.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+use super::*;
+use std::{
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+const O: [u8; 16] = [1; 16];
+const D: [u8; 16] = [2; 16];
+const M: [u8; 32] = [3; 32];
+const K: [u8; 32] = [4; 32];
+const A: [u8; 32] = [5; 32];
+const ID: [u8; 16] = [6; 16];
+fn budget() -> Budget {
+    Budget {
+        encoded_bytes: 1_000_000,
+        text_bytes: 100_000,
+    }
+}
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let mut n = [0; 16];
+        getrandom::fill(&mut n).unwrap();
+        let p = std::env::temp_dir().join(format!("privatale-sync-{:x}", u128::from_be_bytes(n)));
+        fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> PathBuf {
+        self.0.join("db")
+    }
+    fn create(&self) -> SyncStore {
+        SyncStore::new(Store::create(&self.path(), &K, O, D, M, budget()).unwrap()).unwrap()
+    }
+    fn open(&self) -> SyncStore {
+        SyncStore::new(Store::open(&self.path(), &K, O, D, M, budget()).unwrap()).unwrap()
+    }
+    fn transport(&self) -> MailboxTransport {
+        MailboxTransport::open(&self.path(), O).unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+fn doc(s: &SyncStore) -> Entry {
+    Entry::create(ID, 1, s.replica(), budget(), 1, "2026-11-12", "SECRET").unwrap()
+}
+fn remote(e: &Entry) -> Entry {
+    Entry::from_snapshot(
+        &e.snapshot().unwrap(),
+        Replica {
+            device_id: [8; 16],
+            peer_id: 777,
+        },
+        budget(),
+    )
+    .unwrap()
+}
+fn delivery(p: &Packet, seq: u64) -> Delivery {
+    let c = sync_item_v1::Context {
+        owner_id: O,
+        doc_id: p.doc_id,
+        item_id: [seq as u8; 16],
+        device_id: [8; 16],
+        key_version: 1,
+        kind: sync_item_v1::Kind::Change,
+        epoch: p.epoch,
+        covers_up_to_seq: None,
+    };
+    Delivery {
+        seq,
+        item: EncryptedItem {
+            ciphertext: sync_item_v1::seal(&A, &c, &p.bytes).unwrap(),
+            context: c,
+        },
+    }
+}
+fn bootstrap(f: &Fixture, s: &mut SyncStore) -> Entry {
+    let e = doc(s);
+    let c = s.local_commit(&e, None, &A, 1).unwrap();
+    let i = LockedMailbox::open(&f.path(), O)
+        .unwrap()
+        .outbox()
+        .unwrap()
+        .remove(0);
+    f.transport()
+        .receive(&Delivery { seq: 1, item: i })
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    s.acknowledge(c.item_id, 1).unwrap();
+    s.load(ID).unwrap().unwrap().entry
+}
+#[test]
+fn locked_inbox_gap_replay_authentication_and_contiguous_cursor_survive_reopen() {
+    let f = Fixture::new();
+    let s = f.create();
+    let e = doc(&s);
+    drop(s);
+    let mut r = remote(&e);
+    r.splice(0, 0, "R").unwrap();
+    let first = delivery(&e.snapshot().unwrap(), 1);
+    let second = delivery(&r.snapshot().unwrap(), 2);
+    let mut t = f.transport();
+    assert!(t.receive(&second).unwrap());
+    assert!(!t.receive(&second).unwrap());
+    drop(t);
+    let mut s = f.open();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
+    assert_eq!(s.cursor().unwrap(), 0);
+    f.transport().receive(&first).unwrap();
+    assert!(matches!(s.apply_next(&[0; 32], 1), Err(Error::Crypto)));
+    assert_eq!(f.transport().pending().unwrap(), 2);
+    assert_eq!(s.cursor().unwrap(), 0);
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), r.markdown());
+    assert!(!f.transport().receive(&first).unwrap());
+    let mut bad = first.clone();
+    bad.item.context.doc_id = [99; 16];
+    assert!(f.transport().receive(&bad).is_err());
+    assert_eq!(s.cursor().unwrap(), 2);
+    let mailbox = fs::read(f.path().join("mailbox.db")).unwrap();
+    assert!(!mailbox.windows(b"SECRET".len()).any(|w| w == b"SECRET"));
+}
+#[test]
+fn causal_dependency_arriving_at_later_seq_does_not_deadlock_or_skip_other_docs() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = doc(&s);
+    let first = e.snapshot().unwrap();
+    let v = e.version();
+    e.splice(0, 0, "later").unwrap();
+    let delta = e.changes_since(&v).unwrap();
+    f.transport().receive(&delivery(&delta, 1)).unwrap();
+    assert_eq!(
+        s.apply_next(&A, 1).unwrap(),
+        ApplyResult::PendingDependencies
+    );
+    assert_eq!(s.cursor().unwrap(), 0);
+    f.transport().receive(&delivery(&first, 3)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    assert_eq!(s.cursor().unwrap(), 1);
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
+    let other =
+        Entry::create([42; 16], 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
+    f.transport()
+        .receive(&delivery(&other.snapshot().unwrap(), 2))
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), e.markdown());
+    assert!(s.load([42; 16]).unwrap().is_some());
+}
+#[test]
+fn ack_order_never_manufactures_a_checkpoint_or_loses_local_edits() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = doc(&s);
+    let first = s.local_commit(&e, None, &A, 1).unwrap();
+    let mut r = remote(&e);
+    r.splice(0, 6, "safe").unwrap();
+    let packet = r.forget_history().unwrap();
+    e.splice(0, 0, "unacked").unwrap();
+    let second = s.local_commit(&e, Some(first.revision), &A, 1).unwrap();
+    s.acknowledge(second.item_id, 2).unwrap();
+    let c = Checkpoint {
+        owner: O,
+        covers: 2,
+        snapshots: vec![packet],
+        purged: vec![],
+    };
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::NeedsReview
+    );
+    assert_eq!(s.cursor().unwrap(), 0);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), e.markdown());
+    s.acknowledge(first.item_id, 1).unwrap();
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::Installed
+    );
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "safe");
+    assert_eq!(s.verify_device_progress(2), Ok(()));
+    assert_eq!(s.verify_device_progress(3), Err(Error::RestoreRequired));
+}
+#[test]
+fn epoch_reset_copy_notice_quarantine_cursor_and_retirement_are_durable() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = bootstrap(&f, &mut s);
+    let mut r = remote(&e);
+    let old_packet = e.snapshot().unwrap();
+    e.splice(0, 0, "left").unwrap();
+    e.splice(e.markdown().chars().count(), 0, "right").unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.local_commit(&e, Some(rev), &A, 1).unwrap();
+    r.splice(0, 6, "safe").unwrap();
+    let c = Checkpoint {
+        owner: O,
+        covers: 4,
+        snapshots: vec![r.forget_history().unwrap()],
+        purged: vec![],
+    };
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::Installed
+    );
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(s.cursor().unwrap(), 4);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "safe");
+    let n = s.notices().unwrap();
+    assert_eq!(n.len(), 1);
+    let copy = n[0].copy.unwrap();
+    assert_eq!(s.load(copy).unwrap().unwrap().entry.markdown(), "leftright");
+    assert!(!format!("{:?}", n).contains("SECRET"));
+    assert_eq!(f.transport().quarantine_count().unwrap(), 1);
+    let before = LockedMailbox::open(&f.path(), O)
+        .unwrap()
+        .outbox()
+        .unwrap()
+        .len();
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::Installed
+    );
+    assert_eq!(s.notices().unwrap().len(), 1);
+    assert_eq!(
+        LockedMailbox::open(&f.path(), O)
+            .unwrap()
+            .outbox()
+            .unwrap()
+            .len(),
+        before
+    );
+    f.transport().receive(&delivery(&old_packet, 5)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Quarantined(5));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "safe");
+    s.acknowledge_notice(n[0].token).unwrap();
+    assert!(s.load(copy).unwrap().is_some());
+    // Trusted purged checkpoint with no local differences retires the old id.
+    let c = Checkpoint {
+        owner: O,
+        covers: 5,
+        snapshots: vec![],
+        purged: vec![ID],
+    };
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::Installed
+    );
+    assert!(s.load(ID).unwrap().is_none());
+    drop(s);
+    let mut raw = Store::open(&f.path(), &K, O, D, M, budget()).unwrap();
+    let current = Entry::from_snapshot(&old_packet, raw.replica(), budget()).unwrap();
+    assert!(matches!(
+        raw.commit(&current, None, &A, 1, 5),
+        Err(Error::WrongEpoch)
+    ));
+    assert!(raw.load(ID).unwrap().is_none());
+}
+#[test]
+fn full_checkpoint_cannot_skip_known_docs_and_raw_store_cannot_jump_cursor() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let old = s.load(ID).unwrap().unwrap().revision;
+    assert!(
+        s.install_checkpoint(
+            &Checkpoint {
+                owner: O,
+                covers: 99,
+                snapshots: vec![],
+                purged: vec![]
+            },
+            &A,
+            1,
+            1
+        )
+        .is_err()
+    );
+    assert_eq!(s.cursor().unwrap(), 1);
+    let mut raw = Store::open(&f.path(), &K, O, D, M, budget()).unwrap();
+    assert!(matches!(
+        raw.commit(&e, Some(old), &A, 1, 99),
+        Err(Error::InvalidSequence)
+    ));
+    let mut restored =
+        SyncStore::new(Store::restore(&f.path(), &K, O, D, [55; 32], budget()).unwrap()).unwrap();
+    assert_ne!(restored.replica().peer_id, s.replica().peer_id);
+    assert!(matches!(
+        s.acknowledge([9; 16], 1),
+        Err(Error::RestoreRequired)
+    ));
+    let mut d = restored.load(ID).unwrap().unwrap().entry;
+    d.splice(0, 0, "new peer").unwrap();
+    restored.local_commit(&d, Some(old), &A, 1).unwrap();
+}
+#[test]
+fn relay_retry_snapshot_coverage_and_cursor_expired_are_deterministic() {
+    let f = Fixture::new();
+    let s = f.create();
+    let e = doc(&s);
+    let item = delivery(&e.snapshot().unwrap(), 1).item;
+    let mut r = MemoryRelay::new(O);
+    assert_eq!(r.push(item.clone()).unwrap(), 1);
+    assert_eq!(r.push(item.clone()).unwrap(), 1);
+    let mut wrong = item.clone();
+    wrong.ciphertext[40] ^= 1;
+    assert!(r.push(wrong).is_err());
+    for (id, covers) in [(2, 1), (3, 0), (4, 1)] {
+        let mut c = item.context.clone();
+        c.item_id = [id; 16];
+        c.kind = sync_item_v1::Kind::Snapshot;
+        c.covers_up_to_seq = Some(covers);
+        let ciphertext = sync_item_v1::seal(&A, &c, &e.snapshot().unwrap().bytes).unwrap();
+        r.push(EncryptedItem {
+            context: c,
+            ciphertext,
+        })
+        .unwrap();
+    }
+    assert_eq!(r.latest_snapshot_seq(ID), Some(2));
+    assert_eq!(r.pull(0).unwrap().len(), 4);
+    r.compact_through(2).unwrap();
+    assert!(r.pull(1).is_err());
+    assert_eq!(r.pull(2).unwrap().len(), 2);
+}
+#[test]
+fn crash_child_helper() {
+    let Ok(root) = std::env::var("PT_SYNC_CRASH") else {
+        return;
+    };
+    let phase: u8 = std::env::var("PT_SYNC_PHASE").unwrap().parse().unwrap();
+    let mode = std::env::var("PT_SYNC_MODE").unwrap();
+    let root = PathBuf::from(root);
+    let mut s =
+        SyncStore::new(Store::open(&root.join("db"), &K, O, D, M, budget()).unwrap()).unwrap();
+    let hook = |stage| {
+        if stage == phase {
+            fs::write(root.join("ready"), b"ready").unwrap();
+            loop {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    if mode == "apply" {
+        s.apply_hook(&A, 1, hook).unwrap();
+    } else if mode == "forget" {
+        let revision = s.load(ID).unwrap().unwrap().revision;
+        s.forget_hook(ID, revision, &A, 1, hook).unwrap();
+    } else {
+        let mut r = remote(&s.load(ID).unwrap().unwrap().entry);
+        r.splice(0, r.markdown().chars().count(), "safe").unwrap();
+        let p = r.forget_history().unwrap();
+        s.reset_hook(
+            &Checkpoint {
+                owner: O,
+                covers: 4,
+                snapshots: vec![p],
+                purged: vec![],
+            },
+            &A,
+            1,
+            9,
+            hook,
+        )
+        .unwrap();
+    }
+    panic!("parent should kill child")
+}
+#[test]
+fn actual_child_kills_leave_atomic_inbox_and_reset_outcomes() {
+    for mode in ["apply", "reset", "forget"] {
+        for phase in 1..=4 {
+            let f = Fixture::new();
+            let mut s = f.create();
+            let mut e = bootstrap(&f, &mut s);
+            if mode == "apply" {
+                let mut r = remote(&e);
+                r.splice(0, 6, "remote").unwrap();
+                f.transport()
+                    .receive(&delivery(&r.snapshot().unwrap(), 2))
+                    .unwrap();
+            } else {
+                e.splice(6, 0, "LOCAL").unwrap();
+                let rev = s.load(ID).unwrap().unwrap().revision;
+                s.local_commit(&e, Some(rev), &A, 1).unwrap();
+            }
+            let covered = if mode == "reset" {
+                Some(delivery(&e.snapshot().unwrap(), 2))
+            } else {
+                None
+            };
+            if let Some(ref d) = covered {
+                f.transport().receive(d).unwrap();
+            }
+            drop(s);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native_store::sync::tests::crash_child_helper",
+                    "--nocapture",
+                ])
+                .env("PT_SYNC_CRASH", &f.0)
+                .env("PT_SYNC_PHASE", phase.to_string())
+                .env("PT_SYNC_MODE", mode)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while !f.0.join("ready").exists() {
+                if let Some(exit) = child.try_wait().unwrap() {
+                    panic!("child ended early {mode} {phase}: {exit}")
+                }
+                if start.elapsed() >= Duration::from_secs(20) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("child timed out {mode} {phase}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let s = f.open();
+            if let Some(ref d) = covered {
+                let mut transport = f.transport();
+                assert!(!transport.receive(d).unwrap());
+                let mut bad = d.clone();
+                let end = bad.item.ciphertext.len() - 1;
+                bad.item.ciphertext[end] ^= 1;
+                assert_eq!(transport.receive(&bad), Err(Error::InvalidSequence));
+                assert_eq!(transport.pending().unwrap(), if phase < 4 { 1 } else { 0 });
+            }
+            let entry = s.load(ID).unwrap().unwrap().entry;
+            if phase < 4 {
+                assert_eq!(s.cursor().unwrap(), 1);
+                assert_eq!(entry.epoch(), 1);
+                assert!(s.notices().unwrap().is_empty());
+                assert_eq!(entry.markdown(), e.markdown());
+            } else if mode == "apply" {
+                assert_eq!(s.cursor().unwrap(), 2);
+                assert_eq!(entry.markdown(), "remote");
+                assert_eq!(f.transport().pending().unwrap(), 0);
+            } else if mode == "forget" {
+                assert_eq!(s.cursor().unwrap(), 1);
+                assert_eq!(entry.epoch(), 2);
+                assert_eq!(entry.markdown(), e.markdown());
+                assert!(s.notices().unwrap().is_empty());
+                assert_eq!(f.transport().quarantine_count().unwrap(), 1);
+                let pending = LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].context.kind, sync_item_v1::Kind::Epoch);
+            } else {
+                assert_eq!(s.cursor().unwrap(), 4);
+                assert_eq!(entry.epoch(), 2);
+                assert_eq!(entry.markdown(), "safe");
+                assert_eq!(s.notices().unwrap().len(), 1);
+                assert_eq!(f.transport().quarantine_count().unwrap(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn epoch_outbox_and_quarantine_keep_authentic_routing_and_survive_retry() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = bootstrap(&f, &mut s);
+    let mut r = remote(&e);
+    e.splice(0, 0, "local").unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.local_commit(&e, Some(rev), &A, 1).unwrap();
+    let original = LockedMailbox::open(&f.path(), O)
+        .unwrap()
+        .outbox()
+        .unwrap()
+        .remove(0);
+    r.splice(0, 6, "safe").unwrap();
+    s.install_checkpoint(
+        &Checkpoint {
+            owner: O,
+            covers: 3,
+            snapshots: vec![r.forget_history().unwrap()],
+            purged: vec![],
+        },
+        &A,
+        1,
+        8,
+    )
+    .unwrap();
+    let q = f.transport().quarantined().unwrap();
+    assert_eq!(q.len(), 1);
+    assert_eq!(fingerprint(&q[0]).unwrap(), fingerprint(&original).unwrap());
+    assert!(sync_item_v1::open(&A, &q[0].context, &q[0].ciphertext).is_ok());
+    let recovered = LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap();
+    assert!(
+        recovered
+            .iter()
+            .all(|x| x.context.kind == sync_item_v1::Kind::Change)
+    );
+    let revision = s.load(ID).unwrap().unwrap().revision;
+    s.forget_history(ID, revision, &A, 1).unwrap();
+    let pending = LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|x| x.context.kind == sync_item_v1::Kind::Epoch)
+    );
+    for item in pending {
+        assert!(sync_item_v1::open(&A, &item.context, &item.ciphertext).is_ok());
+    }
+}
+#[test]
+fn suspicion_is_durable_and_cannot_be_ignored_by_raw_or_sync_writers() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    assert_eq!(s.verify_device_progress(2), Err(Error::RestoreRequired));
+    assert!(matches!(
+        s.local_commit(&e, Some(rev), &A, 1),
+        Err(Error::RestoreRequired)
+    ));
+    drop(s);
+    assert!(matches!(
+        SyncStore::new(Store::open(&f.path(), &K, O, D, M, budget()).unwrap()),
+        Err(Error::RestoreRequired)
+    ));
+    let mut raw = Store::open(&f.path(), &K, O, D, M, budget()).unwrap();
+    assert!(matches!(
+        raw.commit(&e, Some(rev), &A, 1, 1),
+        Err(Error::RestoreRequired)
+    ));
+    drop(raw);
+    let mut restored =
+        SyncStore::new(Store::restore(&f.path(), &K, O, D, [11; 32], budget()).unwrap()).unwrap();
+    let p = e.snapshot().unwrap();
+    restored
+        .install_checkpoint(
+            &Checkpoint {
+                owner: O,
+                covers: 2,
+                snapshots: vec![p],
+                purged: vec![],
+            },
+            &A,
+            1,
+            9,
+        )
+        .unwrap();
+    assert_eq!(restored.verify_device_progress(2), Ok(()));
+    let d = restored.load(ID).unwrap().unwrap();
+    restored
+        .local_commit(&d.entry, Some(d.revision), &A, 1)
+        .unwrap();
+}
+#[test]
+fn legacy_pending_work_and_queued_checkpoint_omissions_fail_closed() {
+    let f = Fixture::new();
+    let mut raw = Store::create(&f.path(), &K, O, D, M, budget()).unwrap();
+    let e = Entry::create(ID, 1, raw.replica(), budget(), 1, "2026-11-12", "legacy").unwrap();
+    raw.commit(&e, None, &A, 1, 0).unwrap();
+    assert!(matches!(SyncStore::new(raw), Err(Error::RestoreRequired)));
+    assert_eq!(
+        LockedMailbox::open(&f.path(), O)
+            .unwrap()
+            .outbox()
+            .unwrap()
+            .len(),
+        1
+    );
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    f.transport()
+        .receive(&delivery(&e.snapshot().unwrap(), 1))
+        .unwrap();
+    assert!(matches!(
+        s.install_checkpoint(
+            &Checkpoint {
+                owner: O,
+                covers: 1,
+                snapshots: vec![],
+                purged: vec![]
+            },
+            &A,
+            1,
+            9
+        ),
+        Err(Error::InvalidDocument)
+    ));
+    assert_eq!(s.cursor().unwrap(), 0);
+    assert_eq!(f.transport().pending().unwrap(), 1);
+}
+
+fn push_outbox(f: &Fixture, s: &mut SyncStore, relay: &mut MemoryRelay) -> Vec<Delivery> {
+    let mut out = Vec::new();
+    for item in LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap() {
+        let seq = relay.push(item.clone()).unwrap();
+        assert_eq!(relay.push(item.clone()).unwrap(), seq);
+        s.acknowledge(item.context.item_id, seq).unwrap();
+        out.push(Delivery { seq, item });
+    }
+    out
+}
+#[test]
+fn three_durable_clients_relay_retry_reorder_restart_epoch_and_offline_copy_converge() {
+    let fixtures = [Fixture::new(), Fixture::new(), Fixture::new()];
+    let mut clients: Vec<_> = fixtures
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            SyncStore::new(Store::create(&f.path(), &K, O, [2 + i as u8; 16], M, budget()).unwrap())
+                .unwrap()
+        })
+        .collect();
+    let mut relay = MemoryRelay::new(O);
+    let e = doc(&clients[0]);
+    clients[0].local_commit(&e, None, &A, 1).unwrap();
+    let first = push_outbox(&fixtures[0], &mut clients[0], &mut relay);
+    for (f, s) in fixtures.iter().zip(clients.iter_mut()) {
+        for d in &first {
+            f.transport().receive(d).unwrap();
+        }
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    }
+    let mut deliveries = Vec::new();
+    for (i, s) in clients.iter_mut().enumerate() {
+        let mut d = s.load(ID).unwrap().unwrap();
+        d.entry
+            .edit_at(if i == 0 { 9_000_000_000_000 } else { 0 }, |e| {
+                e.splice(0, 0, ["A🦀", "B e\u{301}", "C💡"][i])?;
+                e.set_tag("same", i == 2)
+            })
+            .unwrap();
+        s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    }
+    for i in [2, 0, 1] {
+        deliveries.extend(push_outbox(&fixtures[i], &mut clients[i], &mut relay));
+    }
+    for (f, s) in fixtures.iter().zip(clients.iter_mut()) {
+        for d in deliveries.iter().rev() {
+            f.transport().receive(d).unwrap();
+            assert!(!f.transport().receive(d).unwrap());
+        }
+        for seq in 2..=4 {
+            assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(seq));
+        }
+    }
+    let expected = clients[0].load(ID).unwrap().unwrap().entry.markdown();
+    for s in &clients {
+        assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), expected);
+        assert!(s.load(ID).unwrap().unwrap().entry.tags().unwrap()["same"]);
+    }
+    drop(clients.remove(1));
+    clients.insert(
+        1,
+        SyncStore::new(Store::open(&fixtures[1].path(), &K, O, [3; 16], M, budget()).unwrap())
+            .unwrap(),
+    );
+    let mut b = clients[1].load(ID).unwrap().unwrap();
+    b.entry.edit_at(0, |e| e.splice(0, 0, "offline-B")).unwrap();
+    clients[1]
+        .local_commit(&b.entry, Some(b.revision), &A, 1)
+        .unwrap();
+    let mut a = clients[0].load(ID).unwrap().unwrap();
+    let text = a.entry.markdown();
+    let position = text[..text.find("SECRET").unwrap()].chars().count();
+    a.entry.splice(position, 6, "[removed]").unwrap();
+    clients[0]
+        .local_commit(&a.entry, Some(a.revision), &A, 1)
+        .unwrap();
+    let revision = clients[0].load(ID).unwrap().unwrap().revision;
+    let packet = clients[0].forget_history(ID, revision, &A, 1).unwrap();
+    assert_eq!(packet.epoch, 2);
+    let epochs = push_outbox(&fixtures[0], &mut clients[0], &mut relay);
+    assert_eq!(epochs.len(), 1);
+    assert_eq!(epochs[0].seq, 5);
+    assert_eq!(epochs[0].item.context.kind, sync_item_v1::Kind::Epoch);
+    let mut context = epochs[0].item.context.clone();
+    context.kind = sync_item_v1::Kind::Snapshot;
+    context.item_id = [90; 16];
+    context.covers_up_to_seq = Some(5);
+    let snapshot = EncryptedItem {
+        ciphertext: sync_item_v1::seal(&A, &context, &packet.bytes).unwrap(),
+        context,
+    };
+    let snapshot_seq = relay.push(snapshot.clone()).unwrap();
+    assert_eq!(snapshot_seq, 6);
+    assert_eq!(relay.latest_snapshot_seq(ID), Some(6));
+    let checkpoint =
+        Checkpoint::open(O, 5, std::slice::from_ref(&snapshot), &A, 1, vec![]).unwrap();
+    for s in &mut clients {
+        assert_eq!(
+            s.install_checkpoint(&checkpoint, &A, 1, 999).unwrap(),
+            ResetResult::Installed
+        );
+        assert!(
+            !s.load(ID)
+                .unwrap()
+                .unwrap()
+                .entry
+                .markdown()
+                .contains("SECRET")
+        );
+    }
+    for (f, s) in fixtures.iter().zip(clients.iter_mut()) {
+        f.transport()
+            .receive(&Delivery {
+                seq: snapshot_seq,
+                item: snapshot.clone(),
+            })
+            .unwrap();
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(6));
+    }
+    let notice = clients[1].notices().unwrap();
+    assert_eq!(notice.len(), 1);
+    let copy = notice[0].copy.unwrap();
+    assert_eq!(
+        clients[1].load(copy).unwrap().unwrap().entry.markdown(),
+        "offline-B"
+    );
+    let copies = push_outbox(&fixtures[1], &mut clients[1], &mut relay);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].seq, 7);
+    for (f, s) in fixtures.iter().zip(clients.iter_mut()) {
+        f.transport().receive(&copies[0]).unwrap();
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(7));
+        assert_eq!(s.load(copy).unwrap().unwrap().entry.markdown(), "offline-B");
+        assert_eq!(s.cursor().unwrap(), 7);
+    }
+}
+#[test]
+fn pending_review_notices_are_deduplicated_and_stale_ack_cannot_remove_a_new_one() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = doc(&s);
+    s.local_commit(&e, None, &A, 1).unwrap();
+    let mut r = remote(&e);
+    r.splice(0, 0, "remote").unwrap();
+    let c = Checkpoint {
+        owner: O,
+        covers: 1,
+        snapshots: vec![r.forget_history().unwrap()],
+        purged: vec![],
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+            ResetResult::NeedsReview
+        );
+    }
+    let n = s.notices().unwrap();
+    assert_eq!(n.len(), 1);
+    s.acknowledge_notice(n[0].token).unwrap();
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::NeedsReview
+    );
+    let newer = s.notices().unwrap();
+    assert_eq!(newer.len(), 1);
+    assert_ne!(newer[0].token, n[0].token);
+    s.acknowledge_notice(n[0].token).unwrap();
+    assert_eq!(s.notices().unwrap().len(), 1);
+    assert_eq!(s.cursor().unwrap(), 0);
+    e.splice(0, 0, "not dropped").unwrap();
+}
+#[test]
+fn durable_notice_token_is_bound_to_the_store_generation() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    s.local_commit(&e, None, &A, 1).unwrap();
+    let mut r = remote(&e);
+    r.splice(0, 0, "remote").unwrap();
+    let c = Checkpoint {
+        owner: O,
+        covers: 1,
+        snapshots: vec![r.forget_history().unwrap()],
+        purged: vec![],
+    };
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::NeedsReview
+    );
+    let old = s.notices().unwrap()[0].token;
+    drop(s);
+    let mut restored =
+        SyncStore::new(Store::restore(&f.path(), &K, O, D, [12; 32], budget()).unwrap()).unwrap();
+    assert_eq!(
+        restored.acknowledge_notice(old),
+        Err(Error::RestoreRequired)
+    );
+    let current = restored.notices().unwrap();
+    assert_eq!(current.len(), 1);
+    assert_ne!(current[0].token, old);
+    restored.acknowledge_notice(current[0].token).unwrap();
+    assert!(restored.notices().unwrap().is_empty());
+}
+#[test]
+fn locked_queue_has_a_real_byte_cap_before_any_plaintext_apply() {
+    let f = Fixture::new();
+    let s = f.create();
+    let e = doc(&s);
+    let mut t = f.transport();
+    let mut d = delivery(&e.snapshot().unwrap(), 1);
+    d.item.ciphertext = vec![0; sync_item_v1::MAX_INLINE];
+    d.item.ciphertext[..4].copy_from_slice(b"PTI1");
+    let mut accepted = 0;
+    for seq in 1..=(QUEUE_LIMIT as u64 + 1) {
+        d.seq = seq;
+        d.item.context.item_id = [0; 16];
+        d.item.context.item_id[..8].copy_from_slice(&seq.to_be_bytes());
+        match t.receive(&d) {
+            Ok(true) => accepted += 1,
+            Err(Error::QueueFull) => break,
+            other => panic!("unexpected queue result {other:?}"),
+        }
+    }
+    assert!(accepted > 0 && accepted <= QUEUE_LIMIT);
+    assert!((accepted as usize) * sync_item_v1::MAX_INLINE <= QUEUE_BYTES as usize);
+    assert_eq!(t.pending().unwrap(), accepted);
+    assert_eq!(s.cursor().unwrap(), 0);
+    assert!(s.load(ID).unwrap().is_none());
+}
+#[test]
+fn checkpoint_coverage_and_owner_are_aead_bound_not_unverified_cursor_hints() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    let p = e.snapshot().unwrap();
+    let mut item = delivery(&p, 1).item;
+    item.context.kind = sync_item_v1::Kind::Snapshot;
+    item.context.covers_up_to_seq = Some(3);
+    item.ciphertext = sync_item_v1::seal(&A, &item.context, &p.bytes).unwrap();
+    assert!(matches!(
+        Checkpoint::open(O, 4, &[item.clone()], &A, 1, vec![]),
+        Err(Error::InvalidSequence)
+    ));
+    assert!(matches!(
+        Checkpoint::open([99; 16], 3, &[item.clone()], &A, 1, vec![]),
+        Err(Error::WrongOwner)
+    ));
+    let mut bad = item.clone();
+    bad.context.covers_up_to_seq = Some(4);
+    assert!(matches!(
+        Checkpoint::open(O, 4, &[bad], &A, 1, vec![]),
+        Err(Error::Crypto)
+    ));
+    let c = Checkpoint::open(O, 3, &[item], &A, 1, vec![]).unwrap();
+    assert_eq!(c.covers(), 3);
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::Installed
+    );
+    assert_eq!(s.cursor().unwrap(), 3);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET");
+}
+
+#[test]
+fn review_snapshot_lookahead_resolves_pending_without_consuming_future_seq() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = doc(&s);
+    let initial = e.snapshot().unwrap();
+    let v = e.version();
+    e.splice(0, 0, "later").unwrap();
+    let delta = e.changes_since(&v).unwrap();
+    f.transport().receive(&delivery(&delta, 1)).unwrap();
+    assert_eq!(
+        s.apply_next(&A, 1).unwrap(),
+        ApplyResult::PendingDependencies
+    );
+    let mut snapshot = delivery(&initial, 3);
+    snapshot.item.context.kind = sync_item_v1::Kind::Snapshot;
+    snapshot.item.context.covers_up_to_seq = Some(0);
+    snapshot.item.ciphertext =
+        sync_item_v1::seal(&A, &snapshot.item.context, &initial.bytes).unwrap();
+    f.transport().receive(&snapshot).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    assert_eq!(s.cursor().unwrap(), 1);
+    assert_eq!(f.transport().pending().unwrap(), 1);
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
+    let other =
+        Entry::create([42; 16], 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
+    f.transport()
+        .receive(&delivery(&other.snapshot().unwrap(), 2))
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), e.markdown());
+}
+#[test]
+fn review_checkpoint_keeps_observed_replay_fingerprints() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    let p = e.snapshot().unwrap();
+    let d = delivery(&p, 1);
+    f.transport().receive(&d).unwrap();
+    s.install_checkpoint(
+        &Checkpoint {
+            owner: O,
+            covers: 2,
+            snapshots: vec![p],
+            purged: vec![],
+        },
+        &A,
+        1,
+        9,
+    )
+    .unwrap();
+    drop(s);
+    let s = f.open();
+    let mut t = f.transport();
+    assert!(!t.receive(&d).unwrap());
+    let mut bad = d.clone();
+    let end = bad.item.ciphertext.len() - 1;
+    bad.item.ciphertext[end] ^= 1;
+    assert_eq!(t.receive(&bad), Err(Error::InvalidSequence));
+    bad = d.clone();
+    bad.item.context.device_id = [99; 16];
+    assert_eq!(t.receive(&bad), Err(Error::InvalidSequence));
+    assert_eq!(s.cursor().unwrap(), 2);
+    assert_eq!(t.pending().unwrap(), 0);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET");
+}
+#[test]
+fn review_unobserved_checkpoint_covered_delivery_is_not_a_proven_duplicate() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    let p = e.snapshot().unwrap();
+    let d = delivery(&p, 1);
+    s.install_checkpoint(
+        &Checkpoint {
+            owner: O,
+            covers: 2,
+            snapshots: vec![p],
+            purged: vec![],
+        },
+        &A,
+        1,
+        9,
+    )
+    .unwrap();
+    assert_eq!(f.transport().receive(&d), Err(Error::InvalidSequence));
+    assert_eq!(s.cursor().unwrap(), 2);
+}
+#[test]
+fn review_purge_success_keeps_none_reason_and_real_deleted_target_stays_distinct() {
+    for local in [false, true] {
+        let f = Fixture::new();
+        let mut s = f.create();
+        let mut e = bootstrap(&f, &mut s);
+        if local {
+            e.splice(0, 0, "LOCAL").unwrap();
+            let rev = s.load(ID).unwrap().unwrap().revision;
+            s.local_commit(&e, Some(rev), &A, 1).unwrap();
+        }
+        assert_eq!(
+            s.install_checkpoint(
+                &Checkpoint {
+                    owner: O,
+                    covers: 1,
+                    snapshots: vec![],
+                    purged: vec![ID]
+                },
+                &A,
+                1,
+                9
+            )
+            .unwrap(),
+            ResetResult::Installed
+        );
+        drop(s);
+        let s = f.open();
+        let n = s.notices().unwrap();
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].reason, None);
+        assert!(s.load(ID).unwrap().is_none());
+        if local {
+            assert_eq!(
+                s.load(n[0].copy.unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .entry
+                    .markdown(),
+                "LOCAL"
+            );
+        } else {
+            assert!(n[0].copy.is_none());
+        }
+    }
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = bootstrap(&f, &mut s);
+    let mut r = remote(&e);
+    e.splice(0, 0, "LOCAL").unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.local_commit(&e, Some(rev), &A, 1).unwrap();
+    r.mark_deleted(100).unwrap();
+    let p = r.forget_history().unwrap();
+    s.install_checkpoint(
+        &Checkpoint {
+            owner: O,
+            covers: 2,
+            snapshots: vec![p],
+            purged: vec![],
+        },
+        &A,
+        1,
+        9,
+    )
+    .unwrap();
+    let n = s.notices().unwrap();
+    assert_eq!(n[0].reason, Some(RecoveryReason::DeletedTarget));
+    assert_eq!(
+        s.load(n[0].copy.unwrap())
+            .unwrap()
+            .unwrap()
+            .entry
+            .markdown(),
+        "LOCAL"
+    );
+}

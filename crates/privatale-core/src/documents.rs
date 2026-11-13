@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 
 mod attachments;
 mod epochs;
+mod hlc;
 mod lifecycle;
 pub use attachments::{
     AttachmentId, AttachmentMetadata, AttachmentSpec, FileKey, Privacy, PrivacyFlag,
@@ -32,6 +33,7 @@ pub use attachments::{
 pub use epochs::{
     CopyIdentity, EpochRecovery, RecoveryBase, RecoveryNotice, RecoveryReason, TextEdit,
 };
+pub use hlc::HlcStamp;
 pub use lifecycle::{
     PurgeEligibility, PurgeIntent, PurgeNotice, PurgeRecovery, ReviewChoice, ReviewNotice,
     ReviewTarget, ReviewToken, TRASH_RETENTION_SECONDS,
@@ -432,6 +434,7 @@ impl Entry {
                 return Err(Error::InvalidSchema);
             }
         }
+        self.modified_at()?;
         self.validate_attachments()?;
         self.validate_activity()?;
         // Exhaustion is allowed on read, but prevents any subsequent local edit.

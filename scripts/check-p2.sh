@@ -20,3 +20,4 @@ set -eu
 cd "$(dirname "$0")/.."
 bash scripts/check-p2-dependencies.sh
 cargo test --locked --offline --workspace --all-features
+node scripts/check-p2-runtime.mjs

@@ -249,7 +249,7 @@ impl Entry {
             return Err(Error::InvalidIdentity);
         }
         let inserts: String = edits.iter().map(|edit| edit.insert.as_str()).collect();
-        let copy = Self::create(
+        let mut copy = Self::create(
             copy_identity.id,
             0,
             self.replica,
@@ -258,6 +258,14 @@ impl Entry {
             &replacement.entry_date()?,
             &inserts,
         )?;
+        let old_privacy = self.privacy()?;
+        let new_privacy = replacement.privacy()?;
+        if old_privacy.hidden_from_ai || new_privacy.hidden_from_ai {
+            copy.set_privacy(PrivacyFlag::HiddenFromAi, true)?;
+        }
+        if old_privacy.encrypted_only || new_privacy.encrypted_only {
+            copy.set_privacy(PrivacyFlag::EncryptedOnly, true)?;
+        }
         let notice = notice(reason, edits);
         *self = replacement;
         Ok(EpochRecovery::ConflictCopy {
@@ -337,7 +345,10 @@ pub(super) fn metadata(doc: &LoroDoc) -> BTreeMap<String, LoroValue> {
     };
     root.iter()
         .filter(|(key, _)| {
-            key.as_str() != "text" && key.as_str() != "clocks" && key.as_str() != "activity"
+            key.as_str() != "text"
+                && key.as_str() != "clocks"
+                && key.as_str() != "activity"
+                && key.as_str() != "modifiedHlc"
         })
         .map(|(key, value)| (key.to_string(), value.clone()))
         .collect()

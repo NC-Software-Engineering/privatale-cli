@@ -65,3 +65,12 @@ name = "browser-v1"
 path = "examples/browser-v1.rs"
 crate-type = ["cdylib"]
 test = false
+
+[[example]]
+name = "documents-native"
+required-features = ["documents"]
+
+[[example]]
+name = "documents-wasm"
+crate-type = ["cdylib"]
+required-features = ["documents"]

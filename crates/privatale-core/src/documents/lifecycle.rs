@@ -362,7 +362,7 @@ impl Entry {
             return Err(Error::InvalidIdentity);
         }
         let inserts: String = edits.iter().map(|edit| edit.insert.as_str()).collect();
-        let copy = Self::create(
+        let mut copy = Self::create(
             identity.id,
             0,
             self.replica,
@@ -371,6 +371,13 @@ impl Entry {
             &self.entry_date()?,
             &inserts,
         )?;
+        let privacy = self.privacy()?;
+        if privacy.hidden_from_ai {
+            copy.set_privacy(super::PrivacyFlag::HiddenFromAi, true)?;
+        }
+        if privacy.encrypted_only {
+            copy.set_privacy(super::PrivacyFlag::EncryptedOnly, true)?;
+        }
         let notice = notice(None, edits);
         self.retire_purged();
         Ok(PurgeRecovery::ConflictCopy {
@@ -453,8 +460,14 @@ impl Entry {
             .frontiers_to_vv(&self.doc.shallow_since_frontiers())
             .ok_or(Error::InvalidSchema)?;
         let root_summary = vv_summary(&root)?;
-        let ignored = ["identity", "clocks", "activity", "reviewAcks"]
-            .map(|name| self.doc.get_map(name).id());
+        let ignored = [
+            "identity",
+            "clocks",
+            "activity",
+            "reviewAcks",
+            "modifiedHlc",
+        ]
+        .map(|name| self.doc.get_map(name).id());
         let known_ranks: BTreeSet<_> = declared.iter().map(|e| e.rank.as_str()).collect();
         let mut anchors: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
         for event in declared {

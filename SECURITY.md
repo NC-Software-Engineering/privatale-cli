@@ -24,8 +24,10 @@ requires revocation/rotation by the owner; deleting a Git commit is insufficient
 
 - Network messages, file contents and host callbacks are untrusted. Crypto
   authenticates bytes; it does not authenticate a compromised UI or OS.
-- Base HPKE does not authenticate a sender. Enrollment/trust, replay/epoch
-  semantics, storage, revocation and sync authorization are not implemented.
+- Base HPKE does not authenticate a sender. Experimental local replay/epoch and
+  encrypted storage prototypes are described in `docs/architecture/p2-local-state.md`;
+  they do not implement production enrollment/trust, device revocation, server
+  sync authorization or complete product key management.
 - Stream prefixes must not be treated as completed files. The caller must wait
   for successful `finish` before committing a complete object.
 - Linux wrappers use fallible OS entropy; browser wrappers use Web Crypto.

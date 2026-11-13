@@ -95,13 +95,14 @@ differences are copied. Unseparable data waits for review; it is not silently lo
 Copy IDs/timestamps come from the caller; use CSPRNG IDs and ensure store uniqueness.
 Notifications are typed core results, not an implemented UI delivery mechanism.
 
-**In-memory scope only:** no authenticated epoch wire/reset protocol, SQLCipher
-epoch installation, durable notice/copy transaction, stale queue quarantine or
-server deletion is provided here. Existing Store commits intentionally reject a
-changed epoch. Callers must not acknowledge/discard old pending work just because
-an in-memory recovery returned. Old externally retained packets, DB/outbox rows,
-backups and heap pages are not securely erased. The lifecycle increment must
-persist copies/notices and epoch replacement atomically before retiring old work.
+**These Entry methods are in-memory only.** Existing legacy Store commits still
+reject a changed epoch. The separate `SyncStore` lifecycle below supplies the
+atomic durable replacement/copy/notice/quarantine boundary. Callers must not
+acknowledge/discard old pending work just because an in-memory recovery returned.
+Old externally retained packets, DB/outbox rows, backups and heap pages are not
+securely erased. There is still no production server deletion/reset protocol.
+Recovery copies retain the restrictive union of old/authoritative `hiddenFromAI`
+and `encryptedOnly` flags: isolating text must not silently make it exportable.
 
 ## Core tombstones, review and purge response recovery
 
@@ -151,9 +152,10 @@ recovery. No unsent work means retirement without a copy. Missing/trimmed base o
 unseparable metadata means `NeedsReview`, leaving the original unchanged. Successful
 retirement clears this in-memory instance and blocks edit/import/snapshot/delta
 export; repeating the signal creates no second copy. Existing Store commits also
-reject this retired instance. Restart protection and old-queue retirement are NOT
-durable here: the lifecycle layer must atomically persist copy/notice/marker before
-acknowledging or deleting old pending work. There is no secure heap/backup erase.
+reject this retired instance. Entry alone does not persist restart protection;
+`SyncStore` below atomically persists the retirement/copy/notice before retiring
+old queued work. Purged recovery copies retain the original restrictive privacy
+flags. There is no secure heap/backup erase.
 
 A newer epoch whose authoritative entry is tombstoned does **not** replay offline
 edits as if they were causally after deletion: it returns a notified local-delta
@@ -227,8 +229,8 @@ key nor AMK. SQLite first gets write access solely to recover a hot mailbox
 journal, then `query_only` is enabled. Main-key unlock is not required for that
 recovery/read. `outbox()` currently materializes every ciphertext row; callers
 must not assume bounded paging or production-scale memory use. A bounded outbox
-lifecycle/paging API is still future work. No server acknowledgment, deletion or
-inbox ingestion API exists yet.
+paging API is still future work. The separate opt-in `SyncStore`/`MailboxTransport`
+APIs below add local ack and inbox lifecycle; they are not server endpoints.
 
 Normal open compares the supplied secure-store instance marker/device identity
 with encrypted metadata and refuses mismatches. Explicit `restore` requires a new
@@ -236,7 +238,90 @@ marker and fresh CSPRNG peer, preserves history/ciphertext, and invalidates alre
 open stale writers. **The application must actually keep the marker outside the
 database in protected storage.** This seam alone cannot detect a clone when the
 caller supplies a copied marker, nor does it implement server-sequence or OS
-Keychain detection.
+Keychain detection by itself.
+
+## Display HLC
+
+`Entry::edit_at(caller_unix_ms, action)` stages a complete user action and a
+monotonic `modifiedHlc` display stamp together. It observes imported stamps and
+handles backward/future clocks without using physical time to choose register
+winners or calculate trash age. Logical overflow carries into physical time;
+terminal overflow refuses atomically. `modified_at()` validates imported stamp
+encoding. A future clock can make the displayed date inaccurate: HLC is not proof
+of real time. Legacy unstamped APIs remain valid; new clients should group user
+actions through `edit_at`. Stamp bookkeeping is excluded from strict recovery
+business-metadata comparisons and legacy edit-intent detection.
+
+## Durable client lifecycle and local relay
+
+`SyncStore::new(Store)` opts into additive experimental sync schema v1 before
+normal client writes. A nonempty legacy pending outbox is refused without changing
+it: its historical ack order must not be invented. This is not an automatic
+migration for previously deployed clients or a stable disk-format promise.
+
+`MailboxTransport` opens only the paired plaintext mailbox (no main key or AMK).
+It persists opaque encrypted inbox items and routing metadata while locked.
+Observed duplicate seq/item delivery is idempotent; conflicting routing/ciphertext
+refuses. Checkpoint installation retains fingerprints for covered inbox items in
+the same transaction as queue removal/cursor advance. A checkpoint-covered seq
+never observed here has no equivalence proof and is refused with InvalidSequence,
+not reported as a verified duplicate; resume pages after the installed cursor.
+Inbox and outbox have 4096-row/64-MiB ciphertext caps. `apply_next` authenticates
+and validates before writing state, receipt, inbox removal and contiguous cursor
+in the existing attached DELETE/FULL transaction. Gaps, wrong keys/versions,
+malformed payloads and unresolved dependencies do not advance it. Up to 64 later
+same-epoch same-document Change or Snapshot ciphertexts may supply causal
+dependencies; their inbox records remain queued and unrelated owner-sequence gaps are never skipped.
+
+`acknowledge` consumes a caller-authenticated exact-item append acknowledgment.
+Only a contiguous local per-document commit prefix advances its durable recovery
+base; out-of-order receipts cannot classify earlier unsent work as acknowledged.
+Observed/acknowledged same-epoch bases are unioned rather than regressed. Snapshot
+bases are stored inside SQLCipher, never in the plaintext mailbox.
+
+`Checkpoint::open` binds owner/doc/epoch/coverage by decrypting existing P1 Snapshot
+frames. Every snapshot must cover at least the complete owner cut. Completeness
+and purged markers still require a caller-authenticated account response; known
+bases and queued covered docIds must all be accounted for. A single document's
+snapshot watermark is not an account cursor. `install_checkpoint` stages the whole
+owner transition: epoch adoption/rebase, fresh insert-only copy, privacy policy,
+durable structured notice, retirement marker, stale queue quarantine and cursor.
+If any document needs review, only notices are persisted: original heads, queues
+and cursor remain unchanged. Original same-epoch unacknowledged new local records
+absent from the server checkpoint are retained, not inferred purged.
+
+The user's own `SyncStore::forget_history` publishes an Epoch item atomically with
+its shallow replacement and old-queue quarantine. Recovery of an already-published
+new epoch does **not** publish another Epoch: only new rebased local work/copies
+are queued as Change items. Retired IDs cannot be re-created through raw Store
+commits or stale inbound packets. Stale inbound data is quarantined with complete
+routing metadata and an encrypted notice, never imported across epochs.
+`quarantined()` returns opaque ciphertext, not an invitation to reconstruct an
+old full visible head. Successful purge notices preserve `reason=None` (retirement or insert-only copy),
+distinct from an epoch conflict with `DeletedTarget`. Notice acknowledgments use
+immutable, peer-generation-bound tokens and never remove the recovered copy. Duplicate pending-review notices are
+deduplicated; notice storage is capped at 4096 outstanding records.
+
+`verify_device_progress` accepts a caller-authenticated own-device server sequence.
+A sequence ahead of local knowledge durably fences that peer, including raw Store
+writers, until explicit new-marker/new-peer restore. The caller must integrate the
+real protected marker and server response later; this is not OS/server detection
+by itself. Activated raw Store commits cannot bypass contiguous-cursor or retired
+ID/suspicion guards. New clients must opt into SyncStore, not the legacy caller-
+verified-cursor seam.
+
+`MemoryRelay` is a deterministic, single-owner opaque-item model: stable seq on
+itemId retry, conflicting retry refusal, snapshot choice by greatest coverage,
+and an expired-cursor retention-floor simulation. It does not implement production
+auth, HTTP, server tombstones or actual log/blob deletion. Three durable clients
+exercise retry/reorder/restart and offline new-epoch conflict-copy convergence
+through this model and the public AEAD-bound checkpoint constructor.
+
+Quarantine/history/receipts can still accumulate; row/encoded limits do not bound
+upstream decoder CPU/RSS. Staging and baseline union materialize snapshots.
+Trusted parent directories, single editing authority and caller-authenticated
+checkpoint/ack/marker signals remain preconditions. None of this proves secure
+physical erase, disk-full/fsync-fault behavior or production concurrency/load.
 
 ## Observable checks and limits
 
@@ -252,7 +337,9 @@ node scripts/check-browser.mjs
 
 The P2 script runs the dependency integrity, public-source/secret, formatting,
 clippy and WASM compiler checks, then all-feature workspace tests including actual
-document and native-store code. It does **not** run P1's separate oracles/JS,
+document and native-store code, followed by actual document native/WASM Node
+runtime parity (install the pinned glue tool as described in CONTRIBUTING). It
+does **not** run P1's separate oracles/JS,
 browser, cargo-audit or cargo-deny: run those separate commands above as well.
 Document tests include three-replica convergence/property cases, duplicate/reverse
 delivery, pending dependencies, metadata ordering, unknown-field roundtrips,
@@ -266,18 +353,19 @@ reopens the locked mailbox **before** main-key unlock. It checks rollback before
 commit and durable complete state after commit. The separate `crash_child` test
 entry is a subprocess helper, not an additional crash scenario. These checks are
 not physical power-loss, disk-full/fsync-fault, arbitrary inside-COMMIT interruption
-or hostile-filesystem tests. Expected SQLCipher HMAC diagnostics from wrong-key
+or hostile-filesystem tests. The new sync crash parent additionally kills twelve
+real children at four transaction boundaries each for inbox apply, checkpoint
+copy/notice/reset and the user's own forget-history publication. Expected
+SQLCipher HMAC diagnostics from wrong-key
 negative tests are not test failures or suppressed security checks.
 
 ## Still missing
 
-Durable review/copy/notice/retirement and actual notification UI; blob transport/GC;
-durable inbox and authenticated contiguous page application; full
-locked mailbox lifecycle and acknowledgment/retry; durable compaction/shallow
-installation; ordered epoch/reset protocol and stale-inbox quarantine; server-driven clone signals,
-HLC/backward-clock behavior, blob outbox and the full conformance matrix. WASM
-compilation of the shared document API is checked, but native/WASM runtime parity
-of this new document model and actual UI rendering/integration are not yet proved.
-The existing P1 browser tests exercise P1 cryptographic bridges, not these missing
-product features. CLI, IPC/key agent, sync endpoints and server storage remain
-future work.
+Actual notification/review UI, blob outbox/transport/GC, real authenticated server
+reset/410/cursor-expired/clone responses and the full server conformance matrix.
+Document native/WASM Node semantic parity and bidirectional snapshot/delta/shallow
+packet exchange are now executable checks, not UI rendering proof. The existing
+P1 browser suite remains a separate cryptographic regression. CLI, protected
+IPC/key agent, sync endpoints, production migration, server storage and operational
+acceptance remain future work. These prototypes and tests do not by themselves
+close the whole project or certify power-loss/secure-erasure behavior.
