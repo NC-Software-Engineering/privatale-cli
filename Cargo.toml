@@ -16,7 +16,12 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 [workspace]
 members = ["crates/privatale-core", "crates/privatale-cli"]
+exclude = ["vendor/loro-internal", "vendor/serde_columnar"]
 resolver = "3"
+
+[patch.crates-io]
+loro-internal = { path = "vendor/loro-internal" }
+serde_columnar = { path = "vendor/serde_columnar" }
 
 [workspace.package]
 version = "0.1.0"

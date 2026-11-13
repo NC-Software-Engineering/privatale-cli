@@ -1,0 +1,28 @@
+SPDX-License-Identifier: AGPL-3.0-only
+
+Synthetic compatibility vector generated locally using the unpatched published
+loro 1.17.1 (default-features = false), Rust 1.99.1. This is a backwards
+compatibility oracle, not an independent CRDT correctness oracle. No user data.
+
+Original source: https://crates.io/crates/loro/1.17.1 (MIT)
+The generation workspace had NO patch.crates-io overrides. The original source
+has advisory findings and is not shipped or retained as a dependency here.
+Do not regenerate this expected output from the backported implementation.
+
+Reproduction in a separate unpublished scratch crate with only the dependency
+loro = { version = "=1.17.1", default-features = false }:
+
+use loro::{ExportMode, LoroDoc};
+fn main() {
+    let d = LoroDoc::new();
+    d.set_peer_id(11).unwrap();
+    d.get_text("body").insert(0, "Original 🌍").unwrap();
+    d.get_map("meta").insert("title", "Synthetic").unwrap();
+    d.commit();
+    for b in d.export(ExportMode::all_updates()).unwrap() { print!("{b:02x}"); }
+    println!();
+}
+
+The fixture must import to the expected body/title and re-export byte-for-byte
+unchanged with the backport. Additional randomized tests are not derived from
+these fixture bytes. The fixture hash is in sha256.json.

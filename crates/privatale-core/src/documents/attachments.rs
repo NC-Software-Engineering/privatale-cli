@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 NC Software Engineering
+//
+// This file is part of privatale-cli.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//! Logical attachment metadata only. No blob I/O, fetch, rendering or key generation.
+use super::lifecycle::ActivityKind;
+use super::*;
+use loro::{Container, ContainerTrait, ValueOrContainer};
+use std::fmt;
+use zeroize::Zeroize;
+
+pub type AttachmentId = [u8; 16];
+
+/// Caller supplies a CSPRNG-generated file key. Debug is deliberately redacted;
+/// this wrapper does not claim to wipe copies retained in CRDT history/snapshots.
+#[derive(Clone)]
+pub struct FileKey([u8; 32]);
+impl FileKey {
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+impl Drop for FileKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+impl fmt::Debug for FileKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FileKey([REDACTED])")
+    }
+}
+
+/// Allocate the random attachment ID once; never reuse it for a new blob/key.
+/// Concurrent independent creation of the same ID is a collision, not an update.
+pub struct AttachmentSpec {
+    pub id: AttachmentId,
+    pub blob_id: [u8; 32],
+    pub mime: String,
+    pub size: u64,
+    pub created_at: u64,
+    pub caption: String,
+    pub file_key: FileKey,
+}
+
+pub struct AttachmentMetadata {
+    pub id: AttachmentId,
+    pub blob_id: [u8; 32],
+    pub mime: String,
+    pub size: u64,
+    pub created_at: u64,
+    pub caption: String,
+    pub file_key: FileKey,
+    pub deleted: bool,
+}
+impl fmt::Debug for AttachmentMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachmentMetadata")
+            .field("id", &self.id)
+            .field("deleted", &self.deleted)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyFlag {
+    HiddenFromAi,
+    EncryptedOnly,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Privacy {
+    pub hidden_from_ai: bool,
+    pub encrypted_only: bool,
+}
+
+impl Entry {
+    fn privacy_value(&self, field: &str) -> Result<bool, Error> {
+        let mut present = false;
+        for key in self.doc.get_map("registers").keys() {
+            if split_register(key.as_str())?.0 == field {
+                present = true;
+            }
+        }
+        if present {
+            Ok(self.register(field)? == "true")
+        } else {
+            Ok(false)
+        }
+    }
+    pub fn privacy(&self) -> Result<Privacy, Error> {
+        self.ensure_live()?;
+        Ok(Privacy {
+            hidden_from_ai: self.privacy_value("privacy/hiddenFromAI")?,
+            encrypted_only: self.privacy_value("privacy/encryptedOnly")?,
+        })
+    }
+    pub fn set_privacy(&mut self, flag: PrivacyFlag, value: bool) -> Result<(), Error> {
+        let field = match flag {
+            PrivacyFlag::HiddenFromAi => "privacy/hiddenFromAI",
+            PrivacyFlag::EncryptedOnly => "privacy/encryptedOnly",
+        };
+        self.edit(|entry, clock| {
+            entry.write_register(field, clock, if value { "true" } else { "false" })
+        })
+    }
+    /// Policy-checked user plaintext-export seam, NOT a filesystem implementation.
+    /// markdown() remains an internal plaintext accessor for encrypted processing.
+    pub fn plaintext_export(&self) -> Result<String, Error> {
+        if self.privacy()?.encrypted_only {
+            return Err(Error::ExportForbidden);
+        }
+        Ok(self.markdown())
+    }
+    pub fn add_attachment(&mut self, spec: &AttachmentSpec) -> Result<(), Error> {
+        self.ensure_live()?;
+        if spec.id == [0; 16] || !valid_mime(&spec.mime) {
+            return Err(Error::InvalidAttachment);
+        }
+        if self.attachment(spec.id)?.is_some() {
+            return Err(Error::InvalidAttachment);
+        }
+        self.edit_with_activity(
+            Some(ActivityKind::Edit(ReviewTarget::Attachment(spec.id))),
+            |entry, clock| {
+                let node = entry
+                    .doc
+                    .get_map("attachments")
+                    .insert_container(&hex(&spec.id), LoroMap::new())
+                    .map_err(|_| Error::Crdt)?;
+                for (key, value) in [
+                    ("blobId", hex(&spec.blob_id)),
+                    ("mime", spec.mime.clone()),
+                    ("size", spec.size.to_string()),
+                    ("createdAt", spec.created_at.to_string()),
+                    ("fileKey", hex(spec.file_key.as_bytes())),
+                ] {
+                    node.insert(key, value).map_err(|_| Error::Crdt)?;
+                }
+                entry.write_register(
+                    &attachment_field(spec.id, "caption"),
+                    clock,
+                    &spec.caption,
+                )?;
+                entry.write_register(&attachment_field(spec.id, "deleted"), clock, "false")
+            },
+        )
+    }
+    pub fn set_attachment_caption(&mut self, id: AttachmentId, caption: &str) -> Result<(), Error> {
+        self.attachment(id)?.ok_or(Error::NotFound)?;
+        self.edit_with_activity(
+            Some(ActivityKind::Edit(ReviewTarget::Attachment(id))),
+            |entry, clock| entry.write_register(&attachment_field(id, "caption"), clock, caption),
+        )
+    }
+    pub fn remove_attachment(
+        &mut self,
+        id: AttachmentId,
+        deleted_at_unix_seconds: u64,
+    ) -> Result<(), Error> {
+        let attachment = self.attachment(id)?.ok_or(Error::NotFound)?;
+        if attachment.deleted {
+            return Ok(());
+        }
+        self.edit_with_activity(
+            Some(ActivityKind::Delete(
+                ReviewTarget::Attachment(id),
+                deleted_at_unix_seconds,
+            )),
+            |entry, clock| entry.write_register(&attachment_field(id, "deleted"), clock, "true"),
+        )
+    }
+    pub fn restore_attachment(&mut self, id: AttachmentId) -> Result<(), Error> {
+        self.attachment(id)?.ok_or(Error::NotFound)?;
+        if self.attachment_review(id)?.is_some() {
+            return Err(Error::ReviewRequired);
+        }
+        self.edit_with_activity(
+            Some(ActivityKind::Edit(ReviewTarget::Attachment(id))),
+            |entry, clock| entry.write_register(&attachment_field(id, "deleted"), clock, "false"),
+        )
+    }
+    pub fn attachment(&self, id: AttachmentId) -> Result<Option<AttachmentMetadata>, Error> {
+        self.ensure_live()?;
+        let Some(node) = self.attachment_node(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(AttachmentMetadata {
+            id,
+            blob_id: decode_hex(&scalar(&node, "blobId")?)?,
+            mime: scalar(&node, "mime")?,
+            size: decimal(&scalar(&node, "size")?)?,
+            created_at: decimal(&scalar(&node, "createdAt")?)?,
+            caption: self.register(&attachment_field(id, "caption"))?,
+            file_key: FileKey::new(decode_hex(&scalar(&node, "fileKey")?)?),
+            deleted: self.register(&attachment_field(id, "deleted"))? == "true",
+        }))
+    }
+    pub fn attachments(&self) -> Result<BTreeMap<AttachmentId, AttachmentMetadata>, Error> {
+        self.ensure_live()?;
+        map_entries(&self.doc.get_map("attachments"))?
+            .iter()
+            .map(|(id, _)| {
+                let id = decode_hex(id)?;
+                Ok((id, self.attachment(id)?.ok_or(Error::InvalidAttachment)?))
+            })
+            .collect()
+    }
+    pub(super) fn attachment_node(&self, id: AttachmentId) -> Result<Option<LoroMap>, Error> {
+        match self.doc.get_map("attachments").get(&hex(&id)) {
+            None => Ok(None),
+            Some(ValueOrContainer::Container(Container::Map(map))) => Ok(Some(map)),
+            _ => Err(Error::InvalidAttachment),
+        }
+    }
+    pub(super) fn validate_attachments(&self) -> Result<(), Error> {
+        let mut text_bytes = self.markdown().len();
+        for (id, metadata) in self.attachments()? {
+            if id == [0; 16] || !valid_mime(&metadata.mime) {
+                return Err(Error::InvalidAttachment);
+            }
+            text_bytes = text_bytes
+                .checked_add(metadata.caption.len())
+                .ok_or(Error::TooLarge)?;
+            if text_bytes > self.budget.text_bytes {
+                return Err(Error::TooLarge);
+            }
+        }
+        for (key, value) in map_entries(&self.doc.get_map("registers"))? {
+            let (field, _) = split_register(&key)?;
+            let LoroValue::String(value) = value.get_deep_value() else {
+                return Err(Error::InvalidSchema);
+            };
+            if (field == "privacy/hiddenFromAI" || field == "privacy/encryptedOnly")
+                && value.as_str() != "true"
+                && value.as_str() != "false"
+            {
+                return Err(Error::InvalidSchema);
+            }
+            if let Some(suffix) = field.strip_prefix("attachment/") {
+                let (id, name) = suffix.split_once('/').ok_or(Error::InvalidAttachment)?;
+                let id = decode_hex(id)?;
+                if self.attachment_node(id)?.is_none() {
+                    return Err(Error::InvalidAttachment);
+                }
+                if name == "deleted" && value.as_str() != "true" && value.as_str() != "false" {
+                    return Err(Error::InvalidAttachment);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn check_attachment_anchors(&self, next: &Self) -> Result<(), Error> {
+        for (id, current) in self.attachments()? {
+            let new = next.attachment(id)?.ok_or(Error::InvalidAttachment)?;
+            if current.blob_id != new.blob_id
+                || current.mime != new.mime
+                || current.size != new.size
+                || current.created_at != new.created_at
+                || current.file_key.as_bytes() != new.file_key.as_bytes()
+                || self.attachment_node(id)?.unwrap().id()
+                    != next.attachment_node(id)?.unwrap().id()
+            {
+                return Err(Error::InvalidAttachment);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn attachment_field(id: AttachmentId, field: &str) -> String {
+    format!("attachment/{}/{field}", hex(&id))
+}
+pub(super) fn decode_hex<const N: usize>(text: &str) -> Result<[u8; N], Error> {
+    if !canonical_hex(text, N * 2) {
+        return Err(Error::InvalidAttachment);
+    }
+    let mut bytes = [0; N];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
+            .map_err(|_| Error::InvalidAttachment)?;
+    }
+    Ok(bytes)
+}
+fn decimal(text: &str) -> Result<u64, Error> {
+    let value: u64 = text.parse().map_err(|_| Error::InvalidAttachment)?;
+    if value.to_string() != text {
+        return Err(Error::InvalidAttachment);
+    }
+    Ok(value)
+}
+fn valid_mime(mime: &str) -> bool {
+    !mime.is_empty()
+        && mime.contains('/')
+        && mime.bytes().all(|b| b.is_ascii() && !b.is_ascii_control())
+}

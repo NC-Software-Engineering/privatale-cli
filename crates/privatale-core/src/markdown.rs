@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 NC Software Engineering
+//
+// This file is part of privatale-cli.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//! Byte-preserving source plus an inert CommonMark/GFM event AST.
+//! There is deliberately no HTML serializer, URL opener, network or image loader.
+//! Consumers must build native elements/text nodes, never concatenate into HTML.
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// This target MUST be confirmed by the user before an embedding UI opens it.
+    ConfirmationRequired(String),
+    /// Unsafe/unsupported destinations are not handed to the UI as URLs.
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Element {
+    Paragraph,
+    Heading(u8),
+    Quote,
+    CodeBlock(String),
+    List(Option<u64>),
+    Item,
+    Table(Vec<Column>),
+    TableHead,
+    TableRow,
+    TableCell,
+    Emphasis,
+    Strong,
+    Strikethrough,
+    Link(LinkTarget),
+    /// Alt children only. No destination exists in this AST, so parsing cannot
+    /// authorize fetching external images (including tracking pixels/data URLs).
+    ImageAlt,
+    Plain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Node {
+    Open(Element),
+    Close,
+    /// Includes literal raw HTML. It is TEXT, not trusted/sanitized HTML markup.
+    Text(String),
+    Code(String),
+    SoftBreak,
+    HardBreak,
+    Rule,
+    Checkbox(bool),
+}
+
+pub struct Markdown<'a> {
+    source: &'a str,
+}
+impl<'a> Markdown<'a> {
+    pub fn new(source: &'a str) -> Self {
+        Self { source }
+    }
+    /// The only persistence representation: identical UTF-8, including CRLF,
+    /// trailing spaces, front-matter-looking text and unpaired Markdown markers.
+    pub fn source(&self) -> &'a str {
+        self.source
+    }
+    pub fn nodes(&self) -> Vec<Node> {
+        let options =
+            Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
+        Parser::new_ext(self.source, options)
+            .filter_map(|event| {
+                Some(match event {
+                    Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) => return None,
+                    Event::Start(tag) => Node::Open(match tag {
+                        Tag::Paragraph => Element::Paragraph,
+                        Tag::Heading { level, .. } => Element::Heading(level as u8),
+                        Tag::BlockQuote(_) => Element::Quote,
+                        Tag::CodeBlock(kind) => Element::CodeBlock(match kind {
+                            CodeBlockKind::Indented => String::new(),
+                            CodeBlockKind::Fenced(info) => info.into_string(),
+                        }),
+                        Tag::List(start) => Element::List(start),
+                        Tag::Item => Element::Item,
+                        Tag::Table(columns) => Element::Table(
+                            columns
+                                .into_iter()
+                                .map(|a| match a {
+                                    Alignment::None => Column::None,
+                                    Alignment::Left => Column::Left,
+                                    Alignment::Center => Column::Center,
+                                    Alignment::Right => Column::Right,
+                                })
+                                .collect(),
+                        ),
+                        Tag::TableHead => Element::TableHead,
+                        Tag::TableRow => Element::TableRow,
+                        Tag::TableCell => Element::TableCell,
+                        Tag::Emphasis => Element::Emphasis,
+                        Tag::Strong => Element::Strong,
+                        Tag::Strikethrough => Element::Strikethrough,
+                        Tag::Link { dest_url, .. } => Element::Link(link_target(&dest_url)),
+                        Tag::Image { .. } => Element::ImageAlt,
+                        // Other extensions are not enabled. Fail inertly if the parser
+                        // gains a structural tag; do not turn it into executable markup.
+                        _ => Element::Plain,
+                    }),
+                    Event::End(_) => Node::Close,
+                    Event::Text(text)
+                    | Event::Html(text)
+                    | Event::InlineHtml(text)
+                    | Event::InlineMath(text)
+                    | Event::DisplayMath(text)
+                    | Event::FootnoteReference(text) => Node::Text(text.into_string()),
+                    Event::Code(text) => Node::Code(text.into_string()),
+                    Event::SoftBreak => Node::SoftBreak,
+                    Event::HardBreak => Node::HardBreak,
+                    Event::Rule => Node::Rule,
+                    Event::TaskListMarker(checked) => Node::Checkbox(checked),
+                })
+            })
+            .collect()
+    }
+}
+
+fn link_target(url: &str) -> LinkTarget {
+    let lower = url.to_ascii_lowercase();
+    let control_escape = lower.as_bytes().windows(3).any(|w| {
+        w[0] == b'%'
+            && std::str::from_utf8(&w[1..])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .is_some_and(|b| b <= 0x20 || b == 0x7f)
+    });
+    let allowed = if lower.starts_with("https://") {
+        let host = url[8..].split(['/', '?', '#']).next().unwrap_or("");
+        !host.is_empty()
+    } else {
+        lower.starts_with("mailto:") && url.len() > 7
+    };
+    if !allowed
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        || control_escape
+    {
+        LinkTarget::Blocked
+    } else {
+        LinkTarget::ConfirmationRequired(url.to_owned())
+    }
+}

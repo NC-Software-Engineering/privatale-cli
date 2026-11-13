@@ -12,6 +12,20 @@ explicit versioning/security review and cross-runtime negative tests. Do not
 regenerate golden fixtures merely to make a failed implementation pass. Record
 independent provenance and reproduce vectors with the separate Python oracle.
 Dependency updates are separate, deliberate changes to the lockfile and review.
+For document/storage changes also run `bash scripts/check-p2.sh` (including the
+retained dependency probes and all-feature document/storage/crash tests). This
+does not replace the separate P1/oracle, browser, audit and deny checks. See the
+[implemented experimental scope](docs/architecture/p2-local-state.md); passing
+these tests does not complete the missing sync/deletion/durable-reset lifecycle.
+The in-memory epoch/shallow and strict no-silent-loss recovery tests are in
+`crates/privatale-core/tests/epochs_p2.rs`; they do not prove durable epoch
+installation, notification delivery, or erasure of old DB/outbox/backup bytes.
+The core tombstone/review, simulated purge recovery, attachment and privacy tests
+are in `crates/privatale-core/tests/lifecycle_p2.rs` and run in the same P2 script.
+Their typed notices are not UI delivery, durable queue retirement or server tests. Vendored backports require the
+[recorded provenance and integrity checks](vendor/README.md); never regenerate
+vendor hashes or fixture bytes just to make a failing check pass. Preserve
+third-party headers rather than replacing them with the project's header.
 
 All examples use synthetic data. Never commit credentials, actual diary content,
 private service configuration, personal workstation paths, generated binaries or

@@ -53,6 +53,8 @@ jobs:
           python3 tests/security/check-scanner.py
       - name: Native, WASM and independent oracles
         run: bash scripts/check-p1.sh
+      - name: P2 dependency, document and local storage regressions
+        run: bash scripts/check-p2.sh
       - name: Real browser
         run: node scripts/check-browser.mjs
       - name: Current dependency advisories and licenses

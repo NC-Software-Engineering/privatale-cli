@@ -1,9 +1,37 @@
 # Third-party material
 
 Rust dependency versions/checksums are recorded in Cargo.lock. Their licenses
-remain their own; `cargo-deny` checks the resolved graph. They are downloaded
-from the public registry, not copied or re-licensed as project source. Python
-cryptography and system libsodium/libargon2 are independent test tools.
+remain their own; `cargo-deny` checks the resolved graph. Most are downloaded
+from the public registry. The two narrowly backported crates below are retained
+as third-party source, not re-licensed as project AGPL source. Python cryptography
+and system libsodium/libargon2 are independent test tools.
+
+## Document and storage dependencies
+
+`vendor/loro-internal` retains published 1.17.1 source from the Loro authors,
+licensed MIT. `vendor/serde_columnar` retains published 0.3.14 source from its
+authors (manifest: MIT OR Apache-2.0). Each directory includes the upstream root
+LICENSE fetched at the immutable source commit. Original copyright notices remain
+intact. [Vendor provenance and maintenance](vendor/README.md) records the source
+commits, published archive hashes, retained/omitted files and exactly three
+modified source files. These are local backports, not upstream-supported forks.
+
+The explicitly reviewed license policy additionally allows MPL-2.0 (imbl and
+imbl-sized-chunks), BSL-1.0 (xxhash-rust), Apache-2.0 WITH LLVM-exception
+(ar_archive_writer), and blessing/WTFPL (bundled SQLCipher components). No
+advisory ignore or package license exception is introduced. This policy does not
+remove source/notice obligations or establish proprietary distribution rights.
+
+The `sqlcipher-src` package's declared expression is
+`MIT AND BSD-3-Clause AND blessing AND WTFPL`; it bundles SQLCipher, SQLite and
+libtomcrypt. Its source/licenses are obtained with the locked registry artifact.
+The native-store test requires a nonempty cipher_version and rejects unkeyed or
+incorrect-key reads, rather than silently accepting plain SQLite. Publication
+of a binary must also preserve all applicable bundled dependency notices.
+
+`test-vectors/loro-1.17.1-updates.hex` is a synthetic locally generated original-
+version compatibility vector with its own provenance sidecar, not an upstream
+correctness vector. Its bytes and all existing crypto fixtures remain frozen.
 
 ## IETF vectors
 

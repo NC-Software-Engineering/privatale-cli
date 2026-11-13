@@ -14,16 +14,22 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-//! Изолиран P1 прототип: Padmé, временен framing и синтетичен AEAD плик.
-//! Не определя продуктов formatVersion 1 или готов клиентски crypto API.
+//! P1 криптографски профили и експериментални P2 document/Linux storage модули.
+//! Няма готов journal CLI, sync lifecycle или гаранция за стабилен P2 disk формат.
 
 pub mod amk_v1;
 pub mod blob_v1;
+#[cfg(feature = "documents")]
+pub mod documents;
 pub mod envelope;
 pub mod framing;
 pub mod keys;
 #[cfg(target_os = "linux")]
 pub mod linux_crypto;
+#[cfg(feature = "documents")]
+pub mod markdown;
+#[cfg(all(feature = "native-store", target_os = "linux"))]
+pub mod native_store;
 pub mod sync_item_v1;
 
 /// Padmé: E = floor(log2(L)), S = floor(log2(E)) + 1;

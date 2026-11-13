@@ -10,8 +10,14 @@ must pin an identifiable public source revision or artifact digest, with valid
 licensing rights. This repository must build without any private checkout,
 private package registry, account credential or live service.
 
-Current code implements byte profiles only. The following ports describe the
-future boundary, not existing Rust traits or working endpoints:
+Stable byte profiles remain separate from the experimental P2 APIs. Optional
+`documents` implements a Loro/Markdown model subset; Linux `native-store` adds
+SQLCipher state and a separate ciphertext outbox with atomic cursor commits.
+See the [actual scope and missing lifecycle](p2-local-state.md); neither feature
+is a complete product journal/sync API. The Loro and columnar backports are part of this
+public source; SQLCipher is target-gated and must not enter the WASM boundary.
+The following ports describe the future boundary, not existing Rust traits or
+working endpoints:
 
 | Port | Public policy | Host capability |
 | --- | --- | --- |
