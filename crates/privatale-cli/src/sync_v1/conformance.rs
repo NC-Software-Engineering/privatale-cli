@@ -345,12 +345,17 @@ fn owner_isolation_and_auth<H: Harness>(h: &mut H) -> Outcome {
             .all(|(_, i)| i.context.item_id != secret.context.item_id),
         "cross-owner read"
     );
+    // Reusing owner 0's deviceId under owner 1 is an unrelated device of owner 1.
     let (ex, token) = h.session(1);
-    let mut thief = Client::new(ex, token, a.device(), owner_bytes(1));
+    let mut other = Client::new(ex, token, a.device(), owner_bytes(1));
+    let (seen, _) = pull_all(&mut other, 0, 256).map_err(|e| format!("{e:?}"))?;
     ensure!(
-        thief.pull(0, 10).err() == Some(SyncError::DeviceMismatch),
-        "foreign device accepted"
+        seen.iter()
+            .all(|(_, i)| i.context.item_id != secret.context.item_id),
+        "device id crossed owners"
     );
+    a.pull(0, 1)
+        .map_err(|e| format!("original device disturbed: {e:?}"))?;
     let (ex, _) = h.session(0);
     let mut bad = Client::new(
         ex,

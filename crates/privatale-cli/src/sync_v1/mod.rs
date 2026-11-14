@@ -19,6 +19,7 @@
 //! public conformance scenarios (`docs/protocol/sync-v1.md`).
 pub mod client;
 pub mod conformance;
+pub mod http;
 pub mod server;
 pub mod wire;
 

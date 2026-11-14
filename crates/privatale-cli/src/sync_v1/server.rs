@@ -141,8 +141,6 @@ struct Session {
 pub struct MemoryServer {
     owners: HashMap<[u8; 16], Owner>,
     sessions: HashMap<String, Session>,
-    /// deviceId -> owner, across all owners.
-    device_owner: HashMap<[u8; 16], [u8; 16]>,
     now: u64,
     next_session: u64,
     crash_once: bool,
@@ -458,9 +456,6 @@ impl MemoryServer {
         if session.device.is_some_and(|d| d != device) {
             return Err(fail(403, "device_mismatch"));
         }
-        if self.device_owner.get(&device).is_some_and(|o| *o != owner) {
-            return Err(fail(403, "device_mismatch"));
-        }
         let now = self.now;
         let o = self.owners.get_mut(&owner).expect("owner");
         let idle = match o.devices.get_mut(&device) {
@@ -481,7 +476,6 @@ impl MemoryServer {
                         last_seen: now,
                     },
                 );
-                self.device_owner.insert(device, owner);
                 false
             }
         };

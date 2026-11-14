@@ -48,8 +48,10 @@ the owner. After that:
 | Device registered by another session of the same owner | `403 device_mismatch` |
 | Device revoked (CONF-14) | `403 device_revoked`; nothing is written |
 
-`deviceId` belongs to one owner only. A `deviceId` already registered for a
-different owner is indistinguishable from a mismatch (`403 device_mismatch`).
+A `deviceId` is scoped to its owner. The same value used by another owner's
+session is an unrelated device of that other owner: it never grants access to,
+or affects, this owner's log or devices. A server never looks a device up
+outside the authenticated owner's partition.
 
 ## 3. Items
 
