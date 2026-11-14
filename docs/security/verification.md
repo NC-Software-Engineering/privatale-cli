@@ -67,3 +67,24 @@ audit and cargo-deny passed after database refresh. Six isolated scanner cases
 covered official-vector acceptance, staged-byte inspection, historical deleted
 credentials and rejection of a modified vector. These observations use only
 synthetic data and do not establish production readiness or hosted CI success.
+
+
+## Local Linux CLI and real OS-backend isolation
+
+`bash scripts/check-p3.sh` adds the new CLI agent's unit tests, actual headless
+frontend/agent CRUD/editor/restore/timeout/slowloris/crash lifecycle and an actual
+Secret Service run. Install the pinned test-only provider as CONTRIBUTING.md
+specifies. Its broker is compiled from `busd 0.7.0` with the workspace Cargo.lock
+(including bytes1.12.1), not the standalone upstream CLI lock with the known
+bytes advisory. The latter was rejected/uninstalled, not ignored or suppressed.
+The root graph and separate provider lock are audited independently.
+
+Tests create/delete only their own synthetic `/tmp/privatale-p3-*` and
+`/dev/shm/privatale-p3-*` profiles/runtime files, start/stop only their own agents,
+and use a private Unix bus, temporary HOME/XDG data and synthetic keyring.
+No sudo, system-service edits, live keyring, network account or real journals are
+required. Credential tests use actual kernel peer UID plus a negative UID policy
+unit seam; they do not claim a real second-user test under elevated privileges.
+Locked key pages' kernel flags, explicit wipe and fail-closed zero-memlock case
+are exercised in isolated test processes. This is not memory-erasure certification.
+Failed/stale/interrupted external edits must not be mislabeled successful commits.

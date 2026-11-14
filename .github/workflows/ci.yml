@@ -57,6 +57,10 @@ jobs:
         run: cargo install --locked --version 0.2.130 --root .tools wasm-bindgen-cli
       - name: P2 dependency, document and durable lifecycle/runtime regressions
         run: bash scripts/check-p2.sh
+      - name: Pinned isolated Secret Service test provider
+        run: cargo install --locked --version 0.7.1 --root .tools --no-default-features --features native_crypto --bin oo7-daemon oo7-daemon
+      - name: P3 local Linux CLI and actual isolated Secret Service
+        run: bash scripts/check-p3.sh
       - name: Real browser
         run: node scripts/check-browser.mjs
       - name: Current dependency advisories and licenses

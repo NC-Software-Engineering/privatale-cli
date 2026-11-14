@@ -281,6 +281,32 @@ impl Entry {
         })
     }
 
+    /// Apply an external editor's UTF-8 view as bounded Unicode-scalar CRDT
+    /// edits, retaining unchanged character identities. Timeout rolls back the
+    /// staged document; it must never degrade to whole-head replacement.
+    pub fn update_markdown(&mut self, text: &str) -> Result<(), Error> {
+        self.ensure_live()?;
+        if text.len() > self.budget.text_bytes {
+            return Err(Error::TooLarge);
+        }
+        if text == self.markdown() {
+            return Ok(());
+        }
+        self.edit(|candidate, _| {
+            candidate
+                .doc
+                .get_text("text")
+                .update(
+                    text,
+                    loro::UpdateOptions {
+                        timeout_ms: Some(50.0),
+                        use_refined_diff: true,
+                    },
+                )
+                .map_err(|_| Error::TooLarge)
+        })
+    }
+
     pub fn version(&self) -> VersionVector {
         self.doc.oplog_vv()
     }

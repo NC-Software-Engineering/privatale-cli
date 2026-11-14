@@ -1,8 +1,9 @@
 # Experimental P2 document and local state APIs
 
 These optional Rust APIs are implementation increments, **not a production
-journal, stable disk schema, complete sync client or completion of P2**. They add
-no CLI commands, FFI surface, network access or live service requirements.
+journal, stable disk schema or complete remote sync client**. The separate
+[local Linux CLI](p3-linux-cli.md) consumes them; these shared modules themselves
+add no FFI surface, network access or live service requirements.
 
 ## Document and Markdown (`documents` feature)
 

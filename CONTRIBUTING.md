@@ -43,6 +43,22 @@ the tool's own Cargo.lock; its upstream unmaintained-package warnings are not
 suppressed or turned into advisory exceptions. P1/oracle, actual browser and
 root audit/deny remain separate mandatory checks.
 
+The Linux local CLI/agent tests require an isolated, pinned Secret Service fixture:
+
+```sh
+cargo install --locked --version 0.7.1 --root .tools --no-default-features --features native_crypto --bin oo7-daemon oo7-daemon
+bash scripts/check-p3.sh
+```
+
+This runs actual agents, anonymous tmpfs editors and a real encrypted Secret
+Service on a private Unix broker with temporary HOME/XDG paths, never the user's
+keyring or real journals. `busd 0.7.0` is a test-only library built against the
+audited workspace lock; the upstream CLI lock's vulnerable bytes package is not
+used. The check also audits the exact installed oo7-daemon tool lock. Missing
+provider/runtime support fails, never silently skips. See the
+[local CLI scope/limits](docs/architecture/p3-linux-cli.md). Root audit/deny,
+P1/P2/actual WASM, oracles and browser remain separate mandatory gates.
+
 Vendored backports require the
 [recorded provenance and integrity checks](vendor/README.md); never regenerate
 vendor hashes or fixture bytes just to make a failing check pass. Preserve

@@ -293,6 +293,46 @@ impl Store {
     pub fn cursor(&self) -> Result<u64, Error> {
         cursor(&self.db)
     }
+    /// Enable SQLCipher's zero-on-free memory protection for the local agent.
+    /// This supplements, rather than replaces, the caller's locked key storage.
+    pub fn protect_memory(&self) -> Result<(), Error> {
+        self.db
+            .execute_batch("PRAGMA cipher_memory_security=ON;")
+            .map_err(|_| Error::Database)?;
+        let enabled: String = self
+            .db
+            .query_row("PRAGMA cipher_memory_security", [], |r| r.get(0))
+            .map_err(|_| Error::Database)?;
+        if enabled != "1" {
+            return Err(Error::InvalidSchema);
+        }
+        Ok(())
+    }
+
+    /// Bounded discovery for the local CLI. Retired IDs are filtered by load;
+    /// tombstones remain available for review. This is not a sync enumeration.
+    pub fn document_ids(&self, limit: usize) -> Result<Vec<DocumentId>, Error> {
+        if limit == 0 || limit > 100_000 {
+            return Err(Error::InvalidDocument);
+        }
+        let mut statement = self
+            .db
+            .prepare("SELECT id FROM documents ORDER BY id LIMIT ?1")
+            .map_err(|_| Error::Database)?;
+        let rows = statement
+            .query_map([(limit + 1) as i64], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(|_| Error::Database)?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let bytes = row.map_err(|_| Error::Database)?;
+            ids.push(bytes.try_into().map_err(|_| Error::InvalidSchema)?);
+        }
+        if ids.len() > limit {
+            return Err(Error::InvalidDocument);
+        }
+        Ok(ids)
+    }
+
     pub fn load(&self, id: DocumentId) -> Result<Option<StoredEntry>, Error> {
         if sync::is_retired(&self.db, id)? {
             return Ok(None);

@@ -4,15 +4,16 @@ Public shared Rust core and Linux CLI for Privatale. The goal is to make the
 cryptography, synchronization, conflict resolution and file policies auditable
 and reusable by web, Android, iOS and future desktop clients.
 
-**Current status: synthetic P1 cryptography and experimental P2 local APIs,
-not a production journal.** The command still supports only `--version` and
-`padme-length`; there is no product CLI journal, login, sync transport, key agent
-or file mirror. Optional `documents` now implements a Loro/Markdown model subset;
-Linux-only `native-store` adds encrypted local state and a separate ciphertext
-outbox with atomic cursor commits. These are not a complete product CRDT/storage
-or sync lifecycle; see [implemented scope and limits](docs/architecture/p2-local-state.md).
-The other clients are intended to consume this core; this import does not claim
-that they are already integrated. Public source is not a security certification.
+**Current status: experimental P1 cryptography, P2 local core/storage/sync and
+P3 Linux CLI/agent prototypes, not a production journal.** The preserved
+`privatale-prototype` command/default Cargo target supports the original version
+and Padme measurement. The separate `privatale` binary now provides local profile
+init/restore, unlock/lock/timeout, CRUD, external editor and an independent key
+agent with Secret Service or explicit headless Argon2id. There is **no remote
+login/enrollment, HTTP sync transport or file mirror**. See the exact
+[local CLI/agent commands, security boundaries and limits](docs/architecture/p3-linux-cli.md)
+and [shared local core/store](docs/architecture/p2-local-state.md). Other clients
+are not claimed as integrated. Public source is not a security certification.
 
 ## Build and verify
 
@@ -62,15 +63,17 @@ there is no vulnerability suppression list. Pre-commit users can run
 - `tests/web` and `tests/oracles`: browser/Node checks and independent encoders.
 - [Architecture and adapter boundaries](docs/architecture/boundaries.md).
 - [Experimental document/Markdown and Linux storage APIs](docs/architecture/p2-local-state.md).
+- [Local Linux CLI, independent key agent and verification](docs/architecture/p3-linux-cli.md).
 - [Prototype API and limitations](docs/architecture/prototype.md).
 - [Version 1 byte profiles](docs/protocol/crypto-v1.md) and
   [future sync contract boundary](docs/protocol/sync-boundary.md).
 - [Security policy](SECURITY.md), [contributing](CONTRIBUTING.md),
   [third-party notices](THIRD_PARTY_NOTICES.md).
 
-Configuration examples are documentation only: the current command does not
-load config. Future local settings belong outside the checkout, with secrets
-in OS secret storage. No live credentials or personal journals belong in tests.
+The new local command keeps profiles and its separately protected OS key vault
+outside the checkout; the P1 command does not load profiles. No live credentials
+or personal journals belong in tests. Optional example service configuration
+does not configure an implemented remote service.
 
 ## License
 

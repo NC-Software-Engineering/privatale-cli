@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 NC Software Engineering
+#
+# Native Linux: take OS entropy straight from the getrandom(2) syscall rather
+# than glibc's userspace vDSO cache. The CLI key agent's strict memory policy
+# relies on this (see crates/privatale-cli/src/memory_lock.rs) and refuses to
+# compile without it. Same kernel CSPRNG; WASM/other targets are unaffected.
+# A RUSTFLAGS environment variable replaces these flags; keep the cfg there too.
+[target.'cfg(target_os = "linux")']
+rustflags = ["--cfg", 'getrandom_backend="linux_raw"']

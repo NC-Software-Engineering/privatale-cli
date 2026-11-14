@@ -477,6 +477,13 @@ impl SyncStore {
     pub fn replica(&self) -> Replica {
         self.store.replica()
     }
+    /// Local UI discovery, not an account-completeness/sync assertion.
+    pub fn document_ids(&self, limit: usize) -> Result<Vec<DocumentId>, Error> {
+        self.store.document_ids(limit)
+    }
+    pub fn protect_memory(&self) -> Result<(), Error> {
+        self.store.protect_memory()
+    }
     pub fn load(&self, id: DocumentId) -> Result<Option<StoredEntry>, Error> {
         self.store.load(id)
     }
