@@ -23,10 +23,11 @@
 //! derived from the AMK, so only the unlocked agent can read it.
 use crate::{
     Result, Safe,
+    keyring::{self, Ring},
     profile::{Config, Paths},
     secure::{self, Keys},
     sync_v1::{
-        client::{Client, SyncError},
+        client::{Client, Exchange, SyncError},
         http::HttpExchange,
         wire::{Envelope, b64_decode, b64_encode, uuid_string},
     },
@@ -47,13 +48,42 @@ pub struct Account {
     pub recovery_envelope: [u8; 16],
     /// Present until `account confirm` uploads the recovery envelope.
     pub pending_recovery: Option<[u8; 32]>,
+    /// AMK versions 2 and later (version 1 is the profile AMK, CONF-13).
+    #[serde(default)]
+    pub keys: Vec<(u32, [u8; 32])>,
+    /// This device's X25519 private key for device envelopes (§6.1).
+    #[serde(default)]
+    pub device_secret: Option<[u8; 32]>,
+    /// AMK version whose key proof was registered for `device_secret`.
+    #[serde(default)]
+    pub device_proof_version: Option<u32>,
+    #[serde(default)]
+    pub device_key_registered: bool,
+    /// Recipient key of recovery envelopes for versions 2 and later.
+    #[serde(default)]
+    pub recovery_public: Option<[u8; 32]>,
 }
 
 impl Drop for Account {
     fn drop(&mut self) {
         self.token.zeroize();
         self.pending_recovery.zeroize();
+        for (_, k) in &mut self.keys {
+            k.zeroize();
+        }
+        self.device_secret.zeroize();
     }
+}
+
+impl Account {
+    pub fn ring(&self) -> Ring {
+        Ring::new(&self.keys, self.device_secret)
+    }
+}
+
+fn recovery_public(secret: &[u8; 32], owner: [u8; 16], recovery_id: [u8; 16]) -> Result<[u8; 32]> {
+    amk_v1::device_public_key(&keyring::recovery_secret_key(secret, owner, recovery_id))
+        .safe("E_KEY_WRAP")
 }
 
 /// The device id is bound to the session by the first server request, so a
@@ -209,13 +239,19 @@ pub fn create(
     let c = Config::read(p)?;
     let secret: [u8; 32] = crate::random()?;
     let code = format_code(&secret);
+    let recovery_envelope = crate::uuid()?;
     let a = Account {
         version: 1,
         server: server.into(),
         ca_pem: ca.into(),
         token: token.into(),
-        recovery_envelope: crate::uuid()?,
+        recovery_envelope,
         pending_recovery: Some(secret),
+        keys: Vec::new(),
+        device_secret: None,
+        device_proof_version: None,
+        device_key_registered: false,
+        recovery_public: Some(recovery_public(&secret, owner, recovery_envelope)?),
     };
     save(p, &c, &keys, &a)?;
     clear_pending_device(p);
@@ -279,7 +315,8 @@ pub fn join(
     let owner = remote.account().map_err(sync_error)?;
     let mut amk = None;
     let mut envelope_id = [0; 16];
-    for e in remote.envelopes(1).map_err(sync_error)? {
+    let envelopes = remote.envelopes(1).map_err(sync_error)?;
+    for e in &envelopes {
         if e.recipient_type != "recovery" || e.key_version != 1 {
             continue;
         }
@@ -292,6 +329,27 @@ pub fn join(
         }
     }
     let amk = amk.ok_or("E_RECOVERY_CODE")?;
+    // CONF-13/§6.1: later AMK versions are sealed to the recovery key.
+    let recovery_key = keyring::recovery_secret_key(&secret, owner, envelope_id);
+    let mut ring = Ring::default();
+    for e in &envelopes {
+        if e.recipient_type != "recovery"
+            || e.key_version < 2
+            || e.recipient_id != uuid_string(&envelope_id)
+        {
+            continue;
+        }
+        let id = crate::sync_v1::wire::parse_uuid(&e.envelope_id).map_err(|_| "E_SYNC_PROTOCOL")?;
+        let bytes = b64_decode(&e.ciphertext).map_err(|_| "E_SYNC_PROTOCOL")?;
+        let k = amk_v1::device_open(
+            &keyring::context(owner, id, e.key_version),
+            &envelope_id,
+            &recovery_key,
+            &bytes,
+        )
+        .map_err(|_| "E_KEY_WRAP")?;
+        ring.insert(e.key_version, &k);
+    }
     let keys = crate::profile::create(p, headless, password, owner, device, Some(&amk))?;
     let c = Config::read(p)?;
     let a = Account {
@@ -301,10 +359,77 @@ pub fn join(
         token: token.into(),
         recovery_envelope: envelope_id,
         pending_recovery: None,
+        keys: ring.export(),
+        device_secret: None,
+        device_proof_version: None,
+        device_key_registered: false,
+        recovery_public: Some(recovery_public(&secret, owner, envelope_id)?),
     };
     save(p, &c, &keys, &a)?;
     clear_pending_device(p);
     Ok(())
+}
+
+/// Generate (once) and register (idempotently) this device's envelope key
+/// with a proof under the newest AMK version (§6.1). Saved before it is sent,
+/// so a retry sends the same values.
+pub fn ensure_device_key<E: Exchange>(
+    p: &Paths,
+    c: &Config,
+    k: &Keys,
+    a: &mut Account,
+    client: &mut Client<E>,
+) -> Result<()> {
+    if a.device_key_registered {
+        return Ok(());
+    }
+    if a.device_secret.is_none() {
+        let ring = a.ring();
+        a.device_secret = Some(crate::random()?);
+        a.device_proof_version = Some(ring.current(k.amk()).1);
+        save(p, c, k, a)?;
+    }
+    let secret = a.device_secret.ok_or("E_ACCOUNT")?;
+    let version = a.device_proof_version.ok_or("E_ACCOUNT")?;
+    let ring = a.ring();
+    let amk = ring.get(k.amk(), version).ok_or("E_ACCOUNT")?;
+    let public = amk_v1::device_public_key(&secret).safe("E_KEY_WRAP")?;
+    let proof = keyring::key_proof(amk, version, c.owner, c.device, &public);
+    client
+        .set_device_key(&public, &proof, version)
+        .map_err(sync_error)?;
+    a.device_key_registered = true;
+    save(p, c, k, a)
+}
+
+/// KEY-07/CONF-13 (§6.1): register this device's key if needed, then rotate.
+pub fn rotate<E: Exchange>(
+    p: &Paths,
+    c: &Config,
+    k: &Keys,
+    a: &mut Account,
+    ring: &mut Ring,
+    client: &mut Client<E>,
+) -> Result<keyring::Rotation> {
+    ensure_device_key(p, c, k, a, client)?;
+    ring.device_secret = a.device_secret.map(Zeroizing::new);
+    let recovery = a.recovery_public.ok_or("E_RECOVERY_KEY")?;
+    let r = keyring::rotate(
+        ring,
+        k.amk(),
+        client,
+        c.owner,
+        (a.recovery_envelope, recovery),
+    )
+    .map_err(|e| match e {
+        keyring::KeyError::Sync(e) => sync_error(e),
+        keyring::KeyError::Missing => "E_KEY_MISSING",
+        keyring::KeyError::Crypto => "E_KEY_WRAP",
+    })?;
+    a.keys = ring.export();
+    save(p, c, k, a)?;
+    ring.changed = false;
+    Ok(r)
 }
 
 #[cfg(test)]

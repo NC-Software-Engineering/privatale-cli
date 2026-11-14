@@ -60,6 +60,8 @@ pub fn stopping() -> bool {
 struct Active {
     store: SyncStore,
     keys: PinnedKeys,
+    /// AMK versions above 1 and the device envelope key (CONF-13).
+    ring: crate::keyring::Ring,
     last: Instant,
 }
 struct SocketGuard(std::path::PathBuf);
@@ -249,12 +251,17 @@ fn dispatch(
             BUDGET,
         )
         .safe("E_RESTORE_REQUIRED")?;
+        store.protect_memory().safe("E_MEMORY")?;
+        let mut store = SyncStore::new(store).safe("E_STORE")?;
+        let ring = match crate::account::load(p, c, &keys)? {
+            Some(account) => account.ring(),
+            None => crate::keyring::Ring::default(),
+        };
+        ring.install(&mut store, keys.amk())?;
         *active = Some(Active {
-            store: {
-                store.protect_memory().safe("E_MEMORY")?;
-                SyncStore::new(store).safe("E_STORE")?
-            },
+            store,
             keys,
+            ring,
             last: Instant::now(),
         });
         return Ok(Reply::success("unlocked".into()));
@@ -289,9 +296,8 @@ fn dispatch(
             )
             .safe("E_DOCUMENT")?;
             e.edit_at(now_ms()?, |_| Ok(())).safe("E_DOCUMENT")?;
-            a.store
-                .local_commit(&e, None, a.keys.amk(), 1)
-                .safe("E_STORE")?;
+            let (amk, v) = a.ring.current(a.keys.amk());
+            a.store.local_commit(&e, None, amk, v).safe("E_STORE")?;
             Reply::success(crate::hex(&id))
         }
         "notices" => {
@@ -335,8 +341,9 @@ fn dispatch(
             }
             if r.op == "forget" {
                 // CONF-08: a new epoch without the old history; synced as an epoch item.
+                let (amk, v) = a.ring.current(a.keys.amk());
                 a.store
-                    .forget_history(id, e.revision, a.keys.amk(), 1)
+                    .forget_history(id, e.revision, amk, v)
                     .safe("E_STORE")?;
                 a.last = Instant::now();
                 return Ok(Reply::success("forgotten".into()));
@@ -346,8 +353,9 @@ fn dispatch(
                 if !e.entry.is_deleted().safe("E_DOCUMENT")? {
                     return Err("E_NOT_DELETED");
                 }
+                let (amk, v) = a.ring.current(a.keys.amk());
                 a.store
-                    .purge(id, e.revision, a.keys.amk(), 1, now_ms()? / 1000)
+                    .purge(id, e.revision, amk, v, now_ms()? / 1000)
                     .safe("E_STORE")?;
                 a.last = Instant::now();
                 return Ok(Reply::success("purged".into()));
@@ -370,8 +378,9 @@ fn dispatch(
                     .edit_at(stamp, |e| e.mark_deleted(stamp / 1000))
                     .safe("E_DOCUMENT")?;
             }
+            let (amk, v) = a.ring.current(a.keys.amk());
             a.store
-                .local_commit(&e.entry, Some(e.revision), a.keys.amk(), 1)
+                .local_commit(&e.entry, Some(e.revision), amk, v)
                 .safe("E_STORE")?;
             Reply::success("saved".into())
         }
@@ -380,9 +389,9 @@ fn dispatch(
             crate::account::confirm(p, c, &a.keys, &r.code)?;
             Reply::success("confirmed".into())
         }
-        "sync" => {
+        "sync" | "devices" | "revoke" | "rotate" => {
             let c = config.as_ref().ok_or("E_PROFILE")?;
-            let account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
+            let mut account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
             if account.pending_recovery.is_some() {
                 return Err("E_NOT_CONFIRMED");
             }
@@ -393,21 +402,77 @@ fn dispatch(
                 c.device,
                 c.owner,
             )?;
-            let summary = crate::sync_engine::Engine {
-                dir: &p.store(),
-                owner: c.owner,
-                store: &mut a.store,
-                amk: a.keys.amk(),
-                client: &mut client,
-                now: now_ms()? / 1000,
+            crate::account::ensure_device_key(p, c, &a.keys, &mut account, &mut client)?;
+            a.ring.device_secret = account.device_secret.map(zeroize::Zeroizing::new);
+            match r.op.as_str() {
+                "sync" => {
+                    let summary = crate::sync_engine::Engine {
+                        dir: &p.store(),
+                        owner: c.owner,
+                        store: &mut a.store,
+                        amk: a.keys.amk(),
+                        ring: &mut a.ring,
+                        client: &mut client,
+                        now: now_ms()? / 1000,
+                    }
+                    .round();
+                    // Keep versions fetched by this round even when it failed later.
+                    if a.ring.changed {
+                        account.keys = a.ring.export();
+                        crate::account::save(p, c, &a.keys, &account)?;
+                        a.ring.changed = false;
+                    }
+                    let summary = summary.map_err(|e| match e {
+                        crate::sync_engine::Failure::Sync(e) => crate::account::sync_error(e),
+                        crate::sync_engine::Failure::Crypto => "E_CRYPTO",
+                        crate::sync_engine::Failure::Store => "E_STORE",
+                        crate::sync_engine::Failure::MissingKey => "E_KEY_MISSING",
+                    })?;
+                    Reply::success(serde_json::to_string(&summary).safe("E_PROTOCOL")?)
+                }
+                "devices" => {
+                    // SYNC-12: stale devices are shown, never removed automatically.
+                    let me = crate::sync_v1::wire::uuid_string(&c.device);
+                    let rows: Vec<_> = client
+                        .devices()
+                        .map_err(crate::account::sync_error)?
+                        .into_iter()
+                        .map(|d| {
+                            serde_json::json!({
+                                "id": d.device_id,
+                                "status": d.status,
+                                "lastSeenAt": d.last_seen_at,
+                                "stale": d.stale,
+                                "key": d.public_key.is_some(),
+                                "this": d.device_id == me,
+                            })
+                        })
+                        .collect();
+                    Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?)
+                }
+                op => {
+                    if op == "revoke" {
+                        // CONF-14 + KEY-07: revoke, then rotate so later items
+                        // are sealed with a version the revoked device lacks.
+                        let target =
+                            crate::sync_v1::wire::parse_uuid(&r.id).map_err(|_| "E_DEVICE_ID")?;
+                        if target == c.device {
+                            return Err("E_REVOKE_SELF");
+                        }
+                        client.revoke(target).map_err(crate::account::sync_error)?;
+                    }
+                    let rotation = crate::account::rotate(
+                        p,
+                        c,
+                        &a.keys,
+                        &mut account,
+                        &mut a.ring,
+                        &mut client,
+                    )?;
+                    a.ring.install(&mut a.store, a.keys.amk())?;
+                    Reply::success(serde_json::to_string(&rotation).safe("E_PROTOCOL")?)
+                }
             }
-            .round()
-            .map_err(|e| match e {
-                crate::sync_engine::Failure::Sync(e) => crate::account::sync_error(e),
-                crate::sync_engine::Failure::Crypto => "E_CRYPTO",
-                crate::sync_engine::Failure::Store => "E_STORE",
-            })?;
-            Reply::success(serde_json::to_string(&summary).safe("E_PROTOCOL")?)
         }
         _ => return Err("E_COMMAND"),
     };

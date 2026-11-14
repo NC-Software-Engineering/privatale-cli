@@ -18,6 +18,7 @@
 #![cfg(target_os = "linux")]
 mod account;
 mod agent;
+pub mod keyring;
 // Key material must not pass through glibc's userspace getrandom cache, which
 // lives in a kernel-droppable mapping the agent cannot mlock (memory_lock.rs).
 // rustdoc --test does not receive target rustflags; doctests link the getrandom

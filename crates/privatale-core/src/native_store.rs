@@ -59,6 +59,8 @@ pub enum Error {
     CounterExhausted,
     InvalidSequence,
     QueueFull,
+    /// An item needs an AMK version the caller has not provided (CONF-13).
+    MissingKey,
 }
 
 pub struct StoredEntry {
@@ -456,8 +458,7 @@ impl Store {
         let changes = entry
             .changes_since(&old_version)
             .map_err(|_| Error::InvalidDocument)?;
-        let ciphertext =
-            sync_item_v1::seal(amk, &context, &changes.bytes).map_err(|_| Error::Crypto)?;
+        let ciphertext = sync::seal_item(amk, &context, &changes.bytes)?;
         tx.execute("INSERT INTO documents(id,epoch,snapshot,revision) VALUES(?1,?2,?3,?4)
             ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch,snapshot=excluded.snapshot,revision=excluded.revision",
             params![entry.id().as_slice(), entry.epoch().to_be_bytes().as_slice(), snapshot.bytes,
@@ -541,7 +542,7 @@ impl LockedMailbox {
         for row in rows {
             let (item, doc, device, version, epoch, ciphertext) =
                 row.map_err(|_| Error::Database)?;
-            if version == 0 || !ciphertext.starts_with(b"PTI1") {
+            if version == 0 || !sync::well_formed(&ciphertext) {
                 return Err(Error::InvalidSchema);
             }
             let kind = sync::outbox_kind(&self.db, array(item.clone())?)?;

@@ -1135,6 +1135,16 @@ fn review_purge_success_keeps_none_reason_and_real_deleted_target_stays_distinct
 /// Receive every relay item after the cursor; the page is attested complete
 /// through `through` (missing numbers were removed by the server).
 fn pull_from(f: &Fixture, s: &mut SyncStore, items: &[Delivery], through: u64) -> Vec<ApplyResult> {
+    pull_keys(f, s, items, through, &A, 1).unwrap()
+}
+fn pull_keys(
+    f: &Fixture,
+    s: &mut SyncStore,
+    items: &[Delivery],
+    through: u64,
+    amk: &[u8; 32],
+    version: u32,
+) -> Result<Vec<ApplyResult>, Error> {
     let mut t = f.transport();
     for d in items.iter().filter(|d| d.seq > s.cursor().unwrap()) {
         t.receive(d).unwrap();
@@ -1142,7 +1152,7 @@ fn pull_from(f: &Fixture, s: &mut SyncStore, items: &[Delivery], through: u64) -
     drop(t);
     let mut out = Vec::new();
     loop {
-        match s.apply_next_at(&A, 1, 1_000).unwrap() {
+        match s.apply_next_at(amk, version, 1_000)? {
             ApplyResult::Gap => {
                 let before = s.cursor().unwrap();
                 if s.skip_empty(through).unwrap() == before {
@@ -1156,7 +1166,7 @@ fn pull_from(f: &Fixture, s: &mut SyncStore, items: &[Delivery], through: u64) -
             r => out.push(r),
         }
     }
-    out
+    Ok(out)
 }
 fn second(fb: &Fixture) -> SyncStore {
     SyncStore::new(Store::create(&fb.path(), &K, O, [7; 16], M, budget()).unwrap()).unwrap()
@@ -1410,4 +1420,100 @@ fn compaction_snapshot_is_offered_only_for_an_exactly_applied_log() {
         s.compaction_due(0, 0).unwrap().is_empty(),
         "snapshot restarts the count"
     );
+}
+#[test]
+fn rotated_key_waits_for_the_new_version_and_older_items_still_apply_conf13() {
+    const A2: [u8; 32] = [9; 32];
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    assert_eq!(pull_from(&fb, &mut b, &log, 1), [ApplyResult::Applied(1)]);
+    // A rotates: new items use version 2, version 1 stays for older items.
+    a.add_key(1, &A).unwrap();
+    let mut d = a.load(ID).unwrap().unwrap();
+    d.entry.splice(0, 0, "new ").unwrap();
+    a.local_commit(&d.entry, Some(d.revision), &A2, 2).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    assert_eq!(log[1].item.context.key_version, 2);
+    // B was offline: it edits and sends with version 1 (accepted, CONF-13).
+    edit(&mut b, ID, 6, " old-key");
+    log.extend(push_outbox(&fb, &mut b, &mut relay));
+    assert_eq!(log[2].item.context.key_version, 1);
+    // Without version 2, B stops before the item and moves nothing.
+    assert_eq!(
+        pull_keys(&fb, &mut b, &log, 3, &A, 1),
+        Err(Error::MissingKey)
+    );
+    assert_eq!(b.cursor().unwrap(), 1);
+    // B receives the envelope: it switches to 2 and keeps 1.
+    b.add_key(1, &A).unwrap();
+    assert_eq!(
+        pull_keys(&fb, &mut b, &log, 3, &A2, 2).unwrap(),
+        [ApplyResult::Applied(2), ApplyResult::Applied(3)]
+    );
+    assert_eq!(pull_keys(&fa, &mut a, &log, 3, &A2, 2).unwrap().len(), 3);
+    let text = |s: &SyncStore| s.load(ID).unwrap().unwrap().entry.markdown();
+    assert_eq!(text(&a), "new SECRET old-key");
+    assert_eq!(text(&b), text(&a));
+    // A store that never got version 2 cannot open it (a revoked device).
+    let fc = Fixture::new();
+    let mut c =
+        SyncStore::new(Store::create(&fc.path(), &K, O, [8; 16], M, budget()).unwrap()).unwrap();
+    assert_eq!(
+        pull_keys(&fc, &mut c, &log, 3, &A, 1),
+        Err(Error::MissingKey)
+    );
+    assert_eq!(c.cursor().unwrap(), 1);
+    assert_eq!(text(&c), "SECRET");
+}
+#[test]
+fn large_document_travels_as_a_blob_backed_item_sto06() {
+    let big = Budget {
+        encoded_bytes: 8 * 1024 * 1024,
+        text_bytes: 4 * 1024 * 1024,
+    };
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let mut a = SyncStore::new(Store::create(&fa.path(), &K, O, D, M, big).unwrap()).unwrap();
+    let mut b = SyncStore::new(Store::create(&fb.path(), &K, O, [7; 16], M, big).unwrap()).unwrap();
+    let mut x: u32 = 1;
+    let text: String = (0..3 * 1024 * 1024)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (b'a' + (x >> 16) as u8 % 26) as char
+        })
+        .collect();
+    let e = Entry::create(ID, 1, a.replica(), big, 1, "2026-11-14", &text).unwrap();
+    a.local_commit(&e, None, &A, 1).unwrap();
+    let queued = outbox(&fa);
+    assert_eq!(queued.len(), 1);
+    let (blob, stream) = large_parts(&queued[0].ciphertext).expect("blob-backed");
+    assert!(queued[0].ciphertext.len() > sync_item_v1::MAX_INLINE);
+    assert!(!stream.windows(16).any(|w| w == &text.as_bytes()[..16]));
+    let mut relay = MemoryRelay::new(O);
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    // The receiver rebuilds the same local bytes from the downloaded blob.
+    log[0].item.ciphertext = large_join(blob, stream);
+    assert_eq!(pull_from(&fb, &mut b, &log, 1), [ApplyResult::Applied(1)]);
+    assert_eq!(b.load(ID).unwrap().unwrap().entry.markdown(), text);
+    // A snapshot of a large document is also blob-backed instead of skipped.
+    pull_from(&fa, &mut a, &log, 1);
+    let snap = a.compaction_snapshot(ID, &A, 1).unwrap().expect("eligible");
+    assert!(large_parts(&snap.ciphertext).is_some());
+    let seq = relay.push(snap.clone()).unwrap();
+    log.push(Delivery { seq, item: snap });
+    assert_eq!(
+        pull_from(&fb, &mut b, &log, seq),
+        [ApplyResult::Applied(seq)]
+    );
+    // A corrupted stream is refused before anything is applied.
+    let fc = Fixture::new();
+    let mut c = SyncStore::new(Store::create(&fc.path(), &K, O, [8; 16], M, big).unwrap()).unwrap();
+    let mut bad = log[0].clone();
+    let n = bad.item.ciphertext.len();
+    bad.item.ciphertext[n - 100] ^= 1;
+    fc.transport().receive(&bad).unwrap();
+    assert_eq!(c.apply_next(&A, 1), Err(Error::Crypto));
+    assert!(c.load(ID).unwrap().is_none());
 }

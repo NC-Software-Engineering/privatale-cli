@@ -171,6 +171,15 @@ pub fn fixture_device_seal(
     );
     Ok(h)
 }
+/// X25519 public key of a device private key (for envelope recipients).
+pub fn device_public_key(sk: &[u8; 32]) -> Result<[u8; 32], Error> {
+    let sk = <X as Kem>::PrivateKey::from_bytes(sk).map_err(|_| Error::InvalidContext)?;
+    Ok(X::sk_to_pk(&sk)
+        .to_bytes()
+        .as_slice()
+        .try_into()
+        .expect("32-byte X25519 key"))
+}
 pub fn device_open(
     c: &Context,
     device: &[u8; 16],

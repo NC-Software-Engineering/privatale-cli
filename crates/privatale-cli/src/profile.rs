@@ -27,9 +27,11 @@ use privatale_core::{
 use serde::{Deserialize, Serialize};
 use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 use zeroize::Zeroizing;
+/// Per-record limits. A record may exceed the 1 MiB inline item limit: its
+/// items then travel as blobs (STO-06). Text stays below the 2 MiB IPC frame.
 pub const BUDGET: Budget = Budget {
-    encoded_bytes: 1024 * 1024,
-    text_bytes: 256 * 1024,
+    encoded_bytes: 8 * 1024 * 1024,
+    text_bytes: 1536 * 1024,
 };
 #[derive(Clone)]
 pub struct Paths {

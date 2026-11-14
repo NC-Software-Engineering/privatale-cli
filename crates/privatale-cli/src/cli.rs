@@ -109,6 +109,16 @@ enum Action {
     },
     /// Един sync кръг: изпращане, изтегляне и прилагане (агентът трябва да е отключен).
     Sync,
+    /// Устройствата на акаунта; неизползваните 180 дни са отбелязани (SYNC-12).
+    Devices,
+    /// Премахване на друго устройство и ротация на AMK (CONF-14, KEY-07); изисква --yes.
+    Revoke {
+        device: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Нова версия на AMK за всички активни устройства (KEY-07, CONF-13).
+    RotateKey,
 }
 #[derive(Subcommand)]
 enum AccountAction {
@@ -397,6 +407,17 @@ pub fn run() -> Result<()> {
             revised(&p, "purge", id)
         }
         Action::Notices => emit(request(&p, Request::new("notices"))?, true),
+        Action::Devices => emit(request(&p, Request::new("devices"))?, true),
+        Action::Revoke { device, yes } => {
+            if !yes {
+                return Err("E_CONFIRM_REQUIRED");
+            }
+            crate::sync_v1::wire::parse_uuid(&device).map_err(|_| "E_DEVICE_ID")?;
+            let mut r = Request::new("revoke");
+            r.id = device;
+            emit(request(&p, r)?, true)
+        }
+        Action::RotateKey => emit(request(&p, Request::new("rotate"))?, true),
     }
 }
 /// An operation bound to the record's current revision (stale writes are refused).
@@ -457,6 +478,11 @@ fn check(r: &Reply) -> Result<()> {
         "E_CRYPTO" => "E_CRYPTO",
         "E_NOT_DELETED" => "E_NOT_DELETED",
         "E_STORE" => "E_STORE",
+        "E_KEY_MISSING" => "E_KEY_MISSING",
+        "E_KEY_WRAP" => "E_KEY_WRAP",
+        "E_RECOVERY_KEY" => "E_RECOVERY_KEY",
+        "E_DEVICE_ID" => "E_DEVICE_ID",
+        "E_REVOKE_SELF" => "E_REVOKE_SELF",
         _ => "E_AGENT",
     })
 }

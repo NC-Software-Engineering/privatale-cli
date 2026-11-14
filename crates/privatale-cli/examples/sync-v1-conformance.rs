@@ -85,6 +85,12 @@ fn main() {
                 serde_json::json!({ "owner": owner, "bytes": bytes }),
             );
         }
+        fn set_media_quota(&mut self, owner: u8, bytes: u64) {
+            self.control(
+                "/__harness/media-quota",
+                serde_json::json!({ "owner": owner, "bytes": bytes }),
+            );
+        }
         fn crash_after_next_snapshot_write(&mut self) -> bool {
             self.control("/__harness/crash-next-snapshot", serde_json::json!({}));
             true

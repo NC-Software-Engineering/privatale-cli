@@ -70,8 +70,12 @@ An item is one encrypted log entry. Wire form:
 - `coversUpToSeq` is present exactly for `snapshot` and must be lower than the
   snapshot's own assigned `seq`.
 - `payload` is the complete `PTI1` envelope, at most 1,048,576 bytes. An item
-  may instead carry `"blobRef": "uuid"` of a committed blob (§7) and no
-  `payload`; exactly one of the two is present.
+  whose envelope would be larger (STO-06) instead carries `"blobRef": "uuid"`
+  of a committed blob (§7) and no `payload`; exactly one of the two is present.
+  The blob's bytes are the item's class-2 `PTB1` stream
+  ([crypto profile](crypto-v1.md#streaming-blobs)): the sync context of the
+  item followed by the `blobId`, keyed by the item's document key. A blob is
+  referenced by at most one `itemId`.
 - `formatVersion` is `1`. `keyVersion` is at least 1.
 - In pull responses an item also has `seq` (assigned by the server) and
   `deviceId` (the pushing device). Both are AAD inputs, so the server must
@@ -114,6 +118,7 @@ Items are processed in order. `status` is one of:
 | `rejected:stale_epoch` | `epoch` is lower than the document's current epoch (CONF-08) | `null` |
 | `rejected:epoch_ahead` | A non-`epoch` item with an epoch higher than the document's current one | `null` |
 | `rejected:item_conflict` | Same `itemId`, different content | `null` |
+| `rejected:blob_missing` | `blobRef` names no committed blob of this owner, or one another item already references | `null` |
 | `rejected:not_processed` | An earlier item in this request was rejected | `null` |
 
 Processing stops at the first rejection; every later item is `not_processed`
@@ -130,12 +135,15 @@ with a higher `epoch` than the document's current one becomes the
 document's current epoch. The server then deletes every stored item of that
 document with a lower epoch. A `purge` item (its payload seals an empty
 plaintext: only the `docId` matters) marks the document purged and deletes its
-other stored items. The purge item itself stays as the marker.
+other stored items. The purge item itself stays as the marker. Whenever the
+server deletes an item (here, in §5.4 or by compaction), it also deletes the
+blob that item references.
 
 ### 5.2 `GET /sync/v1/pull?deviceId=&since=&limit=`
 
 `since` is the last processed `seq` (0 for none). `limit` is 1..=256 (default
-128). The server also caps a page at 8 MiB of payload.
+128). The server also caps a page at 8 MiB of payload; a `blobRef` item counts
+as 16 bytes and the client downloads its blob separately (§7).
 
 Response `200`:
 
@@ -194,8 +202,9 @@ snapshot first, and only then deletes the same document's `change`, `epoch` and
 older `snapshot` items with `seq <= coversUpToSeq` and the same or lower epoch
 (SYNC-07). If a crash interrupts the deletion, it is repeated later and nothing is
 lost. Concurrent snapshots are both stored; the one with the larger
-`coversUpToSeq` becomes the latest (CONF-17). Errors: as in push, with
-`409 doc_purged`, `409 stale_epoch` and `400 invalid_request` (covers out of
+`coversUpToSeq` becomes the latest (CONF-17). A snapshot larger than 1 MiB
+carries a `blobRef` (STO-06). Errors: as in push, with `409 doc_purged`,
+`409 stale_epoch`, `409 blob_missing` and `400 invalid_request` (covers out of
 range) returned as the whole response.
 
 ### 5.5 `GET /sync/v1/account?deviceId=`
@@ -214,9 +223,16 @@ device has processed (`ackSeq`). The value never moves backward, and a value of
 ## 6. Devices and keys
 
 - `GET /devices/v1?deviceId=` returns
-  `{"devices": [{"deviceId", "status": "active|revoked", "lastSeenAt", "stale"}]}`.
+  `{"devices": [{"deviceId", "status": "active|revoked", "lastSeenAt", "stale", "publicKey"?, "keyProof"?, "proofKeyVersion"?}]}`.
   `lastSeenAt` is RFC 3339 UTC. `stale` is true after 180 days without use. Stale
   devices are shown to the user and are never removed automatically (SYNC-12).
+  The three key fields are present exactly when the device registered a key.
+- `PUT /devices/v1/key` with
+  `{"deviceId", "publicKey": base64(32), "keyProof": base64(32), "proofKeyVersion": n}`
+  registers the **caller's** X25519 public key for device envelopes. Response
+  `204`. A device's key is immutable: the same values again are `204`, different
+  ones `409 device_key_conflict`. `proofKeyVersion` is at least 1. The server
+  stores the values opaquely; it cannot check the proof.
 - `POST /devices/v1/{id}/revoke` with `{"deviceId": "<caller>"}` revokes another
   device of the owner. Response `204`, or `404 not_found` for an unknown device.
   A device cannot revoke itself (`400 invalid_request`).
@@ -226,24 +242,81 @@ device has processed (`ackSeq`). The value never moves backward, and a value of
   different content is `409 envelope_conflict`; nothing in the request is stored.
 - `GET /keys/v1/envelopes?deviceId=&minKeyVersion=` returns the caller device's
   envelopes and the recovery envelopes.
+- `PUT` stores the whole request or nothing, also under concurrency: two
+  requests that overlap in an `envelopeId` with different content never both
+  partially succeed.
 - An item with an older `keyVersion` from a non-revoked device is accepted
   (CONF-13).
 
-## 7. Blobs (large snapshots, STO-06)
+### 6.1 Device keys and AMK rotation (client rules, KEY-07, CONF-13)
 
-The in-memory reference server does not implement this section yet; its
-conformance scenarios are added together with the server-side blob path.
+The server is not trusted with keys. These rules let every client of the
+account interoperate:
 
-- `POST /blobs/v1` with `{"deviceId", "blobId", "chunkCount", "totalSize", "ciphertextSha256"}`
-  starts an upload. A single file is at most 5 GiB, and the owner's media quota
-  is checked first.
-- `PUT /blobs/v1/{blobId}/chunks/{n}` (`application/octet-stream`, at most
-  4 MiB) uploads one chunk. `n` is zero-based.
-- `POST /blobs/v1/{blobId}/commit` with `{"deviceId"}` checks the chunk count,
-  total size and SHA-256 of the concatenated ciphertext. Response `204` or
-  `409 blob_mismatch`.
-- `GET /blobs/v1/{blobId}/chunks/{n}?deviceId=` downloads one chunk.
-- Only committed blobs may be referenced by `blobRef`. Uncommitted uploads expire.
+- **Key proof.** `keyProof` is HKDF-SHA256 with IKM = the AMK of version
+  `proofKeyVersion`, no salt, info = `privatale/device-key-proof/v1\0 ||
+  ownerId || deviceId || publicKey || proofKeyVersion:LE32`, 32 bytes. A client
+  seals an envelope only for a device whose proof it verified with an AMK it
+  holds, and compares proofs in constant time. A device registers its key when
+  it joins and proves it with the newest AMK version it holds.
+- **Recovery key.** For AMK version 1 the recovery envelope is the symmetric
+  `PTR1` wrapper. Later versions are device (`PTK1`) envelopes whose recipient
+  key pair is derived from the recovery secret: private key = HKDF-SHA256(IKM =
+  recovery secret, no salt, info = `privatale/recovery-device-key/v1\0 ||
+  ownerId || recoveryId`), with `recipientType` `recovery` and `recipientId` =
+  `recoveryId`, the `envelopeId` of the version-1 recovery envelope. Every
+  device of the account learns the recovery public key when it is created or
+  joins with the recovery code, so any device can rotate without the code.
+- **Envelope ids** for versions 2 and later are deterministic:
+  the first 16 bytes of SHA-256(`privatale/envelope-id/v1\0 || ownerId ||
+  keyVersion:LE32 || recipientType:u8 (1 device, 2 recovery) || recipientId`),
+  with the UUID version nibble set to 8 and the variant bits to `10`.
+- **Rotation.** After revoking a device, a client picks version `v` = highest
+  version it holds + 1 and a fresh random AMK. In one `PUT` it uploads an
+  envelope for every active device with a verified key (itself included) and
+  the recovery envelope. On `409 envelope_conflict` another device rotated to
+  `v` first. In either case the client then fetches its own envelope for `v`
+  and adopts the AMK in it, so concurrent rotations converge on the stored one.
+  Afterwards it seals new items, snapshots and envelopes with `v`.
+- **Receiving a version.** A client that meets an item with a `keyVersion` it
+  does not hold fetches envelopes with `minKeyVersion` above its highest
+  version, opens its own device envelope and keeps every older version, so it
+  can still open older items. It then seals with the newest version.
+- A revoked device gets no envelope for `v` and is refused by the server. It
+  can still read what it downloaded before; rotation protects only later data.
+
+## 7. Blobs (STO-06, STO-09, STO-12)
+
+Blobs hold large encrypted items (§3); media attachments use the same
+endpoints later. All blob bytes are ciphertext. Chunks are 4,194,304 bytes
+(4 MiB); every chunk except the last has exactly that size.
+
+- `POST /blobs/v1` with
+  `{"deviceId", "blobId", "totalSize", "chunkCount", "ciphertextSha256": base64(32)}`
+  starts an upload. Response `204`. `totalSize` is 1..=5,036,236,845 (the
+  ciphertext of a 5 GB file, STO-12); a larger value is `413 blob_too_large`.
+  `chunkCount` must be `ceil(totalSize / 4 MiB)`, otherwise `400
+  invalid_request`. The same `blobId` with the same values again is `204` in
+  any state; different values are `409 blob_conflict`. The owner's media quota
+  (default 20 GB) is checked here, before any chunk: if the sum of `totalSize`
+  over its live uploads, its committed blobs and this one exceeds it, the
+  response is `507 quota_exceeded` with `usedBytes` and `quotaBytes`.
+- `PUT /blobs/v1/{blobId}/chunks/{n}?deviceId=` with an
+  `application/octet-stream` body uploads chunk `n` (zero-based). A wrong size
+  or `n >= chunkCount` is `400 invalid_request`, an unknown blob `404
+  not_found`. Re-uploading a chunk before commit replaces it; after commit the
+  identical bytes are `204` and other bytes `409 blob_committed`.
+- `POST /blobs/v1/{blobId}/commit` with `{"deviceId"}` checks that every chunk
+  is present and that the SHA-256 of their concatenation is `ciphertextSha256`.
+  Response `204` (also when already committed), `409 blob_mismatch` (nothing
+  changes; missing chunks can still be uploaded) or `404 not_found`.
+- `GET /blobs/v1/{blobId}/chunks/{n}?deviceId=` returns one chunk of a
+  committed blob as `application/octet-stream`. Anything else is `404 not_found`.
+- An upload that is not committed within 24 hours of its start expires: it no
+  longer counts toward the quota and is `404 not_found` (STO-09).
+- Only committed blobs may be referenced by `blobRef`. A referenced blob is
+  deleted together with its item (§5.1). Clients verify the blob by decrypting
+  it; the server's hash check is only an upload integrity check.
 
 ## 8. Limits and retries
 
@@ -253,7 +326,8 @@ conformance scenarios are added together with the server-side blob path.
 | Decoded payload per push | 4 MiB |
 | Inline item payload | 1,048,576 bytes |
 | Pull page | 256 items or 8 MiB |
-| Blob chunk | 4 MiB |
+| Blob chunk | exactly 4 MiB, the last one shorter |
+| Blob size | 5,036,236,845 bytes; media quota 20 GB (STO-12) |
 | Default owner quota (STO-03) | 2 GB; never above 10 GB |
 
 Retries are always safe: push and snapshot are idempotent by `itemId`, ack is

@@ -162,6 +162,59 @@ pv a sync >/dev/null
 pv b sync >"$W/s"; [ "$(field resets <"$W/s")" -ge 1 ] || fail "inactive-reset"; ok
 [ "$(pv a list | count)" = "$(pv b list | count)" ] && [ "$(pv a show "$ID" | sha256sum)" = "$(pv b show "$ID" | sha256sum)" ] || fail "inactive-converged"; ok
 
+# STO-06: a record above the 1 MiB inline limit travels as a blob.
+head -c 900000 /dev/urandom | base64 -w 76 >"$W/big.txt"
+BIGLINE=$(sed -n 2p "$W/big.txt")
+G=$(pv a add --date 2026-11-20 <"$W/big.txt")
+pv a sync >"$W/s"; [ "$(field pushed <"$W/s")" -ge 1 ] || fail "large-push"; ok
+pv b sync >/dev/null; pv c sync >/dev/null
+GH=$(pv a show "$G" | sha256sum)
+[ "$(pv b show "$G" | sha256sum)" = "$GH" ] && [ "$(pv c show "$G" | sha256sum)" = "$GH" ] || fail "large-replicated"
+[ "$(pv b show "$G" | wc -c)" -gt 1100000 ] || fail "large-size"; ok
+
+# SYNC-12/CONF-14/KEY-07/CONF-13: devices, revoke with AMK rotation, an
+# offline device that still sends with the previous key version.
+dev_id() { pv "$1" devices | tr '}' '\n' | grep '"this":true' | grep -o '"id":"[0-9a-f-]\{36\}"' | cut -d'"' -f4; }
+pv a devices >"$W/devs"
+[ "$(grep -o '"key":true' "$W/devs" | wc -l)" -ge 3 ] && grep -q '"this":true' "$W/devs" || fail "devices-listed"; ok
+CDEV=$(dev_id c); ADEV=$(dev_id a)
+[ "${#CDEV}" = 36 ] && [ "${#ADEV}" = 36 ] || fail "device-ids"
+printf 'printf "B: before rotation\\n" >>"$1"\n' >"$W/edit-b2.sh"
+VISUAL="sh $W/edit-b2.sh" pv b edit "$ID" >/dev/null
+expect_fail E_CONFIRM_REQUIRED pverr a revoke "$CDEV"
+expect_fail E_REVOKE_SELF pverr a revoke "$ADEV" --yes
+pv a revoke "$CDEV" --yes >"$W/rot"
+[ "$(field keyVersion <"$W/rot")" = 2 ] && [ "$(field devices <"$W/rot")" = 2 ] && grep -q '"won":true' "$W/rot" || fail "revoke-rotates"; ok
+printf 'printf "A: after rotation\\n" >>"$1"\n' >"$W/edit-a2.sh"
+VISUAL="sh $W/edit-a2.sh" pv a edit "$ID" >/dev/null
+pv a sync >/dev/null
+pv b sync >"$W/s"; [ "$(field pushed <"$W/s")" -ge 1 ] && [ "$(field applied <"$W/s")" -ge 1 ] || fail "old-key-push-and-new-key-pull"; ok
+pv a sync >/dev/null
+for p in a b; do
+  pv "$p" show "$ID" | grep -q 'B: before rotation' && pv "$p" show "$ID" | grep -q 'A: after rotation' || fail "rotation-merge-$p"
+done
+[ "$(pv a show "$ID" | sha256sum)" = "$(pv b show "$ID" | sha256sum)" ] || fail "rotation-converged"; ok
+expect_fail E_SYNC_DEVICE pverr c sync
+pv a devices | tr '}' '\n' | grep "\"id\":\"$CDEV\"" | grep -q '"status":"revoked"' || fail "revoked-listed"; ok
+# A device joining with the recovery code after the rotation opens version 2.
+pv d account join --headless --password-stdin --code-stdin "${server[@]}" --token-file "$W/d.token" <<<"$PASS"$'\n'"$CODE" >/dev/null
+pv d unlock --password-stdin <<<"$PASS" >/dev/null
+pv d sync >/dev/null
+[ "$(pv d show "$ID" | sha256sum)" = "$(pv a show "$ID" | sha256sum)" ] && [ "$(pv d show "$G" | sha256sum)" = "$GH" ] || fail "recovery-join-after-rotation"; ok
+# A second rotation reaches every active device through its device envelope.
+pv b rotate-key >"$W/rot"
+[ "$(field keyVersion <"$W/rot")" = 3 ] && [ "$(field devices <"$W/rot")" = 3 ] || fail "rotate-key"; ok
+printf 'printf "B: version three\\n" >>"$1"\n' >"$W/edit-b3.sh"
+printf 'printf "D: version three\\n" >>"$1"\n' >"$W/edit-d.sh"
+VISUAL="sh $W/edit-b3.sh" pv b edit "$ID" >/dev/null
+pv b sync >/dev/null
+pv d sync >"$W/s"; [ "$(field applied <"$W/s")" -ge 1 ] || fail "v3-item-applied"
+pv d show "$ID" | grep -q 'B: version three' || fail "v3-reached-d"
+VISUAL="sh $W/edit-d.sh" pv d edit "$ID" >/dev/null
+pv d sync >/dev/null; pv a sync >/dev/null; pv b sync >/dev/null
+for p in a b; do pv "$p" show "$ID" | grep -q 'D: version three' || fail "v3-reached-$p"; done
+[ "$(pv a show "$ID" | sha256sum)" = "$(pv d show "$ID" | sha256sum)" ] || fail "v3-converged"; ok
+
 # Second account: STO-05 compaction and CONF-09 (cursor older than the compaction).
 pv x account create --headless --password-stdin "${server[@]}" --token-file "$W/x.token" <<<"$PASS" >"$W/code2"
 CODE2=$(cat "$W/code2")
@@ -194,7 +247,7 @@ pv z sync >"$W/s"
 [ "$(field received <"$W/s")" -lt 100 ] || fail "log-not-compacted-$(field received <"$W/s")"; ok
 
 # No secret leaks into diagnostics or plaintext profile files.
-for p in a b c x y z; do
+for p in a b c d x y z; do
   t=$(cat "$W/$p.token")
   ! grep -qF "$t" "$LOG" || fail "token-in-log"
   ! grep -rqF "$t" "$W/$p" || fail "token-plaintext-at-rest"
@@ -202,10 +255,12 @@ done
 ! grep -qF "$PASS" "$LOG" || fail "password-in-log"
 for k in "$CODE" "$CODE2"; do
   ! grep -qF "$k" "$LOG" || fail "code-in-log"
-  ! grep -rqF "$k" "$W/a" "$W/b" "$W/c" "$W/x" "$W/y" "$W/z" || fail "code-plaintext-at-rest"
+  ! grep -rqF "$k" "$W/a" "$W/b" "$W/c" "$W/d" "$W/x" "$W/y" "$W/z" || fail "code-plaintext-at-rest"
 done
-for t in 'offline edit' 'SECRET-OLD-4821' 'unsent while offline'; do
-  ! grep -rqF "$t" "$W/a" "$W/b" "$W/c" "$W/x" "$W/y" "$W/z" || fail "journal-plaintext-at-rest"
+for t in 'offline edit' 'SECRET-OLD-4821' 'unsent while offline' 'after rotation' "$BIGLINE"; do
+  ! grep -rqF "$t" "$W/a" "$W/b" "$W/c" "$W/d" "$W/x" "$W/y" "$W/z" || fail "journal-plaintext-at-rest"
 done
+! grep -qF "$BIGLINE" "$LOG" || fail "journal-in-log"
+rm -f "$W/big.txt"
 ok
 printf '{"status":"PASS","checks":%d}\n' "$checks" >&3

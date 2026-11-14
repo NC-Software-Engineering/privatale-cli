@@ -44,6 +44,23 @@ struct Stored {
     kind: Kind,
     epoch: u64,
     size: u64,
+    blob: Option<[u8; 16]>,
+}
+
+struct Blob {
+    total: u64,
+    count: u64,
+    sha: [u8; 32],
+    chunks: BTreeMap<u64, Vec<u8>>,
+    committed: bool,
+    started: u64,
+}
+
+/// Uploads not committed within a day expire (STO-09).
+const UPLOAD_TTL: u64 = DAY;
+
+fn chunk_len(total: u64, n: u64) -> u64 {
+    (total - n * MAX_CHUNK_BYTES as u64).min(MAX_CHUNK_BYTES as u64)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -59,6 +76,8 @@ struct Device {
     revoked: bool,
     ack: u64,
     last_seen: u64,
+    /// (publicKey, keyProof, proofKeyVersion) as registered, opaque.
+    key: Option<(String, String, u32)>,
 }
 
 struct Owner {
@@ -72,6 +91,10 @@ struct Owner {
     used: u64,
     quota: u64,
     highest_removed: u64,
+    blobs: HashMap<[u8; 16], Blob>,
+    /// blobId -> the itemId that references it.
+    blob_refs: HashMap<[u8; 16], [u8; 16]>,
+    media_quota: u64,
 }
 
 impl Owner {
@@ -86,7 +109,26 @@ impl Owner {
             used: 0,
             quota: DEFAULT_QUOTA,
             highest_removed: 0,
+            blobs: HashMap::new(),
+            blob_refs: HashMap::new(),
+            media_quota: DEFAULT_MEDIA_QUOTA,
         }
+    }
+
+    fn expire_uploads(&mut self, now: u64) {
+        self.blobs
+            .retain(|_, b| b.committed || now - b.started < UPLOAD_TTL);
+    }
+
+    fn media_used(&self) -> u64 {
+        self.blobs.values().map(|b| b.total).sum()
+    }
+
+    /// A `blobRef` is valid when it names a committed blob that no other
+    /// item references.
+    fn blob_usable(&self, blob: [u8; 16], item: [u8; 16]) -> bool {
+        self.blobs.get(&blob).is_some_and(|b| b.committed)
+            && self.blob_refs.get(&blob).is_none_or(|i| *i == item)
     }
 
     fn remove_where(&mut self, keep: impl Fn(u64, &Stored) -> bool) {
@@ -100,6 +142,10 @@ impl Owner {
             let i = self.live.remove(&s).expect("listed");
             self.used -= i.size;
             self.highest_removed = self.highest_removed.max(s);
+            if let Some(b) = i.blob {
+                self.blobs.remove(&b);
+                self.blob_refs.remove(&b);
+            }
         }
     }
 
@@ -257,6 +303,26 @@ impl MemoryServer {
         self.now += seconds;
     }
 
+    /// Sizes of the owner's committed blobs.
+    pub fn committed_blobs(&self, owner: [u8; 16]) -> Vec<u64> {
+        let mut v: Vec<u64> = self.owners.get(&owner).map_or(Vec::new(), |o| {
+            o.blobs
+                .values()
+                .filter(|b| b.committed)
+                .map(|b| b.total)
+                .collect()
+        });
+        v.sort_unstable();
+        v
+    }
+
+    pub fn set_media_quota(&mut self, owner: [u8; 16], bytes: u64) {
+        self.owners
+            .entry(owner)
+            .or_insert_with(Owner::new)
+            .media_quota = bytes;
+    }
+
     pub fn set_quota(&mut self, owner: [u8; 16], bytes: u64) -> bool {
         if bytes > MAX_QUOTA {
             return false;
@@ -385,6 +451,9 @@ impl MemoryServer {
                         status: if d.revoked { "revoked" } else { "active" }.into(),
                         last_seen_at: rfc3339(d.last_seen),
                         stale: now - d.last_seen >= STALE,
+                        public_key: d.key.as_ref().map(|k| k.0.clone()),
+                        key_proof: d.key.as_ref().map(|k| k.1.clone()),
+                        proof_key_version: d.key.as_ref().map(|k| k.2),
                     })
                     .collect();
                 Ok(json(200, &DevicesResponse { devices }))
@@ -407,6 +476,155 @@ impl MemoryServer {
                 Ok(Response {
                     status: 204,
                     body: vec![],
+                })
+            }
+            ("PUT", ["devices", "v1", "key"]) => {
+                let r: DeviceKeyRequest = parse(body)?;
+                let (device, _) = self.admit(token, owner, sid, &r.device_id)?;
+                let pk = b64_decode(&r.public_key).map_err(|_| fail(400, "invalid_request"))?;
+                let proof = b64_decode(&r.key_proof).map_err(|_| fail(400, "invalid_request"))?;
+                if pk.len() != 32 || proof.len() != 32 || r.proof_key_version == 0 {
+                    return Err(fail(400, "invalid_request"));
+                }
+                let d = self
+                    .owners
+                    .get_mut(&owner)
+                    .expect("owner")
+                    .devices
+                    .get_mut(&device)
+                    .expect("admitted");
+                let key = (r.public_key, r.key_proof, r.proof_key_version);
+                match &d.key {
+                    Some(k) if *k != key => return Err(fail(409, "device_key_conflict")),
+                    _ => d.key = Some(key),
+                }
+                Ok(Response {
+                    status: 204,
+                    body: vec![],
+                })
+            }
+            ("POST", ["blobs", "v1"]) => {
+                let r: BlobStartRequest = parse(body)?;
+                self.admit(token, owner, sid, &r.device_id)?;
+                let blob = id(&r.blob_id)?;
+                let sha: [u8; 32] = b64_decode(&r.ciphertext_sha256)
+                    .ok()
+                    .and_then(|v| v.try_into().ok())
+                    .ok_or(fail(400, "invalid_request"))?;
+                if r.total_size > MAX_BLOB_BYTES {
+                    return Err(fail(413, "blob_too_large"));
+                }
+                if r.total_size == 0
+                    || r.chunk_count != r.total_size.div_ceil(MAX_CHUNK_BYTES as u64)
+                {
+                    return Err(fail(400, "invalid_request"));
+                }
+                let now = self.now;
+                let o = self.owners.get_mut(&owner).expect("owner");
+                o.expire_uploads(now);
+                if let Some(b) = o.blobs.get(&blob) {
+                    return if (b.total, b.count, b.sha) == (r.total_size, r.chunk_count, sha) {
+                        Ok(Response {
+                            status: 204,
+                            body: vec![],
+                        })
+                    } else {
+                        Err(fail(409, "blob_conflict"))
+                    };
+                }
+                if o.media_used() + r.total_size > o.media_quota {
+                    return Err((
+                        507,
+                        ErrorBody {
+                            error: "quota_exceeded".into(),
+                            min_seq: None,
+                            used_bytes: Some(o.media_used()),
+                            quota_bytes: Some(o.media_quota),
+                        },
+                    ));
+                }
+                o.blobs.insert(
+                    blob,
+                    Blob {
+                        total: r.total_size,
+                        count: r.chunk_count,
+                        sha,
+                        chunks: BTreeMap::new(),
+                        committed: false,
+                        started: now,
+                    },
+                );
+                Ok(Response {
+                    status: 204,
+                    body: vec![],
+                })
+            }
+            ("PUT", ["blobs", "v1", blob, "chunks", n]) => {
+                let q = query(q, &["deviceId"])?;
+                self.admit(
+                    token,
+                    owner,
+                    sid,
+                    q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
+                )?;
+                let blob = id(blob)?;
+                let n = number(&HashMap::from([("n".into(), n.to_string())]), "n", None)?;
+                let now = self.now;
+                let o = self.owners.get_mut(&owner).expect("owner");
+                o.expire_uploads(now);
+                let b = o.blobs.get_mut(&blob).ok_or(fail(404, "not_found"))?;
+                if n >= b.count || body.len() as u64 != chunk_len(b.total, n) {
+                    return Err(fail(400, "invalid_request"));
+                }
+                if b.committed && b.chunks.get(&n).map(Vec::as_slice) != Some(body) {
+                    return Err(fail(409, "blob_committed"));
+                }
+                b.chunks.insert(n, body.to_vec());
+                Ok(Response {
+                    status: 204,
+                    body: vec![],
+                })
+            }
+            ("POST", ["blobs", "v1", blob, "commit"]) => {
+                let r: DeviceRequest = parse(body)?;
+                self.admit(token, owner, sid, &r.device_id)?;
+                let blob = id(blob)?;
+                let now = self.now;
+                let o = self.owners.get_mut(&owner).expect("owner");
+                o.expire_uploads(now);
+                let b = o.blobs.get_mut(&blob).ok_or(fail(404, "not_found"))?;
+                if !b.committed {
+                    let complete = (0..b.count).all(|n| b.chunks.contains_key(&n));
+                    let all: Vec<u8> = b.chunks.values().flatten().copied().collect();
+                    if !complete || privatale_core::sha256(&all) != b.sha {
+                        return Err(fail(409, "blob_mismatch"));
+                    }
+                    b.committed = true;
+                }
+                Ok(Response {
+                    status: 204,
+                    body: vec![],
+                })
+            }
+            ("GET", ["blobs", "v1", blob, "chunks", n]) => {
+                let q = query(q, &["deviceId"])?;
+                self.admit(
+                    token,
+                    owner,
+                    sid,
+                    q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
+                )?;
+                let blob = id(blob)?;
+                let n = number(&HashMap::from([("n".into(), n.to_string())]), "n", None)?;
+                let b = self.owners[&owner]
+                    .blobs
+                    .get(&blob)
+                    .filter(|b| b.committed)
+                    .ok_or(fail(404, "not_found"))?;
+                let chunk = b.chunks.get(&n).ok_or(fail(404, "not_found"))?;
+                Ok(Response {
+                    status: 200,
+                    body: chunk.clone(),
                 })
             }
             ("PUT", ["keys", "v1", "envelopes"]) => {
@@ -489,6 +707,7 @@ impl MemoryServer {
                         revoked: false,
                         ack: 0,
                         last_seen: now,
+                        key: None,
                     },
                 );
                 false
@@ -517,10 +736,7 @@ impl MemoryServer {
         if valid.iter().map(|v| v.body.size()).sum::<usize>() > MAX_PUSH_BYTES {
             return Err(fail(413, "batch_too_large"));
         }
-        if valid
-            .iter()
-            .any(|v| v.kind == Kind::Snapshot || matches!(v.body, Body::Blob(_)))
-        {
+        if valid.iter().any(|v| v.kind == Kind::Snapshot) {
             return Err(fail(400, "invalid_request"));
         }
         let o = self.owners.get_mut(&owner).expect("owner");
@@ -555,6 +771,10 @@ impl MemoryServer {
                 result(None, "rejected:not_processed");
                 continue;
             }
+            let blob = match v.body {
+                Body::Blob(b) => Some(b),
+                Body::Inline(_) => None,
+            };
             let stored = Stored {
                 size: v.body.size() as u64,
                 item,
@@ -562,6 +782,7 @@ impl MemoryServer {
                 doc: v.doc_id,
                 kind: v.kind,
                 epoch: v.epoch,
+                blob,
             };
             if let Some((seq, old)) = o.ids.get(&v.item_id) {
                 if *old == stored {
@@ -570,6 +791,11 @@ impl MemoryServer {
                     result(None, "rejected:item_conflict");
                     stopped = true;
                 }
+                continue;
+            }
+            if blob.is_some_and(|b| !o.blob_usable(b, v.item_id)) {
+                result(None, "rejected:blob_missing");
+                stopped = true;
                 continue;
             }
             let doc = o.docs.get(&v.doc_id).copied();
@@ -594,6 +820,9 @@ impl MemoryServer {
             let seq = o.next_seq;
             o.next_seq += 1;
             o.used += stored.size;
+            if let Some(b) = blob {
+                o.blob_refs.insert(b, v.item_id);
+            }
             o.ids.insert(v.item_id, (seq, stored.clone()));
             o.live.insert(seq, stored);
             let d = o.docs.entry(v.doc_id).or_insert(Doc {
@@ -715,6 +944,10 @@ impl MemoryServer {
         let crash = std::mem::take(&mut self.crash_once);
         let o = self.owners.get_mut(&owner).expect("owner");
         let covers = v.covers.expect("validated snapshot");
+        let blob = match v.body {
+            Body::Blob(b) => Some(b),
+            Body::Inline(_) => None,
+        };
         let stored = Stored {
             size: v.body.size() as u64,
             item: item.clone(),
@@ -722,6 +955,7 @@ impl MemoryServer {
             doc: v.doc_id,
             kind: v.kind,
             epoch: v.epoch,
+            blob,
         };
         let respond = |seq: u64, status: &str, head: u64| {
             json(
@@ -755,6 +989,9 @@ impl MemoryServer {
         if covers >= o.next_seq {
             return Err(fail(400, "invalid_request"));
         }
+        if blob.is_some_and(|b| !o.blob_usable(b, v.item_id)) {
+            return Err(fail(409, "blob_missing"));
+        }
         if o.used + stored.size > o.quota {
             return Err((
                 507,
@@ -769,6 +1006,9 @@ impl MemoryServer {
         let seq = o.next_seq;
         o.next_seq += 1;
         o.used += stored.size;
+        if let Some(b) = blob {
+            o.blob_refs.insert(b, v.item_id);
+        }
         o.ids.insert(v.item_id, (seq, stored.clone()));
         o.live.insert(seq, stored);
         let doc = o.docs.get_mut(&v.doc_id).expect("checked");

@@ -21,6 +21,12 @@ use crate::documents::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+mod keys;
+pub(super) use keys::seal_item;
+pub(super) use keys::well_formed;
+pub use keys::{LARGE_MAGIC, MAX_LARGE_BODY as MAX_LARGE_ITEM_BODY, large_join, large_parts};
+use keys::{MAX_LARGE_BODY, Ring};
+use zeroize::Zeroizing;
 
 const QUEUE_LIMIT: i64 = 4096;
 const QUEUE_BYTES: i64 = 64 * 1024 * 1024;
@@ -130,6 +136,24 @@ impl Checkpoint {
         version: u32,
         purged: Vec<DocumentId>,
     ) -> Result<Self, Error> {
+        if items.iter().any(|i| i.context.key_version != version) {
+            return Err(Error::Crypto);
+        }
+        Self::open_with(
+            owner,
+            covers,
+            items,
+            &Ring::new(amk, version, &BTreeMap::new()),
+            purged,
+        )
+    }
+    fn open_with(
+        owner: [u8; 16],
+        covers: u64,
+        items: &[EncryptedItem],
+        keys: &Ring,
+        purged: Vec<DocumentId>,
+    ) -> Result<Self, Error> {
         if covers > i64::MAX as u64 {
             return Err(Error::InvalidSequence);
         }
@@ -144,10 +168,7 @@ impl Checkpoint {
             {
                 return Err(Error::InvalidSequence);
             }
-            if c.key_version != version {
-                return Err(Error::Crypto);
-            }
-            let bytes = sync_item_v1::open(amk, c, &item.ciphertext).map_err(|_| Error::Crypto)?;
+            let bytes = keys.open(c, &item.ciphertext)?;
             snapshots.push(Packet {
                 doc_id: c.doc_id,
                 epoch: c.epoch,
@@ -172,6 +193,8 @@ pub enum ResetResult {
 }
 pub struct SyncStore {
     store: Store,
+    /// AMK versions other than the caller's current one (CONF-13).
+    keys: BTreeMap<u32, Zeroizing<[u8; 32]>>,
 }
 /// Ciphertext-only locked/background view, never opens main DB or holds AMK.
 pub struct MailboxTransport {
@@ -313,8 +336,7 @@ fn enqueue(
     db: &Connection,
     e: &Entry,
     owner: [u8; 16],
-    amk: &[u8; 32],
-    version: u32,
+    keys: &Ring,
     revision: u64,
     kind: sync_item_v1::Kind,
 ) -> Result<(), Error> {
@@ -329,19 +351,19 @@ fn enqueue(
         doc_id: e.id(),
         item_id: id,
         device_id: e.replica().device_id,
-        key_version: version,
+        key_version: keys.version,
         kind,
         epoch: e.epoch(),
         covers_up_to_seq: None,
     };
-    let cipher = sync_item_v1::seal(amk, &c, &p.bytes).map_err(|_| Error::Crypto)?;
+    let cipher = keys.seal(&c, &p.bytes)?;
     db.execute(
         "INSERT INTO mailbox.outbox VALUES(?1,?2,?3,?4,?5,?6)",
         params![
             id.as_slice(),
             e.id().as_slice(),
             e.replica().device_id.as_slice(),
-            version,
+            keys.version,
             e.epoch().to_be_bytes().as_slice(),
             cipher
         ],
@@ -478,7 +500,32 @@ impl SyncStore {
         // used only to decide when to compact (STO-05). Losing it is harmless.
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sync_compaction(doc BLOB PRIMARY KEY,changes INTEGER NOT NULL,bytes INTEGER NOT NULL) WITHOUT ROWID;").map_err(|_| Error::Database)?;
         tx.commit().map_err(|_| Error::Database)?;
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            keys: BTreeMap::new(),
+        })
+    }
+    /// [`Checkpoint::open`] with every AMK version this store holds: a
+    /// snapshot of any version opens, and a missing one is `MissingKey`.
+    pub fn open_checkpoint(
+        &self,
+        covers: u64,
+        items: &[EncryptedItem],
+        amk: &[u8; 32],
+        version: u32,
+        purged: Vec<DocumentId>,
+    ) -> Result<Checkpoint, Error> {
+        let keys = Ring::new(amk, version, &self.keys);
+        Checkpoint::open_with(self.store.owner, covers, items, &keys, purged)
+    }
+    /// Make an AMK version available for opening items (CONF-13). Items are
+    /// still sealed only with the version the caller passes to each method.
+    pub fn add_key(&mut self, version: u32, amk: &[u8; 32]) -> Result<(), Error> {
+        if version == 0 {
+            return Err(Error::Crypto);
+        }
+        self.keys.insert(version, Zeroizing::new(*amk));
+        Ok(())
     }
     pub fn replica(&self) -> Replica {
         self.store.replica()
@@ -526,6 +573,7 @@ impl SyncStore {
         version: u32,
         mut hook: impl FnMut(u8),
     ) -> Result<Packet, Error> {
+        let keys = &Ring::new(amk, version, &self.keys);
         let tx = self
             .store
             .db
@@ -558,8 +606,7 @@ impl SyncStore {
             &tx,
             &entry,
             self.store.owner,
-            amk,
-            version,
+            keys,
             next,
             sync_item_v1::Kind::Epoch,
         )?;
@@ -581,6 +628,7 @@ impl SyncStore {
         version: u32,
         now_unix_seconds: u64,
     ) -> Result<(), Error> {
+        let keys = &Ring::new(amk, version, &self.keys);
         let tx = self
             .store
             .db
@@ -638,7 +686,7 @@ impl SyncStore {
             epoch,
             covers_up_to_seq: None,
         };
-        let cipher = sync_item_v1::seal(amk, &c, &[]).map_err(|_| Error::Crypto)?;
+        let cipher = keys.seal(&c, &[])?;
         tx.execute(
             "INSERT INTO mailbox.outbox VALUES(?1,?2,?3,?4,?5,?6)",
             params![
@@ -693,6 +741,7 @@ impl SyncStore {
         amk: &[u8; 32],
         version: u32,
     ) -> Result<Option<EncryptedItem>, Error> {
+        let keys = &Ring::new(amk, version, &self.keys);
         let tx = self
             .store
             .db
@@ -734,16 +783,14 @@ impl SyncStore {
             epoch,
             covers_up_to_seq: Some(covers),
         };
-        match sync_item_v1::seal(amk, &context, &bytes) {
-            Ok(ciphertext) if ciphertext.len() <= sync_item_v1::MAX_INLINE => {
-                Ok(Some(EncryptedItem {
-                    context,
-                    ciphertext,
-                }))
-            }
-            Ok(_) | Err(sync_item_v1::Error::TooLarge) => Ok(None),
-            Err(_) => Err(Error::Crypto),
+        if bytes.len() > MAX_LARGE_BODY {
+            return Ok(None);
         }
+        let ciphertext = keys.seal(&context, &bytes)?;
+        Ok(Some(EncryptedItem {
+            context,
+            ciphertext,
+        }))
     }
     /// Caller supplies authenticated own-device server progress. Suspicion requires
     /// Store::restore and a new peer; it is not repaired by guessing a cursor.
@@ -934,6 +981,7 @@ impl SyncStore {
         created_at: Option<u64>,
         mut hook: impl FnMut(u8),
     ) -> Result<ApplyResult, Error> {
+        let keys = &Ring::new(amk, version, &self.keys);
         let tx = self
             .store
             .db
@@ -944,11 +992,7 @@ impl SyncStore {
         let Some(item) = inbox_row(&tx, seq, self.store.owner)? else {
             return Ok(ApplyResult::Gap);
         };
-        if item.context.key_version != version {
-            return Err(Error::Crypto);
-        }
-        let bytes =
-            sync_item_v1::open(amk, &item.context, &item.ciphertext).map_err(|_| Error::Crypto)?;
+        let bytes = keys.open(&item.context, &item.ciphertext)?;
         let kind = item.context.kind;
         if kind == sync_item_v1::Kind::Epoch {
             let shallow = loro::LoroDoc::new();
@@ -967,7 +1011,7 @@ impl SyncStore {
         let retired = is_retired(&tx, packet.doc_id)?;
         let step = if kind == sync_item_v1::Kind::Purge {
             let at = created_at.ok_or(Error::WrongEpoch)?;
-            if retired || purge_received(&tx, packet.doc_id, old, parts, amk, version, at)? {
+            if retired || purge_received(&tx, packet.doc_id, old, parts, keys, at)? {
                 Step::Applied
             } else {
                 Step::Review
@@ -996,23 +1040,22 @@ impl SyncStore {
         } else if let Some(current) = old.filter(|x| x.0 < packet.epoch) {
             let at = created_at.ok_or(Error::WrongEpoch)?;
             let start = if kind == sync_item_v1::Kind::Change {
-                epoch_start(&tx, &packet, seq, self.store.owner, amk, version)?
+                epoch_start(&tx, &packet, seq, self.store.owner, keys)?
             } else {
                 Some(packet.clone())
             };
             let Some(start) = start else {
                 return Ok(ApplyResult::PendingDependencies);
             };
-            if !install_epoch(&tx, &start, current, parts, amk, version, at)? {
+            if !install_epoch(&tx, &start, current, parts, keys, at)? {
                 Step::Review
-            } else if kind == sync_item_v1::Kind::Change
-                && !merge(&tx, &packet, parts, amk, version, seq)?
+            } else if kind == sync_item_v1::Kind::Change && !merge(&tx, &packet, parts, keys, seq)?
             {
                 return Ok(ApplyResult::PendingDependencies);
             } else {
                 Step::Applied
             }
-        } else if merge(&tx, &packet, parts, amk, version, seq)? {
+        } else if merge(&tx, &packet, parts, keys, seq)? {
             Step::Applied
         } else {
             return Ok(ApplyResult::PendingDependencies);
@@ -1150,6 +1193,7 @@ impl SyncStore {
         created_at: u64,
         mut hook: impl FnMut(u8),
     ) -> Result<ResetResult, Error> {
+        let keys = &Ring::new(amk, version, &self.keys);
         if c.owner != self.store.owner {
             return Err(Error::WrongOwner);
         }
@@ -1368,8 +1412,7 @@ impl SyncStore {
                         &tx,
                         &e,
                         self.store.owner,
-                        amk,
-                        version,
+                        keys,
                         p.revision,
                         sync_item_v1::Kind::Change,
                     )?;
@@ -1400,8 +1443,7 @@ impl SyncStore {
                     &tx,
                     &copy,
                     self.store.owner,
-                    amk,
-                    version,
+                    keys,
                     1,
                     sync_item_v1::Kind::Change,
                 )?;
@@ -1490,8 +1532,7 @@ fn merge(
     tx: &Connection,
     packet: &Packet,
     (replica, budget, owner): Parts,
-    amk: &[u8; 32],
-    version: u32,
+    keys: &Ring,
     seq: u64,
 ) -> Result<bool, Error> {
     let old = row(tx, packet.doc_id)?;
@@ -1530,7 +1571,7 @@ fn merge(
     let e = match decoded {
         Ok(e) => e,
         Err(crate::documents::Error::PendingDependencies) => {
-            match resolve_pending(tx, packet, (replica, budget, owner), amk, version, seq)? {
+            match resolve_pending(tx, packet, (replica, budget, owner), keys, seq)? {
                 Some(e) => e,
                 None => return Ok(false),
             }
@@ -1558,8 +1599,7 @@ fn epoch_start(
     packet: &Packet,
     seq: u64,
     owner: [u8; 16],
-    amk: &[u8; 32],
-    version: u32,
+    keys: &Ring,
 ) -> Result<Option<Packet>, Error> {
     let next: Option<Vec<u8>> = tx
         .query_row(
@@ -1571,11 +1611,7 @@ fn epoch_start(
         .map_err(|_| Error::Database)?;
     let Some(next) = next else { return Ok(None) };
     let item = inbox_row(tx, number(next)?, owner)?.ok_or(Error::InvalidSchema)?;
-    if item.context.key_version != version {
-        return Err(Error::Crypto);
-    }
-    let bytes =
-        sync_item_v1::open(amk, &item.context, &item.ciphertext).map_err(|_| Error::Crypto)?;
+    let bytes = keys.open(&item.context, &item.ciphertext)?;
     Ok(Some(Packet {
         doc_id: packet.doc_id,
         epoch: packet.epoch,
@@ -1599,8 +1635,7 @@ fn install_epoch(
     start: &Packet,
     (epoch, bytes, revision): DocumentRow,
     (replica, budget, owner): Parts,
-    amk: &[u8; 32],
-    version: u32,
+    keys: &Ring,
     created_at: u64,
 ) -> Result<bool, Error> {
     let id = start.doc_id;
@@ -1639,29 +1674,13 @@ fn install_epoch(
     quarantine(tx, id)?;
     save(tx, &e, revision)?;
     if send {
-        enqueue(
-            tx,
-            &e,
-            owner,
-            amk,
-            version,
-            revision,
-            sync_item_v1::Kind::Change,
-        )?;
+        enqueue(tx, &e, owner, keys, revision, sync_item_v1::Kind::Change)?;
     }
     set_base(tx, start)?;
     let copy_id = copy.as_ref().map(|c| c.id());
     if let Some(copy) = copy {
         save(tx, &copy, 1)?;
-        enqueue(
-            tx,
-            &copy,
-            owner,
-            amk,
-            version,
-            1,
-            sync_item_v1::Kind::Change,
-        )?;
+        enqueue(tx, &copy, owner, keys, 1, sync_item_v1::Kind::Change)?;
     }
     if let Some(n) = planned {
         notice(
@@ -1684,8 +1703,7 @@ fn purge_received(
     id: DocumentId,
     old: Option<DocumentRow>,
     (replica, budget, owner): Parts,
-    amk: &[u8; 32],
-    version: u32,
+    keys: &Ring,
     created_at: u64,
 ) -> Result<bool, Error> {
     let mut copy = None;
@@ -1723,15 +1741,7 @@ fn purge_received(
     let copy_id = copy.as_ref().map(|c| c.id());
     if let Some(copy) = copy {
         save(tx, &copy, 1)?;
-        enqueue(
-            tx,
-            &copy,
-            owner,
-            amk,
-            version,
-            1,
-            sync_item_v1::Kind::Change,
-        )?;
+        enqueue(tx, &copy, owner, keys, 1, sync_item_v1::Kind::Change)?;
     }
     if let Some((epoch, n)) = planned {
         notice(tx, id, copy_id, epoch, epoch, n.reason, &n.edits)?;
@@ -1772,8 +1782,7 @@ fn resolve_pending(
     db: &Connection,
     p: &Packet,
     (replica, budget, owner): (Replica, Budget, [u8; 16]),
-    amk: &[u8; 32],
-    version: u32,
+    keys: &Ring,
     seq: u64,
 ) -> Result<Option<Entry>, Error> {
     let doc = loro::LoroDoc::new();
@@ -1785,11 +1794,10 @@ fn resolve_pending(
     let seqs:Vec<Vec<u8>>=db.prepare("SELECT seq FROM mailbox.inbox WHERE doc=?1 AND epoch=?2 AND seq>?3 AND kind IN (1,2) ORDER BY seq LIMIT 64").map_err(|_|Error::Database)?.query_map(params![p.doc_id.as_slice(),p.epoch.to_be_bytes().as_slice(),seq.to_be_bytes().as_slice()],|r|r.get(0)).map_err(|_|Error::Database)?.collect::<Result<_,_>>().map_err(|_|Error::Database)?;
     for s in seqs {
         let item = inbox_row(db, number(s)?, owner)?.ok_or(Error::InvalidSchema)?;
-        if item.context.key_version != version {
+        if !keys.holds(item.context.key_version) {
             continue;
         }
-        let bytes =
-            sync_item_v1::open(amk, &item.context, &item.ciphertext).map_err(|_| Error::Crypto)?;
+        let bytes = keys.open(&item.context, &item.ciphertext)?;
         doc.import(&bytes).map_err(|_| Error::InvalidDocument)?;
         if doc
             .export_pending_updates()
@@ -1878,7 +1886,7 @@ impl MailboxTransport {
                 | sync_item_v1::Kind::Snapshot
                 | sync_item_v1::Kind::Epoch
                 | sync_item_v1::Kind::Purge
-        ) || d.item.ciphertext.len() > sync_item_v1::MAX_INLINE
+        ) || !well_formed(&d.item.ciphertext)
         {
             return Err(Error::InvalidDocument);
         }
@@ -2059,8 +2067,7 @@ impl MemoryRelay {
         }
     }
     pub fn push(&mut self, item: EncryptedItem) -> Result<u64, Error> {
-        if item.ciphertext.len() > sync_item_v1::MAX_INLINE || !item.ciphertext.starts_with(b"PTI1")
-        {
+        if !well_formed(&item.ciphertext) {
             return Err(Error::Crypto);
         }
         fingerprint(&item)?;

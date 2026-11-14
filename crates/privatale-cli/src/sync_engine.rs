@@ -20,12 +20,24 @@
 //! purge transitions, CONF-06/08), compact documents with a long log (STO-05)
 //! and fall back to a full checkpoint reset after `cursor_expired` (CONF-09).
 //! Every server item is verified by the store before it is applied.
+//!
+//! Items larger than the inline limit travel as blobs (STO-06): the stream is
+//! uploaded and committed before the item that references it is pushed, and a
+//! pulled reference is downloaded before the item is received. An item sealed
+//! with an AMK version this device lacks makes it fetch its envelope first
+//! (CONF-13); new items always use the newest version.
+use crate::keyring::{self, KeyError, Ring};
 use crate::sync_v1::client::{Client, Exchange, PushStatus, SyncError};
-use privatale_core::native_store::{
-    ApplyResult, Checkpoint, LockedMailbox, MailboxTransport, ResetResult, SyncStore,
+use privatale_core::{
+    blob_v1,
+    native_store::{
+        ApplyResult, Delivery, Error as StoreError, LockedMailbox, MAX_LARGE_ITEM_BODY,
+        MailboxTransport, ResetResult, SyncStore, large_join, large_parts,
+    },
 };
 use serde::Serialize;
 use std::path::Path;
+use zeroize::Zeroizing;
 
 const PUSH_BATCH: usize = 32;
 const PULL_LIMIT: u32 = 128;
@@ -59,6 +71,8 @@ pub enum Failure {
     Sync(SyncError),
     Store,
     Crypto,
+    /// An item needs an AMK version with no envelope for this device.
+    MissingKey,
 }
 
 impl From<SyncError> for Failure {
@@ -67,26 +81,93 @@ impl From<SyncError> for Failure {
     }
 }
 
-fn store_err<T>(r: Result<T, privatale_core::native_store::Error>) -> Result<T, Failure> {
+fn store_err<T>(r: Result<T, StoreError>) -> Result<T, Failure> {
     r.map_err(|e| match e {
-        privatale_core::native_store::Error::Crypto => Failure::Crypto,
+        StoreError::Crypto => Failure::Crypto,
+        StoreError::MissingKey => Failure::MissingKey,
         _ => Failure::Store,
     })
+}
+
+/// Exact `PTB1` stream length from its header, within the bounded profile.
+fn stream_len(header: &[u8]) -> Option<u64> {
+    if header.len() < 45 || &header[..4] != b"PTB1" {
+        return None;
+    }
+    let padded = u64::from_le_bytes(header[37..45].try_into().ok()?);
+    let max = blob_v1::sizes(MAX_LARGE_ITEM_BODY as u64).ok()?.0;
+    (padded <= max).then(|| 45 + padded + 40 * padded.div_ceil(blob_v1::CHUNK as u64))
 }
 
 pub struct Engine<'a, E: Exchange> {
     pub dir: &'a Path,
     pub owner: [u8; 16],
     pub store: &'a mut SyncStore,
+    /// AMK version 1 (the profile AMK); newer versions are in `ring`.
     pub amk: &'a [u8; 32],
+    pub ring: &'a mut Ring,
     pub client: &'a mut Client<E>,
     pub now: u64,
 }
 
 impl<E: Exchange> Engine<'_, E> {
+    /// The newest AMK version, copied so the store can be borrowed mutably.
+    fn current(&self) -> (Zeroizing<[u8; 32]>, u32) {
+        let (k, v) = self.ring.current(self.amk);
+        (Zeroizing::new(*k), v)
+    }
+
+    /// CONF-13: open this device's envelopes for newer versions. False when
+    /// none was added (the item stays unapplied).
+    fn fetch_keys(&mut self) -> Result<bool, Failure> {
+        match keyring::fetch(self.ring, self.client, self.owner) {
+            Ok(0) | Err(KeyError::Missing) => Ok(false),
+            Ok(_) => {
+                self.ring
+                    .install(self.store, self.amk)
+                    .map_err(|_| Failure::Store)?;
+                Ok(true)
+            }
+            Err(KeyError::Sync(e)) => Err(e.into()),
+            Err(KeyError::Crypto) => Err(Failure::Crypto),
+        }
+    }
+
+    /// Replace a pulled blob reference by the downloaded stream.
+    fn materialize(&mut self, d: &mut Delivery) -> Result<(), Failure> {
+        let c = &d.item.ciphertext;
+        if c.len() != 20 || &c[..4] != privatale_core::native_store::LARGE_MAGIC {
+            return Ok(());
+        }
+        let blob: [u8; 16] = c[4..20].try_into().expect("stub");
+        let first = self.client.get_chunk(blob, 0)?;
+        let total = stream_len(&first).ok_or(Failure::Sync(SyncError::Protocol))?;
+        let mut stream = first;
+        let mut n = 1;
+        while (stream.len() as u64) < total {
+            stream.extend(self.client.get_chunk(blob, n)?);
+            n += 1;
+        }
+        if stream.len() as u64 != total {
+            return Err(Failure::Sync(SyncError::Protocol));
+        }
+        d.item.ciphertext = large_join(blob, &stream);
+        Ok(())
+    }
+
+    fn upload(&mut self, ciphertext: &[u8]) -> Result<(), Failure> {
+        if let Some((blob, stream)) = large_parts(ciphertext) {
+            self.client.upload_blob(blob, stream)?;
+        }
+        Ok(())
+    }
+
     fn push(&mut self, s: &mut Summary) -> Result<(), Failure> {
         let outbox = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.outbox()))?;
         for batch in outbox.chunks(PUSH_BATCH) {
+            for item in batch {
+                self.upload(&item.ciphertext)?;
+            }
             let (outcomes, _) = self.client.push(batch)?;
             let mut stop = false;
             for o in outcomes {
@@ -123,13 +204,24 @@ impl<E: Exchange> Engine<'_, E> {
             // full sync result; the server has now seen the device again.
             return Ok(true);
         }
-        let items: Vec<_> = cp.snapshots.into_iter().map(|d| d.item).collect();
-        let checkpoint = store_err(Checkpoint::open(
-            self.owner, cp.covers, &items, self.amk, 1, cp.purged,
-        ))?;
+        let mut items = Vec::new();
+        for mut d in cp.snapshots {
+            self.materialize(&mut d)?;
+            items.push(d.item);
+        }
+        let open = |e: &mut Self| {
+            let (amk, v) = e.current();
+            e.store
+                .open_checkpoint(cp.covers, &items, &amk, v, cp.purged.clone())
+        };
+        let checkpoint = match open(self) {
+            Err(StoreError::MissingKey) if self.fetch_keys()? => store_err(open(self))?,
+            other => store_err(other)?,
+        };
+        let (amk, v) = self.current();
         if store_err(
             self.store
-                .install_checkpoint(&checkpoint, self.amk, 1, self.now),
+                .install_checkpoint(&checkpoint, &amk, v, self.now),
         )? == ResetResult::NeedsReview
         {
             s.needs_review = true;
@@ -142,7 +234,12 @@ impl<E: Exchange> Engine<'_, E> {
     /// empty. False: stopped on missing dependencies or a needed review.
     fn drain(&mut self, through: u64, s: &mut Summary) -> Result<bool, Failure> {
         loop {
-            match store_err(self.store.apply_next_at(self.amk, 1, self.now))? {
+            let (amk, v) = self.current();
+            let next = match self.store.apply_next_at(&amk, v, self.now) {
+                Err(StoreError::MissingKey) if self.fetch_keys()? => continue,
+                other => store_err(other)?,
+            };
+            match next {
                 ApplyResult::Applied(_) => s.applied += 1,
                 ApplyResult::Quarantined(_) => s.quarantined += 1,
                 ApplyResult::PendingDependencies => {
@@ -182,8 +279,9 @@ impl<E: Exchange> Engine<'_, E> {
                 }
                 other => other?,
             };
-            for d in &page.deliveries {
-                if store_err(transport.receive(d))? {
+            for mut d in page.deliveries {
+                self.materialize(&mut d)?;
+                if store_err(transport.receive(&d))? {
                     s.received += 1;
                 }
             }
@@ -208,9 +306,11 @@ impl<E: Exchange> Engine<'_, E> {
     /// the limits. The server deletes what it covers only after storing it.
     fn compact(&mut self, s: &mut Summary) -> Result<(), Failure> {
         for id in store_err(self.store.compaction_due(COMPACT_CHANGES, COMPACT_BYTES))? {
-            let Some(item) = store_err(self.store.compaction_snapshot(id, self.amk, 1))? else {
+            let (amk, v) = self.current();
+            let Some(item) = store_err(self.store.compaction_snapshot(id, &amk, v))? else {
                 continue;
             };
+            self.upload(&item.ciphertext)?;
             match self.client.snapshot(&item) {
                 Ok(_) => s.compacted += 1,
                 // The next pull brings the purge marker or the new epoch.
@@ -224,6 +324,9 @@ impl<E: Exchange> Engine<'_, E> {
     /// Push, pull, compact, then push again so work produced by the pull
     /// (rebased edits, conflict copies) is not left behind.
     pub fn round(&mut self) -> Result<Summary, Failure> {
+        self.ring
+            .install(self.store, self.amk)
+            .map_err(|_| Failure::Store)?;
         let mut s = Summary::default();
         self.push(&mut s)?;
         self.pull(&mut s)?;
@@ -257,6 +360,7 @@ mod tests {
         base: PathBuf,
         store: SyncStore,
         client: Client<Shared>,
+        ring: Ring,
     }
     impl Drop for Dev {
         fn drop(&mut self) {
@@ -287,25 +391,35 @@ mod tests {
         .unwrap();
         let token = format!("engine-{}", crate::hex(&crate::uuid().unwrap()));
         server.0.lock().unwrap().issue_session(owner(), &token);
-        let client = Client::new(server.clone(), Zeroizing::new(token), device, owner());
+        let mut client = Client::new(server.clone(), Zeroizing::new(token), device, owner());
+        // Every device registers its envelope key with a version-1 proof.
+        let secret: [u8; 32] = crate::random().unwrap();
+        keyring::register(&mut client, owner(), &secret, &AMK, 1).unwrap();
         Dev {
             base,
             store,
             client,
+            ring: Ring::new(&[], Some(secret)),
         }
     }
     impl Dev {
         fn round(&mut self) -> Summary {
+            self.try_round().unwrap()
+        }
+        fn try_round(&mut self) -> Result<Summary, Failure> {
             Engine {
                 dir: &self.base.join("db"),
                 owner: owner(),
                 store: &mut self.store,
                 amk: &AMK,
+                ring: &mut self.ring,
                 client: &mut self.client,
                 now: 1_000,
             }
             .round()
-            .unwrap()
+        }
+        fn version(&self) -> u32 {
+            self.ring.current(&AMK).1
         }
         fn add(&mut self, text: &str) -> DocumentId {
             let id = crate::uuid().unwrap();
@@ -319,7 +433,8 @@ mod tests {
                 text,
             )
             .unwrap();
-            self.store.local_commit(&e, None, &AMK, 1).unwrap();
+            let (amk, v) = self.ring.current(&AMK);
+            self.store.local_commit(&e, None, amk, v).unwrap();
             id
         }
         fn text(&self, id: DocumentId) -> Option<String> {
@@ -329,8 +444,9 @@ mod tests {
             let mut d = self.store.load(id).unwrap().unwrap();
             let at = d.entry.markdown().chars().count();
             d.entry.splice(at, 0, text).unwrap();
+            let (amk, v) = self.ring.current(&AMK);
             self.store
-                .local_commit(&d.entry, Some(d.revision), &AMK, 1)
+                .local_commit(&d.entry, Some(d.revision), amk, v)
                 .unwrap();
         }
         fn docs(&self) -> Vec<DocumentId> {
@@ -485,5 +601,135 @@ mod tests {
         let s = b.round();
         assert_eq!(s.resets, 1);
         assert_eq!(a.text(id), b.text(id));
+    }
+
+    fn letters(len: usize, seed: u32) -> String {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (b'a' + (x >> 16) as u8 % 26) as char
+            })
+            .collect()
+    }
+
+    #[test]
+    fn large_record_and_its_snapshot_travel_as_blobs_sto06() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        let text = letters(1500 * 1024, 1);
+        let id = a.add(&text);
+        // The change goes up as a blob; pulling it back makes the document due
+        // for compaction, and the snapshot is a blob too.
+        let s = a.round();
+        assert_eq!((s.pushed, s.compacted), (1, 1), "{s:?}");
+        assert!(
+            retained(&server, id).iter().all(|x| x.0 == Kind::Snapshot),
+            "the change is compacted away"
+        );
+        let blobs = server.0.lock().unwrap().committed_blobs(owner());
+        assert!(
+            blobs.len() == 1 && blobs[0] > 3 << 19,
+            "only the snapshot blob is left: {blobs:?}"
+        );
+        // A new device starts from the checkpoint and downloads the blob.
+        let mut b = dev(&server);
+        assert_eq!(b.round().resets, 1);
+        assert_eq!(b.text(id).as_deref(), Some(text.as_str()));
+        b.append(id, " small");
+        b.round();
+        a.round();
+        assert_eq!(a.text(id), b.text(id));
+        assert!(a.text(id).unwrap().ends_with(" small"));
+    }
+
+    #[test]
+    fn rotation_reaches_an_offline_device_and_excludes_the_revoked_one_conf13_key07() {
+        let server = Shared::new();
+        let (mut a, mut b, mut r) = (dev(&server), dev(&server), dev(&server));
+        let recovery_secret = [9u8; 32];
+        let recovery_id = crate::uuid().unwrap();
+        let recovery_sk = keyring::recovery_secret_key(&recovery_secret, owner(), recovery_id);
+        let recovery = (
+            recovery_id,
+            privatale_core::amk_v1::device_public_key(&recovery_sk).unwrap(),
+        );
+        let id = a.add("base");
+        a.round();
+        b.round();
+        r.round();
+        // B goes offline with an edit sealed with version 1.
+        b.append(id, " offline-v1");
+        // A key whose proof is not made with the AMK (what a server could
+        // inject) gets no envelope.
+        let token = format!("forged-{}", crate::hex(&crate::uuid().unwrap()));
+        server.0.lock().unwrap().issue_session(owner(), &token);
+        let mut forged = Client::new(
+            server.clone(),
+            Zeroizing::new(token),
+            crate::uuid().unwrap(),
+            owner(),
+        );
+        let fake: [u8; 32] = crate::random().unwrap();
+        keyring::register(&mut forged, owner(), &fake, &[0x77; 32], 1).unwrap();
+        a.client.revoke(r.client.device()).unwrap();
+        let rot = keyring::rotate(&mut a.ring, &AMK, &mut a.client, owner(), recovery).unwrap();
+        assert_eq!(
+            (rot.key_version, rot.devices, rot.skipped, rot.won),
+            (2, 2, 1, true),
+            "{rot:?}"
+        );
+        assert_eq!(a.version(), 2);
+        a.append(id, " after-rotation");
+        a.round();
+        // CONF-13: B sends with version 1 (accepted), then meets version 2,
+        // fetches its envelope and switches.
+        let s = b.round();
+        assert_eq!((s.pushed, s.applied), (1, 2), "A's item and its own: {s:?}");
+        assert_eq!(b.version(), 2);
+        a.round();
+        let merged = a.text(id).unwrap();
+        assert!(
+            merged.starts_with("base")
+                && merged.contains(" after-rotation")
+                && merged.contains(" offline-v1"),
+            "{merged}"
+        );
+        assert_eq!(b.text(id), a.text(id));
+        // KEY-07/CONF-14: the revoked device is refused and has no envelope.
+        assert_eq!(r.try_round(), Err(Failure::Sync(SyncError::DeviceRevoked)));
+        assert_eq!(r.version(), 1);
+        // The recovery code opens the new version too (a later join).
+        let mut joiner = dev(&server);
+        let env = joiner
+            .client
+            .envelopes(2)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.recipient_type == "recovery")
+            .unwrap();
+        let opened = privatale_core::amk_v1::device_open(
+            &keyring::context(
+                owner(),
+                crate::sync_v1::wire::parse_uuid(&env.envelope_id).unwrap(),
+                2,
+            ),
+            &recovery_id,
+            &recovery_sk,
+            &crate::sync_v1::wire::b64_decode(&env.ciphertext).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(Some(&*opened), a.ring.get(&AMK, 2));
+        // Without an envelope (it registered after the rotation) a device
+        // cannot read version-2 items and says so instead of guessing.
+        assert_eq!(joiner.try_round(), Err(Failure::MissingKey));
+        // A concurrent rotation to the same version adopts the stored AMK.
+        let race = keyring::rotate(&mut a.ring, &AMK, &mut a.client, owner(), recovery).unwrap();
+        assert_eq!(race.key_version, 3);
+        let lost =
+            keyring::rotate_to(&mut b.ring, &AMK, &mut b.client, owner(), recovery, 3).unwrap();
+        assert!(!lost.won);
+        assert_eq!(b.ring.get(&AMK, 3), a.ring.get(&AMK, 3));
+        assert_eq!(b.version(), 3);
     }
 }

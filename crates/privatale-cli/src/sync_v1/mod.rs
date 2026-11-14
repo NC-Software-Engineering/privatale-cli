@@ -78,6 +78,13 @@ impl conformance::Harness for MemoryHarness {
                 .set_quota(conformance::owner_bytes(owner), bytes)
         );
     }
+    fn set_media_quota(&mut self, owner: u8, bytes: u64) {
+        self.server
+            .0
+            .lock()
+            .expect("server")
+            .set_media_quota(conformance::owner_bytes(owner), bytes);
+    }
     fn crash_after_next_snapshot_write(&mut self) -> bool {
         self.server
             .0

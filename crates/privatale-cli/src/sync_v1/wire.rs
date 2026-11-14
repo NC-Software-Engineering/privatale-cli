@@ -18,7 +18,7 @@
 //! JSON wire types of `docs/protocol/sync-v1.md`. Request types reject unknown
 //! fields (a server must); response types ignore them (a client must).
 use privatale_core::{
-    native_store::{Delivery, EncryptedItem},
+    native_store::{Delivery, EncryptedItem, large_join, large_parts},
     sync_item_v1::{self, Context, Kind},
 };
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,10 @@ pub const MAX_PULL_ITEMS: u32 = 256;
 pub const DEFAULT_PULL_ITEMS: u32 = 128;
 pub const MAX_PULL_BYTES: usize = 8 << 20;
 pub const MAX_CHUNK_BYTES: usize = 4 << 20;
+/// Largest blob (the ciphertext of a 5 GB file, STO-12).
+pub const MAX_BLOB_BYTES: u64 = 5_036_236_845;
+/// Default media quota per owner (STO-12).
+pub const DEFAULT_MEDIA_QUOTA: u64 = 20_000_000_000;
 pub const MAX_SEQ: u64 = (1 << 53) - 1;
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -218,8 +222,11 @@ impl Item {
             key_version: c.key_version,
             format_version: FORMAT_VERSION,
             covers_up_to_seq: c.covers_up_to_seq,
-            payload: Some(b64_encode(&e.ciphertext)),
-            blob_ref: None,
+            payload: match large_parts(&e.ciphertext) {
+                Some(_) => None,
+                None => Some(b64_encode(&e.ciphertext)),
+            },
+            blob_ref: large_parts(&e.ciphertext).map(|(id, _)| uuid_string(&id)),
         }
     }
 
@@ -314,8 +321,11 @@ impl PulledItem {
             return Err(WireError::Item);
         }
         let v = self.item().validate()?;
-        let Body::Inline(ciphertext) = v.body else {
-            return Err(WireError::Item);
+        // A blob-backed item arrives as a stub (`PTL1 || blobId`); the client
+        // downloads the stream and rebuilds the local form before receiving it.
+        let ciphertext = match v.body {
+            Body::Inline(c) => c,
+            Body::Blob(id) => large_join(id, &[]),
         };
         Ok(Delivery {
             seq: self.seq,
@@ -418,6 +428,31 @@ pub struct DeviceInfo {
     pub status: String,
     pub last_seen_at: String,
     pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_key_version: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceKeyRequest {
+    pub device_id: String,
+    pub public_key: String,
+    pub key_proof: String,
+    pub proof_key_version: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BlobStartRequest {
+    pub device_id: String,
+    pub blob_id: String,
+    pub total_size: u64,
+    pub chunk_count: u64,
+    pub ciphertext_sha256: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

@@ -49,8 +49,20 @@ summary of counts only.
   changes or 256 KiB of change ciphertext since its last snapshot or epoch gets
   a snapshot covering the cursor, uploaded through `/sync/v1/snapshot`. Only
   when the local state is exactly the applied log: no unsent or unacknowledged
-  own work and every own item pulled back. Larger than the 1 MiB inline limit:
-  skipped until blobs (STO-06) exist.
+  own work and every own item pulled back.
+- **Large items** (STO-06): an item whose envelope would exceed the 1 MiB
+  inline limit is sealed as a class-2 `PTB1` stream with a random blob id
+  (bound into every record's AAD) and stored locally as `PTL1 || blobId ||
+  stream`. The round uploads and commits the blob before pushing the item with
+  a `blobRef`, and downloads a pulled reference before receiving the item. A
+  large item's decrypted body is held in memory, so it is capped at 16 MiB; a
+  record's encoded state is capped at 8 MiB and its text at 1.5 MiB (below the
+  2 MiB IPC frame).
+- **AMK versions** (CONF-13): an item sealed with a version this device lacks
+  makes the round fetch its device envelope, open it with the device key and
+  keep every older version, so earlier items still open. New items use the
+  newest version. A version with no envelope for this device stops the round
+  with `E_KEY_MISSING` without moving the cursor.
 - **`cursor_expired`** (CONF-09, SYNC-08): the client installs the checkpoint
   and pulls from `covers`. Documents the checkpoint omits keep their local
   state (all their retained items follow `covers`). When `covers` is below the
@@ -67,9 +79,34 @@ summary of counts only.
 - `privatale notices`: sync notices (conflict copies, purged records) as JSON
   ids, epochs and reason; no record text.
 
-Not yet implemented: blob transport (STO-06), AMK rotation (CONF-13 client
-side), device approval and revocation commands, background or periodic sync,
-automatic 30-day trash purge, acknowledging notices from the CLI.
+## Devices and keys
+
+- Every profile generates an X25519 device key on its first sync and registers
+  it with a key proof under the newest AMK version it holds (contract §6.1).
+  The private key is kept in the sealed `account.pte`, together with AMK
+  versions 2 and later and the recovery public key.
+- `privatale devices`: the account's devices as JSON (id, status, last seen,
+  stale after 180 days, whether a key is registered, which one is this
+  device). Stale devices are only shown, never removed (SYNC-12).
+- `privatale revoke <device-id> --yes`: revokes another device (CONF-14), then
+  rotates the AMK (KEY-07): a new version is sealed to every active device
+  whose key proof verifies, and to the recovery key. The reply reports the
+  version, how many devices got it, how many were skipped (no verifiable key)
+  and whether this device's rotation won a concurrent one.
+- `privatale rotate-key`: the same rotation without a revoke.
+- `privatale account join` after a rotation opens every recovery envelope, so a
+  device restored from the recovery code reads all versions.
+
+Limits: rotation protects only data sealed afterwards; a revoked device keeps
+what it downloaded. Device keys are trusted on the strength of their AMK proof,
+so a server colluding with a revoked device (which knows the older AMK) could
+present a forged key for a device this client has never verified; the
+QR-fingerprint device approval of KEY-06 is the planned fix. Rotation does not
+re-encrypt stored items; the next compaction snapshot uses the new version.
+
+Not yet implemented: device approval (KEY-06 device path), media attachments
+over blobs, background or periodic sync, automatic 30-day trash purge,
+acknowledging notices from the CLI.
 
 ## Checks
 
@@ -78,6 +115,9 @@ server, the core lifecycle tests and the CLI sync engine tests (1000 edits
 compacted, CONF-06/08/09, SYNC-08; release mode). `scripts/check-p4-cli-e2e.sh`
 runs the end-to-end CLI scenario (create, confirm, join, offline edits, two and
 three profiles converging, lock/unlock, purge with an offline edit, forget
-history with an offline edit, 91-day inactivity, compaction after 230 edits and
-a cursor older than it, no secrets in logs or plaintext at rest) against a real
-server with a test harness.
+history with an offline edit, 91-day inactivity, a 1.2 MiB record through
+blobs, devices, revoke with rotation while another device is offline with an
+old-key edit, the revoked device refused, a recovery join after rotation, a
+second rotation reaching every device, compaction after 230 edits and a cursor
+older than it, no secrets or record text in logs or plaintext at rest) against
+a real server with a test harness.

@@ -20,9 +20,11 @@
 //! [`MemoryServer`](super::server::MemoryServer) runs them in CI.
 use super::client::*;
 use super::server::MAX_QUOTA;
-use super::wire::{MAX_PUSH_ITEMS, uuid_string};
+use super::wire::{
+    Envelope, MAX_BLOB_BYTES, MAX_CHUNK_BYTES, MAX_PUSH_ITEMS, b64_encode, uuid_string,
+};
 use privatale_core::{
-    native_store::EncryptedItem,
+    native_store::{EncryptedItem, large_join, large_parts},
     sync_item_v1::{self, Context, Kind},
 };
 use std::collections::BTreeSet;
@@ -39,6 +41,9 @@ pub trait Harness {
     fn session(&mut self, owner: u8) -> (Self::Ex, Zeroizing<String>);
     fn advance_days(&mut self, days: u64);
     fn set_quota(&mut self, owner: u8, bytes: u64);
+    /// Set the media quota of `owner` (STO-12). Slot 6 is used only by the
+    /// blob quota scenario.
+    fn set_media_quota(&mut self, owner: u8, bytes: u64);
     /// Make the next snapshot skip its compaction (simulated crash). Returns
     /// false when the environment cannot inject that fault.
     fn crash_after_next_snapshot_write(&mut self) -> bool;
@@ -205,7 +210,11 @@ pub fn run_all<H: Harness>(h: &mut H) -> Vec<(&'static str, Outcome)> {
         quota_is_all_or_nothing,
         ack_is_monotonic,
         envelopes_and_old_key_versions,
-        concurrent_pushes_never_skip
+        concurrent_pushes_never_skip,
+        blob_upload_commit_and_reference,
+        blob_quota_and_expiry,
+        device_keys_are_immutable_and_listed,
+        concurrent_envelope_puts_are_all_or_nothing
     );
     out
 }
@@ -859,5 +868,312 @@ fn concurrent_pushes_never_skip<H: Harness>(h: &mut H) -> Outcome {
         seen.len(),
         all.len()
     );
+    Ok(())
+}
+
+/// Synthetic blob bytes (the server never decrypts them).
+fn blob_bytes(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31) ^ seed)
+        .collect()
+}
+
+/// An item that references blob `id` instead of carrying a payload.
+fn blob_item<E: Exchange>(
+    c: &Client<E>,
+    owner: u8,
+    doc: [u8; 16],
+    kind: Kind,
+    covers: Option<u64>,
+    blob: [u8; 16],
+) -> EncryptedItem {
+    let mut item = sealed(
+        owner_bytes(owner),
+        c.device(),
+        doc,
+        kind,
+        1,
+        covers,
+        1,
+        b"x",
+    );
+    item.ciphertext = large_join(blob, &[0; 64]);
+    item
+}
+
+fn blob_upload_commit_and_reference<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 1);
+    let mut b = device(h, 1);
+    let mut stranger = device(h, 0);
+    let doc = doc_id();
+    let first = put(&mut a, 1, doc, 1, "inline")?;
+    // STO-06: a 3 MiB snapshot goes to a blob (two chunks, the last short).
+    let blob = crate::uuid().expect("entropy");
+    let bytes = blob_bytes(3 * 1024 * 1024 + MAX_CHUNK_BYTES / 2 + 17, 7);
+    let total = bytes.len() as u64;
+    let count = total.div_ceil(MAX_CHUNK_BYTES as u64);
+    ensure!(count == 2, "fixture spans two chunks");
+    let sha = privatale_core::sha256(&bytes);
+    a.start_blob(blob, total, count, &sha)
+        .map_err(|e| format!("start: {e:?}"))?;
+    a.start_blob(blob, total, count, &sha)
+        .map_err(|e| format!("start is not idempotent: {e:?}"))?;
+    ensure!(
+        a.start_blob(blob, total + 1, count, &sha) == Err(SyncError::Conflict),
+        "changed manifest accepted"
+    );
+    ensure!(
+        a.start_blob(crate::uuid().expect("entropy"), total, count + 1, &sha)
+            == Err(SyncError::InvalidRequest),
+        "wrong chunk count accepted"
+    );
+    ensure!(
+        a.start_blob(
+            crate::uuid().expect("entropy"),
+            MAX_BLOB_BYTES + 1,
+            1201,
+            &sha
+        ) == Err(SyncError::BatchTooLarge),
+        "5 GB + 1 accepted (STO-12)"
+    );
+    let (c0, c1) = bytes.split_at(MAX_CHUNK_BYTES);
+    ensure!(
+        a.put_chunk(blob, 0, &c0[1..]) == Err(SyncError::InvalidRequest),
+        "short non-final chunk accepted"
+    );
+    ensure!(
+        a.put_chunk(blob, 2, c1) == Err(SyncError::InvalidRequest),
+        "chunk beyond count accepted"
+    );
+    a.put_chunk(blob, 0, c0)
+        .map_err(|e| format!("chunk 0: {e:?}"))?;
+    ensure!(
+        a.commit_blob(blob) == Err(SyncError::BlobMismatch),
+        "commit with a missing chunk"
+    );
+    let mut bad = c1.to_vec();
+    bad[0] ^= 1;
+    a.put_chunk(blob, 1, &bad)
+        .map_err(|e| format!("chunk 1: {e:?}"))?;
+    ensure!(
+        a.commit_blob(blob) == Err(SyncError::BlobMismatch),
+        "commit with a wrong hash"
+    );
+    ensure!(
+        b.get_chunk(blob, 0) == Err(SyncError::NotFound),
+        "uncommitted blob readable"
+    );
+    let early = blob_item(&a, 1, doc, Kind::Snapshot, Some(first), blob);
+    ensure!(
+        a.snapshot(&early) == Err(SyncError::BlobMissing),
+        "uncommitted blob referenced"
+    );
+    a.put_chunk(blob, 1, c1)
+        .map_err(|e| format!("re-put: {e:?}"))?;
+    a.commit_blob(blob).map_err(|e| format!("commit: {e:?}"))?;
+    a.commit_blob(blob)
+        .map_err(|e| format!("commit is not idempotent: {e:?}"))?;
+    a.put_chunk(blob, 1, c1)
+        .map_err(|e| format!("identical re-put after commit: {e:?}"))?;
+    ensure!(
+        a.put_chunk(blob, 1, &bad) == Err(SyncError::Conflict),
+        "committed chunk replaced"
+    );
+    // Owner isolation: another owner neither reads nor references it.
+    ensure!(
+        stranger.get_chunk(blob, 0) == Err(SyncError::NotFound),
+        "blob readable by another owner"
+    );
+    let theirs = blob_item(&stranger, 0, doc_id(), Kind::Change, None, blob);
+    ensure!(
+        push_one(&mut stranger, &theirs)?.0 == PushStatus::BlobMissing,
+        "another owner referenced the blob"
+    );
+    let snap = blob_item(&a, 1, doc, Kind::Snapshot, Some(first), blob);
+    let (seq, _) = a.snapshot(&snap).map_err(|e| format!("snapshot: {e:?}"))?;
+    ensure!(
+        a.snapshot(&snap).map_err(|e| format!("{e:?}"))? == (seq, true),
+        "blob snapshot retry is not a duplicate"
+    );
+    let reuse = blob_item(&a, 1, doc, Kind::Snapshot, Some(first), blob);
+    ensure!(
+        a.snapshot(&reuse) == Err(SyncError::BlobMissing),
+        "a blob referenced twice"
+    );
+    let unknown = blob_item(
+        &a,
+        1,
+        doc,
+        Kind::Change,
+        None,
+        crate::uuid().expect("entropy"),
+    );
+    let after = change(&a, 1, doc, 1, "after");
+    let (r, _) = a
+        .push(&[unknown, after])
+        .map_err(|e| format!("push: {e:?}"))?;
+    ensure!(
+        r[0].status == PushStatus::BlobMissing && r[1].status == PushStatus::NotProcessed,
+        "unknown blob push {:?}",
+        r.iter().map(|x| x.status).collect::<Vec<_>>()
+    );
+    // Pull returns the reference; the blob downloads byte for byte.
+    let (got, _) = pull_all(&mut b, seq - 1, 16).map_err(|e| format!("{e:?}"))?;
+    let item = got
+        .iter()
+        .find(|(q, _)| *q == seq)
+        .map(|(_, i)| i)
+        .ok_or("blob snapshot not pulled")?;
+    ensure!(
+        large_parts(&item.ciphertext).is_none() && item.ciphertext == large_join(blob, &[]),
+        "pulled item does not carry the blobRef"
+    );
+    ensure!(
+        b.download_blob(blob, total).map_err(|e| format!("{e:?}"))? == bytes,
+        "downloaded blob differs"
+    );
+    let ck = b.checkpoint().map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        ck.snapshots
+            .iter()
+            .any(|d| d.seq == seq && d.item.ciphertext == large_join(blob, &[])),
+        "checkpoint lacks the blob snapshot"
+    );
+    // A later snapshot covers the blob snapshot: its blob is deleted too.
+    let later = sealed(
+        owner_bytes(1),
+        a.device(),
+        doc,
+        Kind::Snapshot,
+        1,
+        Some(seq),
+        1,
+        b"later",
+    );
+    a.snapshot(&later).map_err(|e| format!("later: {e:?}"))?;
+    ensure!(
+        b.get_chunk(blob, 0) == Err(SyncError::NotFound),
+        "blob of a compacted item kept"
+    );
+    Ok(())
+}
+
+fn blob_quota_and_expiry<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 6);
+    h.set_media_quota(6, 10 << 20);
+    let six = (6 << 20) as u64;
+    let sha = [1; 32];
+    let first = crate::uuid().expect("entropy");
+    a.start_blob(first, six, 2, &sha)
+        .map_err(|e| format!("start: {e:?}"))?;
+    match a.start_blob(crate::uuid().expect("entropy"), six, 2, &sha) {
+        Err(SyncError::QuotaExceeded { used, quota }) => {
+            ensure!(
+                used == six && quota == 10 << 20,
+                "quota body {used}/{quota}"
+            )
+        }
+        other => return Err(format!("over-quota start: {other:?}")),
+    }
+    a.put_chunk(first, 0, &blob_bytes(MAX_CHUNK_BYTES, 1))
+        .map_err(|e| format!("chunk: {e:?}"))?;
+    // STO-09: an upload left uncommitted for a day expires and frees quota.
+    h.advance_days(2);
+    ensure!(
+        a.put_chunk(first, 1, &blob_bytes(2 << 20, 1)) == Err(SyncError::NotFound),
+        "expired upload still writable"
+    );
+    ensure!(
+        a.commit_blob(first) == Err(SyncError::NotFound),
+        "expired upload committable"
+    );
+    a.start_blob(crate::uuid().expect("entropy"), six, 2, &sha)
+        .map_err(|e| format!("quota not freed by expiry: {e:?}"))?;
+    Ok(())
+}
+
+fn device_keys_are_immutable_and_listed<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 1);
+    let mut b = device(h, 1);
+    b.pull(0, 1).map_err(|e| format!("{e:?}"))?;
+    let pk: [u8; 32] = crate::random().expect("entropy");
+    let proof: [u8; 32] = crate::random().expect("entropy");
+    a.set_device_key(&pk, &proof, 1)
+        .map_err(|e| format!("set: {e:?}"))?;
+    a.set_device_key(&pk, &proof, 1)
+        .map_err(|e| format!("not idempotent: {e:?}"))?;
+    ensure!(
+        a.set_device_key(&pk, &proof, 2) == Err(SyncError::Conflict),
+        "device key replaced"
+    );
+    ensure!(
+        a.set_device_key(&pk, &proof, 0) == Err(SyncError::InvalidRequest),
+        "proof version 0 accepted"
+    );
+    let list = b.devices().map_err(|e| format!("{e:?}"))?;
+    let me = |d: [u8; 16]| {
+        list.iter()
+            .find(|x| x.device_id == uuid_string(&d))
+            .cloned()
+            .ok_or(format!("device {} not listed", uuid_string(&d)))
+    };
+    let got = me(a.device())?;
+    ensure!(
+        got.public_key == Some(b64_encode(&pk))
+            && got.key_proof == Some(b64_encode(&proof))
+            && got.proof_key_version == Some(1),
+        "registered key not listed"
+    );
+    let other = me(b.device())?;
+    ensure!(
+        other.public_key.is_none() && other.key_proof.is_none(),
+        "unregistered device lists a key"
+    );
+    Ok(())
+}
+
+fn concurrent_envelope_puts_are_all_or_nothing<H: Harness>(h: &mut H) -> Outcome {
+    let env = |id: [u8; 16], body: &[u8]| Envelope {
+        envelope_id: uuid_string(&id),
+        key_version: 9,
+        recipient_type: "recovery".into(),
+        recipient_id: uuid_string(&id),
+        ciphertext: b64_encode(body),
+    };
+    let mut reader = device(h, 1);
+    for round in 0..12 {
+        let ids: Vec<[u8; 16]> = (0..3).map(|_| crate::uuid().expect("entropy")).collect();
+        let left = vec![env(ids[0], b"x"), env(ids[1], b"left")];
+        let right = vec![env(ids[1], b"right"), env(ids[2], b"w")];
+        let threads: Vec<_> = [left.clone(), right.clone()]
+            .into_iter()
+            .map(|batch| {
+                let mut c = device(h, 1);
+                std::thread::spawn(move || c.put_envelopes(batch))
+            })
+            .collect();
+        let results: Vec<_> = threads
+            .into_iter()
+            .map(|t| t.join().expect("writer"))
+            .collect();
+        let stored: BTreeSet<(String, String)> = reader
+            .envelopes(9)
+            .map_err(|e| format!("{e:?}"))?
+            .into_iter()
+            .filter(|e| ids.iter().any(|i| uuid_string(i) == e.envelope_id))
+            .map(|e| (e.envelope_id, e.ciphertext))
+            .collect();
+        let set = |b: &[Envelope]| -> BTreeSet<(String, String)> {
+            b.iter()
+                .map(|e| (e.envelope_id.clone(), e.ciphertext.clone()))
+                .collect()
+        };
+        let ok = match (&results[0], &results[1]) {
+            (Ok(()), Err(SyncError::Conflict)) => stored == set(&left),
+            (Err(SyncError::Conflict), Ok(())) => stored == set(&right),
+            _ => false,
+        };
+        ensure!(ok, "round {round}: {results:?} stored {stored:?}");
+    }
     Ok(())
 }

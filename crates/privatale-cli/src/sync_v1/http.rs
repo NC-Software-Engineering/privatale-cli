@@ -90,6 +90,26 @@ impl HttpExchange {
 }
 
 impl Exchange for HttpExchange {
+    fn send_octets(
+        &mut self,
+        method: &str,
+        target: &str,
+        bearer: &str,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), SyncError> {
+        if !target.starts_with('/') || method != "PUT" {
+            return Err(SyncError::InvalidRequest);
+        }
+        let url = format!("{}{target}", self.base);
+        let auth = format!("Bearer {bearer}");
+        let sent = self
+            .agent
+            .put(&url)
+            .header("Authorization", &auth)
+            .content_type("application/octet-stream")
+            .send(body);
+        self.finish(sent)
+    }
     fn send(
         &mut self,
         method: &str,
@@ -118,6 +138,15 @@ impl Exchange for HttpExchange {
                 .send(b),
             _ => return Err(SyncError::InvalidRequest),
         };
+        self.finish(sent)
+    }
+}
+
+impl HttpExchange {
+    fn finish(
+        &self,
+        sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<(u16, Vec<u8>), SyncError> {
         let mut response = sent.map_err(|_| SyncError::Transient)?;
         let status = response.status().as_u16();
         let bytes = response

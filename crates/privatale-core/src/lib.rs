@@ -35,6 +35,13 @@ pub mod sync_item_v1;
 /// Padmé: E = floor(log2(L)), S = floor(log2(E)) + 1;
 /// закръгляне нагоре до кратно на 2^(E-S), минимум 256 байта.
 /// Само целочислена аритметика; None означава препълване на u64.
+/// SHA-256 of public bytes (blob upload integrity, envelope ids). Not a key
+/// derivation or authentication primitive.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).into()
+}
+
 pub fn padded_len(length: u64) -> Option<u64> {
     let length = length.max(256);
     let exponent = 63 - length.leading_zeros();

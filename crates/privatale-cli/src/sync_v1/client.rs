@@ -40,6 +40,10 @@ pub enum SyncError {
     NotFound,
     DocPurged,
     StaleEpoch,
+    /// `blobRef` names no committed, unreferenced blob of this owner.
+    BlobMissing,
+    /// `blob_mismatch`: the uploaded chunks do not match the manifest.
+    BlobMismatch,
     Conflict,
     /// Connection failure, `429` or `5xx`: safe to retry with backoff.
     Transient,
@@ -57,6 +61,17 @@ pub trait Exchange {
         bearer: &str,
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>), SyncError>;
+    /// Like [`Exchange::send`] with an `application/octet-stream` body (blob
+    /// chunks, §7). Transports without content types reuse `send`.
+    fn send_octets(
+        &mut self,
+        method: &str,
+        target: &str,
+        bearer: &str,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), SyncError> {
+        self.send(method, target, bearer, Some(body))
+    }
 }
 
 /// The reference server shared between simulated devices (and threads).
@@ -95,6 +110,7 @@ pub enum PushStatus {
     StaleEpoch,
     EpochAhead,
     ItemConflict,
+    BlobMissing,
     NotProcessed,
 }
 
@@ -136,6 +152,8 @@ fn status_error(status: u16, body: &[u8]) -> SyncError {
         (404, _) => SyncError::NotFound,
         (409, "doc_purged") => SyncError::DocPurged,
         (409, "stale_epoch") => SyncError::StaleEpoch,
+        (409, "blob_missing") => SyncError::BlobMissing,
+        (409, "blob_mismatch") => SyncError::BlobMismatch,
         (409, _) => SyncError::Conflict,
         (410, "cursor_expired") => match e.and_then(|e| e.min_seq) {
             Some(min_seq) if min_seq <= MAX_SEQ => SyncError::CursorExpired { min_seq },
@@ -218,6 +236,7 @@ impl<E: Exchange> Client<E> {
                 "rejected:stale_epoch" => PushStatus::StaleEpoch,
                 "rejected:epoch_ahead" => PushStatus::EpochAhead,
                 "rejected:item_conflict" => PushStatus::ItemConflict,
+                "rejected:blob_missing" => PushStatus::BlobMissing,
                 "rejected:not_processed" => PushStatus::NotProcessed,
                 _ => return Err(SyncError::Protocol),
             };
@@ -380,5 +399,106 @@ impl<E: Exchange> Client<E> {
             .call("GET", &target, None::<&()>, 200)?
             .ok_or(SyncError::Protocol)?;
         Ok(r.envelopes)
+    }
+
+    /// Register this device's X25519 key for device envelopes (§6).
+    pub fn set_device_key(
+        &mut self,
+        public_key: &[u8; 32],
+        proof: &[u8; 32],
+        proof_key_version: u32,
+    ) -> Result<(), SyncError> {
+        let req = DeviceKeyRequest {
+            device_id: uuid_string(&self.device),
+            public_key: b64_encode(public_key),
+            key_proof: b64_encode(proof),
+            proof_key_version,
+        };
+        self.call::<()>("PUT", "/devices/v1/key", Some(&req), 204)
+            .map(|_| ())
+    }
+
+    pub fn start_blob(
+        &mut self,
+        blob_id: [u8; 16],
+        total_size: u64,
+        chunk_count: u64,
+        sha256: &[u8; 32],
+    ) -> Result<(), SyncError> {
+        let req = BlobStartRequest {
+            device_id: uuid_string(&self.device),
+            blob_id: uuid_string(&blob_id),
+            total_size,
+            chunk_count,
+            ciphertext_sha256: b64_encode(sha256),
+        };
+        self.call::<()>("POST", "/blobs/v1", Some(&req), 204)
+            .map(|_| ())
+    }
+
+    pub fn put_chunk(&mut self, blob_id: [u8; 16], n: u64, bytes: &[u8]) -> Result<(), SyncError> {
+        let target = format!(
+            "/blobs/v1/{}/chunks/{n}?{}",
+            uuid_string(&blob_id),
+            self.device_query()
+        );
+        let (status, out) = self.ex.send_octets("PUT", &target, &self.token, bytes)?;
+        if status != 204 {
+            return Err(status_error(status, &out));
+        }
+        Ok(())
+    }
+
+    pub fn commit_blob(&mut self, blob_id: [u8; 16]) -> Result<(), SyncError> {
+        let req = DeviceRequest {
+            device_id: uuid_string(&self.device),
+        };
+        let target = format!("/blobs/v1/{}/commit", uuid_string(&blob_id));
+        self.call::<()>("POST", &target, Some(&req), 204)
+            .map(|_| ())
+    }
+
+    pub fn get_chunk(&mut self, blob_id: [u8; 16], n: u64) -> Result<Vec<u8>, SyncError> {
+        let target = format!(
+            "/blobs/v1/{}/chunks/{n}?{}",
+            uuid_string(&blob_id),
+            self.device_query()
+        );
+        let (status, out) = self.ex.send("GET", &target, &self.token, None)?;
+        if status != 200 {
+            return Err(status_error(status, &out));
+        }
+        if out.len() > MAX_CHUNK_BYTES {
+            return Err(SyncError::Protocol);
+        }
+        Ok(out)
+    }
+
+    /// Upload, then commit, the whole blob. Every step is idempotent, so a
+    /// retry after any failure repeats it safely.
+    pub fn upload_blob(&mut self, blob_id: [u8; 16], bytes: &[u8]) -> Result<(), SyncError> {
+        let sha = privatale_core::sha256(bytes);
+        let count = (bytes.len() as u64).div_ceil(MAX_CHUNK_BYTES as u64);
+        self.start_blob(blob_id, bytes.len() as u64, count, &sha)?;
+        for (n, chunk) in bytes.chunks(MAX_CHUNK_BYTES).enumerate() {
+            self.put_chunk(blob_id, n as u64, chunk)?;
+        }
+        self.commit_blob(blob_id)
+    }
+
+    /// Download a blob of exactly `total` bytes (the caller derives it from
+    /// trusted local limits and the stream header; nothing is verified here).
+    pub fn download_blob(&mut self, blob_id: [u8; 16], total: u64) -> Result<Vec<u8>, SyncError> {
+        let count = total.div_ceil(MAX_CHUNK_BYTES as u64);
+        let mut out = Vec::new();
+        for n in 0..count {
+            let chunk = self.get_chunk(blob_id, n)?;
+            let expect = (total - n * MAX_CHUNK_BYTES as u64).min(MAX_CHUNK_BYTES as u64);
+            if chunk.len() as u64 != expect {
+                return Err(SyncError::Protocol);
+            }
+            out.extend(chunk);
+        }
+        Ok(out)
     }
 }
