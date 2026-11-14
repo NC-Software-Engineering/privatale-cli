@@ -137,6 +137,11 @@ fn main() {
         f.write_all(token.as_bytes()).expect("write token");
         return;
     }
+    // `--advance-days <n>`: move the isolated test server's clock (SYNC-08).
+    if args.len() == 3 && args[1] == "--advance-days" {
+        remote.advance_days(args[2].parse().expect("days"));
+        return;
+    }
     let results = run_all(&mut remote);
     let mut failed = 0;
     for (name, r) in &results {

@@ -294,7 +294,20 @@ fn dispatch(
                 .safe("E_STORE")?;
             Reply::success(crate::hex(&id))
         }
-        "show" | "view" | "revision" | "begin-edit" | "edit" | "rm" => {
+        "notices" => {
+            let mut rows = Vec::new();
+            for n in a.store.notices().safe("E_STORE")? {
+                rows.push(serde_json::json!({
+                    "source": crate::hex(&n.source),
+                    "copy": n.copy.map(|c| crate::hex(&c)),
+                    "oldEpoch": n.old_epoch,
+                    "newEpoch": n.new_epoch,
+                    "reason": n.reason.map(|r| format!("{r:?}")),
+                }));
+            }
+            Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?)
+        }
+        "show" | "view" | "revision" | "begin-edit" | "edit" | "rm" | "forget" | "purge" => {
             let id = crate::id(&r.id)?;
             let mut e = a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?;
             if r.op == "revision" {
@@ -319,6 +332,25 @@ fn dispatch(
             }
             if r.revision != Some(e.revision) {
                 return Err("E_STALE_REVISION");
+            }
+            if r.op == "forget" {
+                // CONF-08: a new epoch without the old history; synced as an epoch item.
+                a.store
+                    .forget_history(id, e.revision, a.keys.amk(), 1)
+                    .safe("E_STORE")?;
+                a.last = Instant::now();
+                return Ok(Reply::success("forgotten".into()));
+            }
+            if r.op == "purge" {
+                // CONF-06: explicit empty-trash; only an already deleted record.
+                if !e.entry.is_deleted().safe("E_DOCUMENT")? {
+                    return Err("E_NOT_DELETED");
+                }
+                a.store
+                    .purge(id, e.revision, a.keys.amk(), 1, now_ms()? / 1000)
+                    .safe("E_STORE")?;
+                a.last = Instant::now();
+                return Ok(Reply::success("purged".into()));
             }
             if r.op == "edit" {
                 if e.entry.is_deleted().safe("E_DOCUMENT")? {

@@ -25,4 +25,9 @@ python3 scripts/check-public-source.py
 # the in-memory reference server. The private server runs the same scenarios.
 cargo test --locked --offline -p privatale-cli --lib sync_v1
 cargo test --locked --offline -p privatale-cli --test sync_v1_fixtures --test sync_v1_conformance
-echo 'PASS P4 public sync-v1 contract against the reference server; private server/CLI transport checked separately'
+# Core lifecycle (pulled epoch/purge, compaction snapshot, checkpoint omission)
+# and the CLI sync engine against the reference server: STO-05 (1000 edits),
+# CONF-06/08/09 and SYNC-08. Release mode: the 1000-edit run is minutes unoptimized.
+cargo test --locked --offline -p privatale-core --all-features --lib native_store::sync
+cargo test --release --locked --offline -p privatale-cli --lib sync_engine
+echo 'PASS P4 public sync-v1 contract, core lifecycle and CLI sync engine against the reference server; private server/CLI e2e checked separately'

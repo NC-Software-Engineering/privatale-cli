@@ -281,12 +281,14 @@ fn epoch_reset_copy_notice_quarantine_cursor_and_retirement_are_durable() {
     assert!(raw.load(ID).unwrap().is_none());
 }
 #[test]
-fn full_checkpoint_cannot_skip_known_docs_and_raw_store_cannot_jump_cursor() {
+fn checkpoint_omission_keeps_known_docs_and_raw_store_cannot_jump_cursor() {
     let f = Fixture::new();
     let mut s = f.create();
     let e = bootstrap(&f, &mut s);
     let old = s.load(ID).unwrap().unwrap().revision;
-    assert!(
+    // sync-v1 §5.3: an omitted document has no current-epoch snapshot, so all
+    // of its retained items follow `covers`. Its local state is kept, not lost.
+    assert_eq!(
         s.install_checkpoint(
             &Checkpoint {
                 owner: O,
@@ -298,12 +300,16 @@ fn full_checkpoint_cannot_skip_known_docs_and_raw_store_cannot_jump_cursor() {
             1,
             1
         )
-        .is_err()
+        .unwrap(),
+        ResetResult::Installed
     );
-    assert_eq!(s.cursor().unwrap(), 1);
+    assert_eq!(s.cursor().unwrap(), 99);
+    let kept = s.load(ID).unwrap().unwrap();
+    assert_eq!(kept.entry.markdown(), e.markdown());
+    assert_eq!(kept.revision, old);
     let mut raw = Store::open(&f.path(), &K, O, D, M, budget()).unwrap();
     assert!(matches!(
-        raw.commit(&e, Some(old), &A, 1, 99),
+        raw.commit(&e, Some(old), &A, 1, 199),
         Err(Error::InvalidSequence)
     ));
     let mut restored =
@@ -366,7 +372,7 @@ fn crash_child_helper() {
         }
     };
     if mode == "apply" {
-        s.apply_hook(&A, 1, hook).unwrap();
+        s.apply_hook(&A, 1, None, hook).unwrap();
     } else if mode == "forget" {
         let revision = s.load(ID).unwrap().unwrap().revision;
         s.forget_hook(ID, revision, &A, 1, hook).unwrap();
@@ -578,7 +584,7 @@ fn suspicion_is_durable_and_cannot_be_ignored_by_raw_or_sync_writers() {
         .unwrap();
 }
 #[test]
-fn legacy_pending_work_and_queued_checkpoint_omissions_fail_closed() {
+fn legacy_pending_work_fails_closed_and_queued_checkpoint_omissions_are_quarantined() {
     let f = Fixture::new();
     let mut raw = Store::create(&f.path(), &K, O, D, M, budget()).unwrap();
     let e = Entry::create(ID, 1, raw.replica(), budget(), 1, "2026-11-12", "legacy").unwrap();
@@ -598,7 +604,9 @@ fn legacy_pending_work_and_queued_checkpoint_omissions_fail_closed() {
     f.transport()
         .receive(&delivery(&e.snapshot().unwrap(), 1))
         .unwrap();
-    assert!(matches!(
+    // A queued item at or below `covers` of an omitted document was removed by
+    // the server (e.g. an older epoch): it is quarantined, never applied.
+    assert_eq!(
         s.install_checkpoint(
             &Checkpoint {
                 owner: O,
@@ -609,11 +617,14 @@ fn legacy_pending_work_and_queued_checkpoint_omissions_fail_closed() {
             &A,
             1,
             9
-        ),
-        Err(Error::InvalidDocument)
-    ));
-    assert_eq!(s.cursor().unwrap(), 0);
-    assert_eq!(f.transport().pending().unwrap(), 1);
+        )
+        .unwrap(),
+        ResetResult::Installed
+    );
+    assert_eq!(s.cursor().unwrap(), 1);
+    assert_eq!(f.transport().pending().unwrap(), 0);
+    assert_eq!(f.transport().quarantine_count().unwrap(), 1);
+    assert!(s.load(ID).unwrap().is_none());
 }
 
 fn push_outbox(f: &Fixture, s: &mut SyncStore, relay: &mut MemoryRelay) -> Vec<Delivery> {
@@ -1119,5 +1130,284 @@ fn review_purge_success_keeps_none_reason_and_real_deleted_target_stays_distinct
             .entry
             .markdown(),
         "LOCAL"
+    );
+}
+/// Receive every relay item after the cursor; the page is attested complete
+/// through `through` (missing numbers were removed by the server).
+fn pull_from(f: &Fixture, s: &mut SyncStore, items: &[Delivery], through: u64) -> Vec<ApplyResult> {
+    let mut t = f.transport();
+    for d in items.iter().filter(|d| d.seq > s.cursor().unwrap()) {
+        t.receive(d).unwrap();
+    }
+    drop(t);
+    let mut out = Vec::new();
+    loop {
+        match s.apply_next_at(&A, 1, 1_000).unwrap() {
+            ApplyResult::Gap => {
+                let before = s.cursor().unwrap();
+                if s.skip_empty(through).unwrap() == before {
+                    break;
+                }
+            }
+            r @ (ApplyResult::PendingDependencies | ApplyResult::NeedsReview(_)) => {
+                out.push(r);
+                break;
+            }
+            r => out.push(r),
+        }
+    }
+    out
+}
+fn second(fb: &Fixture) -> SyncStore {
+    SyncStore::new(Store::create(&fb.path(), &K, O, [7; 16], M, budget()).unwrap()).unwrap()
+}
+fn outbox(f: &Fixture) -> Vec<EncryptedItem> {
+    LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap()
+}
+fn edit(s: &mut SyncStore, id: DocumentId, at: usize, text: &str) {
+    let mut d = s.load(id).unwrap().unwrap();
+    d.entry.splice(at, 0, text).unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+}
+#[test]
+fn pulled_epoch_rebases_clean_offline_work_and_replaces_old_history() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    assert_eq!(pull_from(&fb, &mut b, &log, 1), [ApplyResult::Applied(1)]);
+    edit(&mut b, ID, 6, " offline-B");
+    let revision = a.load(ID).unwrap().unwrap().revision;
+    a.forget_history(ID, revision, &A, 1).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    fb.transport().receive(&log[1]).unwrap();
+    // Without a clock the transition is refused and nothing moves.
+    assert_eq!(b.apply_next(&A, 1), Err(Error::WrongEpoch));
+    assert_eq!(b.cursor().unwrap(), 1);
+    assert_eq!(pull_from(&fb, &mut b, &log, 2), [ApplyResult::Applied(2)]);
+    let got = b.load(ID).unwrap().unwrap().entry;
+    assert_eq!(got.epoch(), 2);
+    assert_eq!(got.markdown(), "SECRET offline-B");
+    assert!(b.notices().unwrap().is_empty());
+    let queued = outbox(&fb);
+    assert_eq!(queued.len(), 1, "old-epoch edit replaced by a rebased one");
+    assert_eq!(queued[0].context.epoch, 2);
+    assert_eq!(fb.transport().quarantine_count().unwrap(), 1);
+    log.extend(push_outbox(&fb, &mut b, &mut relay));
+    assert_eq!(pull_from(&fa, &mut a, &log, 3).len(), 3);
+    assert_eq!(
+        a.load(ID).unwrap().unwrap().entry.markdown(),
+        "SECRET offline-B"
+    );
+}
+#[test]
+fn pulled_epoch_with_changed_text_moves_offline_work_into_a_notified_copy() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    pull_from(&fb, &mut b, &log, 1);
+    edit(&mut b, ID, 6, " offline-B");
+    let mut d = a.load(ID).unwrap().unwrap();
+    d.entry.splice(0, 6, "[removed]").unwrap();
+    a.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    let revision = a.load(ID).unwrap().unwrap().revision;
+    a.forget_history(ID, revision, &A, 1).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    assert_eq!(log.len(), 3);
+    // The server removed the old-epoch change (seq 2); the page is (1, 3].
+    let visible: Vec<_> = log.iter().filter(|d| d.seq != 2).cloned().collect();
+    assert_eq!(
+        pull_from(&fb, &mut b, &visible, 3),
+        [ApplyResult::Applied(3)]
+    );
+    assert_eq!(b.load(ID).unwrap().unwrap().entry.markdown(), "[removed]");
+    let n = b.notices().unwrap();
+    assert_eq!(n.len(), 1);
+    let copy = n[0].copy.expect("conflict copy");
+    let copied = b.load(copy).unwrap().unwrap().entry.markdown();
+    assert!(copied.contains("offline-B") && !copied.contains("SECRET"));
+    let queued = outbox(&fb);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].context.doc_id, copy);
+}
+#[test]
+fn newer_epoch_change_waits_for_the_snapshot_that_compacted_its_epoch_item() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    pull_from(&fb, &mut b, &log, 1);
+    let revision = a.load(ID).unwrap().unwrap().revision;
+    let start = a.forget_history(ID, revision, &A, 1).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    edit(&mut a, ID, 0, "new ");
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    let context = sync_item_v1::Context {
+        owner_id: O,
+        doc_id: ID,
+        item_id: [91; 16],
+        device_id: D,
+        key_version: 1,
+        kind: sync_item_v1::Kind::Snapshot,
+        epoch: 2,
+        covers_up_to_seq: Some(2),
+    };
+    let snapshot = EncryptedItem {
+        ciphertext: sync_item_v1::seal(&A, &context, &start.bytes).unwrap(),
+        context,
+    };
+    let seq = relay.push(snapshot.clone()).unwrap();
+    assert_eq!(seq, 4);
+    // The epoch item (2) was compacted; the change (3) of epoch 2 comes first.
+    let change: Vec<_> = log.iter().filter(|d| d.seq == 3).cloned().collect();
+    assert_eq!(
+        pull_from(&fb, &mut b, &change, 3),
+        [ApplyResult::PendingDependencies]
+    );
+    assert_eq!(b.cursor().unwrap(), 2);
+    let both = [
+        change[0].clone(),
+        Delivery {
+            seq,
+            item: snapshot,
+        },
+    ];
+    assert_eq!(
+        pull_from(&fb, &mut b, &both, 4),
+        [ApplyResult::Applied(3), ApplyResult::Applied(4)]
+    );
+    let got = b.load(ID).unwrap().unwrap().entry;
+    assert_eq!(got.epoch(), 2);
+    assert_eq!(
+        got.markdown(),
+        a.load(ID).unwrap().unwrap().entry.markdown()
+    );
+}
+#[test]
+fn local_purge_is_final_and_a_pulled_marker_rescues_unsent_edits_into_a_copy() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    pull_from(&fb, &mut b, &log, 1);
+    pull_from(&fa, &mut a, &log, 1);
+    edit(&mut b, ID, 6, " offline-B");
+    let d = a.load(ID).unwrap().unwrap();
+    assert_eq!(
+        a.purge(ID, d.revision, &A, 1, 5),
+        Err(Error::InvalidDocument),
+        "only a trashed document can be purged"
+    );
+    let mut e = d.entry;
+    e.edit_at(5_000, |x| x.mark_deleted(5)).unwrap();
+    a.local_commit(&e, Some(d.revision), &A, 1).unwrap();
+    let revision = a.load(ID).unwrap().unwrap().revision;
+    assert_eq!(
+        a.purge(ID, revision - 1, &A, 1, 5),
+        Err(Error::StaleRevision)
+    );
+    a.purge(ID, revision, &A, 1, 5).unwrap();
+    assert!(a.load(ID).unwrap().is_none());
+    let queued = outbox(&fa);
+    assert_eq!(queued.len(), 1, "unsent delete is superseded by the marker");
+    assert_eq!(queued[0].context.kind, sync_item_v1::Kind::Purge);
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    assert!(
+        outbox(&fa).is_empty(),
+        "acknowledged marker leaves the outbox"
+    );
+    assert_eq!(a.purge(ID, revision, &A, 1, 5), Err(Error::WrongEpoch));
+    assert_eq!(pull_from(&fa, &mut a, &log, 2), [ApplyResult::Applied(2)]);
+    assert!(a.notices().unwrap().is_empty());
+    assert_eq!(pull_from(&fb, &mut b, &log, 2), [ApplyResult::Applied(2)]);
+    assert!(b.load(ID).unwrap().is_none());
+    let n = b.notices().unwrap();
+    assert_eq!(n.len(), 1);
+    let copy = n[0].copy.expect("copy of unsent work");
+    assert!(
+        b.load(copy)
+            .unwrap()
+            .unwrap()
+            .entry
+            .markdown()
+            .contains("offline-B")
+    );
+    let queued = outbox(&fb);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].context.doc_id, copy);
+    // A late item of the purged document never resurrects it.
+    fb.transport()
+        .receive(&delivery(&doc(&b).snapshot().unwrap(), 3))
+        .unwrap();
+    assert_eq!(
+        b.apply_next_at(&A, 1, 1).unwrap(),
+        ApplyResult::Quarantined(3)
+    );
+    assert!(b.load(ID).unwrap().is_none());
+}
+#[test]
+fn compaction_snapshot_is_offered_only_for_an_exactly_applied_log() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut relay = MemoryRelay::new(O);
+    s.local_commit(&doc(&s), None, &A, 1).unwrap();
+    let mut log = push_outbox(&f, &mut s, &mut relay);
+    for n in 0..3 {
+        edit(&mut s, ID, 0, &n.to_string());
+        log.extend(push_outbox(&f, &mut s, &mut relay));
+    }
+    assert!(
+        s.compaction_due(0, 0).unwrap().is_empty(),
+        "counts applied items"
+    );
+    assert_eq!(
+        s.compaction_snapshot(ID, &A, 1).unwrap().map(|_| ()),
+        None,
+        "own acknowledged items not pulled back yet"
+    );
+    assert_eq!(pull_from(&f, &mut s, &log, 4).len(), 4);
+    assert_eq!(s.compaction_due(3, u64::MAX).unwrap(), [ID]);
+    assert!(s.compaction_due(4, u64::MAX).unwrap().is_empty());
+    assert_eq!(s.compaction_due(u64::MAX, 1).unwrap(), [ID]);
+    edit(&mut s, ID, 0, "x");
+    assert!(
+        s.compaction_snapshot(ID, &A, 1).unwrap().is_none(),
+        "unsent edit"
+    );
+    log.extend(push_outbox(&f, &mut s, &mut relay));
+    pull_from(&f, &mut s, &log, 5);
+    let item = s.compaction_snapshot(ID, &A, 1).unwrap().expect("eligible");
+    assert_eq!(item.context.kind, sync_item_v1::Kind::Snapshot);
+    assert_eq!(item.context.covers_up_to_seq, Some(5));
+    let state = sync_item_v1::open(&A, &item.context, &item.ciphertext).unwrap();
+    let restored = Entry::from_snapshot(
+        &Packet {
+            doc_id: ID,
+            epoch: 1,
+            bytes: state.to_vec(),
+        },
+        s.replica(),
+        budget(),
+    )
+    .unwrap();
+    assert_eq!(
+        restored.markdown(),
+        s.load(ID).unwrap().unwrap().entry.markdown()
+    );
+    let seq = relay.push(item.clone()).unwrap();
+    log.push(Delivery { seq, item });
+    assert_eq!(
+        pull_from(&f, &mut s, &log, seq),
+        [ApplyResult::Applied(seq)]
+    );
+    assert!(
+        s.compaction_due(0, 0).unwrap().is_empty(),
+        "snapshot restarts the count"
     );
 }

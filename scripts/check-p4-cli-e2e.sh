@@ -27,11 +27,16 @@ set -euo pipefail
 : "${PRIVATALE_E2E_OWNER:?}" "${PRIVATALE_E2E_OTHER:?}"
 umask 077
 W=$(mktemp -d)
-trap 'for p in a b c x; do pv "$p" agent stop >/dev/null 2>&1 || true; done; rm -rf "$W"' EXIT
+trap 'for p in a b c d x y z; do pv "$p" agent stop >/dev/null 2>&1 || true; done; rm -rf "$W"' EXIT
 LOG="$W/log"
 PASS='synthetic-e2e-passphrase-4821'
 checks=0
-fail() { printf '{"status":"FAIL","check":"%s","passed":%d}\n' "$1" "$checks"; exit 1; }
+# fd 3 keeps the result line visible even when a failing command's stdout is redirected.
+exec 3>&1
+fail() { printf '{"status":"FAIL","check":"%s","passed":%d}\n' "$1" "$checks" >&3; exit 1; }
+# Any unexpected command failure reports its line only (never output or secrets).
+set -E
+trap 'fail "line-$LINENO"' ERR
 ok() { checks=$((checks + 1)); }
 pv() {
   local name=$1; shift
@@ -48,10 +53,12 @@ expect_fail() { # code, then command
 }
 pverr() { local name=$1; shift; "$PRIVATALE_BIN" --profile "$name" --data-dir "$W/$name/data" --key-dir "$W/$name/keys" --runtime-dir "$W/$name/run" "$@"; }
 server=(--server "$PRIVATALE_SYNC_URL" --ca "$PRIVATALE_SYNC_CA")
-for p in a b c x; do "$PRIVATALE_MINT" --mint "$([ "$p" = x ] && echo "$PRIVATALE_E2E_OTHER" || echo "$PRIVATALE_E2E_OWNER")" "$W/$p.token"; done
+for p in a b c d x y z; do "$PRIVATALE_MINT" --mint "$(case $p in [xyz]) echo "$PRIVATALE_E2E_OTHER";; *) echo "$PRIVATALE_E2E_OWNER";; esac)" "$W/$p.token"; done
 first_id() { sed -n 's/.*"id":"\([0-9a-f]\{32\}\)".*/\1/p' | head -1; }
 count() { grep -o '"id":"' | wc -l; }
 field() { sed -n "s/.*\"$1\":\([0-9]*\).*/\1/p"; }
+total() { grep -o "\"$1\":[0-9]*" | cut -d: -f2 | awk '{s += $1} END {print s + 0}'; }
+copy_of() { grep -o '"copy":"[0-9a-f]\{32\}"[^}]*"source":"'"$1"'"' | head -1 | cut -d'"' -f4; }
 
 # Account creation, KEY-05 confirmation and join with the recovery code (KEY-06).
 pv a account create --headless --password-stdin "${server[@]}" --token-file "$W/a.token" <<<"$PASS" >"$W/code"
@@ -107,15 +114,98 @@ expect_fail E_UNLOCK pverr a unlock --password-stdin <<<"wrong-synthetic-passphr
 pv a unlock --password-stdin <<<"$PASS" >/dev/null
 pv a sync >/dev/null; ok
 
+# CONF-06: purge on A; B's unsent edit of that record becomes a new record + notice.
+P=$(printf 'Purge candidate\n' | pv a add --date 2026-11-16)
+pv a sync >/dev/null; pv b sync >/dev/null
+VISUAL="sh $W/edit-b.sh" pv b edit "$P" >/dev/null
+expect_fail E_CONFIRM_REQUIRED pverr a purge "$P"
+expect_fail E_NOT_DELETED pverr a purge "$P" --yes
+pv a rm "$P" >/dev/null; pv a purge "$P" --yes >/dev/null
+expect_fail E_NOT_FOUND pverr a show "$P"
+pv a sync >/dev/null
+pv b sync >"$W/s"; [ "$(field rejected <"$W/s")" -ge 1 ] && [ "$(field notices <"$W/s")" -ge 1 ] || fail "purge-conflict-notice"; ok
+! pv b list | grep -q "$P" || fail "purged-record-resurrected"; ok
+PC=$(pv b notices | copy_of "$P"); [ "${#PC}" = 32 ] || fail "purge-copy"
+pv b show "$PC" | grep -q 'B: offline edit' || fail "purge-copy-text"; ok
+pv a sync >/dev/null; pv c sync >/dev/null
+pv a show "$PC" | grep -q 'B: offline edit' && pv c show "$PC" | grep -q 'B: offline edit' || fail "purge-copy-replicated"; ok
+expect_fail E_NOT_FOUND pverr c show "$P"
+
+# CONF-08: A redacts and forgets the history; B's offline edit of the old epoch
+# is rebased or kept as a copy, and the old text is gone everywhere.
+F=$(printf 'Line with SECRET-OLD-4821\n' | pv a add --date 2026-11-17)
+pv a sync >/dev/null; pv b sync >/dev/null; pv c sync >/dev/null
+VISUAL="sh $W/edit-b.sh" pv b edit "$F" >/dev/null
+# The trusted-editor check refuses a replaced file (sed -i renames): rewrite in place.
+printf 't=$(sed "s/SECRET-OLD-4821/[removed]/" "$1"); printf "%%s\\n" "$t" >"$1"\n' >"$W/redact.sh"
+VISUAL="sh $W/redact.sh" pv a edit "$F" >/dev/null
+pv a forget "$F" >/dev/null
+pv a sync >/dev/null
+pv b sync >"$W/s"; [ "$(field rejected <"$W/s")" -ge 1 ] || fail "stale-epoch-refused"; ok
+pv a sync >/dev/null; pv c sync >/dev/null; pv b sync >/dev/null
+for p in a b c; do
+  pv "$p" show "$F" | grep -q '\[removed\]' || fail "forget-new-epoch-$p"
+  ! pv "$p" show "$F" | grep -q 'SECRET-OLD' || fail "forget-old-text-$p"
+done; ok
+FC=$(pv b notices | copy_of "$F")
+if [ -n "$FC" ]; then
+  pv b show "$FC" | grep -q 'B: offline edit' && ! pv b show "$FC" | grep -q 'SECRET-OLD' || fail "forget-copy"
+else
+  pv b show "$F" | grep -q 'B: offline edit' || fail "forget-rebased"
+fi; ok
+
+# SYNC-08: after 91 idle days the server answers cursor_expired; a full sync
+# keeps local state and converges.
+"$PRIVATALE_MINT" --advance-days 91
+printf 'A: after the break\n' | pv a add --date 2026-11-18 >/dev/null
+pv a sync >/dev/null
+pv b sync >"$W/s"; [ "$(field resets <"$W/s")" -ge 1 ] || fail "inactive-reset"; ok
+[ "$(pv a list | count)" = "$(pv b list | count)" ] && [ "$(pv a show "$ID" | sha256sum)" = "$(pv b show "$ID" | sha256sum)" ] || fail "inactive-converged"; ok
+
+# Second account: STO-05 compaction and CONF-09 (cursor older than the compaction).
+pv x account create --headless --password-stdin "${server[@]}" --token-file "$W/x.token" <<<"$PASS" >"$W/code2"
+CODE2=$(cat "$W/code2")
+pv x unlock --password-stdin <<<"$PASS" >/dev/null
+pv x account confirm --code-stdin <<<"$CODE2" >/dev/null
+L=$(printf 'Long log\n' | pv x add --date 2026-11-19)
+pv x sync >/dev/null
+pv y account join --headless --password-stdin --code-stdin "${server[@]}" --token-file "$W/y.token" <<<"$PASS"$'\n'"$CODE2" >/dev/null
+pv y unlock --password-stdin <<<"$PASS" >/dev/null
+pv y sync >/dev/null
+printf 'printf "Y: unsent while offline\\n" >>"$1"\n' >"$W/edit-y.sh"
+VISUAL="sh $W/edit-y.sh" pv y edit "$L" >/dev/null
+printf 'printf "n\\n" >>"$1"\n' >"$W/edit-n.sh"
+: >"$W/sx"
+for i in $(seq 1 230); do
+  VISUAL="sh $W/edit-n.sh" pv x edit "$L" >/dev/null
+  if [ $((i % 46)) = 0 ]; then pv x sync >>"$W/sx"; echo >>"$W/sx"; fi
+done
+pv x sync >>"$W/sx"; echo >>"$W/sx"
+[ "$(total compacted <"$W/sx")" -ge 1 ] || fail "compaction-uploaded"; ok
+pv y sync >"$W/s"; [ "$(field resets <"$W/s")" -ge 1 ] && [ "$(field pushed <"$W/s")" -ge 1 ] || fail "expired-cursor-reset"; ok
+pv x sync >/dev/null; pv y sync >/dev/null
+[ "$(pv x show "$L" | sha256sum)" = "$(pv y show "$L" | sha256sum)" ] || fail "reset-convergence"
+pv x show "$L" | grep -q 'Y: unsent while offline' || fail "unsent-edit-kept"
+[ "$(pv x show "$L" | grep -c '^n$')" = 230 ] || fail "all-edits-kept"; ok
+pv z account join --headless --password-stdin --code-stdin "${server[@]}" --token-file "$W/z.token" <<<"$PASS"$'\n'"$CODE2" >/dev/null
+pv z unlock --password-stdin <<<"$PASS" >/dev/null
+pv z sync >"$W/s"
+[ "$(pv z show "$L" | sha256sum)" = "$(pv x show "$L" | sha256sum)" ] || fail "fresh-replica-after-compaction"
+[ "$(field received <"$W/s")" -lt 100 ] || fail "log-not-compacted-$(field received <"$W/s")"; ok
+
 # No secret leaks into diagnostics or plaintext profile files.
-for p in a b c x; do
+for p in a b c x y z; do
   t=$(cat "$W/$p.token")
   ! grep -qF "$t" "$LOG" || fail "token-in-log"
   ! grep -rqF "$t" "$W/$p" || fail "token-plaintext-at-rest"
 done
 ! grep -qF "$PASS" "$LOG" || fail "password-in-log"
-! grep -qF "$CODE" "$LOG" || fail "code-in-log"
-! grep -rqF "$CODE" "$W/a" "$W/b" "$W/c" || fail "code-plaintext-at-rest"
-! grep -rqF 'offline edit' "$W/a" "$W/b" "$W/c" || fail "journal-plaintext-at-rest"
+for k in "$CODE" "$CODE2"; do
+  ! grep -qF "$k" "$LOG" || fail "code-in-log"
+  ! grep -rqF "$k" "$W/a" "$W/b" "$W/c" "$W/x" "$W/y" "$W/z" || fail "code-plaintext-at-rest"
+done
+for t in 'offline edit' 'SECRET-OLD-4821' 'unsent while offline'; do
+  ! grep -rqF "$t" "$W/a" "$W/b" "$W/c" "$W/x" "$W/y" "$W/z" || fail "journal-plaintext-at-rest"
+done
 ok
-printf '{"status":"PASS","checks":%d}\n' "$checks"
+printf '{"status":"PASS","checks":%d}\n' "$checks" >&3

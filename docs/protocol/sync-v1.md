@@ -128,8 +128,9 @@ Whole-request failures write nothing:
 A document is created by its first item, at that item's epoch. An `epoch` item
 with a higher `epoch` than the document's current one becomes the
 document's current epoch. The server then deletes every stored item of that
-document with a lower epoch. A `purge` item marks the document purged and
-deletes its other stored items. The purge item itself stays as the marker.
+document with a lower epoch. A `purge` item (its payload seals an empty
+plaintext: only the `docId` matters) marks the document purged and deletes its
+other stored items. The purge item itself stays as the marker.
 
 ### 5.2 `GET /sync/v1/pull?deviceId=&since=&limit=`
 
@@ -176,7 +177,11 @@ Full-sync starting point after `cursor_expired` (CONF-09).
 
 The client installs the checkpoint, sets its cursor to `covers`, pulls from
 there, and then sends its unsent local changes. Items it receives again are
-harmless (SYNC-06).
+harmless (SYNC-06). A document the checkpoint omits has no snapshot in its
+current epoch, so all of its retained items are after `covers`: the client
+keeps its local state of it. If `covers` is lower than the client's cursor
+(`cursor_expired` for inactivity only), nothing after the cursor was removed;
+the client keeps its state and pulls again from its cursor.
 
 ### 5.4 `POST /sync/v1/snapshot`
 

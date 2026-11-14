@@ -90,6 +90,18 @@ enum Action {
     Rm {
         id: String,
     },
+    /// „Забрави историята“ (CONF-08): нова епоха без старата история на записа.
+    Forget {
+        id: String,
+    },
+    /// Окончателно изтриване на вече изтрит запис (CONF-06); необратимо, изисква --yes.
+    Purge {
+        id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Известия от синхронизацията (конфликтни копия, изтрити записи).
+    Notices,
     /// Свързване на профила с акаунт на sync сървър (код за възстановяване).
     Account {
         #[command(subcommand)]
@@ -376,18 +388,28 @@ pub fn run() -> Result<()> {
             update.revision = current.revision;
             emit(request(&p, update)?, true)
         }
-        Action::Rm { id } => {
-            crate::id(&id)?;
-            let mut show = Request::new("revision");
-            show.id = id.clone();
-            let current = request(&p, show)?;
-            check(&current)?;
-            let mut r = Request::new("rm");
-            r.id = id;
-            r.revision = current.revision;
-            emit(request(&p, r)?, true)
+        Action::Rm { id } => revised(&p, "rm", id),
+        Action::Forget { id } => revised(&p, "forget", id),
+        Action::Purge { id, yes } => {
+            if !yes {
+                return Err("E_CONFIRM_REQUIRED");
+            }
+            revised(&p, "purge", id)
         }
+        Action::Notices => emit(request(&p, Request::new("notices"))?, true),
     }
+}
+/// An operation bound to the record's current revision (stale writes are refused).
+fn revised(p: &Paths, op: &str, id: String) -> Result<()> {
+    crate::id(&id)?;
+    let mut show = Request::new("revision");
+    show.id = id.clone();
+    let current = request(p, show)?;
+    check(&current)?;
+    let mut r = Request::new(op);
+    r.id = id;
+    r.revision = current.revision;
+    emit(request(p, r)?, true)
 }
 fn add(p: &Paths, body: &str, date: Option<String>) -> Result<()> {
     let mut r = Request::new("add");
@@ -433,6 +455,8 @@ fn check(r: &Reply) -> Result<()> {
         "E_SERVER" => "E_SERVER",
         "E_ACCOUNT" => "E_ACCOUNT",
         "E_CRYPTO" => "E_CRYPTO",
+        "E_NOT_DELETED" => "E_NOT_DELETED",
+        "E_STORE" => "E_STORE",
         _ => "E_AGENT",
     })
 }
