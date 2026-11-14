@@ -126,12 +126,28 @@ fn locked_inbox_gap_replay_authentication_and_contiguous_cursor_survive_reopen()
     assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
     assert_eq!(s.cursor().unwrap(), 0);
     f.transport().receive(&first).unwrap();
-    assert!(matches!(s.apply_next(&[0; 32], 1), Err(Error::Crypto)));
-    assert_eq!(f.transport().pending().unwrap(), 2);
-    assert_eq!(s.cursor().unwrap(), 0);
-    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    // KEY-03 (P4.5): an item that does not authenticate (here: opened with the
+    // wrong key) is kept whole in the unverified quarantine, with a notice, and
+    // the queue moves on instead of stopping every later item.
+    assert_eq!(
+        s.apply_next(&[0; 32], 1).unwrap(),
+        ApplyResult::Quarantined(1)
+    );
+    assert_eq!(f.transport().pending().unwrap(), 1);
+    assert_eq!(s.cursor().unwrap(), 1);
+    let kept = s.unverified().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        fingerprint(&kept[0]).unwrap(),
+        fingerprint(&first.item).unwrap()
+    );
+    assert_eq!(
+        s.notices().unwrap().last().unwrap().reason,
+        Some(RecoveryReason::Unverified)
+    );
     drop(s);
     let mut s = f.open();
+    assert_eq!(s.unverified().unwrap().len(), 1, "kept across reopen");
     assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
     assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), r.markdown());
     assert!(!f.transport().receive(&first).unwrap());
@@ -236,6 +252,14 @@ fn epoch_reset_copy_notice_quarantine_cursor_and_retirement_are_durable() {
     assert_eq!(s.load(copy).unwrap().unwrap().entry.markdown(), "leftright");
     assert!(!format!("{:?}", n).contains("SECRET"));
     assert_eq!(f.transport().quarantine_count().unwrap(), 1);
+    // CONF-08: the superseded item keeps its routing only.
+    assert!(
+        f.transport()
+            .quarantined()
+            .unwrap()
+            .iter()
+            .all(|q| q.ciphertext.is_empty())
+    );
     let before = LockedMailbox::open(&f.path(), O)
         .unwrap()
         .outbox()
@@ -476,6 +500,14 @@ fn actual_child_kills_leave_atomic_inbox_and_reset_outcomes() {
                 assert_eq!(entry.markdown(), e.markdown());
                 assert!(s.notices().unwrap().is_empty());
                 assert_eq!(f.transport().quarantine_count().unwrap(), 1);
+                // CONF-08: the superseded item keeps its routing only.
+                assert!(
+                    f.transport()
+                        .quarantined()
+                        .unwrap()
+                        .iter()
+                        .all(|q| q.ciphertext.is_empty())
+                );
                 let pending = LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap();
                 assert_eq!(pending.len(), 1);
                 assert_eq!(pending[0].context.kind, sync_item_v1::Kind::Epoch);
@@ -519,8 +551,12 @@ fn epoch_outbox_and_quarantine_keep_authentic_routing_and_survive_retry() {
     .unwrap();
     let q = f.transport().quarantined().unwrap();
     assert_eq!(q.len(), 1);
-    assert_eq!(fingerprint(&q[0]).unwrap(), fingerprint(&original).unwrap());
-    assert!(sync_item_v1::open(&A, &q[0].context, &q[0].ciphertext).is_ok());
+    // CONF-08 (P4.5): superseded work keeps its authentic routing, not its text.
+    assert_eq!(
+        format!("{:?}", q[0].context),
+        format!("{:?}", original.context)
+    );
+    assert!(q[0].ciphertext.is_empty());
     let recovered = LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap();
     assert!(
         recovered
@@ -624,6 +660,14 @@ fn legacy_pending_work_fails_closed_and_queued_checkpoint_omissions_are_quaranti
     assert_eq!(s.cursor().unwrap(), 1);
     assert_eq!(f.transport().pending().unwrap(), 0);
     assert_eq!(f.transport().quarantine_count().unwrap(), 1);
+    // CONF-08: the superseded item keeps its routing only.
+    assert!(
+        f.transport()
+            .quarantined()
+            .unwrap()
+            .iter()
+            .all(|q| q.ciphertext.is_empty())
+    );
     assert!(s.load(ID).unwrap().is_none());
 }
 
@@ -1514,6 +1558,76 @@ fn large_document_travels_as_a_blob_backed_item_sto06() {
     let n = bad.item.ciphertext.len();
     bad.item.ciphertext[n - 100] ^= 1;
     fc.transport().receive(&bad).unwrap();
-    assert_eq!(c.apply_next(&A, 1), Err(Error::Crypto));
+    assert_eq!(c.apply_next(&A, 1), Ok(ApplyResult::Quarantined(1)));
     assert!(c.load(ID).unwrap().is_none());
+    assert_eq!(c.unverified().unwrap().len(), 1, "KEY-03 keeps it whole");
+}
+
+#[test]
+fn key03_unverified_item_is_quarantined_and_later_items_still_apply() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    let mut r = remote(&e);
+    let base = r.version();
+    r.splice(0, 0, "R1 ").unwrap();
+    let one = r.changes_since(&base).unwrap();
+    let after_one = r.version();
+    r.splice(0, 0, "R2 ").unwrap();
+    let two = r.changes_since(&after_one).unwrap();
+    // A well-formed item that does not authenticate (bit rot, a buggy or
+    // hostile writer), a later change that depends on it, and another record.
+    let mut bad = delivery(&one, 2);
+    bad.item.ciphertext[40] ^= 1;
+    let other = Entry::create([7; 16], 1, s.replica(), budget(), 1, "2026-11-12", "OTHER").unwrap();
+    let mut t = f.transport();
+    for d in [
+        delivery(&e.snapshot().unwrap(), 1),
+        bad.clone(),
+        delivery(&two, 3),
+        delivery(&other.snapshot().unwrap(), 4),
+    ] {
+        t.receive(&d).unwrap();
+    }
+    let got: Vec<_> = (0..4).map(|_| s.apply_next(&A, 1).unwrap()).collect();
+    assert_eq!(
+        got,
+        [
+            ApplyResult::Applied(1),
+            ApplyResult::Quarantined(2),
+            ApplyResult::Quarantined(3),
+            ApplyResult::Applied(4)
+        ]
+    );
+    assert_eq!(s.cursor().unwrap(), 4);
+    assert_eq!(s.load([7; 16]).unwrap().unwrap().entry.markdown(), "OTHER");
+    let kept = s.unverified().unwrap();
+    assert_eq!(kept.len(), 2, "kept whole, never applied or deleted");
+    assert_eq!(
+        fingerprint(&kept[0]).unwrap(),
+        fingerprint(&bad.item).unwrap()
+    );
+    let unverified = s
+        .notices()
+        .unwrap()
+        .iter()
+        .filter(|n| n.reason == Some(RecoveryReason::Unverified))
+        .count();
+    assert_eq!(unverified, 1, "one notice for the document");
+    // A later full snapshot of the document restores what was missed.
+    t.receive(&delivery(&r.snapshot().unwrap(), 5)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(5));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), r.markdown());
+    // An item whose AMK version cannot be obtained authentically is put aside
+    // on request (the caller found its envelope forged).
+    let mut v2 = delivery(&r.snapshot().unwrap(), 6);
+    v2.item.context.key_version = 2;
+    v2.item.ciphertext = sync_item_v1::seal(&[9; 32], &v2.item.context, b"x").unwrap();
+    t.receive(&v2).unwrap();
+    assert_eq!(s.apply_next(&A, 1), Err(Error::MissingKey));
+    assert_eq!(s.cursor().unwrap(), 5, "a missing key moves nothing");
+    assert_eq!(s.quarantine_next().unwrap(), Some(6));
+    assert_eq!(s.cursor().unwrap(), 6);
+    assert_eq!(s.unverified().unwrap().len(), 3);
+    assert_eq!(s.quarantine_next().unwrap(), None);
 }

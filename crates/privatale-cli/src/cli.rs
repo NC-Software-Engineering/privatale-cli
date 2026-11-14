@@ -472,6 +472,8 @@ fn check(r: &Reply) -> Result<()> {
         "E_SYNC_DEVICE" => "E_SYNC_DEVICE",
         "E_SYNC_QUOTA" => "E_SYNC_QUOTA",
         "E_SYNC_UNAVAILABLE" => "E_SYNC_UNAVAILABLE",
+        "E_SYNC_TLS" => "E_SYNC_TLS",
+        "E_SYNC_AHEAD" => "E_SYNC_AHEAD",
         "E_SYNC_PROTOCOL" => "E_SYNC_PROTOCOL",
         "E_SERVER" => "E_SERVER",
         "E_ACCOUNT" => "E_ACCOUNT",

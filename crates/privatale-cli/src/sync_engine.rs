@@ -30,6 +30,7 @@ use crate::keyring::{self, KeyError, Ring};
 use crate::sync_v1::client::{Client, Exchange, PushStatus, SyncError};
 use privatale_core::{
     blob_v1,
+    documents::PurgeEligibility,
     native_store::{
         ApplyResult, Delivery, Error as StoreError, LockedMailbox, MAX_LARGE_ITEM_BODY,
         MailboxTransport, ResetResult, SyncStore, large_join, large_parts,
@@ -40,8 +41,44 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 const PUSH_BATCH: usize = 32;
+/// Request body budget of one push (the server limit is 4 MiB, §5.1): inline
+/// payloads travel as base64, blob-backed items as a short reference.
+const PUSH_BUDGET: usize = (4 << 20) - (64 << 10);
+const ITEM_OVERHEAD: usize = 512;
+
+/// Wire size estimate of one queued item in a push body.
+fn wire_size(ciphertext: &[u8]) -> usize {
+    if large_parts(ciphertext).is_some() {
+        ITEM_OVERHEAD
+    } else {
+        ciphertext.len().div_ceil(3) * 4 + ITEM_OVERHEAD
+    }
+}
+
+/// Consecutive batches of at most `PUSH_BATCH` items and `PUSH_BUDGET` bytes.
+fn batches(
+    items: &[privatale_core::native_store::EncryptedItem],
+) -> Vec<&[privatale_core::native_store::EncryptedItem]> {
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (i, item) in items.iter().enumerate() {
+        let n = wire_size(&item.ciphertext);
+        if i > start && (i - start == PUSH_BATCH || bytes + n > PUSH_BUDGET) {
+            out.push(&items[start..i]);
+            (start, bytes) = (i, 0);
+        }
+        bytes += n;
+    }
+    if start < items.len() {
+        out.push(&items[start..]);
+    }
+    out
+}
 const PULL_LIMIT: u32 = 128;
 const MAX_PAGES: usize = 10_000;
+/// The store's own bound on listed documents.
+const MAX_DOCUMENTS: usize = 100_000;
+const CHUNK: u64 = crate::sync_v1::wire::MAX_CHUNK_BYTES as u64;
 /// STO-05: compact after more than 200 changes or 256 KiB since the last snapshot.
 pub const COMPACT_CHANGES: u64 = 200;
 pub const COMPACT_BYTES: u64 = 256 * 1024;
@@ -60,6 +97,8 @@ pub struct Summary {
     pub resets: u64,
     /// Snapshots uploaded by this round (STO-05).
     pub compacted: u64,
+    /// Records purged by this round after 30 days in the trash (CONF-06).
+    pub purged: u64,
     pub needs_review: bool,
     pub notices: u64,
     pub cursor: u64,
@@ -73,6 +112,9 @@ pub enum Failure {
     Crypto,
     /// An item needs an AMK version with no envelope for this device.
     MissingKey,
+    /// The server saw later items from this device than its local state
+    /// knows: a restored or cloned database (CONF-10).
+    RestoreRequired,
 }
 
 impl From<SyncError> for Failure {
@@ -85,6 +127,7 @@ fn store_err<T>(r: Result<T, StoreError>) -> Result<T, Failure> {
     r.map_err(|e| match e {
         StoreError::Crypto => Failure::Crypto,
         StoreError::MissingKey => Failure::MissingKey,
+        StoreError::RestoreRequired => Failure::RestoreRequired,
         _ => Failure::Store,
     })
 }
@@ -108,6 +151,9 @@ pub struct Engine<'a, E: Exchange> {
     pub ring: &'a mut Ring,
     pub client: &'a mut Client<E>,
     pub now: u64,
+    /// Also purge records that spent 30 days in the trash (CONF-06); the
+    /// caller limits how often, as it reads every record.
+    pub purge_trash: bool,
 }
 
 impl<E: Exchange> Engine<'_, E> {
@@ -120,7 +166,7 @@ impl<E: Exchange> Engine<'_, E> {
     /// CONF-13: open this device's envelopes for newer versions. False when
     /// none was added (the item stays unapplied).
     fn fetch_keys(&mut self) -> Result<bool, Failure> {
-        match keyring::fetch(self.ring, self.client, self.owner) {
+        match keyring::fetch(self.ring, self.amk, self.client, self.owner) {
             Ok(0) | Err(KeyError::Missing) => Ok(false),
             Ok(_) => {
                 self.ring
@@ -142,14 +188,19 @@ impl<E: Exchange> Engine<'_, E> {
         let blob: [u8; 16] = c[4..20].try_into().expect("stub");
         let first = self.client.get_chunk(blob, 0)?;
         let total = stream_len(&first).ok_or(Failure::Sync(SyncError::Protocol))?;
-        let mut stream = first;
-        let mut n = 1;
-        while (stream.len() as u64) < total {
-            stream.extend(self.client.get_chunk(blob, n)?);
-            n += 1;
-        }
-        if stream.len() as u64 != total {
+        // Every chunk has its exact size (§7): an empty or short one is a
+        // protocol error, never a reason to ask again.
+        let chunk = |n: u64| (total - n * CHUNK).min(CHUNK) as usize;
+        if first.len() != chunk(0) {
             return Err(Failure::Sync(SyncError::Protocol));
+        }
+        let mut stream = first;
+        for n in 1..total.div_ceil(CHUNK) {
+            let next = self.client.get_chunk(blob, n)?;
+            if next.len() != chunk(n) {
+                return Err(Failure::Sync(SyncError::Protocol));
+            }
+            stream.extend(next);
         }
         d.item.ciphertext = large_join(blob, &stream);
         Ok(())
@@ -164,7 +215,7 @@ impl<E: Exchange> Engine<'_, E> {
 
     fn push(&mut self, s: &mut Summary) -> Result<(), Failure> {
         let outbox = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.outbox()))?;
-        for batch in outbox.chunks(PUSH_BATCH) {
+        for batch in batches(&outbox) {
             for item in batch {
                 self.upload(&item.ciphertext)?;
             }
@@ -205,7 +256,9 @@ impl<E: Exchange> Engine<'_, E> {
             return Ok(true);
         }
         let mut items = Vec::new();
-        for mut d in cp.snapshots {
+        let mut snapshots = cp.snapshots;
+        snapshots.sort_by_key(|d| d.seq);
+        for mut d in snapshots {
             self.materialize(&mut d)?;
             items.push(d.item);
         }
@@ -236,7 +289,20 @@ impl<E: Exchange> Engine<'_, E> {
         loop {
             let (amk, v) = self.current();
             let next = match self.store.apply_next_at(&amk, v, self.now) {
-                Err(StoreError::MissingKey) if self.fetch_keys()? => continue,
+                Err(StoreError::MissingKey) => match self.fetch_keys() {
+                    Ok(true) => continue,
+                    Ok(false) => return Err(Failure::MissingKey),
+                    // KEY-03: this device's envelope for the version failed
+                    // verification, so the item can never be opened
+                    // authentically; keep it aside and move on.
+                    Err(Failure::Crypto) => {
+                        if store_err(self.store.quarantine_next())?.is_some() {
+                            s.quarantined += 1;
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
                 other => store_err(other)?,
             };
             match next {
@@ -279,11 +345,23 @@ impl<E: Exchange> Engine<'_, E> {
                 }
                 other => other?,
             };
+            // Everything in (since, last] is received and attested by the page.
+            let mut last = since;
             for mut d in page.deliveries {
                 self.materialize(&mut d)?;
-                if store_err(transport.receive(&d))? {
+                let received = match transport.receive(&d) {
+                    // T1: a page of large items can exceed the inbox budget;
+                    // apply what is queued to make room, then retry once.
+                    Err(StoreError::QueueFull) => {
+                        self.drain(last, s)?;
+                        transport.receive(&d)
+                    }
+                    other => other,
+                };
+                if store_err(received)? {
                     s.received += 1;
                 }
+                last = d.seq;
             }
             s.pending_dependencies = false;
             let drained = self.drain(page.next_since, s)?;
@@ -312,13 +390,56 @@ impl<E: Exchange> Engine<'_, E> {
             };
             self.upload(&item.ciphertext)?;
             match self.client.snapshot(&item) {
-                Ok(_) => s.compacted += 1,
+                Ok((seq, _)) => {
+                    // CONF-10: the server counts this seq as ours.
+                    store_err(self.store.record_own_seq(seq))?;
+                    s.compacted += 1;
+                }
                 // The next pull brings the purge marker or the new epoch.
                 Err(SyncError::DocPurged | SyncError::StaleEpoch) => {}
                 Err(e) => return Err(e.into()),
             }
         }
         Ok(())
+    }
+
+    /// CONF-06: purge every record that has been in the trash for 30 days.
+    /// Its purge marker then syncs like any other item.
+    fn purge_expired(&mut self, s: &mut Summary) -> Result<(), Failure> {
+        for id in store_err(self.store.document_ids(MAX_DOCUMENTS))? {
+            let Some(d) = store_err(self.store.load(id))? else {
+                continue;
+            };
+            if !matches!(
+                d.entry.purge_eligibility(self.now, false),
+                Ok(PurgeEligibility::Ready(_))
+            ) {
+                continue;
+            }
+            let (amk, v) = self.current();
+            store_err(self.store.purge(id, d.revision, &amk, v, self.now))?;
+            s.purged += 1;
+        }
+        Ok(())
+    }
+
+    /// CONF-10: with nothing left to send, every item the server holds from
+    /// this device was acknowledged here. A higher `pushedSeq` means this
+    /// database is an older copy (a restore or a clone): the store refuses to
+    /// write until it is restored with a new peer identity.
+    fn verify_progress(&mut self) -> Result<(), Failure> {
+        let outbox = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.outbox()))?;
+        if !outbox.is_empty() {
+            return Ok(());
+        }
+        let me = crate::sync_v1::wire::uuid_string(&self.client.device());
+        let d = self
+            .client
+            .devices()?
+            .into_iter()
+            .find(|d| d.device_id == me)
+            .ok_or(Failure::Sync(SyncError::Protocol))?;
+        store_err(self.store.verify_device_progress(d.pushed_seq))
     }
 
     /// Push, pull, compact, then push again so work produced by the pull
@@ -328,12 +449,16 @@ impl<E: Exchange> Engine<'_, E> {
             .install(self.store, self.amk)
             .map_err(|_| Failure::Store)?;
         let mut s = Summary::default();
+        if self.purge_trash {
+            self.purge_expired(&mut s)?;
+        }
         self.push(&mut s)?;
         self.pull(&mut s)?;
         if !s.needs_review {
             self.compact(&mut s)?;
         }
         self.push(&mut s)?;
+        self.verify_progress()?;
         s.notices = store_err(self.store.notices())?.len() as u64;
         s.cursor = store_err(self.store.cursor())?;
         Ok(s)
@@ -356,18 +481,25 @@ mod tests {
     fn owner() -> [u8; 16] {
         owner_bytes(0)
     }
-    struct Dev {
+    struct Dev<E: Exchange = Shared> {
         base: PathBuf,
         store: SyncStore,
-        client: Client<Shared>,
+        client: Client<E>,
         ring: Ring,
+        now: u64,
+        /// The store's directory (a test may switch to an older copy).
+        db: PathBuf,
     }
-    impl Drop for Dev {
+    impl<E: Exchange> Drop for Dev<E> {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.base);
         }
     }
     fn dev(server: &Shared) -> Dev {
+        dev_via(server, |s| s)
+    }
+    /// A device whose requests go through `wrap` (a misbehaving server).
+    fn dev_via<E: Exchange>(server: &Shared, wrap: impl FnOnce(Shared) -> E) -> Dev<E> {
         let base = std::env::temp_dir().join(format!(
             "privatale-engine-{}",
             crate::hex(&crate::uuid().unwrap())
@@ -391,35 +523,55 @@ mod tests {
         .unwrap();
         let token = format!("engine-{}", crate::hex(&crate::uuid().unwrap()));
         server.0.lock().unwrap().issue_session(owner(), &token);
-        let mut client = Client::new(server.clone(), Zeroizing::new(token), device, owner());
+        let mut client = Client::new(wrap(server.clone()), Zeroizing::new(token), device, owner());
         // Every device registers its envelope key with a version-1 proof.
         let secret: [u8; 32] = crate::random().unwrap();
         keyring::register(&mut client, owner(), &secret, &AMK, 1).unwrap();
         Dev {
+            db: base.join("db"),
             base,
             store,
             client,
             ring: Ring::new(&[], Some(secret)),
+            now: 1_000,
         }
     }
-    impl Dev {
+    impl<E: Exchange> Dev<E> {
         fn round(&mut self) -> Summary {
             self.try_round().unwrap()
         }
         fn try_round(&mut self) -> Result<Summary, Failure> {
             Engine {
-                dir: &self.base.join("db"),
+                dir: &self.db,
                 owner: owner(),
                 store: &mut self.store,
                 amk: &AMK,
                 ring: &mut self.ring,
                 client: &mut self.client,
-                now: 1_000,
+                now: self.now,
+                purge_trash: true,
             }
             .round()
         }
         fn version(&self) -> u32 {
             self.ring.current(&AMK).1
+        }
+        /// Only the push step of a round (no pull, no compaction).
+        fn push_only(&mut self) -> Summary {
+            let mut s = Summary::default();
+            Engine {
+                dir: &self.db,
+                owner: owner(),
+                store: &mut self.store,
+                amk: &AMK,
+                ring: &mut self.ring,
+                client: &mut self.client,
+                now: self.now,
+                purge_trash: false,
+            }
+            .push(&mut s)
+            .unwrap();
+            s
         }
         fn add(&mut self, text: &str) -> DocumentId {
             let id = crate::uuid().unwrap();
@@ -701,25 +853,20 @@ mod tests {
         assert_eq!(r.version(), 1);
         // The recovery code opens the new version too (a later join).
         let mut joiner = dev(&server);
-        let env = joiner
-            .client
-            .envelopes(2)
-            .unwrap()
-            .into_iter()
-            .find(|e| e.recipient_type == "recovery")
-            .unwrap();
-        let opened = privatale_core::amk_v1::device_open(
-            &keyring::context(
-                owner(),
-                crate::sync_v1::wire::parse_uuid(&env.envelope_id).unwrap(),
-                2,
-            ),
-            &recovery_id,
+        let envelopes = joiner.client.envelopes(2).unwrap();
+        let mut joined = Ring::default();
+        let added = keyring::open_chain(
+            &mut joined,
+            &AMK,
+            owner(),
+            &envelopes,
+            keyring::RECOVERY,
+            recovery_id,
             &recovery_sk,
-            &crate::sync_v1::wire::b64_decode(&env.ciphertext).unwrap(),
         )
         .unwrap();
-        assert_eq!(Some(&*opened), a.ring.get(&AMK, 2));
+        assert_eq!(added, 1);
+        assert_eq!(joined.get(&AMK, 2), a.ring.get(&AMK, 2));
         // Without an envelope (it registered after the rotation) a device
         // cannot read version-2 items and says so instead of guessing.
         assert_eq!(joiner.try_round(), Err(Failure::MissingKey));
@@ -731,5 +878,336 @@ mod tests {
         assert!(!lost.won);
         assert_eq!(b.ring.get(&AMK, 3), a.ring.get(&AMK, 3));
         assert_eq!(b.version(), 3);
+    }
+
+    /// A server that cuts a byte off the first chunk of a blob and answers
+    /// every later chunk with an empty body (the old reader asked forever).
+    struct EmptyChunks(Shared);
+    impl Exchange for EmptyChunks {
+        fn send(
+            &mut self,
+            method: &str,
+            target: &str,
+            bearer: &str,
+            body: Option<&[u8]>,
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            if method == "GET" && target.contains("/chunks/") {
+                if !target.contains("/chunks/0?") {
+                    return Ok((200, Vec::new()));
+                }
+                let (status, mut out) = self.0.send(method, target, bearer, body)?;
+                out.pop();
+                return Ok((status, out));
+            }
+            self.0.send(method, target, bearer, body)
+        }
+    }
+
+    #[test]
+    fn a_short_or_empty_blob_chunk_is_a_protocol_error_not_a_loop_t8() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        a.add(&letters(1200 * 1024, 3));
+        a.round();
+        let mut b = dev_via(&server, EmptyChunks);
+        assert_eq!(b.try_round(), Err(Failure::Sync(SyncError::Protocol)));
+    }
+
+    #[test]
+    fn pushes_are_split_to_fit_the_request_body_limit() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        // Eight inline items whose base64 together is far above 4 MiB.
+        let ids: Vec<_> = (0..8)
+            .map(|i| a.add(&letters(900 * 1024, 10 + i)))
+            .collect();
+        let s = a.round();
+        assert_eq!(s.pushed, 8, "{s:?}");
+        let mut b = dev(&server);
+        b.round();
+        for id in ids {
+            assert_eq!(b.text(id), a.text(id));
+        }
+    }
+
+    #[test]
+    fn a_planted_amk_version_is_refused_and_its_items_kept_aside_key01_key03() {
+        use crate::sync_v1::wire::{Envelope, b64_decode, b64_encode, parse_uuid, uuid_string};
+        use privatale_core::{amk_v1, native_store::EncryptedItem, sync_item_v1};
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("base");
+        a.round();
+        b.round();
+        // The attacker has a session of the account (or is the server): it
+        // knows every public key, no AMK.
+        let token = format!("attacker-{}", crate::hex(&crate::uuid().unwrap()));
+        server.0.lock().unwrap().issue_session(owner(), &token);
+        let evil_device = crate::uuid().unwrap();
+        let mut evil = Client::new(server.clone(), Zeroizing::new(token), evil_device, owner());
+        let x = [0x66u8; 32];
+        let mut planted = Vec::new();
+        for (n, d) in evil.devices().unwrap().into_iter().enumerate() {
+            let Some(pk) = d.public_key else { continue };
+            let pk: [u8; 32] = b64_decode(&pk).unwrap().try_into().unwrap();
+            let device = parse_uuid(&d.device_id).unwrap();
+            let eid = keyring::envelope_id(owner(), 2, keyring::DEVICE, device);
+            let c = keyring::context(owner(), eid, 2);
+            // What Base HPKE allows, and a guess at the previous AMK.
+            let sealed = if n % 2 == 0 {
+                amk_v1::device_seal(&c, &device, &pk, &x).unwrap()
+            } else {
+                amk_v1::chained_device_seal(&c, &device, &pk, &x, &[0; 32]).unwrap()
+            };
+            planted.push(Envelope {
+                envelope_id: uuid_string(&eid),
+                key_version: 2,
+                recipient_type: "device".into(),
+                recipient_id: uuid_string(&device),
+                ciphertext: b64_encode(&sealed),
+            });
+        }
+        assert_eq!(planted.len(), 2);
+        evil.put_envelopes(planted).unwrap();
+        let context = sync_item_v1::Context {
+            owner_id: owner(),
+            doc_id: id,
+            item_id: crate::uuid().unwrap(),
+            device_id: evil_device,
+            key_version: 2,
+            kind: sync_item_v1::Kind::Change,
+            epoch: a.store.load(id).unwrap().unwrap().entry.epoch(),
+            covers_up_to_seq: None,
+        };
+        let note = EncryptedItem {
+            ciphertext: sync_item_v1::seal(&x, &context, b"ATTACKER-NOTE").unwrap(),
+            context,
+        };
+        evil.push(&[note]).unwrap();
+        // Neither device adopts the planted AMK; the item is kept aside
+        // (KEY-03) and sync goes on with version 1.
+        for d in [&mut a, &mut b] {
+            let s = d.round();
+            assert_eq!(s.quarantined, 1, "{s:?}");
+            assert_eq!(d.version(), 1);
+            assert_eq!(d.ring.get(&AMK, 2), None);
+            assert_eq!(d.text(id).as_deref(), Some("base"));
+            assert_eq!(d.store.unverified().unwrap().len(), 1);
+        }
+        a.append(id, " after");
+        a.round();
+        b.round();
+        assert_eq!(b.text(id).as_deref(), Some("base after"));
+        // The planted ids block version 2 (denial of service), never impose
+        // a key: an honest rotation to it refuses to adopt the stored AMK.
+        let recovery_id = crate::uuid().unwrap();
+        let recovery = (
+            recovery_id,
+            amk_v1::device_public_key(&keyring::recovery_secret_key(
+                &[9; 32],
+                owner(),
+                recovery_id,
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            keyring::rotate(&mut a.ring, &AMK, &mut a.client, owner(), recovery).unwrap_err(),
+            KeyError::Crypto
+        );
+        assert_eq!(a.version(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "large: run in release (check-p4)")]
+    fn a_pull_page_larger_than_the_inbox_is_applied_in_parts_t1() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        // 48 blob-backed records (about 72 MiB) arrive in one page: more than
+        // the 64 MiB inbox holds at once.
+        let mut ids = Vec::new();
+        for i in 0..48 {
+            ids.push(a.add(&letters(1500 * 1024, 100 + i)));
+            if i % 16 == 15 {
+                assert_eq!(a.push_only().pushed, 16);
+            }
+        }
+        let mut b = dev(&server);
+        let s = b.round();
+        assert_eq!(s.applied, 48, "{s:?}");
+        for id in [ids[0], ids[47]] {
+            assert_eq!(b.text(id), a.text(id));
+        }
+    }
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::DirBuilder::new().mode(0o700).create(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &to.join(e.file_name()));
+            } else {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_database_restored_from_a_backup_must_take_a_new_identity_conf10() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        a.add("first");
+        a.round();
+        // A compaction snapshot is this device's own seq too: no suspicion.
+        let big = a.add(&letters(300 * 1024, 7));
+        let s = a.round();
+        assert_eq!(s.compacted, 1, "{s:?}");
+        a.round();
+        let backup = a.base.join("backup");
+        copy_dir(&a.base.join("db"), &backup);
+        a.append(big, " later");
+        a.round();
+        // The device goes back to the older copy of its database.
+        let device = a.client.device();
+        a.store = SyncStore::new(
+            Store::open(
+                &backup,
+                &[4; 32],
+                owner(),
+                device,
+                [3; 32],
+                crate::profile::BUDGET,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        a.db = backup.clone();
+        assert_eq!(a.try_round(), Err(Failure::RestoreRequired));
+        // Restoring gives the store a new peer; the same device then adopts
+        // the server's progress once and syncs on, with the later edit.
+        drop(std::mem::replace(
+            &mut a.store,
+            SyncStore::new(
+                Store::restore(
+                    &backup,
+                    &[4; 32],
+                    owner(),
+                    device,
+                    [8; 32],
+                    crate::profile::BUDGET,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        ));
+        a.round();
+        a.round();
+        assert!(a.text(big).unwrap().ends_with(" later"));
+        a.append(big, " restored");
+        a.round();
+        let mut b = dev(&server);
+        b.round();
+        assert_eq!(b.text(big), a.text(big));
+    }
+
+    #[test]
+    fn a_record_purges_itself_after_30_days_in_the_trash_conf06() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("to be trashed");
+        a.round();
+        b.round();
+        let mut d = a.store.load(id).unwrap().unwrap();
+        let now = a.now;
+        d.entry
+            .edit_at(now * 1000, |e| e.mark_deleted(now))
+            .unwrap();
+        let (amk, v) = a.ring.current(&AMK);
+        a.store
+            .local_commit(&d.entry, Some(d.revision), amk, v)
+            .unwrap();
+        a.round();
+        a.now += 29 * DAY;
+        assert_eq!(a.round().purged, 0, "still in the trash");
+        a.now += DAY;
+        assert_eq!(a.round().purged, 1);
+        assert_eq!(a.text(id), None);
+        b.round();
+        assert_eq!(b.text(id), None, "the purge reached the other device");
+    }
+
+    #[test]
+    fn an_item_that_does_not_authenticate_is_kept_aside_and_sync_goes_on_key03() {
+        use privatale_core::{native_store::EncryptedItem, sync_item_v1};
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("base");
+        a.round();
+        // A device of the account (a bug, bit rot) sends a well-formed item
+        // that does not authenticate with the account's AMK.
+        let context = sync_item_v1::Context {
+            owner_id: owner(),
+            doc_id: id,
+            item_id: crate::uuid().unwrap(),
+            device_id: b.client.device(),
+            key_version: 1,
+            kind: sync_item_v1::Kind::Change,
+            epoch: a.store.load(id).unwrap().unwrap().entry.epoch(),
+            covers_up_to_seq: None,
+        };
+        let bad = EncryptedItem {
+            ciphertext: sync_item_v1::seal(&[0x13; 32], &context, b"garbage").unwrap(),
+            context,
+        };
+        b.client.push(&[bad]).unwrap();
+        let later = b.add("later record");
+        b.round();
+        for d in [&mut a, &mut b] {
+            let s = d.round();
+            assert!(s.notices >= 1, "{s:?}");
+            assert_eq!(d.store.unverified().unwrap().len(), 1);
+        }
+        a.round();
+        assert_eq!(a.text(later).as_deref(), Some("later record"));
+        assert_eq!(a.text(id).as_deref(), Some("base"));
+    }
+
+    /// The server processes the first `left` pushes, but their responses are
+    /// lost (a dropped connection or a timeout after the write).
+    struct LoseResponses(Shared, usize);
+    impl Exchange for LoseResponses {
+        fn send(
+            &mut self,
+            method: &str,
+            target: &str,
+            bearer: &str,
+            body: Option<&[u8]>,
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            let out = self.0.send(method, target, bearer, body)?;
+            if method == "POST" && target.starts_with("/sync/v1/push") && self.1 > 0 {
+                self.1 -= 1;
+                return Err(SyncError::Transient);
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn an_interrupted_push_is_completed_by_its_retry() {
+        let server = Shared::new();
+        let mut a = dev_via(&server, |s| LoseResponses(s, 1));
+        let ids: Vec<_> = (0..3).map(|i| a.add(&format!("record {i}"))).collect();
+        // The items are stored, but the device never hears it.
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+        let s = a.round();
+        assert_eq!((s.pushed, s.duplicates), (0, 3), "{s:?}");
+        let mut b = dev(&server);
+        b.round();
+        for id in ids {
+            assert_eq!(b.text(id), a.text(id));
+        }
+        // Nothing was stored twice, and the device's progress matches the
+        // server's (CONF-10 does not mistake the lost answers for a restore).
+        assert_eq!(b.round().applied, 0);
+        a.round();
     }
 }

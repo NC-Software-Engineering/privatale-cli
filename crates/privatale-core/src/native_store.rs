@@ -277,6 +277,10 @@ impl Store {
         if changed != 1 {
             return Err(Error::RestoreRequired);
         }
+        // CONF-10: remember the retired peer. The next server-progress check
+        // adopts what the server already holds from this device (written by
+        // that peer, which never writes again) instead of flagging it anew.
+        sync::note_restored(&tx, old.peer)?;
         tx.commit().map_err(|_| Error::Database)?;
         Ok(Self {
             db,

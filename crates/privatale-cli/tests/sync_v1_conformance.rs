@@ -37,5 +37,5 @@ fn reference_server_passes_every_scenario() {
         failed.len(),
         results.len()
     );
-    assert_eq!(results.len(), 21);
+    assert_eq!(results.len(), 30);
 }

@@ -241,6 +241,17 @@ fn fence(db: &Connection, owner: [u8; 16], replica: Replica) -> Result<(), Error
     check_suspect(db, replica.peer_id)?;
     check_pair(db, i.pair_id)
 }
+/// Store::restore: record the retired peer (see `verify_device_progress`).
+pub(super) fn note_restored(db: &Connection, old_peer: u64) -> Result<(), Error> {
+    if enabled(db)? {
+        db.execute(
+            "UPDATE sync_control SET suspect=?1 WHERE id=1",
+            [old_peer.to_be_bytes().as_slice()],
+        )
+        .map_err(|_| Error::Database)?;
+    }
+    Ok(())
+}
 pub(super) fn check_suspect(db: &Connection, peer: u64) -> Result<(), Error> {
     if enabled(db)? {
         let suspect: Option<Vec<u8>> = db
@@ -397,6 +408,7 @@ fn reason_code(reason: Option<RecoveryReason>) -> i64 {
         Some(RecoveryReason::ConflictingText) => 4,
         Some(RecoveryReason::DeletedTarget) => 5,
         Some(RecoveryReason::ResourceLimit) => 6,
+        Some(RecoveryReason::Unverified) => 7,
     }
 }
 fn reason(code: i64) -> Result<Option<RecoveryReason>, Error> {
@@ -408,6 +420,7 @@ fn reason(code: i64) -> Result<Option<RecoveryReason>, Error> {
         4 => Some(RecoveryReason::ConflictingText),
         5 => Some(RecoveryReason::DeletedTarget),
         6 => Some(RecoveryReason::ResourceLimit),
+        7 => Some(RecoveryReason::Unverified),
         _ => return Err(Error::InvalidSchema),
     })
 }
@@ -441,7 +454,8 @@ fn notice(
     Ok(())
 }
 fn quarantine(db: &Connection, id: DocumentId) -> Result<(), Error> {
-    db.execute("INSERT INTO mailbox.quarantine(doc,item,device,version,kind,epoch,covers,ciphertext) SELECT o.doc,o.item,o.device,o.key_version,coalesce(k.kind,1),o.epoch,NULL,o.ciphertext FROM mailbox.outbox o LEFT JOIN mailbox.outbox_kind k ON o.item=k.item WHERE o.doc=?1",[id.as_slice()]).map_err(|_|Error::Database)?;
+    // CONF-08: superseded work keeps its routing for review, never its text.
+    db.execute("INSERT INTO mailbox.quarantine(doc,item,device,version,kind,epoch,covers,ciphertext) SELECT o.doc,o.item,o.device,o.key_version,coalesce(k.kind,1),o.epoch,NULL,X'' FROM mailbox.outbox o LEFT JOIN mailbox.outbox_kind k ON o.item=k.item WHERE o.doc=?1",[id.as_slice()]).map_err(|_|Error::Database)?;
     db.execute("DELETE FROM mailbox.outbox_kind WHERE item IN (SELECT item FROM mailbox.outbox WHERE doc=?1)",[id.as_slice()]).map_err(|_|Error::Database)?;
     db.execute("DELETE FROM mailbox.outbox WHERE doc=?1", [id.as_slice()])
         .map_err(|_| Error::Database)?;
@@ -499,6 +513,20 @@ impl SyncStore {
         // Additive (P4): applied changes since the last snapshot per document,
         // used only to decide when to compact (STO-05). Losing it is harmless.
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sync_compaction(doc BLOB PRIMARY KEY,changes INTEGER NOT NULL,bytes INTEGER NOT NULL) WITHOUT ROWID;").map_err(|_| Error::Database)?;
+        // Additive (P4.5): KEY-03 keeps received items that did not decrypt or
+        // verify, whole and apart from the superseded quarantine. A store from
+        // before this table also drops the text of superseded items (CONF-08).
+        let had: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mailbox.sqlite_master WHERE type='table' AND name='unverified')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| Error::Database)?;
+        if !had {
+            tx.execute_batch("CREATE TABLE mailbox.unverified(seq BLOB PRIMARY KEY,item BLOB NOT NULL,doc BLOB NOT NULL,device BLOB NOT NULL,version INTEGER NOT NULL,kind INTEGER NOT NULL,epoch BLOB NOT NULL,covers BLOB,ciphertext BLOB NOT NULL) WITHOUT ROWID;
+    UPDATE mailbox.quarantine SET ciphertext=X'';").map_err(|_| Error::Database)?;
+        }
         tx.commit().map_err(|_| Error::Database)?;
         Ok(Self {
             store,
@@ -664,6 +692,7 @@ impl SyncStore {
             "DELETE FROM mailbox.outbox_kind WHERE item IN (SELECT item FROM mailbox.outbox WHERE doc=?1)",
             "DELETE FROM mailbox.outbox WHERE doc=?1",
             "DELETE FROM mailbox.quarantine WHERE doc=?1",
+            "DELETE FROM mailbox.unverified WHERE doc=?1",
             "DELETE FROM sync_pending WHERE doc=?1",
             "DELETE FROM sync_bases WHERE doc=?1",
         ] {
@@ -792,6 +821,24 @@ impl SyncStore {
             ciphertext,
         }))
     }
+    /// Own-device progress outside the outbox, such as a snapshot this device
+    /// uploaded (CONF-10): raises the receipt high-water that
+    /// [`Self::verify_device_progress`] compares with the server's.
+    pub fn record_own_seq(&mut self, seq: u64) -> Result<(), Error> {
+        valid_seq(seq)?;
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        tx.execute(
+            "UPDATE sync_control SET ack_seq=max(ack_seq,?1) WHERE id=1",
+            [seq.to_be_bytes().as_slice()],
+        )
+        .map_err(|_| Error::Database)?;
+        tx.commit().map_err(|_| Error::Database)
+    }
     /// Caller supplies authenticated own-device server progress. Suspicion requires
     /// Store::restore and a new peer; it is not repaired by guessing a cursor.
     pub fn verify_device_progress(&mut self, server_seq: u64) -> Result<(), Error> {
@@ -807,6 +854,21 @@ impl SyncStore {
             })
             .map_err(|_| Error::Database)?,
         )?;
+        // After Store::restore the flag names the retired peer: what the server
+        // holds from this device was written by it, so it is adopted once.
+        let retired: Option<Vec<u8>> = tx
+            .query_row("SELECT suspect FROM sync_control WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .map_err(|_| Error::Database)?;
+        if retired.is_some() {
+            tx.execute(
+                "UPDATE sync_control SET ack_seq=max(ack_seq,?1),suspect=NULL WHERE id=1",
+                [server_seq.to_be_bytes().as_slice()],
+            )
+            .map_err(|_| Error::Database)?;
+            return tx.commit().map_err(|_| Error::Database);
+        }
         let suspect = server_seq > local;
         if suspect {
             tx.execute(
@@ -992,15 +1054,20 @@ impl SyncStore {
         let Some(item) = inbox_row(&tx, seq, self.store.owner)? else {
             return Ok(ApplyResult::Gap);
         };
-        let bytes = keys.open(&item.context, &item.ciphertext)?;
         let kind = item.context.kind;
-        if kind == sync_item_v1::Kind::Epoch {
-            let shallow = loro::LoroDoc::new();
-            shallow.import(&bytes).map_err(|_| Error::InvalidDocument)?;
-            if !shallow.is_shallow() {
-                return Err(Error::InvalidDocument);
-            }
-        }
+        // KEY-03: an item that does not decrypt (or is not a valid epoch) is
+        // kept aside with a notice and the queue moves on; a missing AMK
+        // version is `MissingKey` (the caller fetches it, nothing moves).
+        let bytes = match keys.open(&item.context, &item.ciphertext) {
+            Ok(b) if kind == sync_item_v1::Kind::Epoch && !is_shallow(&b) => None,
+            Ok(b) => Some(b),
+            Err(Error::Crypto) => None,
+            Err(e) => return Err(e),
+        };
+        let Some(bytes) = bytes else {
+            unverified(&tx, seq, &item)?;
+            return finish(tx, seq, &item, Step::Quarantined, &mut hook);
+        };
         let packet = Packet {
             doc_id: item.context.doc_id,
             epoch: item.context.epoch,
@@ -1009,6 +1076,15 @@ impl SyncStore {
         let parts = (self.store.replica, self.store.budget, self.store.owner);
         let old = row(&tx, packet.doc_id)?;
         let retired = is_retired(&tx, packet.doc_id)?;
+        // Waiting is pointless for a document with an unverified item: what
+        // the item would have provided never arrives (a later snapshot does).
+        let pending = |tx: rusqlite::Transaction<'_>, hook: &mut dyn FnMut(u8)| {
+            if blocked(&tx, packet.doc_id)? {
+                unverified(&tx, seq, &item)?;
+                return finish(tx, seq, &item, Step::Quarantined, hook);
+            }
+            Ok(ApplyResult::PendingDependencies)
+        };
         let step = if kind == sync_item_v1::Kind::Purge {
             let at = created_at.ok_or(Error::WrongEpoch)?;
             if retired || purge_received(&tx, packet.doc_id, old, parts, keys, at)? {
@@ -1017,13 +1093,13 @@ impl SyncStore {
                 Step::Review
             }
         } else if retired || old.as_ref().is_some_and(|x| x.0 > packet.epoch) {
+            // CONF-08/CONF-06: superseded or purged text is not kept.
             tx.execute(
-                "INSERT INTO mailbox.quarantine(doc,item,device,version,kind,epoch,covers,ciphertext) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO mailbox.quarantine(doc,item,device,version,kind,epoch,covers,ciphertext) VALUES(?1,?2,?3,?4,?5,?6,?7,X'')",
                 params![
                     packet.doc_id.as_slice(),
                     item.context.item_id.as_slice(),
                     item.context.device_id.as_slice(),item.context.key_version,item.context.kind as u8,item.context.epoch.to_be_bytes().as_slice(),item.context.covers_up_to_seq.map(|v|v.to_be_bytes().to_vec()),
-                    &item.ciphertext
                 ],
             )
             .map_err(|_| Error::Database)?;
@@ -1045,7 +1121,7 @@ impl SyncStore {
                 Some(packet.clone())
             };
             let Some(start) = start else {
-                return Ok(ApplyResult::PendingDependencies);
+                return pending(tx, &mut hook);
             };
             if !install_epoch(&tx, &start, current, parts, keys, at)? {
                 Step::Review
@@ -1058,7 +1134,7 @@ impl SyncStore {
         } else if merge(&tx, &packet, parts, keys, seq)? {
             Step::Applied
         } else {
-            return Ok(ApplyResult::PendingDependencies);
+            return pending(tx, &mut hook);
         };
         if step == Step::Review {
             // Notices only; the cursor stays so nothing is skipped (as a
@@ -1069,10 +1145,108 @@ impl SyncStore {
         if step == Step::Applied {
             count_for_compaction(&tx, packet.doc_id, kind, item.ciphertext.len())?;
         }
+        finish(tx, seq, &item, step, &mut hook)
+    }
+    /// KEY-03 quarantine: received items that did not decrypt or verify, kept
+    /// whole for review. Never applied or deleted by sync.
+    pub fn unverified(&self) -> Result<Vec<EncryptedItem>, Error> {
+        let mut s = self
+            .store
+            .db
+            .prepare("SELECT seq FROM mailbox.unverified ORDER BY seq")
+            .map_err(|_| Error::Database)?;
+        let seqs: Vec<Vec<u8>> = s
+            .query_map([], |r| r.get(0))
+            .map_err(|_| Error::Database)?
+            .collect::<Result<_, _>>()
+            .map_err(|_| Error::Database)?;
+        let mut out = Vec::new();
+        for seq in seqs {
+            out.push(
+                unverified_row(&self.store.db, number(seq)?, self.store.owner)?
+                    .ok_or(Error::InvalidSchema)?,
+            );
+        }
+        Ok(out)
+    }
+    /// KEY-03 for an item whose AMK version cannot be obtained authentically
+    /// (its envelope failed verification): quarantine the next queued item as
+    /// unverified and move on. None when nothing is queued.
+    pub fn quarantine_next(&mut self) -> Result<Option<u64>, Error> {
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        let seq = cursor(&tx)?.checked_add(1).ok_or(Error::CounterExhausted)?;
+        let Some(item) = inbox_row(&tx, seq, self.store.owner)? else {
+            return Ok(None);
+        };
+        unverified(&tx, seq, &item)?;
+        finish(tx, seq, &item, Step::Quarantined, &mut |_| {})?;
+        Ok(Some(seq))
+    }
+}
+fn is_shallow(bytes: &[u8]) -> bool {
+    let shallow = loro::LoroDoc::new();
+    shallow.import(bytes).is_ok() && shallow.is_shallow()
+}
+fn blocked(tx: &Connection, doc: DocumentId) -> Result<bool, Error> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mailbox.unverified WHERE doc=?1)",
+        [doc.as_slice()],
+        |r| r.get(0),
+    )
+    .map_err(|_| Error::Database)
+}
+fn unverified(tx: &Connection, seq: u64, item: &EncryptedItem) -> Result<(), Error> {
+    let c = &item.context;
+    tx.execute(
+        "INSERT OR IGNORE INTO mailbox.unverified(seq,item,doc,device,version,kind,epoch,covers,ciphertext) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            seq.to_be_bytes().as_slice(),
+            c.item_id.as_slice(),
+            c.doc_id.as_slice(),
+            c.device_id.as_slice(),
+            c.key_version,
+            c.kind as u8,
+            c.epoch.to_be_bytes().as_slice(),
+            c.covers_up_to_seq.map(|v| v.to_be_bytes().to_vec()),
+            &item.ciphertext
+        ],
+    )
+    .map_err(|_| Error::Database)?;
+    notice(
+        tx,
+        c.doc_id,
+        None,
+        c.epoch,
+        c.epoch,
+        Some(RecoveryReason::Unverified),
+        &[],
+    )
+}
+fn unverified_row(
+    db: &Connection,
+    seq: u64,
+    owner: [u8; 16],
+) -> Result<Option<EncryptedItem>, Error> {
+    queued_row(db, "mailbox.unverified", seq, owner)
+}
+/// Mark `seq` handled and move the cursor past it (one transaction).
+fn finish(
+    tx: rusqlite::Transaction<'_>,
+    seq: u64,
+    item: &EncryptedItem,
+    step: Step,
+    hook: &mut dyn FnMut(u8),
+) -> Result<ApplyResult, Error> {
+    {
         hook(1);
         tx.execute(
             "INSERT INTO mailbox.handled VALUES(?1,?2)",
-            params![seq.to_be_bytes().as_slice(), fingerprint(&item)?],
+            params![seq.to_be_bytes().as_slice(), fingerprint(item)?],
         )
         .map_err(|_| Error::Database)?;
         tx.execute(
@@ -1100,6 +1274,8 @@ impl SyncStore {
             ApplyResult::Applied(seq)
         })
     }
+}
+impl SyncStore {
     pub fn notices(&self) -> Result<Vec<DurableNotice>, Error> {
         let mut s=self.store.db.prepare("SELECT token,source,copy,old_epoch,new_epoch,reason,edits FROM sync_notices ORDER BY token").map_err(|_|Error::Database)?;
         let rows = s
@@ -1491,7 +1667,7 @@ impl SyncStore {
             )
             .map_err(|_| Error::Database)?;
         }
-        tx.execute("INSERT INTO mailbox.quarantine(doc,item,device,version,kind,epoch,covers,ciphertext) SELECT doc,item,device,version,kind,epoch,covers,ciphertext FROM mailbox.inbox WHERE seq<=?1",[c.covers.to_be_bytes().as_slice()]).map_err(|_|Error::Database)?;
+        tx.execute("INSERT INTO mailbox.quarantine(doc,item,device,version,kind,epoch,covers,ciphertext) SELECT doc,item,device,version,kind,epoch,covers,X'' FROM mailbox.inbox WHERE seq<=?1",[c.covers.to_be_bytes().as_slice()]).map_err(|_|Error::Database)?;
         tx.execute(
             "DELETE FROM mailbox.inbox WHERE seq<=?1",
             [c.covers.to_be_bytes().as_slice()],
@@ -1797,8 +1973,13 @@ fn resolve_pending(
         if !keys.holds(item.context.key_version) {
             continue;
         }
-        let bytes = keys.open(&item.context, &item.ciphertext)?;
-        doc.import(&bytes).map_err(|_| Error::InvalidDocument)?;
+        // An item that does not open is quarantined when its turn comes.
+        let Ok(bytes) = keys.open(&item.context, &item.ciphertext) else {
+            continue;
+        };
+        if doc.import(&bytes).is_err() {
+            continue;
+        }
         if doc
             .export_pending_updates()
             .map_err(|_| Error::InvalidDocument)?
@@ -1834,7 +2015,16 @@ fn resolve_pending(
     Ok(None)
 }
 fn inbox_row(db: &Connection, seq: u64, owner: [u8; 16]) -> Result<Option<EncryptedItem>, Error> {
-    let raw=db.query_row("SELECT item,doc,device,version,kind,epoch,covers,ciphertext FROM mailbox.inbox WHERE seq=?1",[seq.to_be_bytes().as_slice()],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,u32>(3)?,r.get::<_,u8>(4)?,r.get::<_,Vec<u8>>(5)?,r.get::<_,Option<Vec<u8>>>(6)?,r.get::<_,Vec<u8>>(7)?))).optional().map_err(|_|Error::Database)?;
+    queued_row(db, "mailbox.inbox", seq, owner)
+}
+/// `table` is an internal constant, never caller-controlled SQL.
+fn queued_row(
+    db: &Connection,
+    table: &str,
+    seq: u64,
+    owner: [u8; 16],
+) -> Result<Option<EncryptedItem>, Error> {
+    let raw=db.query_row(&format!("SELECT item,doc,device,version,kind,epoch,covers,ciphertext FROM {table} WHERE seq=?1"),[seq.to_be_bytes().as_slice()],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,u32>(3)?,r.get::<_,u8>(4)?,r.get::<_,Vec<u8>>(5)?,r.get::<_,Option<Vec<u8>>>(6)?,r.get::<_,Vec<u8>>(7)?))).optional().map_err(|_|Error::Database)?;
     raw.map(
         |(item, doc, device, key_version, kind, epoch, covers, ciphertext)| {
             Ok(EncryptedItem {

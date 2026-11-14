@@ -31,20 +31,30 @@ Google sign-in or hosted account is implied.
 
 ## `privatale sync`
 
-One round inside the unlocked agent: push the durable outbox, pull pages,
-durably receive them, apply in sequence (skipping only numbers the pages
-attested empty), acknowledge, compact, then push again. The reply is a JSON
-summary of counts only.
+One round inside the unlocked agent: purge records due after 30 days in the
+trash (at most hourly), push the durable outbox in batches below the 4 MiB
+request limit, pull pages, durably receive them, apply in sequence (skipping
+only numbers the pages attested empty), acknowledge, compact, push again, and
+with nothing left to send compare this device's progress with the server's
+(CONF-10). The reply is a JSON summary of counts only.
 
 - **Refused pushes** (`doc_purged`, `stale_epoch`) stay in the outbox until the
   pull brings the purge marker or the new epoch; the store then converts them.
 - **Pulled epoch** (CONF-08): the store replaces the document with the new
   epoch's shallow state. A clean unsent edit is rebased and re-sent; anything
   else becomes a new record (conflict copy) with a durable notice. Old-epoch
-  queued items are quarantined. If the epoch item was already compacted into a
-  later snapshot, a newer-epoch change waits until that snapshot is received.
+  queued items are quarantined by routing only: their text is not kept
+  (CONF-08). If the epoch item was already compacted into a later snapshot, a
+  newer-epoch change waits until that snapshot is received.
 - **Pulled purge marker** (CONF-06): the record is retired for good; unsent
-  edits become a new record with a notice. A later item of it is quarantined.
+  edits become a new record with a notice. A later item of it is quarantined
+  by routing only.
+- **Unverified items** (KEY-03): an item that does not decrypt or verify, or
+  one whose AMK version comes only from a forged envelope, is kept whole in a
+  separate unverified quarantine with a notice, and the round moves on. A later
+  item of the same record that depends on it is put there too; a later
+  snapshot of the record restores it. Nothing in that quarantine is applied or
+  deleted by sync (a purge of the record erases it).
 - **Compaction** (STO-05, SYNC-07): a document with more than 200 applied
   changes or 256 KiB of change ciphertext since its last snapshot or epoch gets
   a snapshot covering the cursor, uploaded through `/sync/v1/snapshot`. Only
@@ -56,18 +66,34 @@ summary of counts only.
   stream`. The round uploads and commits the blob before pushing the item with
   a `blobRef`, and downloads a pulled reference before receiving the item. A
   large item's decrypted body is held in memory, so it is capped at 16 MiB; a
-  record's encoded state is capped at 8 MiB and its text at 1.5 MiB (below the
-  2 MiB IPC frame).
-- **AMK versions** (CONF-13): an item sealed with a version this device lacks
-  makes the round fetch its device envelope, open it with the device key and
-  keep every older version, so earlier items still open. New items use the
-  newest version. A version with no envelope for this device stops the round
-  with `E_KEY_MISSING` without moving the cursor.
-- **`cursor_expired`** (CONF-09, SYNC-08): the client installs the checkpoint
-  and pulls from `covers`. Documents the checkpoint omits keep their local
-  state (all their retained items follow `covers`). When `covers` is below the
-  cursor (inactivity expiry), the local state already is the full-sync result
-  and pulling continues from the cursor.
+  record's encoded state is capped at 8 MiB and its text at 1.5 MiB (one 10 MiB
+  IPC frame holds it even fully escaped). A pulled page whose items exceed the
+  64 MiB inbox is applied in parts. Every downloaded chunk must have its exact
+  size.
+- **AMK versions** (CONF-13, KEY-01): an item sealed with a version this device
+  lacks makes the round fetch its device envelopes and open them one version at
+  a time; each must open with the previous version's AMK (`PTK2`, contract
+  §6.1), so a server cannot plant a version. Every older version is kept, so
+  earlier items still open. New items use the newest version. A version with no
+  envelope for this device stops the round with `E_KEY_MISSING` without moving
+  the cursor; one whose envelope is forged puts the item aside (KEY-03).
+- **`cursor_expired`** (CONF-09, SYNC-08): the client fetches every checkpoint
+  page (256 documents or 8 MiB each; all must report the same `covers`, else
+  it starts over), installs them and pulls from `covers`. Documents the
+  checkpoint omits keep their local state (all their retained items follow
+  `covers`). When `covers` is below the cursor (inactivity expiry), the local
+  state already is the full-sync result and pulling continues from the cursor.
+- **`cursor_ahead`**: the server knows less than this device (a server
+  restored from a backup); the round stops with `E_SYNC_AHEAD`.
+- **Restored database** (CONF-10): the server reports the highest seq it
+  assigned to this device's items (`pushedSeq`). With nothing left to send, a
+  higher value than the local own-item high-water means this database is an
+  older copy: the store refuses to write (`E_RESTORE_REQUIRED`) until `privatale
+  profile restore` gives it a new peer. A synced profile keeps its device id
+  there (its session is bound to it); the restored store adopts the server's
+  progress once and syncs on.
+- **Errors**: a failed TLS handshake is `E_SYNC_TLS` (configuration), not the
+  retryable `E_SYNC_UNAVAILABLE`.
 
 ## Record commands
 
@@ -76,6 +102,7 @@ summary of counts only.
 - `privatale purge <id> --yes`: explicit empty-trash (CONF-06) for a record
   already removed with `privatale rm`. Local data, queued work and quarantined
   copies of it are erased; a `purge` marker with only the record id is sent.
+  A sync round does the same for records 30 days in the trash.
 - `privatale notices`: sync notices (conflict copies, purged records) as JSON
   ids, epochs and reason; no record text.
 
@@ -90,34 +117,48 @@ summary of counts only.
   device). Stale devices are only shown, never removed (SYNC-12).
 - `privatale revoke <device-id> --yes`: revokes another device (CONF-14), then
   rotates the AMK (KEY-07): a new version is sealed to every active device
-  whose key proof verifies, and to the recovery key. The reply reports the
-  version, how many devices got it, how many were skipped (no verifiable key)
-  and whether this device's rotation won a concurrent one.
+  whose key proof verifies, and to the recovery key, each envelope chained to
+  the previous version. The reply reports the version, how many devices got
+  it, how many were skipped (no verifiable key) and whether this device's
+  rotation won a concurrent one (whose envelope it adopts only if it opens).
 - `privatale rotate-key`: the same rotation without a revoke.
-- `privatale account join` after a rotation opens every recovery envelope, so a
-  device restored from the recovery code reads all versions.
+- `privatale account join` after a rotation opens every recovery envelope in
+  version order, each from the previous one, so a device restored from the
+  recovery code reads all versions.
 
 Limits: rotation protects only data sealed afterwards; a revoked device keeps
-what it downloaded. Device keys are trusted on the strength of their AMK proof,
-so a server colluding with a revoked device (which knows the older AMK) could
-present a forged key for a device this client has never verified; the
-QR-fingerprint device approval of KEY-06 is the planned fix. Rotation does not
-re-encrypt stored items; the next compaction snapshot uses the new version.
+what it downloaded. Neither the server nor anyone with a session can impose an
+AMK (envelopes are chained to the previous version), but one can block a
+version by planting its envelope ids (denial of service). A server colluding
+with a device that holds the previous AMK, such as the one just revoked, can
+still race a rotation or present a forged device key; closing that needs
+device approval with signed device keys (KEY-06), not in v1. A device that
+missed a version (no envelope for it) cannot verify later ones and joins again
+with the recovery code. Rotation does not re-encrypt stored items; the next
+compaction snapshot uses the new version. An account with more than 63 active
+keyed devices cannot rotate (64 envelopes per request).
 
 Not yet implemented: device approval (KEY-06 device path), media attachments
-over blobs, background or periodic sync, automatic 30-day trash purge,
-acknowledging notices from the CLI.
+over blobs (CONF-12), background or periodic sync, acknowledging notices or
+resolving a `NeedsReview` stop from the CLI (that device's sync stays stopped).
 
 ## Checks
 
-`scripts/check-p4.sh` runs the contract against the in-memory reference
-server, the core lifecycle tests and the CLI sync engine tests (1000 edits
-compacted, CONF-06/08/09, SYNC-08; release mode). `scripts/check-p4-cli-e2e.sh`
-runs the end-to-end CLI scenario (create, confirm, join, offline edits, two and
+`bash scripts/check-p4.sh` runs the contract (30 scenarios) against the
+in-memory reference server, the core lifecycle and AMK tests and the CLI sync
+engine tests (1000 edits compacted, a pull page larger than the inbox, a
+planted AMK version, an unverified item, a push whose answer was lost, a
+restored database, 30-day purge, CONF-06/08/09, SYNC-08; release mode); a test
+filter that matches nothing fails. `scripts/check-p4-cli-e2e.sh` runs the
+end-to-end CLI scenario (create, confirm, join, offline edits, two and
 three profiles converging, lock/unlock, purge with an offline edit, forget
 history with an offline edit, 91-day inactivity, a 1.2 MiB record through
 blobs, devices, revoke with rotation while another device is offline with an
 old-key edit, the revoked device refused, a recovery join after rotation, a
-second rotation reaching every device, compaction after 230 edits and a cursor
-older than it, no secrets or record text in logs or plaintext at rest) against
-a real server with a test harness.
+second rotation reaching every device, a certificate from another CA refused
+as `E_SYNC_TLS`, a database rolled back in place caught by `pushedSeq` and
+recovered with `profile restore`, compaction after 230 edits and a cursor older
+than it; no secrets or record text, also base64 or hex encoded, in logs, error
+output or at rest) against a real server with a test harness. Compressed
+plaintext cannot be found by such a search; the stores are encrypted, so no
+form of the text belongs there.

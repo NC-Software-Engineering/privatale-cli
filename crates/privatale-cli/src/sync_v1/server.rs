@@ -29,6 +29,9 @@ const START: u64 = 1_767_225_600;
 const INACTIVE: u64 = 90 * DAY;
 const STALE: u64 = 180 * DAY;
 pub const DEFAULT_QUOTA: u64 = 2_000_000_000;
+const MAX_LISTED: usize = 1000;
+const MAX_ENVELOPES: usize = 64;
+pub const MAX_CHECKPOINT_DOCS: usize = 256;
 pub const MAX_QUOTA: u64 = 10_000_000_000;
 
 pub struct Response {
@@ -54,6 +57,7 @@ struct Blob {
     chunks: BTreeMap<u64, Vec<u8>>,
     committed: bool,
     started: u64,
+    committed_at: u64,
 }
 
 /// Uploads not committed within a day expire (STO-09).
@@ -78,6 +82,10 @@ struct Device {
     last_seen: u64,
     /// (publicKey, keyProof, proofKeyVersion) as registered, opaque.
     key: Option<(String, String, u32)>,
+    /// Highest seq assigned to an item from this device (CONF-10).
+    pushed: u64,
+    /// Inactive for 90 days: the next pull is `cursor_expired` (SYNC-08).
+    expired: bool,
 }
 
 struct Owner {
@@ -115,9 +123,17 @@ impl Owner {
         }
     }
 
+    /// Uncommitted uploads expire 24 h after their start, committed blobs
+    /// that no item references 24 h after their commit (§7).
     fn expire_uploads(&mut self, now: u64) {
-        self.blobs
-            .retain(|_, b| b.committed || now - b.started < UPLOAD_TTL);
+        let refs = &self.blob_refs;
+        self.blobs.retain(|id, b| {
+            if b.committed {
+                refs.contains_key(id) || now - b.committed_at < UPLOAD_TTL
+            } else {
+                now - b.started < UPLOAD_TTL
+            }
+        });
     }
 
     fn media_used(&self) -> u64 {
@@ -231,7 +247,12 @@ fn query(q: &str, allowed: &[&str]) -> Result<HashMap<String, String>, Fail> {
 fn number(q: &HashMap<String, String>, k: &str, default: Option<u64>) -> Result<u64, Fail> {
     match q.get(k) {
         None => default.ok_or(fail(400, "invalid_request")),
-        Some(v) if !v.is_empty() && v.len() < 17 && v.bytes().all(|b| b.is_ascii_digit()) => {
+        Some(v)
+            if !v.is_empty()
+                && v.len() < 17
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && (v == "0" || !v.starts_with('0')) =>
+        {
             let n: u64 = v.parse().map_err(|_| fail(400, "invalid_request"))?;
             if n > MAX_SEQ {
                 Err(fail(400, "invalid_request"))
@@ -376,7 +397,7 @@ impl MemoryServer {
             }
             ("GET", ["sync", "v1", "pull"]) => {
                 let q = query(q, &["deviceId", "since", "limit"])?;
-                let (_, idle) = self.admit(
+                let (device, _) = self.admit(
                     token,
                     owner,
                     sid,
@@ -387,17 +408,30 @@ impl MemoryServer {
                 if limit == 0 || limit > u64::from(MAX_PULL_ITEMS) {
                     return Err(fail(400, "invalid_request"));
                 }
-                self.pull(owner, since, limit as usize, idle)
+                // SYNC-08: whichever request noticed the pause, this pull is
+                // the one that reports it (once).
+                let expired = std::mem::take(
+                    &mut self
+                        .owners
+                        .get_mut(&owner)
+                        .expect("owner")
+                        .devices
+                        .get_mut(&device)
+                        .expect("admitted")
+                        .expired,
+                );
+                self.pull(owner, since, limit as usize, expired)
             }
             ("GET", ["sync", "v1", "checkpoint"]) => {
-                let q = query(q, &["deviceId"])?;
+                let q = query(q, &["deviceId", "afterDoc"])?;
                 self.admit(
                     token,
                     owner,
                     sid,
                     q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
                 )?;
-                Ok(self.checkpoint(owner))
+                let after = q.get("afterDoc").map(|a| id(a)).transpose()?;
+                Ok(self.checkpoint(owner, after))
             }
             ("GET", ["sync", "v1", "account"]) => {
                 let q = query(q, &["deviceId"])?;
@@ -446,11 +480,13 @@ impl MemoryServer {
                 let devices = o
                     .devices
                     .iter()
+                    .take(MAX_LISTED)
                     .map(|(id, d)| DeviceInfo {
                         device_id: uuid_string(id),
                         status: if d.revoked { "revoked" } else { "active" }.into(),
                         last_seen_at: rfc3339(d.last_seen),
                         stale: now - d.last_seen >= STALE,
+                        pushed_seq: d.pushed,
                         public_key: d.key.as_ref().map(|k| k.0.clone()),
                         key_proof: d.key.as_ref().map(|k| k.1.clone()),
                         proof_key_version: d.key.as_ref().map(|k| k.2),
@@ -552,6 +588,7 @@ impl MemoryServer {
                         chunks: BTreeMap::new(),
                         committed: false,
                         started: now,
+                        committed_at: 0,
                     },
                 );
                 Ok(Response {
@@ -600,6 +637,7 @@ impl MemoryServer {
                         return Err(fail(409, "blob_mismatch"));
                     }
                     b.committed = true;
+                    b.committed_at = now;
                 }
                 Ok(Response {
                     status: 204,
@@ -616,7 +654,10 @@ impl MemoryServer {
                 )?;
                 let blob = id(blob)?;
                 let n = number(&HashMap::from([("n".into(), n.to_string())]), "n", None)?;
-                let b = self.owners[&owner]
+                let now = self.now;
+                let o = self.owners.get_mut(&owner).expect("owner");
+                o.expire_uploads(now);
+                let b = o
                     .blobs
                     .get(&blob)
                     .filter(|b| b.committed)
@@ -630,6 +671,12 @@ impl MemoryServer {
             ("PUT", ["keys", "v1", "envelopes"]) => {
                 let r: EnvelopesRequest = parse(body)?;
                 self.admit(token, owner, sid, &r.device_id)?;
+                if r.envelopes.is_empty() {
+                    return Err(fail(400, "invalid_request"));
+                }
+                if r.envelopes.len() > MAX_ENVELOPES {
+                    return Err(fail(413, "batch_too_large"));
+                }
                 for e in &r.envelopes {
                     id(&e.envelope_id)?;
                     id(&e.recipient_id)?;
@@ -641,14 +688,15 @@ impl MemoryServer {
                     }
                 }
                 let o = self.owners.get_mut(&owner).expect("owner");
-                if r.envelopes
-                    .iter()
-                    .any(|e| o.envelopes.get(&e.envelope_id).is_some_and(|x| x != e))
-                {
+                if r.envelopes.iter().any(|e| {
+                    o.envelopes
+                        .get(&e.envelope_id)
+                        .is_some_and(|x| *x != Envelope::from(e.clone()))
+                }) {
                     return Err(fail(409, "envelope_conflict"));
                 }
                 for e in r.envelopes {
-                    o.envelopes.insert(e.envelope_id.clone(), e);
+                    o.envelopes.insert(e.envelope_id.clone(), Envelope::from(e));
                 }
                 Ok(Response {
                     status: 204,
@@ -663,13 +711,17 @@ impl MemoryServer {
                     .clone();
                 self.admit(token, owner, sid, &raw)?;
                 let min = number(&q, "minKeyVersion", Some(1))?;
-                let envelopes = self.owners[&owner]
+                let mut envelopes: Vec<Envelope> = self.owners[&owner]
                     .envelopes
                     .values()
                     .filter(|e| u64::from(e.key_version) >= min)
                     .filter(|e| e.recipient_type == "recovery" || e.recipient_id == raw)
                     .cloned()
                     .collect();
+                envelopes.sort_by(|a, b| {
+                    (a.key_version, &a.envelope_id).cmp(&(b.key_version, &b.envelope_id))
+                });
+                envelopes.truncate(MAX_LISTED);
                 Ok(json(200, &EnvelopesResponse { envelopes }))
             }
             _ => Err(fail(404, "not_found")),
@@ -697,6 +749,7 @@ impl MemoryServer {
             Some(d) => {
                 let idle = now - d.last_seen >= INACTIVE;
                 d.last_seen = now;
+                d.expired |= idle;
                 idle
             }
             None => {
@@ -708,6 +761,8 @@ impl MemoryServer {
                         ack: 0,
                         last_seen: now,
                         key: None,
+                        pushed: 0,
+                        expired: false,
                     },
                 );
                 false
@@ -739,7 +794,9 @@ impl MemoryServer {
         if valid.iter().any(|v| v.kind == Kind::Snapshot) {
             return Err(fail(400, "invalid_request"));
         }
+        let now = self.now;
         let o = self.owners.get_mut(&owner).expect("owner");
+        o.expire_uploads(now);
         let new_bytes: u64 = valid
             .iter()
             .filter(|v| !o.ids.contains_key(&v.item_id))
@@ -825,6 +882,7 @@ impl MemoryServer {
             }
             o.ids.insert(v.item_id, (seq, stored.clone()));
             o.live.insert(seq, stored);
+            o.devices.get_mut(&device).expect("admitted").pushed = seq;
             let d = o.docs.entry(v.doc_id).or_insert(Doc {
                 epoch: v.epoch,
                 latest: None,
@@ -864,6 +922,9 @@ impl MemoryServer {
         idle: bool,
     ) -> Result<Response, Fail> {
         let o = &self.owners[&owner];
+        if since >= o.next_seq {
+            return Err(fail(409, "cursor_ahead"));
+        }
         let covers = o.covers();
         if idle || since < covers {
             return Err((
@@ -905,28 +966,45 @@ impl MemoryServer {
         ))
     }
 
-    fn checkpoint(&self, owner: [u8; 16]) -> Response {
+    /// One page of the checkpoint (§5.3): documents above `after` in `docId`
+    /// order, at most 256 of them and 8 MiB of snapshot payload.
+    fn checkpoint(&self, owner: [u8; 16], after: Option<[u8; 16]>) -> Response {
         let o = &self.owners[&owner];
-        let mut snapshots: Vec<PulledItem> = o
-            .docs
-            .values()
-            .filter(|d| d.purged.is_none())
-            .filter_map(|d| d.latest.map(|l| o.pulled(l.1)))
-            .collect();
-        snapshots.sort_by_key(|i| i.seq);
-        let mut purged: Vec<(u64, String)> = o
+        let mut docs: Vec<([u8; 16], Doc)> = o
             .docs
             .iter()
-            .filter_map(|(id, d)| d.purged.map(|s| (s, uuid_string(id))))
+            .filter(|(id, d)| {
+                after.is_none_or(|a| **id > a) && (d.purged.is_some() || d.latest.is_some())
+            })
+            .map(|(id, d)| (*id, *d))
             .collect();
-        purged.sort();
+        docs.sort_by_key(|(id, _)| *id);
+        let (mut snapshots, mut purged, mut bytes, mut next_doc) =
+            (Vec::new(), Vec::new(), 0, None);
+        for (n, (id, d)) in docs.iter().enumerate() {
+            let size = match (d.purged, d.latest) {
+                (None, Some(l)) => o.live[&l.1].size as usize,
+                _ => 0,
+            };
+            if n == MAX_CHECKPOINT_DOCS || (n > 0 && bytes + size > MAX_PULL_BYTES) {
+                next_doc = Some(uuid_string(&docs[n - 1].0));
+                break;
+            }
+            bytes += size;
+            match (d.purged, d.latest) {
+                (Some(_), _) => purged.push(uuid_string(id)),
+                (None, Some(l)) => snapshots.push(o.pulled(l.1)),
+                (None, None) => {}
+            }
+        }
         json(
             200,
             &CheckpointResponse {
                 covers: o.covers(),
                 snapshots,
-                purged: purged.into_iter().map(|p| p.1).collect(),
+                purged,
                 head_seq: o.next_seq,
+                next_doc,
             },
         )
     }
@@ -942,7 +1020,9 @@ impl MemoryServer {
             return Err(fail(400, "invalid_request"));
         }
         let crash = std::mem::take(&mut self.crash_once);
+        let now = self.now;
         let o = self.owners.get_mut(&owner).expect("owner");
+        o.expire_uploads(now);
         let covers = v.covers.expect("validated snapshot");
         let blob = match v.body {
             Body::Blob(b) => Some(b),
@@ -1011,6 +1091,7 @@ impl MemoryServer {
         }
         o.ids.insert(v.item_id, (seq, stored.clone()));
         o.live.insert(seq, stored);
+        o.devices.get_mut(&device).expect("admitted").pushed = seq;
         let doc = o.docs.get_mut(&v.doc_id).expect("checked");
         if doc.latest.is_none_or(|l| covers > l.0) {
             doc.latest = Some((covers, seq));
@@ -1030,7 +1111,7 @@ impl MemoryServer {
                 i.doc != doc
                     || s == latest
                     || s > covers
-                    || i.kind == Kind::Purge
+                    || matches!(i.kind, Kind::Purge | Kind::Embedding)
                     || i.epoch > d.epoch
             });
         }

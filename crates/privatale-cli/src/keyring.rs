@@ -166,33 +166,61 @@ impl From<SyncError> for KeyError {
 /// versions were added (CONF-13).
 pub fn fetch<E: Exchange>(
     ring: &mut Ring,
+    root: &[u8; 32],
     client: &mut Client<E>,
     owner: [u8; 16],
 ) -> Result<usize, KeyError> {
     let Some(secret) = ring.device_secret.clone() else {
         return Err(KeyError::Missing);
     };
-    let me = uuid_string(&client.device());
+    let envelopes = client.envelopes(ring.max() + 1)?;
+    open_chain(
+        ring,
+        root,
+        owner,
+        &envelopes,
+        DEVICE,
+        client.device(),
+        &secret,
+    )
+}
+
+/// Adopt versions above `ring.max()` one at a time from the `kind` envelopes of
+/// `recipient` (§6.1). The envelope of version `w` has the deterministic id and
+/// must open with the AMK of `w - 1`, so the server cannot plant a version: a
+/// forged one is `Crypto`. Stops at the first version without an envelope.
+pub fn open_chain(
+    ring: &mut Ring,
+    root: &[u8; 32],
+    owner: [u8; 16],
+    envelopes: &[Envelope],
+    kind: u8,
+    recipient: [u8; 16],
+    secret: &[u8; 32],
+) -> Result<usize, KeyError> {
     let mut added = 0;
-    let mut envelopes = client.envelopes(ring.max() + 1)?;
-    envelopes.sort_by_key(|e| e.key_version);
-    for e in envelopes {
-        if e.recipient_type != "device" || e.recipient_id != me || e.key_version <= ring.max() {
-            continue;
-        }
-        let id = parse_uuid(&e.envelope_id).map_err(|_| KeyError::Sync(SyncError::Protocol))?;
+    loop {
+        let w = ring.max() + 1;
+        let id = envelope_id(owner, w, kind, recipient);
+        let Some(e) = envelopes
+            .iter()
+            .find(|e| e.key_version == w && e.envelope_id == uuid_string(&id))
+        else {
+            return Ok(added);
+        };
         let bytes = b64_decode(&e.ciphertext).map_err(|_| KeyError::Sync(SyncError::Protocol))?;
-        let amk = amk_v1::device_open(
-            &context(owner, id, e.key_version),
-            &client.device(),
-            &secret,
+        let previous = Zeroizing::new(*ring.get(root, w - 1).ok_or(KeyError::Missing)?);
+        let amk = amk_v1::chained_device_open(
+            &context(owner, id, w),
+            &recipient,
+            secret,
             &bytes,
+            &previous,
         )
         .map_err(|_| KeyError::Crypto)?;
-        ring.insert(e.key_version, &amk);
+        ring.insert(w, &amk);
         added += 1;
     }
-    Ok(added)
 }
 
 /// Register `secret`'s public key for this device with a proof under
@@ -232,7 +260,7 @@ pub fn rotate<E: Exchange>(
     owner: [u8; 16],
     recovery: ([u8; 16], [u8; 32]),
 ) -> Result<Rotation, KeyError> {
-    fetch(ring, client, owner)?;
+    fetch(ring, root, client, owner)?;
     let next = ring.max() + 1;
     rotate_to(ring, root, client, owner, recovery, next)
 }
@@ -247,16 +275,24 @@ pub fn rotate_to<E: Exchange>(
     (recovery_id, recovery_key): ([u8; 16], [u8; 32]),
     version: u32,
 ) -> Result<Rotation, KeyError> {
-    if ring.device_secret.is_none() {
+    // Every envelope of `version` is sealed with the AMK of `version - 1`.
+    if ring.device_secret.is_none() || version != ring.max() + 1 {
         return Err(KeyError::Missing);
     }
+    let previous = Zeroizing::new(*ring.get(root, version - 1).ok_or(KeyError::Missing)?);
     let mut amk = Zeroizing::new([0u8; 32]);
     getrandom::fill(amk.as_mut()).map_err(|_| KeyError::Crypto)?;
     let mut envelopes = Vec::new();
     let mut skipped = 0;
     let seal = |id: [u8; 16], recipient: [u8; 16], pk: &[u8; 32]| {
-        amk_v1::device_seal(&context(owner, id, version), &recipient, pk, &amk)
-            .map_err(|_| KeyError::Crypto)
+        amk_v1::chained_device_seal(
+            &context(owner, id, version),
+            &recipient,
+            pk,
+            &amk,
+            &previous,
+        )
+        .map_err(|_| KeyError::Crypto)
     };
     for d in client.devices()? {
         if d.status != "active" {
@@ -302,8 +338,9 @@ pub fn rotate_to<E: Exchange>(
         Err(SyncError::Conflict) => false,
         Err(e) => return Err(e.into()),
     };
-    // Adopt whatever is stored for `version`: ours, or the concurrent winner's.
-    fetch(ring, client, owner)?;
+    // Adopt whatever is stored for `version`: ours, or the concurrent winner's
+    // if it opens with the previous AMK.
+    fetch(ring, root, client, owner)?;
     let got = ring.get(root, version).ok_or(KeyError::Missing)?;
     Ok(Rotation {
         key_version: version,

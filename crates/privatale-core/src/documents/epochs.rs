@@ -55,6 +55,9 @@ pub enum RecoveryReason {
     ConflictingText,
     DeletedTarget,
     ResourceLimit,
+    /// KEY-03: a received item did not decrypt or verify (or depends on one
+    /// that did not). It is kept in the unverified quarantine, never applied.
+    Unverified,
 }
 
 /// Typed notification for the embedding client. This is not a UI delivery claim.

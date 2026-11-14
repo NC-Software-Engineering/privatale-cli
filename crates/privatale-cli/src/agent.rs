@@ -63,7 +63,11 @@ struct Active {
     /// AMK versions above 1 and the device envelope key (CONF-13).
     ring: crate::keyring::Ring,
     last: Instant,
+    /// When a sync round last purged expired trash (CONF-06).
+    last_trash_check: Option<Instant>,
 }
+/// How often a sync round also looks for records due for purging.
+const TRASH_CHECK: Duration = Duration::from_secs(3600);
 struct SocketGuard(std::path::PathBuf);
 impl Drop for SocketGuard {
     fn drop(&mut self) {
@@ -263,6 +267,7 @@ fn dispatch(
             keys,
             ring,
             last: Instant::now(),
+            last_trash_check: None,
         });
         return Ok(Reply::success("unlocked".into()));
     }
@@ -414,8 +419,14 @@ fn dispatch(
                         ring: &mut a.ring,
                         client: &mut client,
                         now: now_ms()? / 1000,
+                        purge_trash: a
+                            .last_trash_check
+                            .is_none_or(|t| t.elapsed() >= TRASH_CHECK),
                     }
                     .round();
+                    if summary.is_ok() {
+                        a.last_trash_check = Some(Instant::now());
+                    }
                     // Keep versions fetched by this round even when it failed later.
                     if a.ring.changed {
                         account.keys = a.ring.export();
@@ -427,6 +438,7 @@ fn dispatch(
                         crate::sync_engine::Failure::Crypto => "E_CRYPTO",
                         crate::sync_engine::Failure::Store => "E_STORE",
                         crate::sync_engine::Failure::MissingKey => "E_KEY_MISSING",
+                        crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
                     })?;
                     Reply::success(serde_json::to_string(&summary).safe("E_PROTOCOL")?)
                 }

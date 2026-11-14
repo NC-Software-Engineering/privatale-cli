@@ -40,6 +40,9 @@ pub enum SyncError {
     NotFound,
     DocPurged,
     StaleEpoch,
+    /// `409 cursor_ahead`: the server knows less than this device (restored
+    /// from a backup?); pulling on would skip what it assigns next.
+    CursorAhead,
     /// `blobRef` names no committed, unreferenced blob of this owner.
     BlobMissing,
     /// `blob_mismatch`: the uploaded chunks do not match the manifest.
@@ -47,6 +50,9 @@ pub enum SyncError {
     Conflict,
     /// Connection failure, `429` or `5xx`: safe to retry with backoff.
     Transient,
+    /// The TLS handshake failed (wrong CA, bad certificate): retrying does
+    /// not help, the configuration must change.
+    Tls,
     /// The server broke the contract (malformed or inconsistent response).
     Protocol,
 }
@@ -142,6 +148,9 @@ pub struct Client<E: Exchange> {
     owner: [u8; 16],
 }
 
+const CHECKPOINT_ATTEMPTS: usize = 4;
+const MAX_CHECKPOINT_PAGES: usize = 100_000;
+
 fn status_error(status: u16, body: &[u8]) -> SyncError {
     let e: Option<ErrorBody> = serde_json::from_slice(body).ok();
     let code = e.as_ref().map_or("", |e| e.error.as_str());
@@ -152,6 +161,7 @@ fn status_error(status: u16, body: &[u8]) -> SyncError {
         (404, _) => SyncError::NotFound,
         (409, "doc_purged") => SyncError::DocPurged,
         (409, "stale_epoch") => SyncError::StaleEpoch,
+        (409, "cursor_ahead") => SyncError::CursorAhead,
         (409, "blob_missing") => SyncError::BlobMissing,
         (409, "blob_mismatch") => SyncError::BlobMismatch,
         (409, _) => SyncError::Conflict,
@@ -264,6 +274,7 @@ impl<E: Exchange> Client<E> {
             .call("GET", &target, None::<&()>, 200)?
             .ok_or(SyncError::Protocol)?;
         if r.next_since < since
+            || r.head_seq > MAX_SEQ + 1
             || (r.next_since >= r.head_seq && r.next_since != since)
             || r.items.len() > limit as usize
         {
@@ -289,33 +300,93 @@ impl<E: Exchange> Client<E> {
         })
     }
 
+    /// The whole checkpoint (§5.3): every page, all with the same `covers`.
+    /// A compaction between two pages changes it; the pages are then fetched
+    /// again, a few times, before giving up as `Transient`.
     pub fn checkpoint(&mut self) -> Result<CheckpointData, SyncError> {
-        let target = format!("/sync/v1/checkpoint?{}", self.device_query());
-        let r: CheckpointResponse = self
-            .call("GET", &target, None::<&()>, 200)?
-            .ok_or(SyncError::Protocol)?;
-        let snapshots: Vec<Delivery> = r
-            .snapshots
-            .iter()
-            .map(|i| i.to_delivery(self.owner).map_err(|_| SyncError::Protocol))
-            .collect::<Result<_, _>>()?;
-        if snapshots.iter().any(|d| {
-            d.seq >= r.head_seq || d.item.context.covers_up_to_seq.is_none_or(|c| c < r.covers)
-        }) || r.covers >= r.head_seq.max(1)
-        {
-            return Err(SyncError::Protocol);
+        for _ in 0..CHECKPOINT_ATTEMPTS {
+            if let Some(c) = self.checkpoint_pages()? {
+                return Ok(c);
+            }
         }
-        let purged = r
-            .purged
-            .iter()
-            .map(|p| parse_uuid(p).map_err(|_| SyncError::Protocol))
-            .collect::<Result<_, _>>()?;
-        Ok(CheckpointData {
-            covers: r.covers,
-            snapshots,
-            purged,
-            head_seq: r.head_seq,
-        })
+        Err(SyncError::Transient)
+    }
+
+    /// One raw checkpoint page (conformance checks the paging itself).
+    pub fn checkpoint_page(
+        &mut self,
+        after: Option<[u8; 16]>,
+    ) -> Result<CheckpointResponse, SyncError> {
+        let mut target = format!("/sync/v1/checkpoint?{}", self.device_query());
+        if let Some(a) = after {
+            target.push_str(&format!("&afterDoc={}", uuid_string(&a)));
+        }
+        self.call("GET", &target, None::<&()>, 200)?
+            .ok_or(SyncError::Protocol)
+    }
+
+    fn checkpoint_pages(&mut self) -> Result<Option<CheckpointData>, SyncError> {
+        let mut after: Option<[u8; 16]> = None;
+        let mut whole: Option<CheckpointData> = None;
+        for _ in 0..MAX_CHECKPOINT_PAGES {
+            let r = self.checkpoint_page(after)?;
+            let snapshots: Vec<Delivery> = r
+                .snapshots
+                .iter()
+                .map(|i| i.to_delivery(self.owner).map_err(|_| SyncError::Protocol))
+                .collect::<Result<_, _>>()?;
+            if snapshots.iter().any(|d| {
+                d.seq >= r.head_seq || d.item.context.covers_up_to_seq.is_none_or(|c| c < r.covers)
+            }) || r.covers >= r.head_seq.max(1)
+                || r.head_seq > MAX_SEQ + 1
+            {
+                return Err(SyncError::Protocol);
+            }
+            let purged: Vec<[u8; 16]> = r
+                .purged
+                .iter()
+                .map(|p| parse_uuid(p).map_err(|_| SyncError::Protocol))
+                .collect::<Result<_, _>>()?;
+            // Pages hold distinct documents above `after`, in order.
+            let mut docs: Vec<[u8; 16]> = snapshots
+                .iter()
+                .map(|d| d.item.context.doc_id)
+                .chain(purged.iter().copied())
+                .collect();
+            docs.sort_unstable();
+            if docs.windows(2).any(|w| w[0] == w[1])
+                || docs.first().is_some_and(|d| after.is_some_and(|a| *d <= a))
+            {
+                return Err(SyncError::Protocol);
+            }
+            match &mut whole {
+                None => {
+                    whole = Some(CheckpointData {
+                        covers: r.covers,
+                        snapshots,
+                        purged,
+                        head_seq: r.head_seq,
+                    })
+                }
+                Some(c) if c.covers != r.covers => return Ok(None),
+                Some(c) => {
+                    c.snapshots.extend(snapshots);
+                    c.purged.extend(purged);
+                    c.head_seq = c.head_seq.max(r.head_seq);
+                }
+            }
+            match r.next_doc {
+                None => return Ok(whole),
+                Some(n) => {
+                    let n = parse_uuid(&n).map_err(|_| SyncError::Protocol)?;
+                    if docs.last() != Some(&n) {
+                        return Err(SyncError::Protocol);
+                    }
+                    after = Some(n);
+                }
+            }
+        }
+        Err(SyncError::Protocol)
     }
 
     /// Returns `(seq, duplicate)`.
@@ -384,7 +455,7 @@ impl<E: Exchange> Client<E> {
     pub fn put_envelopes(&mut self, envelopes: Vec<Envelope>) -> Result<(), SyncError> {
         let req = EnvelopesRequest {
             device_id: uuid_string(&self.device),
-            envelopes,
+            envelopes: envelopes.into_iter().map(EnvelopeEntry::from).collect(),
         };
         self.call::<()>("PUT", "/keys/v1/envelopes", Some(&req), 204)
             .map(|_| ())

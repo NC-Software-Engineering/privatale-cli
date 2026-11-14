@@ -24,6 +24,7 @@ use ureq::{
     Agent,
     tls::{Certificate, RootCerts, TlsConfig, TlsProvider},
 };
+use zeroize::Zeroizing;
 
 const MAX_RESPONSE: u64 = 16 << 20;
 
@@ -101,11 +102,11 @@ impl Exchange for HttpExchange {
             return Err(SyncError::InvalidRequest);
         }
         let url = format!("{}{target}", self.base);
-        let auth = format!("Bearer {bearer}");
+        let auth = Zeroizing::new(format!("Bearer {bearer}"));
         let sent = self
             .agent
             .put(&url)
-            .header("Authorization", &auth)
+            .header("Authorization", auth.as_str())
             .content_type("application/octet-stream")
             .send(body);
         self.finish(sent)
@@ -121,19 +122,23 @@ impl Exchange for HttpExchange {
             return Err(SyncError::InvalidRequest);
         }
         let url = format!("{}{target}", self.base);
-        let auth = format!("Bearer {bearer}");
+        let auth = Zeroizing::new(format!("Bearer {bearer}"));
         let sent = match (method, body) {
-            ("GET", None) => self.agent.get(&url).header("Authorization", &auth).call(),
+            ("GET", None) => self
+                .agent
+                .get(&url)
+                .header("Authorization", auth.as_str())
+                .call(),
             ("POST", Some(b)) => self
                 .agent
                 .post(&url)
-                .header("Authorization", &auth)
+                .header("Authorization", auth.as_str())
                 .content_type("application/json")
                 .send(b),
             ("PUT", Some(b)) => self
                 .agent
                 .put(&url)
-                .header("Authorization", &auth)
+                .header("Authorization", auth.as_str())
                 .content_type("application/json")
                 .send(b),
             _ => return Err(SyncError::InvalidRequest),
@@ -147,7 +152,7 @@ impl HttpExchange {
         &self,
         sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<(u16, Vec<u8>), SyncError> {
-        let mut response = sent.map_err(|_| SyncError::Transient)?;
+        let mut response = sent.map_err(|e| classify(&e))?;
         let status = response.status().as_u16();
         let bytes = response
             .body_mut()
@@ -156,6 +161,19 @@ impl HttpExchange {
             .read_to_vec()
             .map_err(|_| SyncError::Transient)?;
         Ok((status, bytes))
+    }
+}
+
+/// A failed TLS handshake is a configuration problem, not a transient one:
+/// retrying it with backoff would only hide a wrong CA or an impostor.
+fn classify(e: &ureq::Error) -> SyncError {
+    use ureq::Error as E;
+    match e {
+        E::Tls(_) | E::Rustls(_) | E::Pem(_) | E::TlsRequired => SyncError::Tls,
+        // rustls reports handshake failures through the I/O layer. Only the
+        // error's type and kind are inspected; nothing is logged.
+        E::Io(io) if format!("{io:?}").contains("InvalidCertificate") => SyncError::Tls,
+        _ => SyncError::Transient,
     }
 }
 

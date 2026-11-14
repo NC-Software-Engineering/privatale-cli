@@ -24,6 +24,8 @@ server acceptance is not cryptographic verification.
   always refer to decoded bytes.
 - `seq`, `since`, `epoch` and `coversUpToSeq` are JSON integers in
   `0 ..= 2^53-1`, so that web clients keep exact values. `seq` starts at 1.
+- Query integers are canonical decimal: ASCII digits only, no sign and no
+  leading zero (except `0` itself). Anything else is `400 invalid_request`.
 - Unknown request fields are rejected (`400 invalid_request`). Clients ignore
   unknown response fields.
 - Error responses have the body `{"error": "<code>"}` plus the documented
@@ -47,6 +49,11 @@ the owner. After that:
 | Session bound to another `deviceId` | `403 device_mismatch` |
 | Device registered by another session of the same owner | `403 device_mismatch` |
 | Device revoked (CONF-14) | `403 device_revoked`; nothing is written |
+
+Checks run in this order: the session (`401`); then the request is parsed, and
+one whose body or query does not parse is `400 invalid_request`; then the
+device is admitted (`403`); only then are the request's values validated. A
+revoked device therefore gets `403 device_revoked` for any well-formed request.
 
 A `deviceId` is scoped to its owner. The same value used by another owner's
 session is an unrelated device of that other owner: it never grants access to,
@@ -160,36 +167,56 @@ stores `nextSince` as its cursor only after it has durably received the page.
 
 `410 cursor_expired` (`{"error": "cursor_expired", "minSeq": n}`) is returned when
 `since < minSeq`, where `minSeq` is the current checkpoint `covers` (§5.3), or
-when the device was inactive for 90 days (SYNC-08). The client then performs a
+once after the device was inactive for 90 days (SYNC-08). Inactivity is
+detected on the device's first request after the pause, whatever it is, and
+the device's next pull returns this `410` once. The client then performs a
 full sync (§5.3). A cursor at or after `covers` keeps pulling normally: items the
 server removed after it are represented by later retained items (a covering
 snapshot, the new epoch or the purge marker), and the page range tells the
 client that the skipped numbers are empty (SYNC-03).
 
-### 5.3 `GET /sync/v1/checkpoint?deviceId=`
+`since >= headSeq` is `409 cursor_ahead`: the server knows less than this
+device (for example it was restored from a backup). Numbers the server assigns
+from now on may be at or below the device's cursor, so the client must not keep
+pulling; it stops syncing and reports the condition.
 
-Full-sync starting point after `cursor_expired` (CONF-09).
+### 5.3 `GET /sync/v1/checkpoint?deviceId=&afterDoc=`
+
+Full-sync starting point after `cursor_expired` (CONF-09). It comes in pages
+ordered by `docId` (the 16 bytes, which is also the order of the lowercase
+UUID strings).
 
 ```json
-{"covers": 40, "snapshots": [item, ...], "purged": ["uuid", ...], "headSeq": 61}
+{"covers": 40, "snapshots": [item, ...], "purged": ["uuid", ...], "headSeq": 61, "nextDoc": "uuid"}
 ```
 
-- `snapshots` holds the latest snapshot of every non-purged document in its
-  current epoch, if it has one. Each has `coversUpToSeq >= covers`.
-- `purged` lists every purged document.
-- Every item with `seq <= covers` that is not listed was removed and is fully
-  represented by `snapshots` and `purged`. `covers` is 0 when nothing was ever
-  removed. A server computes it as the minimum of: the highest removed `seq`;
-  one less than the lowest retained item that is neither a listed snapshot nor
-  a purge marker (or `headSeq - 1`); and the listed snapshots' `coversUpToSeq`.
+- A page covers the documents with `docId` above `afterDoc` (all documents when
+  it is absent): the latest snapshot of every non-purged document in its
+  current epoch that has one, and the id of every purged document. Each
+  snapshot has `coversUpToSeq >= covers`.
+- A page holds at most 256 documents and 8 MiB of snapshot payload (a
+  `blobRef` snapshot counts as 16 bytes), but always at least one document if
+  any follows. `nextDoc` is the last `docId` of the page and is present exactly
+  when more documents follow; the client asks for the next page with
+  `afterDoc=nextDoc`.
+- Every page reports `covers` and `headSeq` as of its own request. Every item
+  with `seq <= covers` that is not listed was removed and is fully represented
+  by `snapshots` and `purged`. `covers` is 0 when nothing was ever removed. A
+  server computes it as the minimum of: the highest removed `seq`; one less
+  than the lowest retained item that is neither a latest snapshot nor a purge
+  marker (or `headSeq - 1`); and every latest snapshot's `coversUpToSeq`.
 
-The client installs the checkpoint, sets its cursor to `covers`, pulls from
-there, and then sends its unsent local changes. Items it receives again are
-harmless (SYNC-06). A document the checkpoint omits has no snapshot in its
-current epoch, so all of its retained items are after `covers`: the client
-keeps its local state of it. If `covers` is lower than the client's cursor
-(`cursor_expired` for inactivity only), nothing after the cursor was removed;
-the client keeps its state and pulls again from its cursor.
+The client fetches every page and requires the same `covers` on all of them;
+if it differs, a compaction ran in between and the client starts over. It then
+installs all pages at once, sets its cursor to `covers`, pulls from there, and
+sends its unsent local changes. Items it receives again are harmless
+(SYNC-06): a document whose page was fetched before a newer snapshot or epoch
+of it receives that item by pull, since it is after `covers`. A document the
+checkpoint omits has no snapshot in its current epoch, so all of its retained
+items are after `covers`: the client keeps its local state of it. If `covers`
+is lower than the client's cursor (`cursor_expired` for inactivity only),
+nothing after the cursor was removed; the client keeps its state and pulls
+again from its cursor.
 
 ### 5.4 `POST /sync/v1/snapshot`
 
@@ -223,10 +250,15 @@ device has processed (`ackSeq`). The value never moves backward, and a value of
 ## 6. Devices and keys
 
 - `GET /devices/v1?deviceId=` returns
-  `{"devices": [{"deviceId", "status": "active|revoked", "lastSeenAt", "stale", "publicKey"?, "keyProof"?, "proofKeyVersion"?}]}`.
-  `lastSeenAt` is RFC 3339 UTC. `stale` is true after 180 days without use. Stale
-  devices are shown to the user and are never removed automatically (SYNC-12).
-  The three key fields are present exactly when the device registered a key.
+  `{"devices": [{"deviceId", "status": "active|revoked", "lastSeenAt", "stale", "pushedSeq", "publicKey"?, "keyProof"?, "proofKeyVersion"?}]}`
+  for at most 1000 devices. `lastSeenAt` is RFC 3339 UTC. `stale` is true after
+  180 days without use. Stale devices are shown to the user and are never
+  removed automatically (SYNC-12). `pushedSeq` is the highest `seq` the server
+  assigned to an item from that device (0 for none). A device whose local
+  state knows a lower own `seq` than its `pushedSeq`, with nothing left to
+  send, was restored from a backup or cloned (CONF-10) and must take a new
+  peer identity before it writes again. The three key fields are present
+  exactly when the device registered a key.
 - `PUT /devices/v1/key` with
   `{"deviceId", "publicKey": base64(32), "keyProof": base64(32), "proofKeyVersion": n}`
   registers the **caller's** X25519 public key for device envelopes. Response
@@ -238,17 +270,20 @@ device has processed (`ackSeq`). The value never moves backward, and a value of
   A device cannot revoke itself (`400 invalid_request`).
 - `PUT /keys/v1/envelopes` with
   `{"deviceId", "envelopes": [{"envelopeId", "keyVersion", "recipientType": "device|recovery", "recipientId", "ciphertext"}]}`
-  stores opaque AMK envelopes, idempotently by `envelopeId`. The same id with
-  different content is `409 envelope_conflict`; nothing in the request is stored.
+  and 1..=64 envelopes stores opaque AMK envelopes, idempotently by
+  `envelopeId`. Response `204`. The same id with different content is `409
+  envelope_conflict`; nothing in the request is stored.
 - `GET /keys/v1/envelopes?deviceId=&minKeyVersion=` returns the caller device's
-  envelopes and the recovery envelopes.
+  envelopes and the recovery envelopes with `keyVersion >= minKeyVersion`, in
+  ascending `keyVersion`, at most 1000. A client that receives 1000 asks again
+  above the highest version it could use.
 - `PUT` stores the whole request or nothing, also under concurrency: two
   requests that overlap in an `envelopeId` with different content never both
   partially succeed.
 - An item with an older `keyVersion` from a non-revoked device is accepted
   (CONF-13).
 
-### 6.1 Device keys and AMK rotation (client rules, KEY-07, CONF-13)
+### 6.1 Device keys and AMK rotation (client rules, KEY-01, KEY-07, CONF-13)
 
 The server is not trusted with keys. These rules let every client of the
 account interoperate:
@@ -259,31 +294,56 @@ account interoperate:
   seals an envelope only for a device whose proof it verified with an AMK it
   holds, and compares proofs in constant time. A device registers its key when
   it joins and proves it with the newest AMK version it holds.
+- **Envelopes of version 2 and later are chained.** The envelope of AMK
+  version `v` is `PTK2`: the `PTK1` layout (`PTK2 || enc || ciphertext`, 308
+  bytes) sealed in HPKE `mode_psk` (RFC 9180) instead of `mode_base`, with
+  info and AAD labels `device-psk/hpke` and `device-psk/aad`, PSK =
+  HKDF-SHA256(IKM = AMK of version `v - 1`, no salt, info =
+  `privatale/amk/device-psk/key/v1\0 || context`) and PSK id =
+  `privatale/amk/previous-version/v1\0 || (v - 1):LE32`. Only a holder of the
+  previous AMK can produce one, so the server, or anyone with a session of the
+  account, cannot plant a version: a client adopts version `v` only from an
+  envelope that opens with the AMK of `v - 1` it already holds, and it rejects
+  any other as forged. A planted envelope can still block version `v` (the
+  ids are immutable), which is a denial of service, never a key the client
+  uses. A device without the previous version cannot verify, and so cannot
+  take, a later one: it joins again with the recovery code.
 - **Recovery key.** For AMK version 1 the recovery envelope is the symmetric
-  `PTR1` wrapper. Later versions are device (`PTK1`) envelopes whose recipient
+  `PTR1` wrapper. Later versions are chained `PTK2` envelopes whose recipient
   key pair is derived from the recovery secret: private key = HKDF-SHA256(IKM =
   recovery secret, no salt, info = `privatale/recovery-device-key/v1\0 ||
   ownerId || recoveryId`), with `recipientType` `recovery` and `recipientId` =
   `recoveryId`, the `envelopeId` of the version-1 recovery envelope. Every
   device of the account learns the recovery public key when it is created or
-  joins with the recovery code, so any device can rotate without the code.
+  joins with the recovery code, so any device can rotate without the code. A
+  joining device opens version 1 with the code and every later version from
+  the previous one.
 - **Envelope ids** for versions 2 and later are deterministic:
   the first 16 bytes of SHA-256(`privatale/envelope-id/v1\0 || ownerId ||
   keyVersion:LE32 || recipientType:u8 (1 device, 2 recovery) || recipientId`),
-  with the UUID version nibble set to 8 and the variant bits to `10`.
+  with the UUID version nibble set to 8 and the variant bits to `10`. A client
+  only considers the envelope with the id it expects.
 - **Rotation.** After revoking a device, a client picks version `v` = highest
   version it holds + 1 and a fresh random AMK. In one `PUT` it uploads an
   envelope for every active device with a verified key (itself included) and
-  the recovery envelope. On `409 envelope_conflict` another device rotated to
-  `v` first. In either case the client then fetches its own envelope for `v`
-  and adopts the AMK in it, so concurrent rotations converge on the stored one.
-  Afterwards it seals new items, snapshots and envelopes with `v`.
+  the recovery envelope, all chained to `v - 1`; an account with more than 63
+  such devices cannot rotate in v1. On `409 envelope_conflict` another device
+  rotated to `v` first. In either case the client then fetches its own envelope
+  for `v` and adopts the AMK in it if it opens, so concurrent rotations
+  converge on the stored one. Afterwards it seals new items, snapshots and
+  envelopes with `v`.
 - **Receiving a version.** A client that meets an item with a `keyVersion` it
   does not hold fetches envelopes with `minKeyVersion` above its highest
-  version, opens its own device envelope and keeps every older version, so it
-  can still open older items. It then seals with the newest version.
+  version, opens its own device envelopes one version at a time and keeps
+  every older version, so it can still open older items. It then seals with the
+  newest version. An item whose version it cannot obtain because its envelope
+  is forged is put aside unverified (KEY-03).
 - A revoked device gets no envelope for `v` and is refused by the server. It
   can still read what it downloaded before; rotation protects only later data.
+  A server that colludes with a device holding the AMK of `v - 1` (one revoked
+  by this rotation, for instance) can still race the rotation with its own
+  envelopes; closing that needs device approval with signed device keys
+  (KEY-06), which v1 does not have.
 
 ## 7. Blobs (STO-06, STO-09, STO-12)
 
@@ -309,11 +369,17 @@ endpoints later. All blob bytes are ciphertext. Chunks are 4,194,304 bytes
 - `POST /blobs/v1/{blobId}/commit` with `{"deviceId"}` checks that every chunk
   is present and that the SHA-256 of their concatenation is `ciphertextSha256`.
   Response `204` (also when already committed), `409 blob_mismatch` (nothing
-  changes; missing chunks can still be uploaded) or `404 not_found`.
+  changes; missing chunks can still be uploaded) or `404 not_found`. A commit
+  that loses a race with a concurrent chunk upload is `503 contention`, never
+  `blob_mismatch`.
 - `GET /blobs/v1/{blobId}/chunks/{n}?deviceId=` returns one chunk of a
   committed blob as `application/octet-stream`. Anything else is `404 not_found`.
 - An upload that is not committed within 24 hours of its start expires: it no
   longer counts toward the quota and is `404 not_found` (STO-09).
+- A committed blob that no item references 24 hours after its commit is
+  deleted the same way (for example the blob of an item that was rejected and
+  rebased with a new blob). A client whose push then reports `blob_missing`
+  uploads the blob again.
 - Only committed blobs may be referenced by `blobRef`. A referenced blob is
   deleted together with its item (§5.1). Clients verify the blob by decrypting
   it; the server's hash check is only an upload integrity check.
@@ -326,11 +392,19 @@ endpoints later. All blob bytes are ciphertext. Chunks are 4,194,304 bytes
 | Decoded payload per push | 4 MiB |
 | Inline item payload | 1,048,576 bytes |
 | Pull page | 256 items or 8 MiB |
+| Checkpoint page | 256 documents or 8 MiB |
+| Envelopes per `PUT` | 64 |
+| Devices listed, envelopes returned | 1000 |
 | Blob chunk | exactly 4 MiB, the last one shorter |
 | Blob size | 5,036,236,845 bytes; media quota 20 GB (STO-12) |
 | Default owner quota (STO-03) | 2 GB; never above 10 GB |
 
 Retries are always safe: push and snapshot are idempotent by `itemId`, ack is
-monotonic, and envelope and blob operations are idempotent by their ids. Clients
-retry `5xx`, `429` and connection failures with backoff. They never retry `4xx`
-other than `429` unchanged.
+monotonic, and envelope and blob operations are idempotent by their ids. A
+request interrupted at any point (a dropped connection, a timeout, a server
+crash) leaves nothing that its retry cannot complete: repeating the same push or
+snapshot finishes what the first attempt started (a moved epoch, a purge, the
+latest snapshot, the deletions they cause). Clients retry `5xx` (including `503
+contention` when concurrent writers collide), `429` and connection failures with
+backoff. They never retry `4xx` other than `429` unchanged. A failed TLS
+handshake is a configuration error, not a retryable failure.

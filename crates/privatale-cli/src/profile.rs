@@ -28,11 +28,13 @@ use serde::{Deserialize, Serialize};
 use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 use zeroize::Zeroizing;
 /// Per-record limits. A record may exceed the 1 MiB inline item limit: its
-/// items then travel as blobs (STO-06). Text stays below the 2 MiB IPC frame.
+/// items then travel as blobs (STO-06). Text always fits one IPC frame.
 pub const BUDGET: Budget = Budget {
     encoded_bytes: 8 * 1024 * 1024,
     text_bytes: 1536 * 1024,
 };
+// A document of the full text budget fits one IPC frame in the worst case.
+const _: () = assert!(crate::secure::MAX_FRAME >= 6 * BUDGET.text_bytes + (1 << 20));
 #[derive(Clone)]
 pub struct Paths {
     pub data: PathBuf,
@@ -314,7 +316,12 @@ pub(crate) fn restore(p: &Paths, password: &str) -> Result<()> {
         k.bytes()[..32].copy_from_slice(&b.as_bytes()[..32]);
     }
     getrandom::fill(&mut k.bytes()[32..]).safe("E_ENTROPY")?;
-    c.device = crate::uuid()?;
+    // A synced profile keeps its device id: its account session is bound to
+    // it (sync-v1 §2). The new peer is what keeps restored copies apart in the
+    // documents (CONF-10); a profile without an account becomes a new device.
+    if !p.root().join("account.pte").exists() {
+        c.device = crate::uuid()?;
+    }
     c.credential = crate::uuid()?;
     let wrapped_marker = marker_envelope(&c, &mut k, password)?;
     let k = secure::PinnedKeys::new(k)?;

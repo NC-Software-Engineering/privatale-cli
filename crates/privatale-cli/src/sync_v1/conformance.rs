@@ -19,9 +19,9 @@
 //! claiming the contract runs these through a [`Harness`]; the reference
 //! [`MemoryServer`](super::server::MemoryServer) runs them in CI.
 use super::client::*;
-use super::server::MAX_QUOTA;
+use super::server::{MAX_CHECKPOINT_DOCS, MAX_QUOTA};
 use super::wire::{
-    Envelope, MAX_BLOB_BYTES, MAX_CHUNK_BYTES, MAX_PUSH_ITEMS, b64_encode, uuid_string,
+    Envelope, MAX_BLOB_BYTES, MAX_CHUNK_BYTES, MAX_PUSH_ITEMS, b64_encode, parse_uuid, uuid_string,
 };
 use privatale_core::{
     native_store::{EncryptedItem, large_join, large_parts},
@@ -214,7 +214,16 @@ pub fn run_all<H: Harness>(h: &mut H) -> Vec<(&'static str, Outcome)> {
         blob_upload_commit_and_reference,
         blob_quota_and_expiry,
         device_keys_are_immutable_and_listed,
-        concurrent_envelope_puts_are_all_or_nothing
+        concurrent_envelope_puts_are_all_or_nothing,
+        checkpoint_pages_hold_every_document,
+        covers_bounds_every_document,
+        revoked_device_is_refused_everywhere,
+        owners_cannot_reach_each_others_keys_or_devices,
+        envelope_requests_and_versions,
+        pull_cursor_and_query_rules,
+        unreferenced_blobs_expire,
+        devices_report_their_pushed_seq,
+        embeddings_survive_compaction
     );
     out
 }
@@ -486,17 +495,22 @@ fn snapshot_compacts_after_write<H: Harness>(h: &mut H) -> Outcome {
         .find(|d| d.item.context.doc_id == doc)
         .ok_or("no snapshot in checkpoint")?;
     let covered = latest.item.context.covers_up_to_seq.unwrap();
-    match pull_all(&mut a, seqs[0] - 1, 256) {
-        Ok((got, _)) => {
-            for (s, i) in &got {
-                ensure!(
-                    !(i.context.doc_id == doc && *s <= covered && i.context.kind == Kind::Change),
-                    "covered change {s} kept"
-                );
-            }
-        }
-        Err(SyncError::CursorExpired { .. }) => {}
-        Err(e) => return Err(format!("{e:?}")),
+    // From `covers` a pull always works: covered changes are gone, the
+    // uncovered one is still there.
+    let (got, _) = pull_all(&mut a, ck.covers, 256).map_err(|e| format!("{e:?}"))?;
+    for (s, i) in &got {
+        ensure!(
+            !(i.context.doc_id == doc && *s <= covered && i.context.kind == Kind::Change),
+            "covered change {s} kept"
+        );
+    }
+    if covered < seqs[3] {
+        ensure!(
+            got.iter()
+                .any(|(s, i)| *s == seqs[3] && i.context.kind == Kind::Change),
+            "uncovered change {} lost by compaction",
+            seqs[3]
+        );
     }
     ensure!(opens(&latest.item), "snapshot AAD");
     Ok(())
@@ -694,12 +708,18 @@ fn inactivity_and_stale_devices<H: Harness>(h: &mut H) -> Outcome {
     let (_, cursor) = pull_all(&mut idle, 0, 256).map_err(|e| format!("{e:?}"))?;
     h.advance_days(91);
     put(&mut a, 3, doc_id(), 1, "while-idle")?;
+    // The first request after the pause is not a pull; the pull still
+    // reports the inactivity, once.
+    idle.account().map_err(|e| format!("{e:?}"))?;
     ensure!(
         matches!(idle.pull(cursor, 10), Err(SyncError::CursorExpired { .. })),
         "idle cursor not expired"
     );
     let ck = idle.checkpoint().map_err(|e| format!("{e:?}"))?;
-    pull_all(&mut idle, ck.covers, 256).map_err(|e| format!("after reset: {e:?}"))?;
+    let (_, after) =
+        pull_all(&mut idle, ck.covers, 256).map_err(|e| format!("after reset: {e:?}"))?;
+    idle.pull(after, 10)
+        .map_err(|e| format!("inactivity reported twice: {e:?}"))?;
     let mut gone = device(h, 3);
     gone.pull(0, 1).map_err(|e| format!("{e:?}"))?;
     h.advance_days(181);
@@ -1145,11 +1165,18 @@ fn concurrent_envelope_puts_are_all_or_nothing<H: Harness>(h: &mut H) -> Outcome
         let ids: Vec<[u8; 16]> = (0..3).map(|_| crate::uuid().expect("entropy")).collect();
         let left = vec![env(ids[0], b"x"), env(ids[1], b"left")];
         let right = vec![env(ids[1], b"right"), env(ids[2], b"w")];
+        // Both writers are admitted first, then released together.
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
         let threads: Vec<_> = [left.clone(), right.clone()]
             .into_iter()
             .map(|batch| {
                 let mut c = device(h, 1);
-                std::thread::spawn(move || c.put_envelopes(batch))
+                c.account().expect("admitted");
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    c.put_envelopes(batch)
+                })
             })
             .collect();
         let results: Vec<_> = threads
@@ -1175,5 +1202,472 @@ fn concurrent_envelope_puts_are_all_or_nothing<H: Harness>(h: &mut H) -> Outcome
         };
         ensure!(ok, "round {round}: {results:?} stored {stored:?}");
     }
+    Ok(())
+}
+
+fn raw<H: Harness>(h: &mut H, owner: u8) -> (H::Ex, Zeroizing<String>, String) {
+    let (ex, token) = h.session(owner);
+    (ex, token, uuid_string(&crate::uuid().expect("entropy")))
+}
+
+fn checkpoint_pages_hold_every_document<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 4);
+    let n = MAX_CHECKPOINT_DOCS + 44;
+    let docs: Vec<[u8; 16]> = (0..n).map(|_| doc_id()).collect();
+    let mut seqs = Vec::new();
+    for chunk in docs.chunks(MAX_PUSH_ITEMS) {
+        let items: Vec<_> = chunk.iter().map(|d| change(&a, 4, *d, 1, "c")).collect();
+        let (r, _) = a.push(&items).map_err(|e| format!("push: {e:?}"))?;
+        ensure!(
+            r.iter().all(|x| x.status == PushStatus::Stored),
+            "not stored: {r:?}"
+        );
+        seqs.extend(r.iter().map(|x| x.seq.expect("stored")));
+    }
+    for (d, s) in docs.iter().zip(&seqs) {
+        let snap = sealed(
+            owner_bytes(4),
+            a.device(),
+            *d,
+            Kind::Snapshot,
+            1,
+            Some(*s),
+            1,
+            b"snap",
+        );
+        a.snapshot(&snap).map_err(|e| format!("snapshot: {e:?}"))?;
+    }
+    let gone = docs[7];
+    let purge = sealed(
+        owner_bytes(4),
+        a.device(),
+        gone,
+        Kind::Purge,
+        1,
+        None,
+        1,
+        b"",
+    );
+    stored(&mut a, &purge)?;
+    let ids = |p: &super::wire::CheckpointResponse| -> Vec<String> {
+        let mut v: Vec<String> = p
+            .snapshots
+            .iter()
+            .map(|i| i.doc_id.clone())
+            .chain(p.purged.iter().cloned())
+            .collect();
+        v.sort();
+        v
+    };
+    let first = a.checkpoint_page(None).map_err(|e| format!("{e:?}"))?;
+    let one = ids(&first);
+    ensure!(
+        one.len() == MAX_CHECKPOINT_DOCS,
+        "first page holds {}",
+        one.len()
+    );
+    let next = first.next_doc.clone().ok_or("a full page has no nextDoc")?;
+    ensure!(
+        one.last() == Some(&next),
+        "nextDoc {next} is not the page's last document"
+    );
+    let after = parse_uuid(&next).map_err(|_| "nextDoc is not a UUID")?;
+    let second = a
+        .checkpoint_page(Some(after))
+        .map_err(|e| format!("{e:?}"))?;
+    let two = ids(&second);
+    ensure!(
+        second.next_doc.is_none() && two.len() == n - MAX_CHECKPOINT_DOCS,
+        "second page: {} documents, nextDoc {:?}",
+        two.len(),
+        second.next_doc
+    );
+    ensure!(
+        two.first() > one.last(),
+        "pages overlap or are out of order"
+    );
+    ensure!(
+        first.covers == second.covers,
+        "covers changed between pages"
+    );
+    let last = *docs.iter().max().expect("documents");
+    let empty = a
+        .checkpoint_page(Some(last))
+        .map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        ids(&empty).is_empty() && empty.next_doc.is_none(),
+        "page after the last document is not empty"
+    );
+    let whole = a.checkpoint().map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        whole.snapshots.len() == n - 1 && whole.purged == vec![gone],
+        "checkpoint: {} snapshots, purged {:?}",
+        whole.snapshots.len(),
+        whole.purged
+    );
+    let (mut ex, token, dev) = raw(h, 4);
+    let (status, _) = ex
+        .send(
+            "GET",
+            &format!("/sync/v1/checkpoint?deviceId={dev}&afterDoc=xyz"),
+            &token,
+            None,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    ensure!(status == 400, "malformed afterDoc: {status}");
+    Ok(())
+}
+
+fn covers_bounds_every_document<H: Harness>(h: &mut H) -> Outcome {
+    // A retained change of one document bounds `covers` even when another
+    // document's compaction removed later numbers: otherwise a full sync from
+    // `covers` silently skips it.
+    let mut a = device(h, 5);
+    let (x, y) = (doc_id(), doc_id());
+    let x1 = put(&mut a, 5, x, 1, "x1")?;
+    let y1 = put(&mut a, 5, y, 1, "y1")?;
+    let snap = sealed(
+        owner_bytes(5),
+        a.device(),
+        y,
+        Kind::Snapshot,
+        1,
+        Some(y1),
+        1,
+        b"y",
+    );
+    a.snapshot(&snap).map_err(|e| format!("{e:?}"))?;
+    let ck = a.checkpoint().map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        ck.covers < x1,
+        "covers {} skips the retained change {x1}",
+        ck.covers
+    );
+    let mut fresh = device(h, 5);
+    let (got, _) = pull_all(&mut fresh, ck.covers, 256).map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        got.iter().any(|(s, _)| *s == x1),
+        "a full sync from covers misses {x1}"
+    );
+    ensure!(
+        !got.iter().any(|(s, _)| *s == y1),
+        "the covered change {y1} was not removed"
+    );
+    Ok(())
+}
+
+fn revoked_device_is_refused_everywhere<H: Harness>(h: &mut H) -> Outcome {
+    let mut r = device(h, 0);
+    let mut b = device(h, 0);
+    let doc = doc_id();
+    put(&mut r, 0, doc, 1, "r")?;
+    let blob = crate::uuid().expect("entropy");
+    r.start_blob(blob, 8, 1, &privatale_core::sha256(&[7; 8]))
+        .map_err(|e| format!("{e:?}"))?;
+    b.revoke(r.device()).map_err(|e| format!("{e:?}"))?;
+    let revoked = |name: &str, res: Result<(), SyncError>| -> Outcome {
+        ensure!(
+            res == Err(SyncError::DeviceRevoked),
+            "{name} by a revoked device: {res:?}"
+        );
+        Ok(())
+    };
+    let snap = sealed(
+        owner_bytes(0),
+        r.device(),
+        doc,
+        Kind::Snapshot,
+        1,
+        Some(1),
+        1,
+        b"s",
+    );
+    revoked("snapshot", r.snapshot(&snap).map(|_| ()))?;
+    revoked("checkpoint", r.checkpoint().map(|_| ()))?;
+    revoked("account", r.account().map(|_| ()))?;
+    revoked("ack", r.ack(1))?;
+    revoked("devices", r.devices().map(|_| ()))?;
+    revoked("revoke", r.revoke(b.device()))?;
+    revoked("device key", r.set_device_key(&[1; 32], &[2; 32], 1))?;
+    revoked("envelopes", r.envelopes(1).map(|_| ()))?;
+    let env = Envelope {
+        envelope_id: uuid_string(&crate::uuid().expect("entropy")),
+        key_version: 3,
+        recipient_type: "recovery".into(),
+        recipient_id: uuid_string(&crate::uuid().expect("entropy")),
+        ciphertext: b64_encode(b"x"),
+    };
+    revoked("envelope put", r.put_envelopes(vec![env]))?;
+    revoked(
+        "blob start",
+        r.start_blob(crate::uuid().expect("entropy"), 8, 1, &[0; 32]),
+    )?;
+    revoked("chunk put", r.put_chunk(blob, 0, &[7; 8]))?;
+    revoked("blob commit", r.commit_blob(blob))?;
+    revoked("chunk get", r.get_chunk(blob, 0).map(|_| ()))?;
+    // Admission comes before validation: a malformed request says 403 too.
+    revoked(
+        "invalid push",
+        r.push(std::slice::from_ref(&snap)).map(|_| ()),
+    )?;
+    let me = uuid_string(&b.device());
+    ensure!(
+        b.devices()
+            .map_err(|e| format!("{e:?}"))?
+            .iter()
+            .any(|d| d.device_id == me && d.status == "active"),
+        "the revoked device revoked another"
+    );
+    Ok(())
+}
+
+fn owners_cannot_reach_each_others_keys_or_devices<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 0);
+    let mut x = device(h, 1);
+    put(&mut a, 0, doc_id(), 1, "a")?;
+    let id = uuid_string(&crate::uuid().expect("entropy"));
+    let env = |body: &[u8]| Envelope {
+        envelope_id: id.clone(),
+        key_version: 7,
+        recipient_type: "recovery".into(),
+        recipient_id: id.clone(),
+        ciphertext: b64_encode(body),
+    };
+    x.put_envelopes(vec![env(b"x")])
+        .map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        !a.envelopes(1)
+            .map_err(|e| format!("{e:?}"))?
+            .iter()
+            .any(|e| e.envelope_id == id),
+        "another owner's envelope is visible"
+    );
+    a.put_envelopes(vec![env(b"a")])
+        .map_err(|e| format!("same envelope id under another owner: {e:?}"))?;
+    let a_id = uuid_string(&a.device());
+    ensure!(
+        !x.devices()
+            .map_err(|e| format!("{e:?}"))?
+            .iter()
+            .any(|d| d.device_id == a_id),
+        "another owner's device is listed"
+    );
+    ensure!(
+        x.revoke(a.device()) == Err(SyncError::NotFound),
+        "revoked another owner's device"
+    );
+    a.pull(0, 1)
+        .map_err(|e| format!("device of owner 0 affected: {e:?}"))?;
+    Ok(())
+}
+
+fn envelope_requests_and_versions<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 0);
+    ensure!(
+        a.put_envelopes(Vec::new()) == Err(SyncError::InvalidRequest),
+        "an empty envelope PUT is accepted"
+    );
+    let env = |v: u32, recipient: &str| Envelope {
+        envelope_id: uuid_string(&crate::uuid().expect("entropy")),
+        key_version: v,
+        recipient_type: "recovery".into(),
+        recipient_id: recipient.into(),
+        ciphertext: b64_encode(b"e"),
+    };
+    let recipient = uuid_string(&crate::uuid().expect("entropy"));
+    let many: Vec<_> = (0..65).map(|_| env(40, &recipient)).collect();
+    ensure!(
+        a.put_envelopes(many) == Err(SyncError::BatchTooLarge),
+        "65 envelopes in one PUT accepted"
+    );
+    a.put_envelopes(vec![
+        env(43, &recipient),
+        env(41, &recipient),
+        env(42, &recipient),
+    ])
+    .map_err(|e| format!("{e:?}"))?;
+    let got: Vec<u32> = a
+        .envelopes(42)
+        .map_err(|e| format!("{e:?}"))?
+        .into_iter()
+        .filter(|e| e.recipient_id == recipient)
+        .map(|e| e.key_version)
+        .collect();
+    ensure!(got == [42, 43], "minKeyVersion 42 returned {got:?}");
+    let all: Vec<u32> = a
+        .envelopes(1)
+        .map_err(|e| format!("{e:?}"))?
+        .into_iter()
+        .map(|e| e.key_version)
+        .collect();
+    ensure!(
+        all.windows(2).all(|w| w[0] <= w[1]),
+        "envelopes not in ascending keyVersion"
+    );
+    Ok(())
+}
+
+fn pull_cursor_and_query_rules<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 0);
+    let (_, head) = a
+        .push(&[change(&a, 0, doc_id(), 1, "q")])
+        .map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        a.pull(head, 1).err() == Some(SyncError::CursorAhead),
+        "a cursor at headSeq is not cursor_ahead"
+    );
+    ensure!(
+        a.pull(head + 5, 1).err() == Some(SyncError::CursorAhead),
+        "a cursor past headSeq is not cursor_ahead"
+    );
+    a.pull(head - 1, 1)
+        .map_err(|e| format!("cursor at the last item: {e:?}"))?;
+    let (mut ex, token, dev) = raw(h, 0);
+    for q in [
+        "since=07",
+        "since=+7",
+        "since=-1",
+        "since=7&limit=010",
+        "since=",
+        "since=1e3",
+    ] {
+        let (status, _) = ex
+            .send(
+                "GET",
+                &format!("/sync/v1/pull?deviceId={dev}&{q}"),
+                &token,
+                None,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        ensure!(status == 400, "pull with {q}: {status}");
+    }
+    let (status, _) = ex
+        .send(
+            "GET",
+            &format!("/sync/v1/pull?deviceId={dev}&since=0"),
+            &token,
+            None,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        status == 200 || status == 410,
+        "pull with since=0: {status}"
+    );
+    Ok(())
+}
+
+fn unreferenced_blobs_expire<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 7);
+    a.account().map_err(|e| format!("{e:?}"))?;
+    h.set_media_quota(7, 3 * MAX_CHUNK_BYTES as u64);
+    let body = vec![9u8; 2 * MAX_CHUNK_BYTES];
+    let (orphan, kept) = (
+        crate::uuid().expect("entropy"),
+        crate::uuid().expect("entropy"),
+    );
+    a.upload_blob(orphan, &body).map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        matches!(
+            a.start_blob(kept, body.len() as u64, 2, &privatale_core::sha256(&body)),
+            Err(SyncError::QuotaExceeded { .. })
+        ),
+        "the committed blob does not count toward the media quota"
+    );
+    h.advance_days(2);
+    ensure!(
+        a.get_chunk(orphan, 0) == Err(SyncError::NotFound),
+        "an unreferenced committed blob outlived 24 hours"
+    );
+    // Freed: a new blob fits, and once referenced it is kept.
+    let small = vec![3u8; 1000];
+    a.upload_blob(kept, &small).map_err(|e| format!("{e:?}"))?;
+    let mut item = change(&a, 7, doc_id(), 1, "x");
+    item.ciphertext = large_join(kept, &small);
+    stored(&mut a, &item)?;
+    h.advance_days(2);
+    ensure!(
+        a.get_chunk(kept, 0).map_err(|e| format!("{e:?}"))? == small,
+        "a referenced blob expired"
+    );
+    Ok(())
+}
+
+fn devices_report_their_pushed_seq<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 0);
+    let mut b = device(h, 0);
+    b.account().map_err(|e| format!("{e:?}"))?;
+    let doc = doc_id();
+    put(&mut a, 0, doc, 1, "p1")?;
+    let last = put(&mut a, 0, doc, 1, "p2")?;
+    let pushed = |c: &mut Client<H::Ex>, who: [u8; 16]| -> Result<u64, String> {
+        c.devices()
+            .map_err(|e| format!("{e:?}"))?
+            .into_iter()
+            .find(|d| d.device_id == uuid_string(&who))
+            .map(|d| d.pushed_seq)
+            .ok_or_else(|| "device not listed".to_string())
+    };
+    ensure!(
+        pushed(&mut b, a.device())? == last,
+        "pushedSeq after pushes"
+    );
+    ensure!(
+        pushed(&mut a, b.device())? == 0,
+        "pushedSeq of a device that sent nothing"
+    );
+    let snap = sealed(
+        owner_bytes(0),
+        a.device(),
+        doc,
+        Kind::Snapshot,
+        1,
+        Some(last),
+        1,
+        b"s",
+    );
+    let (seq, _) = a.snapshot(&snap).map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        pushed(&mut b, a.device())? == seq,
+        "pushedSeq counts snapshots"
+    );
+    Ok(())
+}
+
+fn embeddings_survive_compaction<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 0);
+    let doc = doc_id();
+    let c1 = put(&mut a, 0, doc, 1, "e1")?;
+    let emb = sealed(
+        owner_bytes(0),
+        a.device(),
+        doc,
+        Kind::Embedding,
+        1,
+        None,
+        1,
+        b"vector",
+    );
+    let e = stored(&mut a, &emb)?;
+    let snap = sealed(
+        owner_bytes(0),
+        a.device(),
+        doc,
+        Kind::Snapshot,
+        1,
+        Some(e),
+        1,
+        b"s",
+    );
+    a.snapshot(&snap).map_err(|e| format!("{e:?}"))?;
+    let ck = a.checkpoint().map_err(|e| format!("{e:?}"))?;
+    let (got, _) = pull_all(&mut a, ck.covers, 256).map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        got.iter().any(|(s, _)| *s == e),
+        "the embedding {e} was compacted away"
+    );
+    ensure!(
+        !got.iter().any(|(s, _)| *s == c1),
+        "the covered change {c1} was kept"
+    );
     Ok(())
 }

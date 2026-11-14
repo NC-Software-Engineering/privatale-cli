@@ -207,6 +207,8 @@ pub fn sync_error(e: SyncError) -> &'static str {
         SyncError::DeviceMismatch | SyncError::DeviceRevoked => "E_SYNC_DEVICE",
         SyncError::QuotaExceeded { .. } => "E_SYNC_QUOTA",
         SyncError::Transient => "E_SYNC_UNAVAILABLE",
+        SyncError::Tls => "E_SYNC_TLS",
+        SyncError::CursorAhead => "E_SYNC_AHEAD",
         _ => "E_SYNC_PROTOCOL",
     }
 }
@@ -329,27 +331,23 @@ pub fn join(
         }
     }
     let amk = amk.ok_or("E_RECOVERY_CODE")?;
-    // CONF-13/§6.1: later AMK versions are sealed to the recovery key.
+    // CONF-13/§6.1: later AMK versions are sealed to the recovery key, each
+    // with the previous version.
     let recovery_key = keyring::recovery_secret_key(&secret, owner, envelope_id);
     let mut ring = Ring::default();
-    for e in &envelopes {
-        if e.recipient_type != "recovery"
-            || e.key_version < 2
-            || e.recipient_id != uuid_string(&envelope_id)
-        {
-            continue;
-        }
-        let id = crate::sync_v1::wire::parse_uuid(&e.envelope_id).map_err(|_| "E_SYNC_PROTOCOL")?;
-        let bytes = b64_decode(&e.ciphertext).map_err(|_| "E_SYNC_PROTOCOL")?;
-        let k = amk_v1::device_open(
-            &keyring::context(owner, id, e.key_version),
-            &envelope_id,
-            &recovery_key,
-            &bytes,
-        )
-        .map_err(|_| "E_KEY_WRAP")?;
-        ring.insert(e.key_version, &k);
-    }
+    keyring::open_chain(
+        &mut ring,
+        &amk,
+        owner,
+        &envelopes,
+        keyring::RECOVERY,
+        envelope_id,
+        &recovery_key,
+    )
+    .map_err(|e| match e {
+        keyring::KeyError::Crypto => "E_KEY_WRAP",
+        _ => "E_SYNC_PROTOCOL",
+    })?;
     let keys = crate::profile::create(p, headless, password, owner, device, Some(&amk))?;
     let c = Config::read(p)?;
     let a = Account {

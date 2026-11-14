@@ -30,7 +30,9 @@ use std::{
     ptr::NonNull,
 };
 use zeroize::Zeroizing;
-pub const MAX_FRAME: usize = 2 * 1024 * 1024;
+/// One IPC frame: room for a full document (1.5 MiB of text) even when JSON
+/// escapes every character (`\u00XX`, 6 bytes), plus the envelope.
+pub const MAX_FRAME: usize = 10 * 1024 * 1024;
 pub fn harden() -> Result<()> {
     // SAFETY: process-local settings, no pointers retained or privilege escalation.
     unsafe {

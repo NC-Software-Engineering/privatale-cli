@@ -120,7 +120,8 @@
     "purged": [
       "00000000-0000-4000-8000-0000000000d2"
     ],
-    "headSeq": 11
+    "headSeq": 11,
+    "nextDoc": "00000000-0000-4000-8000-0000000000d2"
   },
   "ackRequest": {
     "deviceId": "00000000-0000-4000-8000-00000000de01",
@@ -132,13 +133,15 @@
         "deviceId": "00000000-0000-4000-8000-00000000de01",
         "status": "active",
         "lastSeenAt": "2026-01-01T00:00:00Z",
-        "stale": false
+        "stale": false,
+        "pushedSeq": 12
       },
       {
         "deviceId": "00000000-0000-4000-8000-00000000de02",
         "status": "revoked",
         "lastSeenAt": "2026-01-01T00:00:00Z",
-        "stale": false
+        "stale": false,
+        "pushedSeq": 0
       }
     ]
   },

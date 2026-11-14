@@ -384,6 +384,9 @@ pub struct CheckpointResponse {
     pub snapshots: Vec<PulledItem>,
     pub purged: Vec<String>,
     pub head_seq: u64,
+    /// Last `docId` of this page when more pages follow (§5.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_doc: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -428,6 +431,9 @@ pub struct DeviceInfo {
     pub status: String,
     pub last_seen_at: String,
     pub stale: bool,
+    /// Highest seq assigned to an item from this device (CONF-10).
+    #[serde(default)]
+    pub pushed_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -461,8 +467,10 @@ pub struct DevicesResponse {
     pub devices: Vec<DeviceInfo>,
 }
 
+/// An AMK envelope as stored and returned (response side; unknown fields
+/// ignored, §1).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Envelope {
     pub envelope_id: String,
     pub key_version: u32,
@@ -471,11 +479,46 @@ pub struct Envelope {
     pub ciphertext: String,
 }
 
+/// An envelope in a `PUT` (request side; unknown fields rejected).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvelopeEntry {
+    pub envelope_id: String,
+    pub key_version: u32,
+    pub recipient_type: String,
+    pub recipient_id: String,
+    pub ciphertext: String,
+}
+
+impl From<Envelope> for EnvelopeEntry {
+    fn from(e: Envelope) -> Self {
+        Self {
+            envelope_id: e.envelope_id,
+            key_version: e.key_version,
+            recipient_type: e.recipient_type,
+            recipient_id: e.recipient_id,
+            ciphertext: e.ciphertext,
+        }
+    }
+}
+
+impl From<EnvelopeEntry> for Envelope {
+    fn from(e: EnvelopeEntry) -> Self {
+        Self {
+            envelope_id: e.envelope_id,
+            key_version: e.key_version,
+            recipient_type: e.recipient_type,
+            recipient_id: e.recipient_id,
+            ciphertext: e.ciphertext,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvelopesRequest {
     pub device_id: String,
-    pub envelopes: Vec<Envelope>,
+    pub envelopes: Vec<EnvelopeEntry>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
