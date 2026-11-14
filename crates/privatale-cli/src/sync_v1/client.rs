@@ -322,6 +322,20 @@ impl<E: Exchange> Client<E> {
         Ok((r.seq, dup))
     }
 
+    /// The authenticated session's owner, used as the AAD `ownerId`.
+    pub fn account(&mut self) -> Result<[u8; 16], SyncError> {
+        let target = format!("/sync/v1/account?{}", self.device_query());
+        let r: AccountResponse = self
+            .call("GET", &target, None::<&()>, 200)?
+            .ok_or(SyncError::Protocol)?;
+        parse_uuid(&r.owner_id).map_err(|_| SyncError::Protocol)
+    }
+
+    /// Replace the AAD owner after learning it from [`Client::account`].
+    pub fn set_owner(&mut self, owner: [u8; 16]) {
+        self.owner = owner;
+    }
+
     pub fn ack(&mut self, seq: u64) -> Result<(), SyncError> {
         let req = AckRequest {
             device_id: uuid_string(&self.device),

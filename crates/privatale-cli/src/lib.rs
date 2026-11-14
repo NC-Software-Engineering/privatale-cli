@@ -16,6 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Experimental Linux local CLI and agent. No remote authentication or HTTP transport.
 #![cfg(target_os = "linux")]
+mod account;
 mod agent;
 // Key material must not pass through glibc's userspace getrandom cache, which
 // lives in a kernel-droppable mapping the agent cannot mlock (memory_lock.rs).
@@ -33,6 +34,7 @@ mod memory_lock;
 mod profile;
 mod secret_service;
 mod secure;
+pub mod sync_engine;
 pub mod sync_v1;
 mod wire;
 pub type Result<T> = std::result::Result<T, &'static str>;

@@ -193,7 +193,14 @@ lost. Concurrent snapshots are both stored; the one with the larger
 `409 doc_purged`, `409 stale_epoch` and `400 invalid_request` (covers out of
 range) returned as the whole response.
 
-### 5.5 `POST /sync/v1/ack`
+### 5.5 `GET /sync/v1/account?deviceId=`
+
+Response `200`: `{"ownerId": "uuid"}`, the owner of the authenticated session.
+Clients use it as the `ownerId` input of every item AAD, so all devices of one
+account derive the same AAD. It is not a selector: no request ever names an
+owner, and the value grants nothing by itself.
+
+### 5.6 `POST /sync/v1/ack`
 
 Request: `{"deviceId": "uuid", "seq": 30}`. Response `204`. Records how far the
 device has processed (`ackSeq`). The value never moves backward, and a value of

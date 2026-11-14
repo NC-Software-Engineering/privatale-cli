@@ -190,6 +190,29 @@ fn dispatch(
             "restored: fresh device/peer; remote enrollment is not configured".into(),
         ));
     }
+    if r.op == "account-create" || r.op == "account-join" {
+        if config.is_some() {
+            return Err("E_EXISTS");
+        }
+        let reply = if r.op == "account-create" {
+            let code =
+                crate::account::create(p, r.headless, &r.password, &r.server, &r.ca, &r.token)?;
+            Reply::success(code.to_string())
+        } else {
+            crate::account::join(
+                p,
+                r.headless,
+                &r.password,
+                &r.server,
+                &r.ca,
+                &r.token,
+                &r.code,
+            )?;
+            Reply::success("joined".into())
+        };
+        *config = Some(Config::read(p)?);
+        return Ok(reply);
+    }
     if r.op == "status" {
         return Ok(Reply::success(
             if active.is_some() {
@@ -236,7 +259,10 @@ fn dispatch(
         });
         return Ok(Reply::success("unlocked".into()));
     }
-    if !r.password.is_empty() {
+    if !r.password.is_empty() || !r.token.is_empty() || !r.server.is_empty() || !r.ca.is_empty() {
+        return Err("E_PROTOCOL");
+    }
+    if r.op != "account-confirm" && !r.code.is_empty() {
         return Err("E_PROTOCOL");
     }
     let a = active.as_mut().ok_or("E_LOCKED")?;
@@ -316,6 +342,40 @@ fn dispatch(
                 .local_commit(&e.entry, Some(e.revision), a.keys.amk(), 1)
                 .safe("E_STORE")?;
             Reply::success("saved".into())
+        }
+        "account-confirm" => {
+            let c = config.as_ref().ok_or("E_PROFILE")?;
+            crate::account::confirm(p, c, &a.keys, &r.code)?;
+            Reply::success("confirmed".into())
+        }
+        "sync" => {
+            let c = config.as_ref().ok_or("E_PROFILE")?;
+            let account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
+            if account.pending_recovery.is_some() {
+                return Err("E_NOT_CONFIRMED");
+            }
+            let mut client = crate::account::client(
+                &account.server,
+                &account.ca_pem,
+                &account.token,
+                c.device,
+                c.owner,
+            )?;
+            let summary = crate::sync_engine::Engine {
+                dir: &p.store(),
+                owner: c.owner,
+                store: &mut a.store,
+                amk: a.keys.amk(),
+                client: &mut client,
+                now: now_ms()? / 1000,
+            }
+            .round()
+            .map_err(|e| match e {
+                crate::sync_engine::Failure::Sync(e) => crate::account::sync_error(e),
+                crate::sync_engine::Failure::Crypto => "E_CRYPTO",
+                crate::sync_engine::Failure::Store => "E_STORE",
+            })?;
+            Reply::success(serde_json::to_string(&summary).safe("E_PROTOCOL")?)
         }
         _ => return Err("E_COMMAND"),
     };

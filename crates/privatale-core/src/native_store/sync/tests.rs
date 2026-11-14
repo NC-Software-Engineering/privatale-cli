@@ -627,6 +627,80 @@ fn push_outbox(f: &Fixture, s: &mut SyncStore, relay: &mut MemoryRelay) -> Vec<D
     out
 }
 #[test]
+fn server_attested_empty_numbers_are_skipped_only_up_to_received_items() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let mut a = fa.create();
+    let mut b =
+        SyncStore::new(Store::create(&fb.path(), &K, O, [7; 16], M, budget()).unwrap()).unwrap();
+    let mut relay = MemoryRelay::new(O);
+    let e = doc(&a);
+    a.local_commit(&e, None, &A, 1).unwrap();
+    let mut items = push_outbox(&fa, &mut a, &mut relay);
+    for n in 0..2 {
+        let mut d = a.load(ID).unwrap().unwrap();
+        d.entry.splice(0, 0, &n.to_string()).unwrap();
+        a.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+        items.extend(push_outbox(&fa, &mut a, &mut relay));
+    }
+    assert_eq!(items.iter().map(|d| d.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    // The server compacts 2..3 under a snapshot at seq 4 that covers 3.
+    let current = a.load(ID).unwrap().unwrap().entry;
+    let packet = current.snapshot().unwrap();
+    let context = sync_item_v1::Context {
+        owner_id: O,
+        doc_id: ID,
+        item_id: [44; 16],
+        device_id: D,
+        key_version: 1,
+        kind: sync_item_v1::Kind::Snapshot,
+        epoch: packet.epoch,
+        covers_up_to_seq: Some(3),
+    };
+    let snapshot = Delivery {
+        seq: 4,
+        item: EncryptedItem {
+            ciphertext: sync_item_v1::seal(&A, &context, &packet.bytes).unwrap(),
+            context,
+        },
+    };
+    // Page (0, 6]: 1 and the snapshot are visible; 2..3 removed; 5..6 never assigned.
+    fb.transport().receive(&items[0]).unwrap();
+    fb.transport().receive(&snapshot).unwrap();
+    assert_eq!(b.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    assert_eq!(b.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
+    assert_eq!(
+        b.skip_empty(6).unwrap(),
+        3,
+        "must stop before the received item"
+    );
+    assert_eq!(b.apply_next(&A, 1).unwrap(), ApplyResult::Applied(4));
+    assert_eq!(b.skip_empty(1).unwrap(), 4, "never moves backward");
+    assert_eq!(b.skip_empty(6).unwrap(), 6);
+    assert_eq!(b.cursor().unwrap(), 6);
+    assert_eq!(
+        b.load(ID).unwrap().unwrap().entry.markdown(),
+        current.markdown()
+    );
+    assert_eq!(
+        fb.transport().receive(&items[1]),
+        Err(Error::InvalidSequence)
+    );
+    let late = Delivery {
+        seq: 5,
+        item: items[2].item.clone(),
+    };
+    assert_eq!(fb.transport().receive(&late), Err(Error::InvalidSequence));
+    assert_eq!(
+        fb.transport().receive(&snapshot),
+        Ok(false),
+        "retried handled item is idempotent"
+    );
+    assert_eq!(
+        b.skip_empty(i64::MAX as u64 + 1),
+        Err(Error::InvalidSequence)
+    );
+}
+#[test]
 fn three_durable_clients_relay_retry_reorder_restart_epoch_and_offline_copy_converge() {
     let fixtures = [Fixture::new(), Fixture::new(), Fixture::new()];
     let mut clients: Vec<_> = fixtures

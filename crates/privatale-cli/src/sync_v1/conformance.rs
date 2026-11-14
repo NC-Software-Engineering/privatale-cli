@@ -190,6 +190,7 @@ pub fn run_all<H: Harness>(h: &mut H) -> Vec<(&'static str, Outcome)> {
     }
     run!(
         roundtrip_preserves_aad_fields,
+        account_is_the_session_owner,
         push_is_idempotent_by_item_id,
         backlog_pages_by_limit,
         batch_and_request_limits,
@@ -235,6 +236,20 @@ fn roundtrip_preserves_aad_fields<H: Harness>(h: &mut H) -> Outcome {
             "payload/AAD mismatch at {seq}"
         );
     }
+    Ok(())
+}
+
+fn account_is_the_session_owner<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 0);
+    let mut b = device(h, 0);
+    let mut c = device(h, 1);
+    let (oa, ob, oc) = (
+        a.account().map_err(|e| format!("{e:?}"))?,
+        b.account().map_err(|e| format!("{e:?}"))?,
+        c.account().map_err(|e| format!("{e:?}"))?,
+    );
+    ensure!(oa == ob, "two sessions of one owner disagree");
+    ensure!(oa != oc && oa != [0; 16], "owners not distinct");
     Ok(())
 }
 

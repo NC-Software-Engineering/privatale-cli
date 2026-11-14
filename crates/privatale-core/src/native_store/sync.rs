@@ -657,6 +657,53 @@ impl SyncStore {
         }
         tx.commit().map_err(|_| Error::Database)
     }
+    /// Server-attested empty numbers (SYNC-03). An authenticated pull page for
+    /// `(since, through]` lists every visible item, so a number in that range
+    /// without a received inbox row was removed or never assigned. Call only
+    /// after the page's items were durably received. Advances the cursor across
+    /// such numbers, stopping before the first received item and never past
+    /// `through`; a later delivery of a skipped number is refused. Returns the
+    /// new cursor.
+    pub fn skip_empty(&mut self, through: u64) -> Result<u64, Error> {
+        if through > i64::MAX as u64 {
+            return Err(Error::InvalidSequence);
+        }
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        let current = cursor(&tx)?;
+        if through <= current {
+            return Ok(current);
+        }
+        let next: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT min(seq) FROM mailbox.inbox WHERE seq>?1",
+                [current.to_be_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .map_err(|_| Error::Database)?;
+        let target = match next.map(number).transpose()? {
+            Some(n) => through.min(n - 1),
+            None => through,
+        };
+        if target > current {
+            tx.execute(
+                "UPDATE identity SET cursor=?1 WHERE id=1",
+                [target.to_be_bytes().as_slice()],
+            )
+            .map_err(|_| Error::Database)?;
+            tx.execute(
+                "UPDATE mailbox.transport SET floor=?1 WHERE id=1",
+                [target.to_be_bytes().as_slice()],
+            )
+            .map_err(|_| Error::Database)?;
+        }
+        tx.commit().map_err(|_| Error::Database)?;
+        Ok(target.max(current))
+    }
     pub fn apply_next(&mut self, amk: &[u8; 32], version: u32) -> Result<ApplyResult, Error> {
         self.apply_hook(amk, version, |_| {})
     }

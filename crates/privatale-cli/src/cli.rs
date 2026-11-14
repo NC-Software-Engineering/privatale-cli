@@ -39,7 +39,7 @@ use zeroize::{Zeroize, Zeroizing};
 #[command(
     name = "privatale",
     version,
-    about = "Експериментален локален Linux CLI; няма отдалечен login/sync."
+    about = "Експериментален Linux CLI; sync само към изрично подаден тестов сървър, без Google вход."
 )]
 struct Args {
     #[arg(long, default_value = "default", global = true)]
@@ -89,6 +89,50 @@ enum Action {
     },
     Rm {
         id: String,
+    },
+    /// Свързване на профила с акаунт на sync сървър (код за възстановяване).
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+    /// Един sync кръг: изпращане, изтегляне и прилагане (агентът трябва да е отключен).
+    Sync,
+}
+#[derive(Subcommand)]
+enum AccountAction {
+    /// Първи профил на акаунта: нов AMK и еднократен код за възстановяване.
+    Create {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        ca: PathBuf,
+        /// Файл (само за собственика) с native access token; никога в аргумент.
+        #[arg(long)]
+        token_file: PathBuf,
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// KEY-05: активиране след повторно въвеждане на кода.
+    Confirm {
+        #[arg(long)]
+        code_stdin: bool,
+    },
+    /// Нов профил в съществуващ акаунт чрез кода за възстановяване.
+    Join {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        ca: PathBuf,
+        #[arg(long)]
+        token_file: PathBuf,
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        code_stdin: bool,
     },
 }
 #[derive(Subcommand)]
@@ -240,6 +284,56 @@ pub fn run() -> Result<()> {
             }
             emit(request(&p, r)?, true)
         }
+        Action::Account {
+            action:
+                AccountAction::Create {
+                    server,
+                    ca,
+                    token_file,
+                    headless,
+                    password_stdin,
+                },
+        } => {
+            let pass = new_password(headless, password_stdin)?;
+            let mut r = account_request("account-create", &server, &ca, &token_file)?;
+            r.headless = headless;
+            r.password = pass.to_string();
+            start(&p, 900)?;
+            let reply = request(&p, r)?;
+            check(&reply)?;
+            eprintln!(
+                "Код за възстановяване: запишете го сега, показва се само веднъж. Без него и без устройства данните се губят. Акаунтът се активира с `privatale account confirm`."
+            );
+            output(&reply.body)?;
+            output("\n")
+        }
+        Action::Account {
+            action: AccountAction::Confirm { code_stdin },
+        } => {
+            let mut r = Request::new("account-confirm");
+            r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
+            emit(request(&p, r)?, true)
+        }
+        Action::Account {
+            action:
+                AccountAction::Join {
+                    server,
+                    ca,
+                    token_file,
+                    headless,
+                    password_stdin,
+                    code_stdin,
+                },
+        } => {
+            let pass = new_password(headless, password_stdin)?;
+            let mut r = account_request("account-join", &server, &ca, &token_file)?;
+            r.headless = headless;
+            r.password = pass.to_string();
+            r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
+            start(&p, 900)?;
+            emit(request(&p, r)?, true)
+        }
+        Action::Sync => emit(request(&p, Request::new("sync"))?, true),
         Action::Lock => emit(request(&p, Request::new("lock"))?, true),
         Action::Status => emit(request(&p, Request::new("status"))?, true),
         Action::List => emit(request(&p, Request::new("list"))?, true),
@@ -326,6 +420,19 @@ fn check(r: &Reply) -> Result<()> {
         "E_ENCRYPTED_ONLY" => "E_ENCRYPTED_ONLY",
         "E_MLOCK" => "E_MLOCK",
         "E_DOCUMENT" => "E_DOCUMENT",
+        "E_ACCOUNT_EXISTS" => "E_ACCOUNT_EXISTS",
+        "E_RECOVERY_CODE" => "E_RECOVERY_CODE",
+        "E_NO_ACCOUNT" => "E_NO_ACCOUNT",
+        "E_NOT_CONFIRMED" => "E_NOT_CONFIRMED",
+        "E_ALREADY_CONFIRMED" => "E_ALREADY_CONFIRMED",
+        "E_SYNC_AUTH" => "E_SYNC_AUTH",
+        "E_SYNC_DEVICE" => "E_SYNC_DEVICE",
+        "E_SYNC_QUOTA" => "E_SYNC_QUOTA",
+        "E_SYNC_UNAVAILABLE" => "E_SYNC_UNAVAILABLE",
+        "E_SYNC_PROTOCOL" => "E_SYNC_PROTOCOL",
+        "E_SERVER" => "E_SERVER",
+        "E_ACCOUNT" => "E_ACCOUNT",
+        "E_CRYPTO" => "E_CRYPTO",
         _ => "E_AGENT",
     })
 }
@@ -403,7 +510,46 @@ impl Drop for Echo {
         }
     }
 }
+/// Same policy as `profile init`: headless needs a password (twice on a TTY).
+fn new_password(headless: bool, from_stdin: bool) -> Result<Zeroizing<String>> {
+    if !headless {
+        if from_stdin {
+            return Err("E_BACKEND");
+        }
+        return Ok(Zeroizing::new(String::new()));
+    }
+    let pass = password(from_stdin)?;
+    if !from_stdin && *password(false)? != *pass {
+        return Err("E_PASSWORD_MISMATCH");
+    }
+    Ok(pass)
+}
+/// Server URL and CA are public; the token is read from an owner-only file.
+fn account_request(
+    op: &str,
+    server: &str,
+    ca: &std::path::Path,
+    token: &std::path::Path,
+) -> Result<Request> {
+    let ca_pem = std::fs::read(ca).safe("E_CA")?;
+    if ca_pem.len() > 64 * 1024 {
+        return Err("E_CA");
+    }
+    let token = secure::read(token).map_err(|_| "E_TOKEN_FILE")?;
+    let token = std::str::from_utf8(&token).safe("E_TOKEN_FILE")?.trim();
+    if token.is_empty() || token.len() > 4096 || token.bytes().any(|b| !b.is_ascii_graphic()) {
+        return Err("E_TOKEN_FILE");
+    }
+    let mut r = Request::new(op);
+    r.server = server.into();
+    r.ca = String::from_utf8(ca_pem).safe("E_CA")?;
+    r.token = token.into();
+    Ok(r)
+}
 fn password(from_stdin: bool) -> Result<Zeroizing<String>> {
+    secret(from_stdin, "Парола: ")
+}
+fn secret(from_stdin: bool, prompt: &str) -> Result<Zeroizing<String>> {
     let mut tty;
     let mut stdin = std::io::stdin();
     let mut echo = None;
@@ -429,7 +575,7 @@ fn password(from_stdin: bool) -> Result<Zeroizing<String>> {
             fd: tty.as_raw_fd(),
             old,
         });
-        tty.write_all("Парола: ".as_bytes()).safe("E_TTY")?;
+        tty.write_all(prompt.as_bytes()).safe("E_TTY")?;
         &mut tty
     };
     let mut b = Zeroizing::new(Vec::new());

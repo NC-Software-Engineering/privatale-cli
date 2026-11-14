@@ -333,6 +333,21 @@ impl MemoryServer {
                 )?;
                 Ok(self.checkpoint(owner))
             }
+            ("GET", ["sync", "v1", "account"]) => {
+                let q = query(q, &["deviceId"])?;
+                self.admit(
+                    token,
+                    owner,
+                    sid,
+                    q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
+                )?;
+                Ok(json(
+                    200,
+                    &AccountResponse {
+                        owner_id: uuid_string(&owner),
+                    },
+                ))
+            }
             ("POST", ["sync", "v1", "snapshot"]) => {
                 let r: SnapshotRequest = parse(body)?;
                 let (device, _) = self.admit(token, owner, sid, &r.device_id)?;

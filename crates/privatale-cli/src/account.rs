@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 NC Software Engineering
+//
+// This file is part of privatale-cli.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! Account binding of a profile: the sealed sync credential and the recovery
+//! code that lets another profile join the same account (KEY-05/06).
+//!
+//! The credential file holds the server, its CA, the native access token and
+//! (until confirmed) the pending recovery secret. It is sealed with a key
+//! derived from the AMK, so only the unlocked agent can read it.
+use crate::{
+    Result, Safe,
+    profile::{Config, Paths},
+    secure::{self, Keys},
+    sync_v1::{
+        client::{Client, SyncError},
+        http::HttpExchange,
+        wire::{Envelope, b64_decode, b64_encode, uuid_string},
+    },
+};
+use privatale_core::{amk_v1, envelope};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+const CREDENTIAL_ITEM: [u8; 16] = *b"privatale-acct-1";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Account {
+    pub version: u32,
+    pub server: String,
+    pub ca_pem: String,
+    pub token: String,
+    pub recovery_envelope: [u8; 16],
+    /// Present until `account confirm` uploads the recovery envelope.
+    pub pending_recovery: Option<[u8; 32]>,
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        self.token.zeroize();
+        self.pending_recovery.zeroize();
+    }
+}
+
+/// The device id is bound to the session by the first server request, so a
+/// retried create/join after a failure must reuse it. Not secret.
+fn pending_device(p: &Paths) -> Result<[u8; 16]> {
+    let path = p.root().join("device.pending");
+    if path.exists() {
+        let raw = secure::read(&path)?;
+        return crate::id(std::str::from_utf8(&raw).safe("E_PROFILE")?.trim());
+    }
+    let device = crate::uuid()?;
+    secure::create(&path, crate::hex(&device).as_bytes())?;
+    Ok(device)
+}
+
+fn clear_pending_device(p: &Paths) {
+    let _ = std::fs::remove_file(p.root().join("device.pending"));
+}
+
+fn file(p: &Paths) -> std::path::PathBuf {
+    p.root().join("account.pte")
+}
+
+fn key(c: &Config, k: &Keys) -> Zeroizing<[u8; 32]> {
+    let mut info = b"privatale/linux/account-credential/v1\0".to_vec();
+    info.extend(c.owner);
+    info.extend(c.store_id);
+    amk_v1::hkdf_key(k.amk(), None, &info)
+}
+
+fn context(c: &Config) -> envelope::Context {
+    envelope::Context {
+        owner_id: c.owner.to_vec(),
+        doc_id: c.store_id,
+        item_id: CREDENTIAL_ITEM,
+        key_version: 1,
+        format_version: 0,
+    }
+}
+
+pub fn save(p: &Paths, c: &Config, k: &Keys, a: &Account) -> Result<()> {
+    let plain = Zeroizing::new(serde_json::to_vec(a).safe("E_ACCOUNT")?);
+    let nonce: [u8; 24] = crate::random()?;
+    let sealed =
+        envelope::seal_with_nonce(&key(c, k), &nonce, &context(c), &plain).safe("E_ACCOUNT")?;
+    secure::replace(&file(p), &sealed)
+}
+
+pub fn load(p: &Paths, c: &Config, k: &Keys) -> Result<Option<Account>> {
+    if !file(p).exists() {
+        return Ok(None);
+    }
+    let sealed = secure::read(&file(p))?;
+    let plain = Zeroizing::new(envelope::open(&key(c, k), &context(c), &sealed).safe("E_ACCOUNT")?);
+    let a: Account = serde_json::from_slice(&plain).safe("E_ACCOUNT")?;
+    if a.version != 1 {
+        return Err("E_ACCOUNT");
+    }
+    Ok(Some(a))
+}
+
+/// 32 bytes as 16 dash-separated groups of four lowercase hex digits.
+pub fn format_code(secret: &[u8; 32]) -> Zeroizing<String> {
+    let hex = Zeroizing::new(crate::hex(secret));
+    let mut out = Zeroizing::new(String::with_capacity(79));
+    for (i, chunk) in hex.as_bytes().chunks(4).enumerate() {
+        if i > 0 {
+            out.push('-');
+        }
+        out.push_str(std::str::from_utf8(chunk).expect("hex"));
+    }
+    out
+}
+
+/// Accepts the printed form with or without dashes/spaces, any case.
+pub fn parse_code(code: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let digits: Zeroizing<String> = Zeroizing::new(
+        code.chars()
+            .filter(|c| !matches!(c, '-' | ' '))
+            .map(|c| c.to_ascii_lowercase())
+            .collect(),
+    );
+    if digits.len() != 64 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("E_RECOVERY_CODE");
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&digits[i * 2..i * 2 + 2], 16).safe("E_RECOVERY_CODE")?;
+    }
+    Ok(out)
+}
+
+fn recovery_context(owner: [u8; 16], envelope: [u8; 16]) -> amk_v1::Context {
+    amk_v1::Context {
+        owner_id: owner,
+        envelope_id: envelope,
+        format_version: 1,
+        amk_version: 1,
+    }
+}
+
+pub fn client(
+    server: &str,
+    ca: &str,
+    token: &str,
+    device: [u8; 16],
+    owner: [u8; 16],
+) -> Result<Client<HttpExchange>> {
+    let ex = HttpExchange::new(server, ca.as_bytes()).map_err(|_| "E_SERVER")?;
+    Ok(Client::new(
+        ex,
+        Zeroizing::new(token.to_string()),
+        device,
+        owner,
+    ))
+}
+
+pub fn sync_error(e: SyncError) -> &'static str {
+    match e {
+        SyncError::Unauthenticated => "E_SYNC_AUTH",
+        SyncError::DeviceMismatch | SyncError::DeviceRevoked => "E_SYNC_DEVICE",
+        SyncError::QuotaExceeded { .. } => "E_SYNC_QUOTA",
+        SyncError::Transient => "E_SYNC_UNAVAILABLE",
+        _ => "E_SYNC_PROTOCOL",
+    }
+}
+
+/// First profile of an account. Refuses if the account already has a recovery
+/// envelope (use join). Returns the one-time recovery code to show.
+pub fn create(
+    p: &Paths,
+    headless: bool,
+    password: &str,
+    server: &str,
+    ca: &str,
+    token: &str,
+) -> Result<Zeroizing<String>> {
+    if p.config().exists() {
+        return Err("E_EXISTS");
+    }
+    let device = pending_device(p)?;
+    let mut remote = client(server, ca, token, device, [0; 16])?;
+    let owner = remote.account().map_err(sync_error)?;
+    if remote
+        .envelopes(1)
+        .map_err(sync_error)?
+        .iter()
+        .any(|e| e.recipient_type == "recovery")
+    {
+        return Err("E_ACCOUNT_EXISTS");
+    }
+    let keys = crate::profile::create(p, headless, password, owner, device, None)?;
+    let c = Config::read(p)?;
+    let secret: [u8; 32] = crate::random()?;
+    let code = format_code(&secret);
+    let a = Account {
+        version: 1,
+        server: server.into(),
+        ca_pem: ca.into(),
+        token: token.into(),
+        recovery_envelope: crate::uuid()?,
+        pending_recovery: Some(secret),
+    };
+    save(p, &c, &keys, &a)?;
+    clear_pending_device(p);
+    Ok(code)
+}
+
+/// KEY-05: the account is not active until the user re-enters the code. Only
+/// then is the recovery envelope uploaded and the pending secret forgotten.
+pub fn confirm(p: &Paths, c: &Config, k: &Keys, code: &str) -> Result<()> {
+    let mut a = load(p, c, k)?.ok_or("E_NO_ACCOUNT")?;
+    let given = parse_code(code)?;
+    let pending = a.pending_recovery.ok_or("E_ALREADY_CONFIRMED")?;
+    if subtle_eq(&pending, &given) != 1 {
+        return Err("E_RECOVERY_CODE");
+    }
+    let sealed = amk_v1::recovery_seal(
+        &recovery_context(c.owner, a.recovery_envelope),
+        &pending,
+        k.amk(),
+    )
+    .safe("E_KEY_WRAP")?;
+    let mut remote = client(&a.server, &a.ca_pem, &a.token, c.device, c.owner)?;
+    remote
+        .put_envelopes(vec![Envelope {
+            envelope_id: uuid_string(&a.recovery_envelope),
+            key_version: 1,
+            recipient_type: "recovery".into(),
+            recipient_id: uuid_string(&a.recovery_envelope),
+            ciphertext: b64_encode(&sealed),
+        }])
+        .map_err(sync_error)?;
+    a.pending_recovery = None;
+    save(p, c, k, &a)
+}
+
+fn subtle_eq(a: &[u8; 32], b: &[u8; 32]) -> u8 {
+    let mut d = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        d |= x ^ y;
+    }
+    u8::from(d == 0)
+}
+
+/// Another profile joins with the recovery code: fetch the recovery envelope,
+/// open the AMK and create a local profile for the account owner.
+pub fn join(
+    p: &Paths,
+    headless: bool,
+    password: &str,
+    server: &str,
+    ca: &str,
+    token: &str,
+    code: &str,
+) -> Result<()> {
+    if p.config().exists() {
+        return Err("E_EXISTS");
+    }
+    let secret = parse_code(code)?;
+    let device = pending_device(p)?;
+    let mut remote = client(server, ca, token, device, [0; 16])?;
+    let owner = remote.account().map_err(sync_error)?;
+    let mut amk = None;
+    let mut envelope_id = [0; 16];
+    for e in remote.envelopes(1).map_err(sync_error)? {
+        if e.recipient_type != "recovery" || e.key_version != 1 {
+            continue;
+        }
+        let id = crate::sync_v1::wire::parse_uuid(&e.envelope_id).map_err(|_| "E_SYNC_PROTOCOL")?;
+        let bytes = b64_decode(&e.ciphertext).map_err(|_| "E_SYNC_PROTOCOL")?;
+        if let Ok(k) = amk_v1::recovery_open(&recovery_context(owner, id), &secret, &bytes) {
+            amk = Some(k);
+            envelope_id = id;
+            break;
+        }
+    }
+    let amk = amk.ok_or("E_RECOVERY_CODE")?;
+    let keys = crate::profile::create(p, headless, password, owner, device, Some(&amk))?;
+    let c = Config::read(p)?;
+    let a = Account {
+        version: 1,
+        server: server.into(),
+        ca_pem: ca.into(),
+        token: token.into(),
+        recovery_envelope: envelope_id,
+        pending_recovery: None,
+    };
+    save(p, &c, &keys, &a)?;
+    clear_pending_device(p);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_code_round_trips_and_rejects_malformed_input() {
+        let secret: [u8; 32] = core::array::from_fn(|i| (i * 37) as u8);
+        let code = format_code(&secret);
+        assert_eq!(code.len(), 79);
+        assert_eq!(code.matches('-').count(), 15);
+        assert_eq!(*parse_code(&code).unwrap(), secret);
+        assert_eq!(
+            *parse_code(&code.to_uppercase().replace('-', " ")).unwrap(),
+            secret
+        );
+        let wrong = format!("g{}", &code[1..]);
+        for bad in [
+            "",
+            "abc",
+            &code[..78],
+            &format!("{}0", code.as_str()),
+            &wrong,
+        ] {
+            assert!(parse_code(bad).is_err(), "{bad}");
+        }
+        assert_eq!(subtle_eq(&secret, &secret), 1);
+        let mut other = secret;
+        other[31] ^= 1;
+        assert_eq!(subtle_eq(&secret, &other), 0);
+    }
+}

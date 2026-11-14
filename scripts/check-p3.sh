@@ -34,4 +34,4 @@ locks=list((pathlib.Path.home()/'.cargo/registry/src').glob('*/oo7-daemon-0.7.1/
 if len(locks)!=1: raise SystemExit('Expected exactly one pinned provider tool lock')
 subprocess.run(['.tools/bin/cargo-audit','audit','--file',str(locks[0])],check=True)
 AUDIT
-echo 'PASS local Linux CLI/agent P3; remote HTTP/account operations are not implemented'
+echo 'PASS local Linux CLI/agent P3; account/sync transport is checked by the P4 checks'

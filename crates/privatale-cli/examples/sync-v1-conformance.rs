@@ -120,6 +120,23 @@ fn main() {
         secret,
         agent,
     };
+    // `--mint <slot> <file>`: write one synthetic session token to an
+    // owner-only file for CLI end-to-end tests, then exit.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 4 && args[1] == "--mint" {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let slot: u8 = args[2].parse().expect("slot");
+        let (_, token) = remote.session(slot);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&args[3])
+            .expect("token file");
+        f.write_all(token.as_bytes()).expect("write token");
+        return;
+    }
     let results = run_all(&mut remote);
     let mut failed = 0;
     for (name, r) in &results {

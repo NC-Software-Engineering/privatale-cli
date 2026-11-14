@@ -34,6 +34,15 @@ pub struct Request {
     pub date: String,
     pub revision: Option<u64>,
     pub password: String,
+    /// Account operations only: server URL, CA PEM, native token, recovery code.
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub ca: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub code: String,
 }
 impl Request {
     pub fn new(op: &str) -> Self {
@@ -46,6 +55,10 @@ impl Request {
             date: String::new(),
             revision: None,
             password: String::new(),
+            server: String::new(),
+            ca: String::new(),
+            token: String::new(),
+            code: String::new(),
         }
     }
 }
@@ -53,6 +66,8 @@ impl Drop for Request {
     fn drop(&mut self) {
         self.password.zeroize();
         self.body.zeroize();
+        self.token.zeroize();
+        self.code.zeroize();
     }
 }
 #[derive(Serialize, Deserialize)]

@@ -229,6 +229,27 @@ pub fn unlock(p: &Paths, c: &Config, password: &str) -> Result<Keys> {
     Ok(k)
 }
 pub(crate) fn init(p: &Paths, headless: bool, password: &str) -> Result<()> {
+    drop(create(
+        p,
+        headless,
+        password,
+        crate::uuid()?,
+        crate::uuid()?,
+        None,
+    )?);
+    Ok(())
+}
+/// Create the local profile. `owner` is a random local id for an offline
+/// profile, or the account owner for a synced one; `amk` is supplied only when
+/// joining an existing account. Returns the still-pinned keys for the caller.
+pub(crate) fn create(
+    p: &Paths,
+    headless: bool,
+    password: &str,
+    owner: [u8; 16],
+    device: [u8; 16],
+    amk: Option<&[u8; 32]>,
+) -> Result<secure::PinnedKeys> {
     if p.config().exists() {
         return Err("E_EXISTS");
     }
@@ -237,12 +258,18 @@ pub(crate) fn init(p: &Paths, headless: bool, password: &str) -> Result<()> {
     } else if !password.is_empty() {
         return Err("E_BACKEND");
     }
+    if owner == [0; 16] || device == [0; 16] {
+        return Err("E_PROFILE");
+    }
     let mut k = Keys::new()?;
     getrandom::fill(k.bytes()).safe("E_ENTROPY")?;
+    if let Some(amk) = amk {
+        k.bytes()[..32].copy_from_slice(amk);
+    }
     let mut c = Config {
         version: 1,
-        owner: crate::uuid()?,
-        device: crate::uuid()?,
+        owner,
+        device,
         store_id: crate::uuid()?,
         credential: crate::uuid()?,
         headless,
@@ -267,9 +294,8 @@ pub(crate) fn init(p: &Paths, headless: bool, password: &str) -> Result<()> {
     store.protect_memory().safe("E_MEMORY")?;
     drop(SyncStore::new(store).safe("E_STORE")?);
     persist_vault(p, &c, wrapped_marker)?;
-    let result = secure::create(&p.config(), &serde_json::to_vec(&c).safe("E_PROFILE")?);
-    drop(k);
-    result
+    secure::create(&p.config(), &serde_json::to_vec(&c).safe("E_PROFILE")?)?;
+    Ok(k)
 }
 pub(crate) fn restore(p: &Paths, password: &str) -> Result<()> {
     let mut c = Config::read(p)?;
