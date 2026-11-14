@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 NC Software Engineering
+//
+// This file is part of privatale-cli.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//! Typed `/sync/v1` client over any [`Exchange`]: the same JSON code path talks
+//! to the in-memory reference server and to a real HTTPS server.
+use super::{server::MemoryServer, wire::*};
+use privatale_core::native_store::{Delivery, EncryptedItem};
+use serde::{Serialize, de::DeserializeOwned};
+use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncError {
+    Unauthenticated,
+    DeviceMismatch,
+    DeviceRevoked,
+    CursorExpired {
+        min_seq: u64,
+    },
+    QuotaExceeded {
+        used: u64,
+        quota: u64,
+    },
+    BatchTooLarge,
+    InvalidRequest,
+    NotFound,
+    DocPurged,
+    StaleEpoch,
+    Conflict,
+    /// Connection failure, `429` or `5xx`: safe to retry with backoff.
+    Transient,
+    /// The server broke the contract (malformed or inconsistent response).
+    Protocol,
+}
+
+/// One HTTP-shaped request/response exchange. Implementations never log the
+/// bearer token or bodies.
+pub trait Exchange {
+    fn send(
+        &mut self,
+        method: &str,
+        target: &str,
+        bearer: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), SyncError>;
+}
+
+/// The reference server shared between simulated devices (and threads).
+#[derive(Clone, Default)]
+pub struct Shared(pub Arc<Mutex<MemoryServer>>);
+
+impl Shared {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(MemoryServer::new())))
+    }
+}
+
+impl Exchange for Shared {
+    fn send(
+        &mut self,
+        method: &str,
+        target: &str,
+        bearer: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), SyncError> {
+        let r = self.0.lock().map_err(|_| SyncError::Transient)?.handle(
+            method,
+            target,
+            Some(bearer),
+            body.unwrap_or(&[]),
+        );
+        Ok((r.status, r.body))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushStatus {
+    Stored,
+    Duplicate,
+    DocPurged,
+    StaleEpoch,
+    EpochAhead,
+    ItemConflict,
+    NotProcessed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushOutcome {
+    pub item_id: [u8; 16],
+    pub seq: Option<u64>,
+    pub status: PushStatus,
+}
+
+pub struct Page {
+    pub deliveries: Vec<Delivery>,
+    pub next_since: u64,
+    pub head_seq: u64,
+    pub more: bool,
+}
+
+pub struct CheckpointData {
+    pub covers: u64,
+    pub snapshots: Vec<Delivery>,
+    pub purged: Vec<[u8; 16]>,
+    pub head_seq: u64,
+}
+
+pub struct Client<E: Exchange> {
+    ex: E,
+    token: Zeroizing<String>,
+    device: [u8; 16],
+    owner: [u8; 16],
+}
+
+fn status_error(status: u16, body: &[u8]) -> SyncError {
+    let e: Option<ErrorBody> = serde_json::from_slice(body).ok();
+    let code = e.as_ref().map_or("", |e| e.error.as_str());
+    match (status, code) {
+        (401, _) => SyncError::Unauthenticated,
+        (403, "device_revoked") => SyncError::DeviceRevoked,
+        (403, _) => SyncError::DeviceMismatch,
+        (404, _) => SyncError::NotFound,
+        (409, "doc_purged") => SyncError::DocPurged,
+        (409, "stale_epoch") => SyncError::StaleEpoch,
+        (409, _) => SyncError::Conflict,
+        (410, "cursor_expired") => match e.and_then(|e| e.min_seq) {
+            Some(min_seq) if min_seq <= MAX_SEQ => SyncError::CursorExpired { min_seq },
+            _ => SyncError::Protocol,
+        },
+        (413, _) => SyncError::BatchTooLarge,
+        (507, "quota_exceeded") => {
+            let e = e.expect("code implies body");
+            match (e.used_bytes, e.quota_bytes) {
+                (Some(used), Some(quota)) => SyncError::QuotaExceeded { used, quota },
+                _ => SyncError::Protocol,
+            }
+        }
+        (429, _) | (500..=599, _) => SyncError::Transient,
+        (400, _) => SyncError::InvalidRequest,
+        _ => SyncError::Protocol,
+    }
+}
+
+impl<E: Exchange> Client<E> {
+    pub fn new(ex: E, token: Zeroizing<String>, device: [u8; 16], owner: [u8; 16]) -> Self {
+        Self {
+            ex,
+            token,
+            device,
+            owner,
+        }
+    }
+
+    pub fn device(&self) -> [u8; 16] {
+        self.device
+    }
+
+    fn device_query(&self) -> String {
+        format!("deviceId={}", uuid_string(&self.device))
+    }
+
+    fn call<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        target: &str,
+        body: Option<&impl Serialize>,
+        expect: u16,
+    ) -> Result<Option<T>, SyncError> {
+        let bytes = body.map(|b| serde_json::to_vec(b).expect("serializable"));
+        let (status, out) = self
+            .ex
+            .send(method, target, &self.token, bytes.as_deref())?;
+        if status != expect {
+            return Err(status_error(status, &out));
+        }
+        if expect == 204 {
+            return Ok(None);
+        }
+        serde_json::from_slice(&out)
+            .map(Some)
+            .map_err(|_| SyncError::Protocol)
+    }
+
+    pub fn push(&mut self, items: &[EncryptedItem]) -> Result<(Vec<PushOutcome>, u64), SyncError> {
+        let req = PushRequest {
+            device_id: uuid_string(&self.device),
+            items: items.iter().map(Item::from_encrypted).collect(),
+        };
+        let r: PushResponse = self
+            .call("POST", "/sync/v1/push", Some(&req), 200)?
+            .ok_or(SyncError::Protocol)?;
+        if r.results.len() != items.len() || r.head_seq > MAX_SEQ + 1 {
+            return Err(SyncError::Protocol);
+        }
+        let mut out = Vec::new();
+        for (res, item) in r.results.iter().zip(items) {
+            if parse_uuid(&res.item_id).ok() != Some(item.context.item_id) {
+                return Err(SyncError::Protocol);
+            }
+            let status = match res.status.as_str() {
+                "stored" => PushStatus::Stored,
+                "duplicate" => PushStatus::Duplicate,
+                "rejected:doc_purged" => PushStatus::DocPurged,
+                "rejected:stale_epoch" => PushStatus::StaleEpoch,
+                "rejected:epoch_ahead" => PushStatus::EpochAhead,
+                "rejected:item_conflict" => PushStatus::ItemConflict,
+                "rejected:not_processed" => PushStatus::NotProcessed,
+                _ => return Err(SyncError::Protocol),
+            };
+            let accepted = matches!(status, PushStatus::Stored | PushStatus::Duplicate);
+            match res.seq {
+                Some(s) if accepted && s >= 1 && s < r.head_seq => {}
+                None if !accepted => {}
+                _ => return Err(SyncError::Protocol),
+            }
+            out.push(PushOutcome {
+                item_id: item.context.item_id,
+                seq: res.seq,
+                status,
+            });
+        }
+        Ok((out, r.head_seq))
+    }
+
+    pub fn pull(&mut self, since: u64, limit: u32) -> Result<Page, SyncError> {
+        let target = format!(
+            "/sync/v1/pull?{}&since={since}&limit={limit}",
+            self.device_query()
+        );
+        let r: PullResponse = self
+            .call("GET", &target, None::<&()>, 200)?
+            .ok_or(SyncError::Protocol)?;
+        if r.next_since < since
+            || (r.next_since >= r.head_seq && r.next_since != since)
+            || r.items.len() > limit as usize
+        {
+            return Err(SyncError::Protocol);
+        }
+        let mut last = since;
+        let mut deliveries = Vec::new();
+        for i in &r.items {
+            if i.seq <= last || i.seq > r.next_since {
+                return Err(SyncError::Protocol);
+            }
+            last = i.seq;
+            deliveries.push(i.to_delivery(self.owner).map_err(|_| SyncError::Protocol)?);
+        }
+        if r.more && (r.items.is_empty() || last != r.next_since) {
+            return Err(SyncError::Protocol);
+        }
+        Ok(Page {
+            deliveries,
+            next_since: r.next_since,
+            head_seq: r.head_seq,
+            more: r.more,
+        })
+    }
+
+    pub fn checkpoint(&mut self) -> Result<CheckpointData, SyncError> {
+        let target = format!("/sync/v1/checkpoint?{}", self.device_query());
+        let r: CheckpointResponse = self
+            .call("GET", &target, None::<&()>, 200)?
+            .ok_or(SyncError::Protocol)?;
+        let snapshots: Vec<Delivery> = r
+            .snapshots
+            .iter()
+            .map(|i| i.to_delivery(self.owner).map_err(|_| SyncError::Protocol))
+            .collect::<Result<_, _>>()?;
+        if snapshots.iter().any(|d| {
+            d.seq >= r.head_seq || d.item.context.covers_up_to_seq.is_none_or(|c| c < r.covers)
+        }) || r.covers >= r.head_seq.max(1)
+        {
+            return Err(SyncError::Protocol);
+        }
+        let purged = r
+            .purged
+            .iter()
+            .map(|p| parse_uuid(p).map_err(|_| SyncError::Protocol))
+            .collect::<Result<_, _>>()?;
+        Ok(CheckpointData {
+            covers: r.covers,
+            snapshots,
+            purged,
+            head_seq: r.head_seq,
+        })
+    }
+
+    /// Returns `(seq, duplicate)`.
+    pub fn snapshot(&mut self, item: &EncryptedItem) -> Result<(u64, bool), SyncError> {
+        let req = SnapshotRequest {
+            device_id: uuid_string(&self.device),
+            item: Item::from_encrypted(item),
+        };
+        let r: SnapshotResponse = self
+            .call("POST", "/sync/v1/snapshot", Some(&req), 200)?
+            .ok_or(SyncError::Protocol)?;
+        let dup = match r.status.as_str() {
+            "stored" => false,
+            "duplicate" => true,
+            _ => return Err(SyncError::Protocol),
+        };
+        if parse_uuid(&r.item_id).ok() != Some(item.context.item_id)
+            || r.seq == 0
+            || r.seq >= r.head_seq
+        {
+            return Err(SyncError::Protocol);
+        }
+        Ok((r.seq, dup))
+    }
+
+    pub fn ack(&mut self, seq: u64) -> Result<(), SyncError> {
+        let req = AckRequest {
+            device_id: uuid_string(&self.device),
+            seq,
+        };
+        self.call::<()>("POST", "/sync/v1/ack", Some(&req), 204)
+            .map(|_| ())
+    }
+
+    pub fn devices(&mut self) -> Result<Vec<DeviceInfo>, SyncError> {
+        let target = format!("/devices/v1?{}", self.device_query());
+        let r: DevicesResponse = self
+            .call("GET", &target, None::<&()>, 200)?
+            .ok_or(SyncError::Protocol)?;
+        Ok(r.devices)
+    }
+
+    pub fn revoke(&mut self, device: [u8; 16]) -> Result<(), SyncError> {
+        let req = DeviceRequest {
+            device_id: uuid_string(&self.device),
+        };
+        let target = format!("/devices/v1/{}/revoke", uuid_string(&device));
+        self.call::<()>("POST", &target, Some(&req), 204)
+            .map(|_| ())
+    }
+
+    pub fn put_envelopes(&mut self, envelopes: Vec<Envelope>) -> Result<(), SyncError> {
+        let req = EnvelopesRequest {
+            device_id: uuid_string(&self.device),
+            envelopes,
+        };
+        self.call::<()>("PUT", "/keys/v1/envelopes", Some(&req), 204)
+            .map(|_| ())
+    }
+
+    pub fn envelopes(&mut self, min_key_version: u32) -> Result<Vec<Envelope>, SyncError> {
+        let target = format!(
+            "/keys/v1/envelopes?{}&minKeyVersion={min_key_version}",
+            self.device_query()
+        );
+        let r: EnvelopesResponse = self
+            .call("GET", &target, None::<&()>, 200)?
+            .ok_or(SyncError::Protocol)?;
+        Ok(r.envelopes)
+    }
+}

@@ -1,0 +1,287 @@
+{
+  "comment": "Synthetic /sync/v1 wire examples (docs/protocol/sync-v1.md). Payloads are placeholder PTI1 bytes, not real ciphertext.",
+  "pushRequest": {
+    "deviceId": "00000000-0000-4000-8000-00000000de01",
+    "items": [
+      {
+        "docId": "00000000-0000-4000-8000-0000000000d1",
+        "itemId": "00000000-0000-4000-8000-000000001001",
+        "kind": "change",
+        "epoch": 1,
+        "keyVersion": 1,
+        "formatVersion": 1,
+        "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA=="
+      },
+      {
+        "docId": "00000000-0000-4000-8000-0000000000d1",
+        "itemId": "00000000-0000-4000-8000-000000001002",
+        "kind": "change",
+        "epoch": 1,
+        "keyVersion": 1,
+        "formatVersion": 1,
+        "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA=="
+      }
+    ]
+  },
+  "pushResponse": {
+    "results": [
+      {
+        "itemId": "00000000-0000-4000-8000-000000001001",
+        "seq": 1,
+        "status": "stored"
+      },
+      {
+        "itemId": "00000000-0000-4000-8000-000000001002",
+        "seq": 2,
+        "status": "duplicate"
+      }
+    ],
+    "headSeq": 3
+  },
+  "pushRejected": {
+    "results": [
+      {
+        "itemId": "00000000-0000-4000-8000-000000001003",
+        "seq": null,
+        "status": "rejected:stale_epoch"
+      },
+      {
+        "itemId": "00000000-0000-4000-8000-000000001004",
+        "seq": null,
+        "status": "rejected:not_processed"
+      }
+    ],
+    "headSeq": 7
+  },
+  "pullResponse": {
+    "items": [
+      {
+        "seq": 5,
+        "deviceId": "00000000-0000-4000-8000-00000000de01",
+        "docId": "00000000-0000-4000-8000-0000000000d1",
+        "itemId": "00000000-0000-4000-8000-000000001005",
+        "kind": "change",
+        "epoch": 1,
+        "keyVersion": 1,
+        "formatVersion": 1,
+        "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA=="
+      },
+      {
+        "seq": 7,
+        "deviceId": "00000000-0000-4000-8000-00000000de02",
+        "docId": "00000000-0000-4000-8000-0000000000d1",
+        "itemId": "00000000-0000-4000-8000-000000001007",
+        "kind": "change",
+        "epoch": 1,
+        "keyVersion": 1,
+        "formatVersion": 1,
+        "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA=="
+      }
+    ],
+    "nextSince": 9,
+    "headSeq": 10,
+    "more": false
+  },
+  "snapshotRequest": {
+    "deviceId": "00000000-0000-4000-8000-00000000de01",
+    "item": {
+      "docId": "00000000-0000-4000-8000-0000000000d1",
+      "itemId": "00000000-0000-4000-8000-000000001008",
+      "kind": "snapshot",
+      "epoch": 1,
+      "keyVersion": 1,
+      "formatVersion": 1,
+      "coversUpToSeq": 7,
+      "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA=="
+    }
+  },
+  "snapshotResponse": {
+    "itemId": "00000000-0000-4000-8000-000000001008",
+    "seq": 10,
+    "status": "stored",
+    "headSeq": 11
+  },
+  "checkpointResponse": {
+    "covers": 7,
+    "snapshots": [
+      {
+        "seq": 10,
+        "deviceId": "00000000-0000-4000-8000-00000000de01",
+        "docId": "00000000-0000-4000-8000-0000000000d1",
+        "itemId": "00000000-0000-4000-8000-000000001008",
+        "kind": "snapshot",
+        "epoch": 1,
+        "keyVersion": 1,
+        "formatVersion": 1,
+        "coversUpToSeq": 7,
+        "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA=="
+      }
+    ],
+    "purged": [
+      "00000000-0000-4000-8000-0000000000d2"
+    ],
+    "headSeq": 11
+  },
+  "ackRequest": {
+    "deviceId": "00000000-0000-4000-8000-00000000de01",
+    "seq": 9
+  },
+  "devicesResponse": {
+    "devices": [
+      {
+        "deviceId": "00000000-0000-4000-8000-00000000de01",
+        "status": "active",
+        "lastSeenAt": "2026-01-01T00:00:00Z",
+        "stale": false
+      },
+      {
+        "deviceId": "00000000-0000-4000-8000-00000000de02",
+        "status": "revoked",
+        "lastSeenAt": "2026-01-01T00:00:00Z",
+        "stale": false
+      }
+    ]
+  },
+  "envelopesRequest": {
+    "deviceId": "00000000-0000-4000-8000-00000000de01",
+    "envelopes": [
+      {
+        "envelopeId": "00000000-0000-4000-8000-0000000000e1",
+        "keyVersion": 2,
+        "recipientType": "device",
+        "recipientId": "00000000-0000-4000-8000-00000000de02",
+        "ciphertext": "c3ludGhldGljLWVudmVsb3Bl"
+      }
+    ]
+  },
+  "errorCursorExpired": {
+    "error": "cursor_expired",
+    "minSeq": 7
+  },
+  "errorQuota": {
+    "error": "quota_exceeded",
+    "usedBytes": 2000000000,
+    "quotaBytes": 2000000000
+  },
+  "invalidPushRequests": {
+    "unknownField": {
+      "deviceId": "00000000-0000-4000-8000-00000000de01",
+      "items": [
+        {
+          "docId": "00000000-0000-4000-8000-0000000000d1",
+          "itemId": "00000000-0000-4000-8000-000000001001",
+          "kind": "change",
+          "epoch": 1,
+          "keyVersion": 1,
+          "formatVersion": 1,
+          "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA=="
+        }
+      ],
+      "owner": "00000000-0000-4000-8000-0000000000aa"
+    },
+    "uppercaseUuid": {
+      "deviceId": "00000000-0000-4000-8000-00000000DE01",
+      "items": [
+        {
+          "docId": "00000000-0000-4000-8000-0000000000d1",
+          "itemId": "00000000-0000-4000-8000-000000001001",
+          "kind": "change",
+          "epoch": 1,
+          "keyVersion": 1,
+          "formatVersion": 1,
+          "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA=="
+        }
+      ]
+    },
+    "nonCanonicalBase64": {
+      "deviceId": "00000000-0000-4000-8000-00000000de01",
+      "items": [
+        {
+          "docId": "00000000-0000-4000-8000-0000000000d1",
+          "itemId": "00000000-0000-4000-8000-000000001001",
+          "kind": "change",
+          "epoch": 1,
+          "keyVersion": 1,
+          "formatVersion": 1,
+          "payload": "UFRJMR=="
+        }
+      ]
+    },
+    "payloadAndBlobRef": {
+      "deviceId": "00000000-0000-4000-8000-00000000de01",
+      "items": [
+        {
+          "docId": "00000000-0000-4000-8000-0000000000d1",
+          "itemId": "00000000-0000-4000-8000-000000001001",
+          "kind": "change",
+          "epoch": 1,
+          "keyVersion": 1,
+          "formatVersion": 1,
+          "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA==",
+          "blobRef": "00000000-0000-4000-8000-0000000000d1"
+        }
+      ]
+    },
+    "coversOnChange": {
+      "deviceId": "00000000-0000-4000-8000-00000000de01",
+      "items": [
+        {
+          "docId": "00000000-0000-4000-8000-0000000000d1",
+          "itemId": "00000000-0000-4000-8000-000000001001",
+          "kind": "change",
+          "epoch": 1,
+          "keyVersion": 1,
+          "formatVersion": 1,
+          "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA==",
+          "coversUpToSeq": 1
+        }
+      ]
+    },
+    "formatVersion2": {
+      "deviceId": "00000000-0000-4000-8000-00000000de01",
+      "items": [
+        {
+          "docId": "00000000-0000-4000-8000-0000000000d1",
+          "itemId": "00000000-0000-4000-8000-000000001001",
+          "kind": "change",
+          "epoch": 1,
+          "keyVersion": 1,
+          "formatVersion": 2,
+          "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA=="
+        }
+      ]
+    },
+    "keyVersion0": {
+      "deviceId": "00000000-0000-4000-8000-00000000de01",
+      "items": [
+        {
+          "docId": "00000000-0000-4000-8000-0000000000d1",
+          "itemId": "00000000-0000-4000-8000-000000001001",
+          "kind": "change",
+          "epoch": 1,
+          "keyVersion": 0,
+          "formatVersion": 1,
+          "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA=="
+        }
+      ]
+    },
+    "emptyItems": {
+      "deviceId": "00000000-0000-4000-8000-00000000de01",
+      "items": []
+    },
+    "notPti1": {
+      "deviceId": "00000000-0000-4000-8000-00000000de01",
+      "items": [
+        {
+          "docId": "00000000-0000-4000-8000-0000000000d1",
+          "itemId": "00000000-0000-4000-8000-000000001001",
+          "kind": "change",
+          "epoch": 1,
+          "keyVersion": 1,
+          "formatVersion": 1,
+          "payload": "WFhYWA=="
+        }
+      ]
+    }
+  }
+}

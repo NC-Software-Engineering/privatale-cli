@@ -33,6 +33,7 @@ mod memory_lock;
 mod profile;
 mod secret_service;
 mod secure;
+pub mod sync_v1;
 mod wire;
 pub type Result<T> = std::result::Result<T, &'static str>;
 pub trait Safe<T> {
