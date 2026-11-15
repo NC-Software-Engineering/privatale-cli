@@ -335,19 +335,14 @@ pub fn join(
     // with the previous version.
     let recovery_key = keyring::recovery_secret_key(&secret, owner, envelope_id);
     let mut ring = Ring::default();
-    keyring::open_chain(
+    join_chain(
         &mut ring,
         &amk,
         owner,
         &envelopes,
-        keyring::RECOVERY,
         envelope_id,
         &recovery_key,
-    )
-    .map_err(|e| match e {
-        keyring::KeyError::Crypto => "E_KEY_WRAP",
-        _ => "E_SYNC_PROTOCOL",
-    })?;
+    )?;
     let keys = crate::profile::create(p, headless, password, owner, device, Some(&amk))?;
     let c = Config::read(p)?;
     let a = Account {
@@ -364,8 +359,41 @@ pub fn join(
         recovery_public: Some(recovery_public(&secret, owner, envelope_id)?),
     };
     save(p, &c, &keys, &a)?;
+    // Н11: the server lists this device as active from its first request on;
+    // registering its envelope key now means a rotation made before its first
+    // sync still seals the new version for it. The first sync retries if this
+    // fails, so the join stands either way.
+    let mut a = a;
+    let _ = ensure_device_key(p, &c, &keys, &mut a, &mut remote);
     clear_pending_device(p);
     Ok(())
+}
+
+/// Open the later AMK versions a joining device gets through the recovery
+/// key, each with the previous one (§6.1). KEY-03: a recovery envelope that
+/// does not open with the previous version (planted without that AMK) ends
+/// the chain; the device joins with the versions it verified, and items of a
+/// later version are put aside like any it cannot verify.
+pub(crate) fn join_chain(
+    ring: &mut Ring,
+    amk: &[u8; 32],
+    owner: [u8; 16],
+    envelopes: &[crate::sync_v1::wire::Envelope],
+    recovery: [u8; 16],
+    recovery_key: &[u8; 32],
+) -> Result<()> {
+    match keyring::open_chain(
+        ring,
+        amk,
+        owner,
+        envelopes,
+        keyring::RECOVERY,
+        recovery,
+        recovery_key,
+    ) {
+        Ok(_) | Err(keyring::KeyError::Crypto) => Ok(()),
+        Err(_) => Err("E_SYNC_PROTOCOL"),
+    }
 }
 
 /// Generate (once) and register (idempotently) this device's envelope key

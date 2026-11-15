@@ -887,3 +887,127 @@ fn delete_well_formed_but_lying_witness_context_cannot_hide_concurrency() {
     assert_eq!(a.apply(&forged), Err(Error::InvalidSchema));
     assert_eq!(a.snapshot().unwrap().bytes, before.bytes);
 }
+
+/// sync-v1 §5.7 (Н12): edits made after this device built its own forget epoch
+/// — text, the trash, a new attachment and its caption — are carried onto the
+/// epoch as local edits, with no review: the epoch was made from exactly the
+/// state they follow.
+#[test]
+fn own_epoch_carries_later_text_metadata_and_attachment_edits() {
+    let mut d = entry();
+    let base = d.recovery_base();
+    let mut epoch = fork(&d, 1);
+    epoch.forget_history().unwrap();
+    let end = d.markdown().chars().count();
+    d.splice(end, 0, " later").unwrap();
+    d.mark_deleted(200).unwrap();
+    d.add_attachment(&spec(11)).unwrap();
+    d.set_attachment_caption([11; 16], "new caption").unwrap();
+    let mut installed = fork(&epoch, 2);
+    d.carry_onto(&base, &mut epoch).unwrap();
+    assert_eq!(epoch.epoch(), d.epoch() + 1);
+    assert_eq!(epoch.markdown(), d.markdown());
+    assert!(epoch.is_deleted().unwrap());
+    let a = epoch.attachment([11; 16]).unwrap().unwrap();
+    assert_eq!(
+        (a.caption.as_str(), a.blob_id, a.deleted),
+        ("new caption", [11; 16], false)
+    );
+    // A device that installed the epoch as stored takes the carried change.
+    installed.apply(&epoch.snapshot().unwrap()).unwrap();
+    assert_eq!(installed.markdown(), d.markdown());
+    assert!(installed.is_deleted().unwrap());
+    assert!(installed.attachment([11; 16]).unwrap().is_some());
+    // Only onto this device's own later epoch of the same record.
+    let mut same = fork(&d, 1);
+    assert_eq!(d.carry_onto(&base, &mut same), Err(Error::WrongEpoch));
+}
+
+/// Н18: carried edits near the text budget never pass it on the way: a
+/// delete at the start and an insert at the end of a full record (applied
+/// end-first, the insert would come first and overflow).
+#[test]
+fn own_epoch_carries_edits_near_the_text_budget() {
+    let full = "a".repeat(budget().text_bytes - 10);
+    let mut d = Entry::create(ID, 7, actor(1), budget(), 123, "2026-11-12", &full).unwrap();
+    let base = d.recovery_base();
+    let mut epoch = fork(&d, 1);
+    epoch.forget_history().unwrap();
+    d.splice(0, 2000, "").unwrap();
+    let end = d.markdown().chars().count();
+    d.splice(end, 0, &"b".repeat(2000)).unwrap();
+    d.splice(10, 5, "REPLACED").unwrap();
+    d.carry_onto(&base, &mut epoch).unwrap();
+    assert_eq!(epoch.markdown(), d.markdown());
+}
+
+/// Н21: a record (or attachment) in the trash when the own epoch was built,
+/// then restored and deleted again, keeps the time of the last deletion: its
+/// 30 days are not cut short. A deletion restored since is no obstacle.
+#[test]
+fn own_epoch_carries_a_repeated_deletion_with_its_time() {
+    use privatale_core::documents::PurgeEligibility;
+    const DAY: u64 = 86_400;
+    let mut d = entry();
+    d.add_attachment(&spec(11)).unwrap();
+    d.remove_attachment([11; 16], 100).unwrap();
+    d.mark_deleted(100).unwrap();
+    let base = d.recovery_base();
+    let mut epoch = fork(&d, 1);
+    epoch.forget_history().unwrap();
+    d.restore().unwrap();
+    d.restore_attachment([11; 16]).unwrap();
+    d.remove_attachment([11; 16], 100 + 20 * DAY).unwrap();
+    d.mark_deleted(100 + 20 * DAY).unwrap();
+    let mut installed = fork(&epoch, 2);
+    d.carry_onto(&base, &mut epoch).unwrap();
+    installed.apply(&epoch.snapshot().unwrap()).unwrap();
+    for e in [&d, &epoch, &installed] {
+        assert!(e.is_deleted().unwrap());
+        assert!(e.attachment([11; 16]).unwrap().unwrap().deleted);
+        assert!(matches!(
+            e.purge_eligibility(100 + 31 * DAY, false).unwrap(),
+            PurgeEligibility::Waiting { eligible_at_unix_seconds } if eligible_at_unix_seconds == 100 + 50 * DAY
+        ));
+    }
+    // Deleted and restored again since the epoch: nothing to keep.
+    let mut d = entry();
+    let base = d.recovery_base();
+    let mut epoch = fork(&d, 1);
+    epoch.forget_history().unwrap();
+    d.mark_deleted(300).unwrap();
+    d.restore().unwrap();
+    d.carry_onto(&base, &mut epoch).unwrap();
+    assert!(!epoch.is_deleted().unwrap());
+}
+
+/// Н18/Н19: a review decided after the own epoch was built is carried as the
+/// decision itself, for either choice.
+#[test]
+fn own_epoch_carries_a_review_decision() {
+    use privatale_core::documents::ReviewChoice;
+    for choice in [ReviewChoice::Restore, ReviewChoice::KeepDeleted] {
+        let mut a = entry();
+        a.add_attachment(&spec(11)).unwrap();
+        let mut b = fork(&a, 2);
+        a.remove_attachment([11; 16], 200).unwrap();
+        b.set_attachment_caption([11; 16], "caption from B")
+            .unwrap();
+        a.apply(&b.snapshot().unwrap()).unwrap();
+        let review = a.attachment_review([11; 16]).unwrap().expect("a review");
+        let base = a.recovery_base();
+        let mut epoch = fork(&a, 1);
+        epoch.forget_history().unwrap();
+        assert!(epoch.attachment_review([11; 16]).unwrap().is_some());
+        a.resolve_review(&review.token, choice).unwrap();
+        a.carry_onto(&base, &mut epoch).unwrap();
+        assert!(
+            epoch.attachment_review([11; 16]).unwrap().is_none(),
+            "{choice:?}"
+        );
+        assert_eq!(
+            epoch.attachment([11; 16]).unwrap().unwrap().deleted,
+            choice == ReviewChoice::KeepDeleted
+        );
+    }
+}

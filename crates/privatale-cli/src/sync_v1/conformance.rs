@@ -133,6 +133,37 @@ fn push_one<E: Exchange>(
     Ok((r[0].status, r[0].seq))
 }
 
+/// Push one `epoch` item with its `baseSeq` (§3).
+fn push_epoch<E: Exchange>(
+    c: &mut Client<E>,
+    i: &EncryptedItem,
+    base: u64,
+) -> Result<(PushStatus, Option<u64>), String> {
+    let (r, _) = c
+        .push_based(std::slice::from_ref(i), &[Some(base)])
+        .map_err(|e| format!("push: {e:?}"))?;
+    Ok((r[0].status, r[0].seq))
+}
+
+fn epoch_item<E: Exchange>(
+    c: &Client<E>,
+    owner: u8,
+    doc: [u8; 16],
+    epoch: u64,
+    body: &[u8],
+) -> EncryptedItem {
+    sealed(
+        owner_bytes(owner),
+        c.device(),
+        doc,
+        Kind::Epoch,
+        epoch,
+        None,
+        1,
+        body,
+    )
+}
+
 fn stored<E: Exchange>(c: &mut Client<E>, i: &EncryptedItem) -> Result<u64, String> {
     match push_one(c, i)? {
         (PushStatus::Stored, Some(s)) => Ok(s),
@@ -227,7 +258,9 @@ pub fn run_all<H: Harness>(h: &mut H) -> Vec<(&'static str, Outcome)> {
         media_blobs_never_expire_and_back_no_item,
         deleting_a_media_blob_is_final,
         blob_purpose_is_part_of_the_upload,
-        media_deletes_stay_with_their_owner
+        media_deletes_stay_with_their_owner,
+        an_epoch_needs_every_item_seen,
+        a_purge_applies_in_any_epoch
     );
     out
 }
@@ -613,34 +646,19 @@ fn epoch_deletes_old_history<H: Harness>(h: &mut H) -> Outcome {
     let mut b = device(h, 0);
     let doc = doc_id();
     let old = put(&mut a, 0, doc, 1, "SECRET")?;
-    let epoch = sealed(
-        owner_bytes(0),
-        a.device(),
-        doc,
-        Kind::Epoch,
-        2,
-        None,
-        1,
-        b"shallow",
-    );
-    let eseq = stored(&mut a, &epoch)?;
+    let epoch = epoch_item(&a, 0, doc, 2, b"shallow");
+    let eseq = match push_epoch(&mut a, &epoch, old)? {
+        (PushStatus::Stored, Some(s)) => s,
+        other => return Err(format!("epoch: {other:?}")),
+    };
     let stale = change(&b, 0, doc, 1, "offline-edit");
     ensure!(
         push_one(&mut b, &stale)?.0 == PushStatus::StaleEpoch,
         "old epoch accepted"
     );
-    let again = sealed(
-        owner_bytes(0),
-        b.device(),
-        doc,
-        Kind::Epoch,
-        2,
-        None,
-        1,
-        b"dup-epoch",
-    );
+    let again = epoch_item(&b, 0, doc, 2, b"dup-epoch");
     ensure!(
-        push_one(&mut b, &again)?.0 == PushStatus::StaleEpoch,
+        push_epoch(&mut b, &again, eseq)?.0 == PushStatus::StaleEpoch,
         "equal epoch accepted"
     );
     let ahead = change(&b, 0, doc, 3, "ahead");
@@ -1886,6 +1904,145 @@ fn media_deletes_stay_with_their_owner<H: Harness>(h: &mut H) -> Outcome {
     ensure!(
         a.get_chunk(blob, 0).map_err(|e| format!("{e:?}"))? == bytes,
         "a refused delete removed the blob"
+    );
+    Ok(())
+}
+
+/// CONF-08 (§3, §5.1): an epoch is stored only when its device had seen every
+/// retained item of the document, its own included; `baseSeq` is validated
+/// and is no part of the item.
+fn an_epoch_needs_every_item_seen<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 2);
+    let mut b = device(h, 2);
+    let doc = doc_id();
+    let first = put(&mut a, 2, doc, 1, "base")?;
+    let unseen = put(&mut b, 2, doc, 1, "B-STORED-EDIT")?;
+    let e = epoch_item(&a, 2, doc, 2, b"forgotten without B's edit");
+    ensure!(
+        push_epoch(&mut a, &e, first)?.0 == PushStatus::StaleBase,
+        "an epoch removed an item its device had not seen"
+    );
+    // Nothing moved: the old epoch still takes changes and keeps B's item.
+    put(&mut b, 2, doc, 1, "still epoch 1")?;
+    let (got, _) = pull_all(&mut a, first, 256).map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        got.iter().any(|(s, _)| *s == unseen),
+        "the unseen item was removed"
+    );
+    let mine = put(&mut a, 2, doc, 1, "own, not pulled back yet")?;
+    ensure!(
+        push_epoch(&mut a, &e, mine - 1)?.0 == PushStatus::StaleBase,
+        "the device's own unseen item was removed"
+    );
+    // The refused item left nothing behind: with a current base it is stored,
+    // and a retry with any base is a duplicate.
+    let eseq = match push_epoch(&mut a, &e, mine)? {
+        (PushStatus::Stored, Some(s)) => s,
+        other => return Err(format!("epoch with a current base: {other:?}")),
+    };
+    ensure!(
+        push_epoch(&mut a, &e, first)? == (PushStatus::Duplicate, Some(eseq)),
+        "a retry with another baseSeq is not a duplicate"
+    );
+    // Items of other documents never hold an epoch back.
+    let other = doc_id();
+    let o1 = put(&mut a, 2, other, 1, "x")?;
+    put(&mut b, 2, doc_id(), 1, "elsewhere")?;
+    let oe = epoch_item(&a, 2, other, 2, b"y");
+    ensure!(
+        push_epoch(&mut a, &oe, o1)?.0 == PushStatus::Stored,
+        "another document's item held the epoch back"
+    );
+    // baseSeq: required for an epoch, refused on any other item and at or
+    // above the head; a refused request writes nothing.
+    let third = doc_id();
+    let (r, head) = a
+        .push(&[change(&a, 2, third, 1, "t")])
+        .map_err(|e| format!("{e:?}"))?;
+    ensure!(r[0].status == PushStatus::Stored, "setup: {:?}", r[0]);
+    let te = epoch_item(&a, 2, third, 2, b"t2");
+    let tc = change(&a, 2, third, 1, "t3");
+    for (name, item, base) in [
+        ("an epoch without baseSeq", &te, None),
+        ("a change with baseSeq", &tc, Some(head - 1)),
+        ("a baseSeq at the head", &te, Some(head)),
+    ] {
+        ensure!(
+            a.push_based(std::slice::from_ref(item), &[base]) == Err(SyncError::InvalidRequest),
+            "{name} accepted"
+        );
+    }
+    let (got, _) = pull_all(&mut a, head - 1, 256).map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        got.iter().all(|(_, i)| i.context.doc_id != third),
+        "a refused request wrote an item"
+    );
+    Ok(())
+}
+
+/// CONF-06 (§5.1): a purge marker applies in whatever epoch the document is;
+/// only an already purged document refuses it.
+fn a_purge_applies_in_any_epoch<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 2);
+    let mut b = device(h, 2);
+    let doc = doc_id();
+    let s = put(&mut a, 2, doc, 1, "record")?;
+    let e = epoch_item(&a, 2, doc, 2, b"forgotten");
+    ensure!(
+        push_epoch(&mut a, &e, s)?.0 == PushStatus::Stored,
+        "setup epoch"
+    );
+    // B purges from the epoch it last saw, before it pulled A's epoch.
+    let purge = sealed(
+        owner_bytes(2),
+        b.device(),
+        doc,
+        Kind::Purge,
+        1,
+        None,
+        1,
+        b"",
+    );
+    let pseq = match push_one(&mut b, &purge)? {
+        (PushStatus::Stored, Some(s)) => s,
+        other => return Err(format!("a purge from an older epoch: {other:?}")),
+    };
+    let second = sealed(
+        owner_bytes(2),
+        a.device(),
+        doc,
+        Kind::Purge,
+        2,
+        None,
+        1,
+        b"",
+    );
+    ensure!(
+        push_one(&mut a, &second)?.0 == PushStatus::DocPurged,
+        "a second purge marker was stored"
+    );
+    let ck = a.checkpoint().map_err(|e| format!("{e:?}"))?;
+    ensure!(ck.purged.contains(&doc), "purged doc not listed");
+    let (got, _) = pull_all(&mut a, ck.covers, 256).map_err(|e| format!("{e:?}"))?;
+    for (seq, _) in got.iter().filter(|(_, i)| i.context.doc_id == doc) {
+        ensure!(*seq == pseq, "purged data {seq} retained");
+    }
+    // A marker with a newer epoch than the document's is a purge as well.
+    let other = doc_id();
+    put(&mut a, 2, other, 1, "x")?;
+    let ahead = sealed(
+        owner_bytes(2),
+        a.device(),
+        other,
+        Kind::Purge,
+        3,
+        None,
+        1,
+        b"",
+    );
+    ensure!(
+        push_one(&mut a, &ahead)?.0 == PushStatus::Stored,
+        "a purge marker ahead of the document's epoch"
     );
     Ok(())
 }

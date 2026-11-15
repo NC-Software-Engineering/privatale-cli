@@ -298,6 +298,30 @@ impl Entry {
         }
         Ok(PurgeEligibility::Ready(PurgeIntent { doc_id: self.id }))
     }
+    /// The latest retention time among the maximal deletions of `target`
+    /// (as `purge_eligibility` reads it); `None` when none is tracked.
+    pub(super) fn deletion_time(&self, target: ReviewTarget) -> Result<Option<u64>, Error> {
+        let events = self.activity()?;
+        Ok(maximal_deletions(&events, target)
+            .iter()
+            .filter_map(|e| match e.kind {
+                ActivityKind::Delete(_, at) => Some(at),
+                _ => None,
+            })
+            .max())
+    }
+    /// The identities of the maximal deletions of `target`. A snapshot keeps
+    /// them, so a different set means the target was deleted again since.
+    pub(super) fn deletion_marks(
+        &self,
+        target: ReviewTarget,
+    ) -> Result<std::collections::BTreeSet<String>, Error> {
+        let events = self.activity()?;
+        Ok(maximal_deletions(&events, target)
+            .iter()
+            .map(|e| e.rank.clone())
+            .collect())
+    }
     /// Trusted/simulated doc_purged indication from the caller. No HTTP client
     /// or authoritative persistent purge marker is implemented here. A completed
     /// result retires this in-memory instance only; persist copy+notice+marker

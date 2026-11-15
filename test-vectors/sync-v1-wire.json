@@ -53,6 +53,21 @@
     ],
     "headSeq": 7
   },
+  "pushEpochRequest": {
+    "deviceId": "00000000-0000-4000-8000-00000000de01",
+    "items": [
+      {
+        "docId": "00000000-0000-4000-8000-0000000000d1",
+        "itemId": "00000000-0000-4000-8000-000000001003",
+        "kind": "epoch",
+        "epoch": 2,
+        "keyVersion": 1,
+        "formatVersion": 1,
+        "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA==",
+        "baseSeq": 0
+      }
+    ]
+  },
   "pullResponse": {
     "items": [
       {
@@ -283,6 +298,50 @@
           "keyVersion": 1,
           "formatVersion": 1,
           "payload": "WFhYWA=="
+        }
+      ]
+    },
+    "epochWithoutBaseSeq": {
+      "deviceId": "00000000-0000-4000-8000-00000000de01",
+      "items": [
+        {
+          "docId": "00000000-0000-4000-8000-0000000000d1",
+          "itemId": "00000000-0000-4000-8000-000000001003",
+          "kind": "epoch",
+          "epoch": 2,
+          "keyVersion": 1,
+          "formatVersion": 1,
+          "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA=="
+        }
+      ]
+    },
+    "baseSeqOnChange": {
+      "deviceId": "00000000-0000-4000-8000-00000000de01",
+      "items": [
+        {
+          "docId": "00000000-0000-4000-8000-0000000000d1",
+          "itemId": "00000000-0000-4000-8000-000000001001",
+          "kind": "change",
+          "epoch": 1,
+          "keyVersion": 1,
+          "formatVersion": 1,
+          "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA==",
+          "baseSeq": 0
+        }
+      ]
+    },
+    "baseSeqAtHead": {
+      "deviceId": "00000000-0000-4000-8000-00000000de01",
+      "items": [
+        {
+          "docId": "00000000-0000-4000-8000-0000000000d1",
+          "itemId": "00000000-0000-4000-8000-000000001003",
+          "kind": "epoch",
+          "epoch": 2,
+          "keyVersion": 1,
+          "formatVersion": 1,
+          "payload": "UFRJMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHN5bnRoZXRpYy1jaXBoZXJ0ZXh0AAAAAAAAAAAAAAAAAAAAAA==",
+          "baseSeq": 1
         }
       ]
     }

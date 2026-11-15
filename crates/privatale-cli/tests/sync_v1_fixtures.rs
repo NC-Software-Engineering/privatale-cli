@@ -49,6 +49,11 @@ fn examples_round_trip_and_validate() {
     }
     roundtrip::<PushResponse>(&v, "pushResponse");
     roundtrip::<PushResponse>(&v, "pushRejected");
+    let epoch: PushRequest = roundtrip(&v, "pushEpochRequest");
+    assert!(epoch.items.iter().all(|i| i.base_seq.is_some()));
+    for i in &epoch.items {
+        i.validate().unwrap();
+    }
     let pull: PullResponse = roundtrip(&v, "pullResponse");
     for i in &pull.items {
         i.to_delivery([0xa0; 16]).unwrap();
@@ -71,7 +76,7 @@ fn examples_round_trip_and_validate() {
 fn reference_server_refuses_every_invalid_example() {
     let v = vectors();
     let invalid = v["invalidPushRequests"].as_object().unwrap();
-    assert!(invalid.len() >= 9);
+    assert!(invalid.len() >= 12);
     for (name, body) in invalid {
         let mut s = MemoryServer::new();
         s.issue_session([0xa0; 16], "t");
@@ -94,6 +99,18 @@ fn reference_server_refuses_every_invalid_example() {
         v["pushRequest"].to_string().as_bytes(),
     );
     assert_eq!(ok.status, 200);
+    // sync-v1 §3: an epoch that starts a document from an empty log.
+    let mut s = MemoryServer::new();
+    s.issue_session([0xa0; 16], "t");
+    let epoch = s.handle(
+        "POST",
+        "/sync/v1/push",
+        Some("t"),
+        v["pushEpochRequest"].to_string().as_bytes(),
+    );
+    assert_eq!(epoch.status, 200);
+    let r: PushResponse = serde_json::from_slice(&epoch.body).unwrap();
+    assert_eq!(r.results[0].status, "stored");
 }
 
 #[test]

@@ -132,6 +132,8 @@ pub enum PushStatus {
     Duplicate,
     DocPurged,
     StaleEpoch,
+    /// An `epoch` item made without a retained item of its document (§5.1).
+    StaleBase,
     EpochAhead,
     ItemConflict,
     BlobMissing,
@@ -159,6 +161,16 @@ pub struct CheckpointData {
     pub head_seq: u64,
 }
 
+/// One checked checkpoint page (§5.3).
+pub struct CheckpointPage {
+    pub covers: u64,
+    pub snapshots: Vec<Delivery>,
+    pub purged: Vec<[u8; 16]>,
+    pub head_seq: u64,
+    /// The page's last document, present exactly when more pages follow.
+    pub next_doc: Option<[u8; 16]>,
+}
+
 pub struct Client<E: Exchange> {
     ex: E,
     token: Zeroizing<String>,
@@ -166,8 +178,8 @@ pub struct Client<E: Exchange> {
     owner: [u8; 16],
 }
 
-const CHECKPOINT_ATTEMPTS: usize = 4;
-const MAX_CHECKPOINT_PAGES: usize = 100_000;
+pub const CHECKPOINT_ATTEMPTS: usize = 4;
+pub const MAX_CHECKPOINT_PAGES: usize = 100_000;
 
 fn status_error(status: u16, body: &[u8]) -> SyncError {
     let e: Option<ErrorBody> = serde_json::from_slice(body).ok();
@@ -243,9 +255,26 @@ impl<E: Exchange> Client<E> {
     }
 
     pub fn push(&mut self, items: &[EncryptedItem]) -> Result<(Vec<PushOutcome>, u64), SyncError> {
+        self.push_based(items, &vec![None; items.len()])
+    }
+
+    /// Push with each `epoch` item's `baseSeq` (§3): `bases[i]` belongs to
+    /// `items[i]` and is `None` for every other kind.
+    pub fn push_based(
+        &mut self,
+        items: &[EncryptedItem],
+        bases: &[Option<u64>],
+    ) -> Result<(Vec<PushOutcome>, u64), SyncError> {
+        if bases.len() != items.len() {
+            return Err(SyncError::InvalidRequest);
+        }
         let req = PushRequest {
             device_id: uuid_string(&self.device),
-            items: items.iter().map(Item::from_encrypted).collect(),
+            items: items
+                .iter()
+                .zip(bases)
+                .map(|(i, b)| Item::from_encrypted(i).with_base(*b))
+                .collect(),
         };
         let r: PushResponse = self
             .call("POST", "/sync/v1/push", Some(&req), 200)?
@@ -254,6 +283,10 @@ impl<E: Exchange> Client<E> {
             return Err(SyncError::Protocol);
         }
         let mut out = Vec::new();
+        // §5.1: stored or duplicate items, then at most one refusal followed
+        // only by `not_processed`. Anything else (`not_processed` with no
+        // refusal before it, Н14) is a broken server, never a reason to resend.
+        let mut refused = false;
         for (res, item) in r.results.iter().zip(items) {
             if parse_uuid(&res.item_id).ok() != Some(item.context.item_id) {
                 return Err(SyncError::Protocol);
@@ -263,6 +296,7 @@ impl<E: Exchange> Client<E> {
                 "duplicate" => PushStatus::Duplicate,
                 "rejected:doc_purged" => PushStatus::DocPurged,
                 "rejected:stale_epoch" => PushStatus::StaleEpoch,
+                "rejected:stale_base" => PushStatus::StaleBase,
                 "rejected:epoch_ahead" => PushStatus::EpochAhead,
                 "rejected:item_conflict" => PushStatus::ItemConflict,
                 "rejected:blob_missing" => PushStatus::BlobMissing,
@@ -270,6 +304,11 @@ impl<E: Exchange> Client<E> {
                 _ => return Err(SyncError::Protocol),
             };
             let accepted = matches!(status, PushStatus::Stored | PushStatus::Duplicate);
+            match (status == PushStatus::NotProcessed, refused) {
+                (true, true) => {}
+                (false, false) => refused = !accepted,
+                _ => return Err(SyncError::Protocol),
+            }
             match res.seq {
                 Some(s) if accepted && s >= 1 && s < r.head_seq => {}
                 None if !accepted => {}
@@ -344,65 +383,86 @@ impl<E: Exchange> Client<E> {
             .ok_or(SyncError::Protocol)
     }
 
+    /// One checkpoint page, checked against the contract (§5.3): snapshots
+    /// cover `covers`, documents are distinct and above `after`, and
+    /// `next_doc` is the page's last document.
+    pub fn checkpoint_page_checked(
+        &mut self,
+        after: Option<[u8; 16]>,
+    ) -> Result<CheckpointPage, SyncError> {
+        let r = self.checkpoint_page(after)?;
+        let snapshots: Vec<Delivery> = r
+            .snapshots
+            .iter()
+            .map(|i| i.to_delivery(self.owner).map_err(|_| SyncError::Protocol))
+            .collect::<Result<_, _>>()?;
+        if snapshots.iter().any(|d| {
+            d.seq >= r.head_seq || d.item.context.covers_up_to_seq.is_none_or(|c| c < r.covers)
+        }) || r.covers >= r.head_seq.max(1)
+            || r.head_seq > MAX_SEQ + 1
+        {
+            return Err(SyncError::Protocol);
+        }
+        let purged: Vec<[u8; 16]> = r
+            .purged
+            .iter()
+            .map(|p| parse_uuid(p).map_err(|_| SyncError::Protocol))
+            .collect::<Result<_, _>>()?;
+        // Pages hold distinct documents above `after`, in order.
+        let mut docs: Vec<[u8; 16]> = snapshots
+            .iter()
+            .map(|d| d.item.context.doc_id)
+            .chain(purged.iter().copied())
+            .collect();
+        docs.sort_unstable();
+        if docs.windows(2).any(|w| w[0] == w[1])
+            || docs.first().is_some_and(|d| after.is_some_and(|a| *d <= a))
+        {
+            return Err(SyncError::Protocol);
+        }
+        let next_doc = match r.next_doc {
+            None => None,
+            Some(n) => {
+                let n = parse_uuid(&n).map_err(|_| SyncError::Protocol)?;
+                if docs.last() != Some(&n) {
+                    return Err(SyncError::Protocol);
+                }
+                Some(n)
+            }
+        };
+        Ok(CheckpointPage {
+            covers: r.covers,
+            snapshots,
+            purged,
+            head_seq: r.head_seq,
+            next_doc,
+        })
+    }
+
     fn checkpoint_pages(&mut self) -> Result<Option<CheckpointData>, SyncError> {
         let mut after: Option<[u8; 16]> = None;
         let mut whole: Option<CheckpointData> = None;
         for _ in 0..MAX_CHECKPOINT_PAGES {
-            let r = self.checkpoint_page(after)?;
-            let snapshots: Vec<Delivery> = r
-                .snapshots
-                .iter()
-                .map(|i| i.to_delivery(self.owner).map_err(|_| SyncError::Protocol))
-                .collect::<Result<_, _>>()?;
-            if snapshots.iter().any(|d| {
-                d.seq >= r.head_seq || d.item.context.covers_up_to_seq.is_none_or(|c| c < r.covers)
-            }) || r.covers >= r.head_seq.max(1)
-                || r.head_seq > MAX_SEQ + 1
-            {
-                return Err(SyncError::Protocol);
-            }
-            let purged: Vec<[u8; 16]> = r
-                .purged
-                .iter()
-                .map(|p| parse_uuid(p).map_err(|_| SyncError::Protocol))
-                .collect::<Result<_, _>>()?;
-            // Pages hold distinct documents above `after`, in order.
-            let mut docs: Vec<[u8; 16]> = snapshots
-                .iter()
-                .map(|d| d.item.context.doc_id)
-                .chain(purged.iter().copied())
-                .collect();
-            docs.sort_unstable();
-            if docs.windows(2).any(|w| w[0] == w[1])
-                || docs.first().is_some_and(|d| after.is_some_and(|a| *d <= a))
-            {
-                return Err(SyncError::Protocol);
-            }
+            let page = self.checkpoint_page_checked(after)?;
             match &mut whole {
                 None => {
                     whole = Some(CheckpointData {
-                        covers: r.covers,
-                        snapshots,
-                        purged,
-                        head_seq: r.head_seq,
+                        covers: page.covers,
+                        snapshots: page.snapshots,
+                        purged: page.purged,
+                        head_seq: page.head_seq,
                     })
                 }
-                Some(c) if c.covers != r.covers => return Ok(None),
+                Some(c) if c.covers != page.covers => return Ok(None),
                 Some(c) => {
-                    c.snapshots.extend(snapshots);
-                    c.purged.extend(purged);
-                    c.head_seq = c.head_seq.max(r.head_seq);
+                    c.snapshots.extend(page.snapshots);
+                    c.purged.extend(page.purged);
+                    c.head_seq = c.head_seq.max(page.head_seq);
                 }
             }
-            match r.next_doc {
+            match page.next_doc {
                 None => return Ok(whole),
-                Some(n) => {
-                    let n = parse_uuid(&n).map_err(|_| SyncError::Protocol)?;
-                    if docs.last() != Some(&n) {
-                        return Err(SyncError::Protocol);
-                    }
-                    after = Some(n);
-                }
+                Some(n) => after = Some(n),
             }
         }
         Err(SyncError::Protocol)

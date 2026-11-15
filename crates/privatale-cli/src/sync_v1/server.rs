@@ -881,11 +881,22 @@ impl MemoryServer {
         if valid.iter().map(|v| v.body.size()).sum::<usize>() > MAX_PUSH_BYTES {
             return Err(fail(413, "batch_too_large"));
         }
-        if valid.iter().any(|v| v.kind == Kind::Snapshot) {
+        // A push carries no snapshot, and exactly its `epoch` items name a
+        // base (§3, §5.1).
+        if valid
+            .iter()
+            .any(|v| v.kind == Kind::Snapshot || (v.kind == Kind::Epoch) != v.base.is_some())
+        {
             return Err(fail(400, "invalid_request"));
         }
         let now = self.now;
         let o = self.owners.get_mut(&owner).expect("owner");
+        if valid
+            .iter()
+            .any(|v| v.base.is_some_and(|b| b >= o.next_seq))
+        {
+            return Err(fail(400, "invalid_request"));
+        }
         o.expire_uploads(now);
         let new_bytes: u64 = valid
             .iter()
@@ -905,7 +916,9 @@ impl MemoryServer {
         }
         let mut results = Vec::new();
         let mut stopped = false;
-        for (item, v) in items.into_iter().zip(valid) {
+        for (mut item, v) in items.into_iter().zip(valid) {
+            // `baseSeq` is a request parameter, not part of the stored item.
+            item.base_seq = None;
             let item_id = item.item_id.clone();
             let mut result = |seq: Option<u64>, status: &str| {
                 results.push(PushResult {
@@ -946,11 +959,20 @@ impl MemoryServer {
                 continue;
             }
             let doc = o.docs.get(&v.doc_id).copied();
+            // CONF-08: an epoch deletes the old history, so its device must
+            // have seen every retained item of the document.
+            let unseen = |o: &Owner| {
+                v.base
+                    .is_some_and(|base| o.live.range(base + 1..).any(|(_, i)| i.doc == v.doc_id))
+            };
             let rejection = match doc {
                 Some(d) if d.purged.is_some() => Some("rejected:doc_purged"),
+                // A purge applies to the document in whatever epoch it is.
+                Some(_) if v.kind == Kind::Purge => None,
                 Some(d) if v.kind == Kind::Epoch && v.epoch <= d.epoch => {
                     Some("rejected:stale_epoch")
                 }
+                Some(_) if v.kind == Kind::Epoch && unseen(o) => Some("rejected:stale_base"),
                 Some(d) if v.kind != Kind::Epoch && v.epoch < d.epoch => {
                     Some("rejected:stale_epoch")
                 }

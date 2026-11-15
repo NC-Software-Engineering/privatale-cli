@@ -391,12 +391,23 @@ fn dispatch(
                 return Err("E_STALE_REVISION");
             }
             if r.op == "forget" {
-                // CONF-08: a new epoch without the old history; synced as an epoch item.
+                // CONF-08: a new epoch without the old history. With an account
+                // the next sync makes it after its pull, and the record stays
+                // as it is until the server has stored it, so no edit of
+                // another device is lost (sync-v1 §5.7); without one, at once.
+                let synced = match config.as_ref() {
+                    Some(c) => crate::account::load(p, c, &a.keys)?.is_some(),
+                    None => false,
+                };
+                a.last = Instant::now();
+                if synced {
+                    a.store.request_forget(id, e.revision).safe("E_STORE")?;
+                    return Ok(Reply::success("forget-pending".into()));
+                }
                 let (amk, v) = a.ring.current(a.keys.amk());
                 a.store
                     .forget_history(id, e.revision, amk, v)
                     .safe("E_STORE")?;
-                a.last = Instant::now();
                 return Ok(Reply::success("forgotten".into()));
             }
             if r.op == "purge" {
@@ -407,9 +418,14 @@ fn dispatch(
                 // CONF-12: its files are deleted once the purge marker is stored.
                 crate::media::Media::open(&p.root())?.note_purge(id, &e.entry)?;
                 let (amk, v) = a.ring.current(a.keys.amk());
-                a.store
-                    .purge(id, e.revision, amk, v, now_ms()? / 1000)
-                    .safe("E_STORE")?;
+                match a.store.purge(id, e.revision, amk, v, now_ms()? / 1000) {
+                    // Н17: the record holds an item this device has not seen
+                    // (left out of a key rotation, or not yet applied).
+                    Err(privatale_core::native_store::Error::Unseen) => {
+                        return Err("E_PURGE_UNSEEN");
+                    }
+                    other => other.safe("E_STORE")?,
+                }
                 a.last = Instant::now();
                 return Ok(Reply::success("purged".into()));
             }

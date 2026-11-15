@@ -29,6 +29,21 @@ pub struct RecoveryBase {
     pub(super) frontiers: Frontiers,
 }
 
+impl RecoveryBase {
+    /// The causal position alone (no text), for a caller that must keep it
+    /// durably: a forget-history request waiting for the server (sync-v1 §5.7).
+    pub fn frontiers_bytes(&self) -> Vec<u8> {
+        self.frontiers.encode()
+    }
+    pub fn from_frontiers(id: DocumentId, epoch: u64, bytes: &[u8]) -> Result<Self, Error> {
+        Ok(Self {
+            id,
+            epoch,
+            frontiers: Frontiers::decode(bytes).map_err(|_| Error::Crdt)?,
+        })
+    }
+}
+
 /// Independently generated fresh document ID and creation time for a possible
 /// conflict copy. The caller must also ensure uniqueness in its document store.
 #[derive(Clone, Copy)]
@@ -275,6 +290,251 @@ impl Entry {
             copy: Box::new(copy),
             notice,
         })
+    }
+
+    /// sync-v1 §5.7: carry this entry's changes since `base` onto `target`, the
+    /// epoch this device made from exactly that state (a forget whose answer was
+    /// lost while the record was edited). No conflict is possible — the target
+    /// holds the base's state — so each change is replayed through the same
+    /// operation a user edit takes (text from the exact CRDT diff, entry date,
+    /// tags, privacy, trash, attachments with their captions and removals), and
+    /// each records its own activity. `Err` for a change it cannot replay (a
+    /// review resolved meanwhile): the caller asks for review instead. Never use
+    /// it for an epoch made elsewhere: that needs [`Self::recover_epoch`].
+    pub fn carry_onto(&self, base: &RecoveryBase, target: &mut Entry) -> Result<(), Error> {
+        self.ensure_live()?;
+        if base.id != self.id || target.id != self.id {
+            return Err(Error::WrongDocument);
+        }
+        if base.epoch != self.epoch || target.epoch <= self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        let old_base = self.staged()?.doc;
+        old_base
+            .checkout(&base.frontiers)
+            .map_err(|_| Error::Crdt)?;
+        let edits = self.local_text_edits(base, &old_base).ok_or(Error::Crdt)?;
+        let mut t = target.staged()?;
+        if t.markdown() != old_base.get_text("text").to_string() {
+            return Err(Error::Crdt);
+        }
+        // Н21: the epoch keeps the deletions it was built with. One made since
+        // (even after a restore, so the flag reads the same) is replayed with
+        // its own time: the 30 days in the trash count from the last deletion.
+        let deleted_again = |target: ReviewTarget| -> Result<bool, Error> {
+            Ok(self.deletion_marks(target)? != t.deletion_marks(target)?)
+        };
+        let entry_deleted_again = deleted_again(ReviewTarget::Entry)?;
+        let mut attachments_deleted_again = std::collections::BTreeSet::new();
+        for id in t.attachments()?.keys() {
+            if deleted_again(ReviewTarget::Attachment(*id))? {
+                attachments_deleted_again.insert(*id);
+            }
+        }
+        // Н18: adjacent edits (old-base positions) become one replacement, and
+        // the replacements that shrink the text go first: no intermediate text
+        // is larger than the result, which fits the budget. Each position
+        // shifts by what was applied before it.
+        let old_text: Vec<char> = old_base.get_text("text").to_string().chars().collect();
+        let mut merged: Vec<TextEdit> = Vec::new();
+        for edit in &edits {
+            match merged.last_mut() {
+                Some(m) if m.position + m.delete == edit.position => {
+                    m.delete += edit.delete;
+                    m.insert.push_str(&edit.insert);
+                }
+                _ => merged.push(edit.clone()),
+            }
+        }
+        let growth = |e: &TextEdit| -> Result<i64, Error> {
+            let removed: usize = old_text
+                .get(e.position..e.position + e.delete)
+                .ok_or(Error::InvalidPosition)?
+                .iter()
+                .map(|c| c.len_utf8())
+                .sum();
+            Ok(e.insert.len() as i64 - removed as i64)
+        };
+        let mut order: Vec<(i64, usize)> = merged
+            .iter()
+            .enumerate()
+            .map(|(i, e)| growth(e).map(|g| (g, i)))
+            .collect::<Result<_, _>>()?;
+        order.sort();
+        let mut applied: Vec<usize> = Vec::new();
+        for (_, i) in order {
+            let e = &merged[i];
+            let shift: i64 = applied
+                .iter()
+                .map(|&j| &merged[j])
+                .filter(|a| a.position < e.position)
+                .map(|a| a.insert.chars().count() as i64 - a.delete as i64)
+                .sum();
+            let at =
+                usize::try_from(e.position as i64 + shift).map_err(|_| Error::InvalidPosition)?;
+            t.splice(at, e.delete, &e.insert)?;
+            applied.push(i);
+        }
+        // Н18/Н19: a review resolved after the epoch was built is replayed as
+        // the decision itself, on the same pending review (the epoch holds the
+        // base's activity): restore or keep deleted, whatever this entry shows.
+        let mut reviewed = vec![ReviewTarget::Entry];
+        reviewed.extend(
+            t.attachments()?
+                .keys()
+                .map(|id| ReviewTarget::Attachment(*id)),
+        );
+        for target in reviewed {
+            let (pending, resolved_here, deleted) = match target {
+                ReviewTarget::Entry => (t.review()?, self.review()?.is_none(), self.is_deleted()?),
+                ReviewTarget::Attachment(id) => match self.attachment(id)? {
+                    Some(a) => (
+                        t.attachment_review(id)?,
+                        self.attachment_review(id)?.is_none(),
+                        a.deleted,
+                    ),
+                    None => continue,
+                },
+            };
+            if let (Some(notice), true) = (pending, resolved_here) {
+                let choice = if deleted {
+                    ReviewChoice::KeepDeleted
+                } else {
+                    ReviewChoice::Restore
+                };
+                t.resolve_review(&notice.token, choice)?;
+            }
+        }
+        if self.entry_date()? != t.entry_date()? {
+            t.set_entry_date(&self.entry_date()?)?;
+        }
+        let tags = t.tags()?;
+        for (tag, present) in self.tags()? {
+            if tags.get(&tag) != Some(&present) {
+                t.set_tag(&tag, present)?;
+            }
+        }
+        let (now, then) = (self.privacy()?, t.privacy()?);
+        if now.hidden_from_ai != then.hidden_from_ai {
+            t.set_privacy(PrivacyFlag::HiddenFromAi, now.hidden_from_ai)?;
+        }
+        if now.encrypted_only != then.encrypted_only {
+            t.set_privacy(PrivacyFlag::EncryptedOnly, now.encrypted_only)?;
+        }
+        for (id, a) in self.attachments()? {
+            let removed_at = || {
+                self.deletion_time(ReviewTarget::Attachment(id))
+                    .map(|at| at.unwrap_or(0))
+            };
+            match t.attachment(id)? {
+                None => {
+                    t.add_attachment(&AttachmentSpec {
+                        id,
+                        blob_id: a.blob_id,
+                        mime: a.mime.clone(),
+                        size: a.size,
+                        created_at: a.created_at,
+                        caption: a.caption.clone(),
+                        file_key: a.file_key.clone(),
+                    })?;
+                    if a.deleted {
+                        t.remove_attachment(id, removed_at()?)?;
+                    }
+                }
+                Some(old) => {
+                    if old.caption != a.caption {
+                        t.set_attachment_caption(id, &a.caption)?;
+                    }
+                    match (old.deleted, a.deleted) {
+                        (false, true) => t.remove_attachment(id, removed_at()?)?,
+                        (true, false) => t.restore_attachment(id)?,
+                        (true, true) if attachments_deleted_again.contains(&id) => {
+                            t.restore_attachment(id)?;
+                            t.remove_attachment(id, removed_at()?)?
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        match (t.is_deleted()?, self.is_deleted()?) {
+            (false, true) => {
+                let at = self.deletion_time(ReviewTarget::Entry)?.unwrap_or(0);
+                t.mark_deleted(at)?
+            }
+            (true, false) => t.restore()?,
+            (true, true) if entry_deleted_again => {
+                let at = self.deletion_time(ReviewTarget::Entry)?.unwrap_or(0);
+                t.restore()?;
+                t.mark_deleted(at)?
+            }
+            _ => {}
+        }
+        if let Some(stamp) = self.modified_at()? {
+            t.doc
+                .get_map("modifiedHlc")
+                .insert(
+                    &hex(&self.replica.device_id),
+                    format!("{:016x}{:016x}", stamp.physical_ms, stamp.logical),
+                )
+                .map_err(|_| Error::Crdt)?;
+            t.doc.commit();
+        }
+        // Everything a user sees must now match; anything else (a review
+        // resolved meanwhile, a field this replay does not know) is not carried.
+        let same_attachments = {
+            let (x, y) = (self.attachments()?, t.attachments()?);
+            x.len() == y.len()
+                && x.iter().all(|(id, a)| {
+                    y.get(id).is_some_and(|b| {
+                        (
+                            a.blob_id,
+                            &a.mime,
+                            a.size,
+                            a.created_at,
+                            &a.caption,
+                            a.deleted,
+                        ) == (
+                            b.blob_id,
+                            &b.mime,
+                            b.size,
+                            b.created_at,
+                            &b.caption,
+                            b.deleted,
+                        ) && a.file_key.as_bytes() == b.file_key.as_bytes()
+                    })
+                })
+        };
+        let mut same_reviews = t.review()?.is_some() == self.review()?.is_some();
+        for id in self.attachments()?.keys() {
+            same_reviews &=
+                t.attachment_review(*id)?.is_some() == self.attachment_review(*id)?.is_some();
+        }
+        // Only for what is in the trash: a deletion restored since has no time
+        // left to keep.
+        let mut same_trash_time = !self.is_deleted()?
+            || t.deletion_time(ReviewTarget::Entry)? == self.deletion_time(ReviewTarget::Entry)?;
+        for (id, a) in self.attachments()? {
+            let target = ReviewTarget::Attachment(id);
+            same_trash_time &=
+                !a.deleted || t.deletion_time(target)? == self.deletion_time(target)?;
+        }
+        if t.markdown() != self.markdown()
+            || !same_trash_time
+            || t.entry_date()? != self.entry_date()?
+            || t.tags()? != self.tags()?
+            || t.privacy()? != self.privacy()?
+            || t.is_deleted()? != self.is_deleted()?
+            || !same_attachments
+            || !same_reviews
+        {
+            return Err(Error::ReviewRequired);
+        }
+        t.validate()?;
+        target.check_attachment_anchors(&t)?;
+        t.snapshot()?;
+        *target = t;
+        Ok(())
     }
 
     pub(super) fn local_text_edits(

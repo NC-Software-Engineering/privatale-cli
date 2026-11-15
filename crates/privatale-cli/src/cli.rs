@@ -91,6 +91,8 @@ enum Action {
         id: String,
     },
     /// „Забрави историята“ (CONF-08): нова епоха без старата история на записа.
+    /// С акаунт става при следващия sync, след като устройството изтегли
+    /// всичко ново (`forget-pending`); дотогава записът е непроменен.
     Forget {
         id: String,
     },
@@ -663,6 +665,7 @@ fn check(r: &Reply) -> Result<()> {
         "E_MEDIA_MISSING" => "E_MEDIA_MISSING",
         "E_REVIEW" => "E_REVIEW",
         "E_REVIEW_REQUIRED" => "E_REVIEW_REQUIRED",
+        "E_PURGE_UNSEEN" => "E_PURGE_UNSEEN",
         "E_FILE" => "E_FILE",
         "E_INPUT_CHANGED" => "E_INPUT_CHANGED",
         "E_LIMIT" => "E_LIMIT",

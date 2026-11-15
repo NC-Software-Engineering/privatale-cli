@@ -182,6 +182,9 @@ pub struct Item {
     pub payload: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_ref: Option<String>,
+    /// Push only, exactly for `epoch` items (§3): the cursor its device had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_seq: Option<u64>,
 }
 
 /// Validated item fields in their binary form.
@@ -193,6 +196,8 @@ pub struct ValidItem {
     pub epoch: u64,
     pub key_version: u32,
     pub covers: Option<u64>,
+    /// `baseSeq` of an `epoch` item (§3).
+    pub base: Option<u64>,
     pub body: Body,
 }
 
@@ -227,7 +232,14 @@ impl Item {
                 None => Some(b64_encode(&e.ciphertext)),
             },
             blob_ref: large_parts(&e.ciphertext).map(|(id, _)| uuid_string(&id)),
+            base_seq: None,
         }
+    }
+
+    /// The push form of an `epoch` item: `base` is its device's cursor.
+    pub fn with_base(mut self, base: Option<u64>) -> Self {
+        self.base_seq = base;
+        self
     }
 
     pub fn validate(&self) -> Result<ValidItem, WireError> {
@@ -248,6 +260,9 @@ impl Item {
             || self.epoch > MAX_SEQ
             || (kind == Kind::Snapshot) != self.covers_up_to_seq.is_some()
             || self.covers_up_to_seq.is_some_and(|c| c > MAX_SEQ)
+            // Only an `epoch` item may name a base; a push requires it (§3).
+            || (self.base_seq.is_some() && kind != Kind::Epoch)
+            || self.base_seq.is_some_and(|b| b > MAX_SEQ)
         {
             return Err(WireError::Item);
         }
@@ -258,6 +273,7 @@ impl Item {
             epoch: self.epoch,
             key_version: self.key_version,
             covers: self.covers_up_to_seq,
+            base: self.base_seq,
             body,
         })
     }
@@ -311,6 +327,7 @@ impl PulledItem {
             covers_up_to_seq: self.covers_up_to_seq,
             payload: self.payload.clone(),
             blob_ref: self.blob_ref.clone(),
+            base_seq: None,
         }
     }
 

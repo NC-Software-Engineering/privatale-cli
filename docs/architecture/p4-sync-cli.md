@@ -31,16 +31,32 @@ Google sign-in or hosted account is implied.
 
 ## `privatale sync`
 
-One round inside the unlocked agent: purge records due after 30 days in the
-trash (at most hourly), upload attachment files still due, push the durable
-outbox in batches below the 4 MiB request limit, pull pages, durably receive
-them, apply in sequence (skipping only numbers the pages attested empty),
-acknowledge, compact, push again, and with nothing left to send compare this
-device's progress with the server's (CONF-10) and delete the files of purged
-records. The reply is a JSON summary of counts only.
+One round inside the unlocked agent: upload attachment files still due, push
+the durable outbox in queue order in batches below the 4 MiB request limit,
+with nothing queued compare this device's progress with the server's (CONF-10,
+before the round's own purge markers or snapshots could hide a lag),
+pull pages, durably receive them, apply in sequence (skipping only numbers the
+pages attested empty), acknowledge, purge records due after 30 days in the
+trash (at most hourly; only after a pull that received everything, so a
+restore made elsewhere arrives first — a pull stopped by a review purges
+nothing), send again compaction snapshots whose answer was lost, compact, make the epochs of waiting forget requests, push again, and with
+nothing left that might be stored compare this device's progress with the
+server's (CONF-10, unless already done) and delete the files of purged records. The reply is a JSON
+summary of counts only (`held`: items still queued; `mediaHeld`: files not
+uploaded; `forgets`: epochs made; `forgetsWaiting`: forget requests not yet
+stored).
 
-- **Refused pushes** (`doc_purged`, `stale_epoch`) stay in the outbox until the
-  pull brings the purge marker or the new epoch; the store then converts them.
+- **Queue order**: items leave in the order they were queued, so a record's
+  items reach the server in causal order.
+- **Refused pushes**: the server stops a request at the first refusal; the
+  round sends the rest again without the refused record, so one record never
+  holds back the others (contract §5.1). A refused change (`doc_purged`,
+  `stale_epoch`) stays queued until the pull brings the purge marker or the new
+  epoch, which converts it. A refused epoch of a forget request is made again
+  after the pull; a purge marker refused by an already purged record is done
+  (§5.7). Every refusal is counted in `rejected`; what is still queued at the
+  end is `held`. An answer whose `not_processed` follows no refusal is
+  `E_SYNC_PROTOCOL`, never a reason to send again.
 - **Pulled epoch** (CONF-08): the store replaces the document with the new
   epoch's shallow state. A clean unsent edit is rebased and re-sent; anything
   else becomes a new record (conflict copy) with a durable notice. Old-epoch
@@ -60,7 +76,8 @@ records. The reply is a JSON summary of counts only.
   changes or 256 KiB of change ciphertext since its last snapshot or epoch gets
   a snapshot covering the cursor, uploaded through `/sync/v1/snapshot`. Only
   when the local state is exactly the applied log: no unsent or unacknowledged
-  own work and every own item pulled back.
+  own work, every own item pulled back, no waiting forget request and no item
+  put aside for a missing key version.
 - **Large items** (STO-06): an item whose envelope would exceed the 1 MiB
   inline limit is sealed as a class-2 `PTB1` stream with a random blob id
   (bound into every record's AAD) and stored locally as `PTL1 || blobId ||
@@ -75,24 +92,44 @@ records. The reply is a JSON summary of counts only.
   lacks makes the round fetch its device envelopes and open them one version at
   a time; each must open with the previous version's AMK (`PTK2`, contract
   §6.1), so a server cannot plant a version. Every older version is kept, so
-  earlier items still open. New items use the newest version. A version with no
-  envelope for this device stops the round with `E_KEY_MISSING` without moving
-  the cursor; one whose envelope is forged puts the item aside (KEY-03).
-- **`cursor_expired`** (CONF-09, SYNC-08): the client fetches every checkpoint
-  page (256 documents or 8 MiB each; all must report the same `covers`, else
-  it starts over), installs them and pulls from `covers`. Documents the
+  earlier items still open. New items use the newest version. An item whose
+  version no envelope delivers (not genuine, or this device was left out of a
+  rotation and must join again with the recovery code), or whose envelope is
+  forged, is put aside (KEY-03) and the round goes on. Such an item is not
+  seen: while a record holds one, this device neither forgets, compacts nor
+  purges it (`privatale purge` answers `E_PURGE_UNSEEN`, the 30-day purge
+  skips it), so it never deletes for everyone what another device can read,
+  such as a restore of a record that looks trashed here (contract §5.7). A
+  purge also waits for received items of the record not yet applied. `account join` registers the device key at once, so a rotation made
+  before the first sync still includes the new device.
+- **`cursor_expired`** (CONF-09, SYNC-08): the client fetches the checkpoint
+  page by page (256 documents or 8 MiB each; all must report the same
+  `covers`, else it starts over) and installs each document in its own
+  transaction as it arrives, downloading a blob-backed snapshot only for its
+  document, so memory holds one page and one document however large the
+  account is; the cursor moves to `covers` only after the last page. A snapshot
+  that does not decrypt, or whose version no envelope delivers, is left out;
+  the pull brings it again and puts it aside (KEY-03). Documents the
   checkpoint omits keep their local state (all their retained items follow
   `covers`). When `covers` is below the cursor (inactivity expiry), the local
   state already is the full-sync result and pulling continues from the cursor.
 - **`cursor_ahead`**: the server knows less than this device (a server
   restored from a backup); the round stops with `E_SYNC_AHEAD`.
 - **Restored database** (CONF-10): the server reports the highest seq it
-  assigned to this device's items (`pushedSeq`). With nothing left to send, a
-  higher value than the local own-item high-water means this database is an
-  older copy: the store refuses to write (`E_RESTORE_REQUIRED`) until `privatale
+  assigned to this device's items (`pushedSeq`). When everything still queued
+  is known not to be stored (just refused, or never sent: a record held for
+  its files) and no compaction snapshot waits for its answer, a higher value
+  than the local own-item high-water means this database is an older copy
+  (checked once per round: after the first push when nothing at all is queued
+  and no forget request waits, otherwise at the end): the store refuses to write (`E_RESTORE_REQUIRED`) until `privatale
   profile restore` gives it a new peer. A synced profile keeps its device id
   there (its session is bound to it); the restored store adopts the server's
-  progress once and syncs on.
+  progress once and syncs on. An item sent without a seen answer can leave
+  the queue unacknowledged (its record is purged or its history forgotten
+  here, another device's epoch or purge supersedes it, or it is refused on a
+  second send): the server may hold it with a seq this device never learns,
+  so the store notes it and the next check adopts the server's progress once
+  instead of reporting an older copy.
 - **Errors**: a failed TLS handshake is `E_SYNC_TLS` (configuration), not the
   retryable `E_SYNC_UNAVAILABLE`.
 
@@ -110,7 +147,12 @@ records. The reply is a JSON summary of counts only.
   before it pushes anything, so no device sees an attachment whose file is
   missing (contract §7.1). A file whose attach was interrupted before the
   record referenced it is dropped, never uploaded. A file over the media quota
-  stops the round with `E_SYNC_QUOTA` before the push.
+  (or unreadable here) holds back only its record's items (`mediaHeld`, `held`);
+  the rest of the round, pull included, goes on. Two kinds of the record's
+  items still go: one already sent once without a seen answer (its files were
+  there then; its outcome must be learnt, CONF-10) and a purge marker, which
+  needs no file. Removing the attachment does
+  not free the record (a restore must find the file); purging it does.
 - `privatale attachment list <record>` shows id, MIME type, size, caption,
   `deleted`, `review` and whether the file is stored here (captions follow
   the same plaintext policy as `show`).
@@ -129,19 +171,40 @@ records. The reply is a JSON summary of counts only.
   <id> --keep-deleted|--restore` resolves it (CONF-05 rules). A caption change
   alone follows CONF-03.
 - The files go only with their record. Before a local purge the agent notes
-  every attachment's blob; once the purge marker is stored (nothing left to
-  send), the round deletes those blobs on the server (`DELETE /blobs/v1`) and
+  every attachment's blob; once the purge marker is stored (it is no longer
+  queued), the round deletes those blobs on the server (`DELETE /blobs/v1`) and
   the local directory. A device that learns of the purge by pull deletes the
   blobs it holds, then its directory (`mediaReleased` in the summary).
 
 ## Record commands
 
 - `privatale forget <id>`: "forget history" (CONF-08). A new epoch whose
-  shallow snapshot drops the old history; synced as an `epoch` item.
+  shallow snapshot drops the old history; synced as an `epoch` item. With an
+  account the command only records the request (`forget-pending`): the next
+  sync makes the epoch after its pull, with `baseSeq` = its cursor, and the
+  server refuses it (`stale_base`) if another device stored an item of the
+  record meanwhile, so no edit is lost unseen; the round then pulls and makes
+  it again. Until the epoch is stored the record keeps its history and its
+  changes stay on this device (queued ones are fenced at the request, later
+  ones are not queued), so the history of unsent work never reaches the
+  server; then the record is replaced, and edits made after the epoch was
+  built (an interrupted round: a lost answer, a record held for its files) are
+  carried onto it as ordinary edits, metadata and attachments included, a
+  deletion repeated after a restore with its own time (its 30 days start
+  over), a review decided meanwhile replayed as that decision, and text edits applied
+  so the record never passes its budget on the way; also when the epoch comes
+  back by pull first. Only a change that cannot be replayed asks for review,
+  and a pulled epoch then stays unapplied. If another device's
+  epoch comes first, it is installed and the request is done. A record with an
+  item put aside for a missing key version keeps its request waiting. Epochs
+  are made one record per transaction, so a full queue only postpones the rest.
+  Without an account the epoch is made at once. Contract §5.7.
 - `privatale purge <id> --yes`: explicit empty-trash (CONF-06) for a record
   already removed with `privatale rm`. Local data, queued work and quarantined
   copies of it are erased; a `purge` marker with only the record id is sent.
-  A sync round does the same for records 30 days in the trash.
+  A sync round does the same for records 30 days in the trash. A record with
+  an item this device has not seen (put aside for a missing key version, or
+  received and not yet applied) is refused with `E_PURGE_UNSEEN`.
 - `privatale notices`: sync notices (conflict copies, purged records) as JSON
   ids, epochs and reason; no record text.
 
@@ -185,15 +248,32 @@ its media quota, until the record is purged.
 
 ## Checks
 
-`bash scripts/check-p4.sh` runs the contract (34 scenarios) against the
+`bash scripts/check-p4.sh` runs the contract (36 scenarios) against the
 in-memory reference server, the core lifecycle and AMK tests and the CLI sync
 engine tests (1000 edits compacted, a pull page larger than the inbox, a
 planted AMK version, an unverified item, a push whose answer was lost, a
 restored database, 30-day purge, CONF-06/08/09, SYNC-08, and CONF-12: a file
 committed before its change, review of removal against a caption change,
 purge deleting files on every device, an interrupted attach, a corrupted
-download, the media quota; release mode); a test filter that matches nothing
-fails. `scripts/check-p4-cli-e2e.sh` runs the
+download, the media quota holding back only its record; and the second P4
+review's cases: a forget by a device that had not seen an edit or a file, an
+edit stored between its pull and its push, edits after a forget request, two
+devices forgetting or purging one record, a purge from an older epoch, an
+item with an unknown key version, a checkpoint snapshot that does not open, a
+lost snapshot answer, a stored epoch whose answer was lost with an edit in
+between, a planted recovery envelope at join, the queue order; and the third
+review's cases: a device left out of a rotation neither forgets nor compacts
+over what it put aside, a metadata edit or a held file after a lost epoch
+answer, a push answer that settles nothing, a restored database while a record
+is held, more forget requests than the queue holds; and the fourth review's:
+a left-out device never purges a restored record, a device back after 30 days
+takes the restore first, a review decided and a near-budget replacement made
+after a lost epoch answer are carried; and the fifth review's: the 30-day
+purge waits for a complete pull, a repeated deletion keeps its 30 days across
+the own epoch, the purge of a held record with an unanswered push, a restored
+copy is caught before the round's purge marker; and the sixth review's: a
+purge refused after an unanswered push is no restored copy; release mode); a test filter that
+matches nothing fails. `scripts/check-p4-cli-e2e.sh` runs the
 end-to-end CLI scenario (create, confirm, join, offline edits, two and
 three profiles converging, lock/unlock, purge with an offline edit, forget
 history with an offline edit, 91-day inactivity, a 1.2 MiB record through

@@ -89,6 +89,11 @@ An item is one encrypted log entry. Wire form:
   return them exactly as stored.
 - `itemId` is unique per owner. Re-sending an identical item is idempotent; the
   same `itemId` with different content is a client bug (`rejected:item_conflict`).
+- In push requests an `epoch` item also carries `"baseSeq": n`, and no other
+  item does: the highest `seq` its device had processed when it made the
+  epoch (its pull cursor, §5.2). It is a request parameter, not part of the
+  item: the server neither stores nor returns it, and it does not take part in
+  the duplicate check.
 
 ## 4. Ordering and visibility
 
@@ -122,29 +127,43 @@ Items are processed in order. `status` is one of:
 | `stored` | Newly stored | assigned |
 | `duplicate` | Same `itemId` and same content already stored (SYNC-04) | original |
 | `rejected:doc_purged` | Document was permanently deleted (CONF-06) | `null` |
-| `rejected:stale_epoch` | `epoch` is lower than the document's current epoch (CONF-08) | `null` |
-| `rejected:epoch_ahead` | A non-`epoch` item with an epoch higher than the document's current one | `null` |
+| `rejected:stale_epoch` | `epoch` is lower than the document's current epoch, or for an `epoch` item not higher (CONF-08) | `null` |
+| `rejected:stale_base` | An `epoch` item whose document has a retained item with a `seq` above its `baseSeq`: its device made it without that item (CONF-08) | `null` |
+| `rejected:epoch_ahead` | A `change` or `embedding` item with an epoch higher than the document's current one | `null` |
 | `rejected:item_conflict` | Same `itemId`, different content | `null` |
 | `rejected:blob_missing` | `blobRef` names no committed `item` blob of this owner (§7), or one another item already references | `null` |
 | `rejected:not_processed` | An earlier item in this request was rejected | `null` |
 
 Processing stops at the first rejection; every later item is `not_processed`
-and was not written. Clients move each `doc_purged` item's unsent work into a new
-record and notify the user (CONF-06), and rebase each `stale_epoch` item onto
-the new epoch or turn it into a conflict copy (CONF-08).
+and was not written. So a response holds stored and duplicate items, then at
+most one rejection followed only by `not_processed`; anything else is a broken
+server (a client stops instead of sending again). A client sends the
+`not_processed` items again in a new request, without the rejected ones and the
+later items of their documents, so one refused document never holds back the
+others. Clients move each
+`doc_purged` item's unsent work into a new record and notify the user
+(CONF-06), and rebase each `stale_epoch` item onto the new epoch or turn it
+into a conflict copy (CONF-08); both happen when the next pull brings the purge
+marker or the epoch. A refused `epoch` item and a refused `purge` item follow
+§5.7.
 
 Whole-request failures write nothing:
-`400 invalid_request`, `413 batch_too_large`, `507 quota_exceeded`
+`400 invalid_request` (including an `epoch` item without `baseSeq`, another
+item with one, or a `baseSeq` at or above `headSeq`), `413 batch_too_large`,
+`507 quota_exceeded`
 (`{"error": "quota_exceeded", "usedBytes": n, "quotaBytes": n}`).
 
 A document is created by its first item, at that item's epoch. An `epoch` item
-with a higher `epoch` than the document's current one becomes the
-document's current epoch. The server then deletes every stored item of that
-document with a lower epoch. A `purge` item (its payload seals an empty
-plaintext: only the `docId` matters) marks the document purged and deletes its
-other stored items. The purge item itself stays as the marker. Whenever the
-server deletes an item (here, in §5.4 or by compaction), it also deletes the
-blob that item references.
+with a higher `epoch` than the document's current one, and a `baseSeq` at or
+above the `seq` of every retained item of that document, becomes the document's
+current epoch. The server then deletes every stored item of that document with
+a lower epoch: the check guarantees that the epoch's device had seen all of
+them, so none is lost unseen (CONF-08). A `purge` item (its payload seals an
+empty plaintext: only the `docId` matters) marks the document purged and
+deletes its other stored items, whatever the document's current epoch; it is
+refused only for an already purged document. The purge item itself stays as
+the marker. Whenever the server deletes an item (here, in §5.4 or by
+compaction), it also deletes the blob that item references.
 
 ### 5.2 `GET /sync/v1/pull?deviceId=&since=&limit=`
 
@@ -207,9 +226,13 @@ UUID strings).
   marker (or `headSeq - 1`); and every latest snapshot's `coversUpToSeq`.
 
 The client fetches every page and requires the same `covers` on all of them;
-if it differs, a compaction ran in between and the client starts over. It then
-installs all pages at once, sets its cursor to `covers`, pulls from there, and
-sends its unsent local changes. Items it receives again are harmless
+if it differs, a compaction ran in between and the client starts over. It
+installs the pages' documents (it may do so document by document as the pages
+arrive, so it never holds the whole account: installing a document again is
+harmless), and only after the last page sets its cursor to `covers`, pulls from
+there, and sends its unsent local changes. A snapshot that does not decrypt is
+left out of the install; it is after `covers`, so the pull brings it again and
+it is put aside (KEY-03). Items it receives again are harmless
 (SYNC-06): a document whose page was fetched before a newer snapshot or epoch
 of it receives that item by pull, since it is after `covers`. A document the
 checkpoint omits has no snapshot in its current epoch, so all of its retained
@@ -227,7 +250,8 @@ Response `200`: `{"itemId": "uuid", "seq": 51, "status": "stored|duplicate", "he
 `coversUpToSeq` must be lower than the assigned `seq`. The server writes the
 snapshot first, and only then deletes the same document's `change`, `epoch` and
 older `snapshot` items with `seq <= coversUpToSeq` and the same or lower epoch
-(SYNC-07). If a crash interrupts the deletion, it is repeated later and nothing is
+(SYNC-07). A client compacts only a document it has fully seen: one with an
+item it put aside for a missing key version is not (§5.7). If a crash interrupts the deletion, it is repeated later and nothing is
 lost. Concurrent snapshots are both stored; the one with the larger
 `coversUpToSeq` becomes the latest (CONF-17). A snapshot larger than 1 MiB
 carries a `blobRef` (STO-06). Errors: as in push, with `409 doc_purged`,
@@ -246,6 +270,56 @@ owner, and the value grants nothing by itself.
 Request: `{"deviceId": "uuid", "seq": 30}`. Response `204`. Records how far the
 device has processed (`ackSeq`). The value never moves backward, and a value of
 `headSeq` or higher is `400 invalid_request`.
+
+### 5.7 Forgetting history and purging (client rules, CONF-06, CONF-08)
+
+An epoch replaces a document for every device, so its device must have seen
+everything the document holds, and nothing of the old history may leave it on
+the way:
+
+- **Forget after the pull.** A device that is asked to forget a document's
+  history makes the `epoch` item in its next sync round, after it has pulled,
+  with `baseSeq` = its cursor. Until the epoch is stored, the device keeps the
+  document as it is, history included, and pushes none of its changes: the
+  epoch carries their result, so the history of unsent work (text typed and
+  deleted offline) never reaches the server. Only when the epoch is stored
+  (`stored` or `duplicate`) does the device replace its document with the
+  epoch's state. A device with no server forgets at once.
+- **Only what the device has seen.** An item the device put aside because it
+  lacks the item's AMK version (KEY-03, §6.1) is not seen, although its cursor
+  passed it: another device may read it. While a document holds such an item,
+  the device makes no epoch for it (the request waits), no compaction snapshot
+  of it (§5.4) and no purge of it (an explicit purge is refused, the 30-day
+  purge skips it), so none of them deletes that item for everyone: it may be
+  another device's restore and edit of a record that looks trashed here. A
+  purge also waits while the document has a received item not yet applied.
+  An item that fails to decrypt under a version the device holds is
+  unreadable everywhere and does not count.
+- **The 30-day purge follows a complete pull.** A device purges a record
+  that spent 30 days in its trash only after a pull that received everything
+  the server held (`more: false`, and no item left unapplied for review or a
+  failed full sync), so a restore made elsewhere meanwhile reaches it first.
+  The 30 days count from the last deletion: a record restored and deleted
+  again starts over, also across the device's own epoch (below).
+- **A refused epoch is made again.** On `stale_base` the device drops the
+  epoch item, pulls what it had not seen, merges it as usual and makes a new
+  epoch in a later round. On `stale_epoch` another device forgot first: the
+  device drops its item and installs that epoch when the pull brings it,
+  rebasing its unsent work onto it or moving it into a conflict copy (CONF-08);
+  the history is forgotten, so it makes no epoch of its own. On `doc_purged`
+  the pull brings the purge marker.
+- **Its own epoch is no conflict.** When the answer to the epoch is lost and
+  the device edits the document before it sends the epoch again (it gets
+  `duplicate`) or pulls it back, it carries those edits onto the epoch as
+  ordinary edits (text, metadata, attachments, a deletion repeated after a
+  restore with its own time, and a review decided meanwhile as the decision
+  itself): the epoch was made from exactly the state they
+  follow. A change it cannot replay asks for review, and a pulled epoch then
+  stays unapplied (the cursor does not pass it).
+- **A refused purge is done.** A `purge` item refused with `doc_purged` means
+  another device purged the document first; the purge is complete and the
+  device removes its marker. Likewise when it pulls another device's marker for
+  a document it already purged.
 
 ## 6. Devices and keys
 
@@ -336,8 +410,15 @@ account interoperate:
   does not hold fetches envelopes with `minKeyVersion` above its highest
   version, opens its own device envelopes one version at a time and keeps
   every older version, so it can still open older items. It then seals with the
-  newest version. An item whose version it cannot obtain because its envelope
-  is forged is put aside unverified (KEY-03).
+  newest version. An item whose version it cannot obtain, because its
+  envelope is forged or because there is none for this device, is put aside
+  unverified (KEY-03) and the device moves on; so is a checkpoint snapshot
+  (§5.3). A version that no envelope delivers is either not genuine or one
+  this device was left out of (it registered its key after the rotation): such
+  a device joins again with the recovery code. Until then it has not seen the
+  documents that hold such items and neither forgets nor compacts them (§5.7).
+  A joining device registers its key at once, so a rotation made before its
+  first sync still includes it.
 - A revoked device gets no envelope for `v` and is refused by the server. It
   can still read what it downloaded before; rotation protects only later data.
   A server that colludes with a device holding the AMK of `v - 1` (one revoked

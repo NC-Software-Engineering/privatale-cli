@@ -25,23 +25,33 @@
 //! uploaded and committed before the item that references it is pushed, and a
 //! pulled reference is downloaded before the item is received. An item sealed
 //! with an AMK version this device lacks makes it fetch its envelope first
-//! (CONF-13); new items always use the newest version.
+//! (CONF-13); one that no genuine envelope delivers is put aside (KEY-03). New
+//! items always use the newest version.
+//!
+//! A refused item never holds back other records (sync-v1 §5.1), and a
+//! forget-history request becomes an epoch only after the pull, so its device
+//! has seen everything the epoch replaces (§5.7).
 //!
 //! Attachment files (CONF-12) are uploaded before any push, so no item that
-//! references one reaches the server first; a purged record's files are
-//! deleted once its purge marker is stored (sync-v1 §7.1).
+//! references one reaches the server first (a file that cannot be uploaded
+//! holds back only its record); a purged record's files are deleted once its
+//! purge marker is stored (sync-v1 §7.1).
 use crate::keyring::{self, KeyError, Ring};
 use crate::media::{Media, Upload};
-use crate::sync_v1::client::{Client, Exchange, PushStatus, SyncError};
+use crate::sync_v1::client::{
+    CHECKPOINT_ATTEMPTS, Client, Exchange, MAX_CHECKPOINT_PAGES, PushStatus, SyncError,
+};
 use privatale_core::{
     blob_v1,
     documents::PurgeEligibility,
     native_store::{
-        ApplyResult, Delivery, Error as StoreError, LockedMailbox, MAX_LARGE_ITEM_BODY,
-        MailboxTransport, ResetResult, SyncStore, large_join, large_parts,
+        ApplyResult, Delivery, DocumentReset, EncryptedItem, Error as StoreError, LockedMailbox,
+        MAX_LARGE_ITEM_BODY, MailboxTransport, Refusal, SyncStore, large_join, large_parts,
     },
+    sync_item_v1::Kind,
 };
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -61,9 +71,7 @@ fn wire_size(ciphertext: &[u8]) -> usize {
 }
 
 /// Consecutive batches of at most `PUSH_BATCH` items and `PUSH_BUDGET` bytes.
-fn batches(
-    items: &[privatale_core::native_store::EncryptedItem],
-) -> Vec<&[privatale_core::native_store::EncryptedItem]> {
+fn batches(items: &[EncryptedItem]) -> Vec<&[EncryptedItem]> {
     let mut out = Vec::new();
     let (mut start, mut bytes) = (0, 0);
     for (i, item) in items.iter().enumerate() {
@@ -93,9 +101,23 @@ pub const COMPACT_BYTES: u64 = 256 * 1024;
 pub struct Summary {
     pub pushed: u64,
     pub duplicates: u64,
-    /// Items the server refused (purged document, stale epoch, ...). They stay
-    /// in the outbox; the next pull converts them (rebase or conflict copy).
+    /// Items the server refused (purged document, stale epoch, ...). A refused
+    /// epoch of a forget request is made again, a refused purge marker of an
+    /// already purged record is done; others stay queued until the pull
+    /// converts them (rebase or conflict copy). Other records keep going.
     pub rejected: u64,
+    /// Items still queued after the round: refused and not yet converted, or
+    /// waiting for their record's attachment files.
+    pub held: u64,
+    /// Attachment files not uploaded (over the media quota, or unreadable
+    /// here); their records' items wait, the rest of the round goes on.
+    pub media_held: u64,
+    /// Epochs made for forget-history requests (sync-v1 §5.7).
+    pub forgets: u64,
+    /// Forget requests still waiting for their epoch to be stored (not made
+    /// yet, refused and to be made again, or a record holding an item this
+    /// device cannot read: it has not seen it, Н11).
+    pub forgets_waiting: u64,
     pub received: u64,
     pub applied: u64,
     pub quarantined: u64,
@@ -227,74 +249,169 @@ impl<E: Exchange> Engine<'_, E> {
         Ok(())
     }
 
-    fn push(&mut self, s: &mut Summary) -> Result<(), Failure> {
-        let outbox = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.outbox()))?;
-        for batch in batches(&outbox) {
-            for item in batch {
-                self.upload(&item.ciphertext)?;
+    /// Push the outbox in queue order (sync-v1 §5.1). The server stops at a
+    /// refusal; the rest is sent again without the refused item's record, so
+    /// one record never holds back the others. `held` records wait for their
+    /// attachment files — but not what was already sent once (its files were
+    /// there then, and its outcome must be learnt) nor a purge marker, which
+    /// needs no file (Н22). Returns the items refused by this push: still
+    /// queued ones are known not to be stored.
+    fn push(
+        &mut self,
+        s: &mut Summary,
+        held: &BTreeSet<[u8; 16]>,
+    ) -> Result<BTreeSet<[u8; 16]>, Failure> {
+        let mailbox = store_err(LockedMailbox::open(self.dir, self.owner))?;
+        let mut waiting: BTreeSet<[u8; 16]> = BTreeSet::new();
+        let mut refused = BTreeSet::new();
+        // Every request settles at least its first item, so this ends.
+        loop {
+            // Н16: an epoch queued before `baseSeq` existed claims nothing
+            // seen (0), so the server never lets it delete an unseen item.
+            let (items, bases): (Vec<EncryptedItem>, Vec<Option<u64>>) =
+                store_err(mailbox.queued())?
+                    .into_iter()
+                    .filter(|q| {
+                        let doc = &q.item.context.doc_id;
+                        !waiting.contains(doc)
+                            && (!held.contains(doc) || q.sent || q.item.context.kind == Kind::Purge)
+                    })
+                    .map(|q| {
+                        let legacy = q.item.context.kind == Kind::Epoch && q.base_seq.is_none();
+                        (q.item, if legacy { Some(0) } else { q.base_seq })
+                    })
+                    .unzip();
+            if items.is_empty() {
+                return Ok(refused);
             }
-            let (outcomes, _) = self.client.push(batch)?;
-            let mut stop = false;
-            for o in outcomes {
-                match (o.status, o.seq) {
-                    (PushStatus::Stored, Some(seq)) | (PushStatus::Duplicate, Some(seq)) => {
-                        if o.status == PushStatus::Stored {
-                            s.pushed += 1;
-                        } else {
-                            s.duplicates += 1;
+            let mut again = false;
+            let mut start = 0;
+            for batch in batches(&items) {
+                for item in batch {
+                    self.upload(&item.ciphertext)?;
+                }
+                let ids: Vec<[u8; 16]> = batch.iter().map(|i| i.context.item_id).collect();
+                store_err(self.store.mark_sent(&ids))?;
+                let (outcomes, _) = self
+                    .client
+                    .push_based(batch, &bases[start..start + batch.len()])?;
+                for (o, item) in outcomes.into_iter().zip(batch) {
+                    let why = match (o.status, o.seq) {
+                        (PushStatus::Stored, Some(seq)) | (PushStatus::Duplicate, Some(seq)) => {
+                            if o.status == PushStatus::Stored {
+                                s.pushed += 1;
+                            } else {
+                                s.duplicates += 1;
+                            }
+                            let (amk, v) = self.current();
+                            store_err(self.store.acknowledge_at(o.item_id, seq, &amk, v))?;
+                            continue;
                         }
-                        store_err(self.store.acknowledge(o.item_id, seq))?;
-                    }
-                    (PushStatus::NotProcessed, _) => stop = true,
-                    _ => {
-                        s.rejected += 1;
-                        stop = true;
+                        (PushStatus::NotProcessed, _) => {
+                            again = true;
+                            continue;
+                        }
+                        (PushStatus::DocPurged, _) => Refusal::DocPurged,
+                        (PushStatus::StaleEpoch, _) => Refusal::StaleEpoch,
+                        (PushStatus::StaleBase, _) => Refusal::StaleBase,
+                        (PushStatus::EpochAhead, _) => Refusal::EpochAhead,
+                        (PushStatus::ItemConflict, _) => Refusal::ItemConflict,
+                        (PushStatus::BlobMissing, _) => Refusal::BlobMissing,
+                        _ => return Err(Failure::Sync(SyncError::Protocol)),
+                    };
+                    s.rejected += 1;
+                    refused.insert(o.item_id);
+                    again = true;
+                    if !store_err(self.store.refused(o.item_id, why))? {
+                        waiting.insert(item.context.doc_id);
                     }
                 }
+                start += batch.len();
+                if again {
+                    break;
+                }
             }
-            if stop {
-                break;
+            if !again {
+                return Ok(refused);
             }
         }
-        Ok(())
     }
 
-    /// Full sync from the server checkpoint. False: review is needed first.
+    /// One document of a full sync. A snapshot sealed with a version this
+    /// device has no envelope for is left like one that does not decrypt
+    /// (KEY-03): the next pull brings it again and puts it aside.
+    fn install_document(
+        &mut self,
+        covers: u64,
+        snapshot: Option<&EncryptedItem>,
+        doc: [u8; 16],
+    ) -> Result<DocumentReset, Failure> {
+        let mut fetched = false;
+        loop {
+            let (amk, v) = self.current();
+            match self
+                .store
+                .checkpoint_document(covers, snapshot, doc, &amk, v, self.now)
+            {
+                Err(StoreError::MissingKey) if !fetched => {
+                    fetched = true;
+                    match self.fetch_keys() {
+                        Ok(_) | Err(Failure::Crypto) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(StoreError::MissingKey) => return Ok(DocumentReset::Unverified),
+                other => return store_err(other),
+            }
+        }
+    }
+
+    /// Full sync from the server checkpoint (CONF-09), page by page and one
+    /// document at a time, so memory holds one page and one document however
+    /// large the account is (STO-06). The cursor moves to `covers` only after
+    /// the last page; a `covers` that changes between pages (a compaction ran)
+    /// starts it over. False: review is needed first.
     fn reset(&mut self, s: &mut Summary) -> Result<bool, Failure> {
-        let cp = self.client.checkpoint()?;
         s.resets += 1;
-        if cp.covers < store_err(self.store.cursor())? {
-            // Inactivity expiry (SYNC-08) with a cursor already past `covers`:
-            // nothing after the cursor was removed, so the local state is the
-            // full sync result; the server has now seen the device again.
-            return Ok(true);
+        let cursor = store_err(self.store.cursor())?;
+        'attempt: for _ in 0..CHECKPOINT_ATTEMPTS {
+            let mut after = None;
+            let mut covers = None;
+            let mut review = false;
+            for _ in 0..MAX_CHECKPOINT_PAGES {
+                let page = self.client.checkpoint_page_checked(after)?;
+                let c = page.covers;
+                match covers {
+                    // Inactivity expiry (SYNC-08) with a cursor already past
+                    // `covers`: nothing after the cursor was removed, so the
+                    // local state is the full sync result.
+                    None if c < cursor => return Ok(true),
+                    None => covers = Some(c),
+                    Some(first) if first != c => continue 'attempt,
+                    Some(_) => {}
+                }
+                for mut d in page.snapshots {
+                    self.materialize(&mut d)?;
+                    let doc = d.item.context.doc_id;
+                    review |=
+                        self.install_document(c, Some(&d.item), doc)? == DocumentReset::NeedsReview;
+                }
+                for doc in page.purged {
+                    review |= self.install_document(c, None, doc)? == DocumentReset::NeedsReview;
+                }
+                let Some(next) = page.next_doc else {
+                    if review {
+                        s.needs_review = true;
+                        return Ok(false);
+                    }
+                    store_err(self.store.finish_checkpoint(c))?;
+                    return Ok(true);
+                };
+                after = Some(next);
+            }
+            return Err(Failure::Sync(SyncError::Protocol));
         }
-        let mut items = Vec::new();
-        let mut snapshots = cp.snapshots;
-        snapshots.sort_by_key(|d| d.seq);
-        for mut d in snapshots {
-            self.materialize(&mut d)?;
-            items.push(d.item);
-        }
-        let open = |e: &mut Self| {
-            let (amk, v) = e.current();
-            e.store
-                .open_checkpoint(cp.covers, &items, &amk, v, cp.purged.clone())
-        };
-        let checkpoint = match open(self) {
-            Err(StoreError::MissingKey) if self.fetch_keys()? => store_err(open(self))?,
-            other => store_err(other)?,
-        };
-        let (amk, v) = self.current();
-        if store_err(
-            self.store
-                .install_checkpoint(&checkpoint, &amk, v, self.now),
-        )? == ResetResult::NeedsReview
-        {
-            s.needs_review = true;
-            return Ok(false);
-        }
-        Ok(true)
+        Err(Failure::Sync(SyncError::Transient))
     }
 
     /// Apply received items in sequence; skip only numbers the pages attested
@@ -305,11 +422,12 @@ impl<E: Exchange> Engine<'_, E> {
             let next = match self.store.apply_next_at(&amk, v, self.now) {
                 Err(StoreError::MissingKey) => match self.fetch_keys() {
                     Ok(true) => continue,
-                    Ok(false) => return Err(Failure::MissingKey),
-                    // KEY-03: this device's envelope for the version failed
-                    // verification, so the item can never be opened
+                    // KEY-03: no envelope delivers the version (it is not
+                    // genuine, or this device was left out of a rotation and
+                    // must join again), or this device's envelope failed
+                    // verification: the item can never be opened
                     // authentically; keep it aside and move on.
-                    Err(Failure::Crypto) => {
+                    Ok(false) | Err(Failure::Crypto) => {
                         if store_err(self.store.quarantine_next())?.is_some() {
                             s.quarantined += 1;
                         }
@@ -340,7 +458,9 @@ impl<E: Exchange> Engine<'_, E> {
         }
     }
 
-    fn pull(&mut self, s: &mut Summary) -> Result<(), Failure> {
+    /// True when everything the server held was received: no page was left
+    /// (a review or a failed reset stops early).
+    fn pull(&mut self, s: &mut Summary) -> Result<bool, Failure> {
         let mut transport = store_err(MailboxTransport::open(self.dir, self.owner))?;
         let mut resets = 0;
         // Pages are contiguous from the cursor, so everything through `since`
@@ -352,7 +472,7 @@ impl<E: Exchange> Engine<'_, E> {
                 Err(SyncError::CursorExpired { .. }) if resets < 2 => {
                     resets += 1;
                     if !self.reset(s)? {
-                        return Ok(());
+                        return Ok(false);
                     }
                     since = store_err(self.store.cursor())?;
                     continue;
@@ -384,7 +504,7 @@ impl<E: Exchange> Engine<'_, E> {
                 self.client.ack(cursor)?;
             }
             if !page.more || s.needs_review {
-                return Ok(());
+                return Ok(!page.more && !s.needs_review);
             }
             if drained && cursor < page.next_since {
                 return Err(Failure::Sync(SyncError::Protocol));
@@ -406,13 +526,45 @@ impl<E: Exchange> Engine<'_, E> {
             match self.client.snapshot(&item) {
                 Ok((seq, _)) => {
                     // CONF-10: the server counts this seq as ours.
-                    store_err(self.store.record_own_seq(seq))?;
+                    store_err(self.store.snapshot_settled(item.context.item_id, Some(seq)))?;
                     s.compacted += 1;
                 }
                 // The next pull brings the purge marker or the new epoch.
-                Err(SyncError::DocPurged | SyncError::StaleEpoch) => {}
+                Err(SyncError::DocPurged | SyncError::StaleEpoch) => {
+                    store_err(self.store.snapshot_settled(item.context.item_id, None))?;
+                }
+                // Kept: the next round sends it again (`retry_snapshots`).
                 Err(e) => return Err(e.into()),
             }
+        }
+        Ok(())
+    }
+
+    /// CONF-10: a compaction snapshot whose response was lost is sent again
+    /// (a stored one answers `duplicate` with its seq), so its seq counts as
+    /// this device's and the server finishes what it started (Н6).
+    fn retry_snapshots(&mut self, s: &mut Summary) -> Result<(), Failure> {
+        for item in store_err(self.store.inflight_snapshots())? {
+            self.upload(&item.ciphertext)?;
+            let seq = match self.client.snapshot(&item) {
+                Ok((seq, dup)) => {
+                    if !dup {
+                        s.compacted += 1;
+                    }
+                    Some(seq)
+                }
+                // Refused for good: nothing of it is stored.
+                Err(
+                    SyncError::DocPurged
+                    | SyncError::StaleEpoch
+                    | SyncError::InvalidRequest
+                    | SyncError::Conflict
+                    | SyncError::BlobMissing
+                    | SyncError::NotFound,
+                ) => None,
+                Err(e) => return Err(e.into()),
+            };
+            store_err(self.store.snapshot_settled(item.context.item_id, seq))?;
         }
         Ok(())
     }
@@ -420,9 +572,10 @@ impl<E: Exchange> Engine<'_, E> {
     /// CONF-12: upload every attachment file still due, before any push.
     /// A file that no record references (an interrupted attach, a purged
     /// record) is dropped instead.
-    fn upload_media(&mut self, s: &mut Summary) -> Result<(), Failure> {
+    fn upload_media(&mut self, s: &mut Summary) -> Result<BTreeSet<[u8; 16]>, Failure> {
+        let mut held = BTreeSet::new();
         let Some(media) = self.media else {
-            return Ok(());
+            return Ok(held);
         };
         for crate::media::Pending { doc, blob, sha } in
             media.pending().map_err(|_| Failure::Media)?
@@ -442,11 +595,17 @@ impl<E: Exchange> Engine<'_, E> {
             }
             match media.upload(self.client, doc, blob, sha) {
                 Ok(()) => s.media_uploaded += 1,
+                // Only this record waits (its items must not reach the server
+                // before the file, sync-v1 §7.1); the rest of the round goes
+                // on, pull included.
+                Err(Upload::Sync(SyncError::QuotaExceeded { .. }) | Upload::Local) => {
+                    held.insert(doc);
+                    s.media_held += 1;
+                }
                 Err(Upload::Sync(e)) => return Err(e.into()),
-                Err(Upload::Local) => return Err(Failure::Media),
             }
         }
-        Ok(())
+        Ok(held)
     }
 
     /// CONF-12/CONF-06: delete the files of records purged here (locally or
@@ -456,12 +615,16 @@ impl<E: Exchange> Engine<'_, E> {
         let Some(media) = self.media else {
             return Ok(());
         };
-        let outbox = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.outbox()))?;
-        if !outbox.is_empty() {
-            return Ok(());
-        }
+        let marked: BTreeSet<[u8; 16]> =
+            store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.outbox()))?
+                .iter()
+                .filter(|i| i.context.kind == Kind::Purge)
+                .map(|i| i.context.doc_id)
+                .collect();
         for doc in media.retired(self.store).map_err(|_| Failure::Media)? {
-            s.media_released += media.release(self.client, doc)?;
+            if !marked.contains(&doc) {
+                s.media_released += media.release(self.client, doc)?;
+            }
         }
         Ok(())
     }
@@ -483,8 +646,13 @@ impl<E: Exchange> Engine<'_, E> {
                 media.note_purge(id, &d.entry).map_err(|_| Failure::Media)?;
             }
             let (amk, v) = self.current();
-            store_err(self.store.purge(id, d.revision, &amk, v, self.now))?;
-            s.purged += 1;
+            match self.store.purge(id, d.revision, &amk, v, self.now) {
+                Ok(()) => s.purged += 1,
+                // Н17: it holds an item this device has not seen (another
+                // device's restore, perhaps): it waits, never deleted unseen.
+                Err(StoreError::Unseen) => {}
+                other => store_err(other)?,
+            }
         }
         Ok(())
     }
@@ -493,10 +661,22 @@ impl<E: Exchange> Engine<'_, E> {
     /// this device was acknowledged here. A higher `pushedSeq` means this
     /// database is an older copy (a restore or a clone): the store refuses to
     /// write until it is restored with a new peer identity.
-    fn verify_progress(&mut self) -> Result<(), Failure> {
-        let outbox = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.outbox()))?;
-        if !outbox.is_empty() {
-            return Ok(());
+    /// What is still queued must be known not to be stored: refused by the last
+    /// push, or never sent (Н13: a record held for its files). An item sent
+    /// earlier without a seen answer might be stored, so the check waits.
+    /// Without `refused` (Н23: before this round's own housekeeping writes,
+    /// whose acknowledgement would hide the lag) it runs only with nothing
+    /// queued and no forget request waiting. True when the check ran.
+    fn verify_progress(&mut self, refused: Option<&BTreeSet<[u8; 16]>>) -> Result<bool, Failure> {
+        let queue = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.queued()))?;
+        let unknown = match refused {
+            Some(refused) => queue
+                .iter()
+                .any(|q| q.sent && !refused.contains(&q.item.context.item_id)),
+            None => !queue.is_empty() || store_err(self.store.forget_requests())? > 0,
+        };
+        if unknown || !store_err(self.store.inflight_snapshots())?.is_empty() {
+            return Ok(false);
         }
         let me = crate::sync_v1::wire::uuid_string(&self.client.device());
         let d = self
@@ -505,28 +685,45 @@ impl<E: Exchange> Engine<'_, E> {
             .into_iter()
             .find(|d| d.device_id == me)
             .ok_or(Failure::Sync(SyncError::Protocol))?;
-        store_err(self.store.verify_device_progress(d.pushed_seq))
+        store_err(self.store.verify_device_progress(d.pushed_seq))?;
+        Ok(true)
     }
 
-    /// Push, pull, compact, then push again so work produced by the pull
-    /// (rebased edits, conflict copies) is not left behind.
+    /// Push, pull, purge what spent 30 days in the trash, compact, make the
+    /// epochs of waiting forget requests (after the pull, so they cover what
+    /// this device has seen, sync-v1 §5.7), then
+    /// push again so work produced by the pull (rebased edits, conflict
+    /// copies) is not left behind.
     pub fn round(&mut self) -> Result<Summary, Failure> {
         self.ring
             .install(self.store, self.amk)
             .map_err(|_| Failure::Store)?;
         let mut s = Summary::default();
-        if self.purge_trash {
+        let held = self.upload_media(&mut s)?;
+        self.push(&mut s, &held)?;
+        let verified = self.verify_progress(None)?;
+        let complete = self.pull(&mut s)?;
+        // Н17: after the pull, so a record another device restored meanwhile
+        // is no longer in the trash here; its marker goes with the next push.
+        // Н20: only after a complete pull — a restore may be on a page this
+        // device has not received yet (a review stopped the pull).
+        if self.purge_trash && complete {
             self.purge_expired(&mut s)?;
         }
-        self.upload_media(&mut s)?;
-        self.push(&mut s)?;
-        self.pull(&mut s)?;
+        self.retry_snapshots(&mut s)?;
         if !s.needs_review {
             self.compact(&mut s)?;
         }
-        self.push(&mut s)?;
-        self.verify_progress()?;
+        let (amk, v) = self.current();
+        s.forgets = store_err(self.store.prepare_forgets(&amk, v))?;
+        let refused = self.push(&mut s, &held)?;
+        if !verified {
+            self.verify_progress(Some(&refused))?;
+        }
         self.release_media(&mut s)?;
+        s.held = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.outbox()))?
+            .len() as u64;
+        s.forgets_waiting = store_err(self.store.forget_requests())?;
         s.notices = store_err(self.store.notices())?.len() as u64;
         s.cursor = store_err(self.store.cursor())?;
         Ok(s)
@@ -647,7 +844,25 @@ mod tests {
                 purge_trash: false,
                 media: Some(&self.media),
             }
-            .push(&mut s)
+            .push(&mut s, &BTreeSet::new())
+            .unwrap();
+            s
+        }
+        /// Only the pull step of a round.
+        fn pull_only(&mut self) -> Summary {
+            let mut s = Summary::default();
+            Engine {
+                dir: &self.db,
+                owner: owner(),
+                store: &mut self.store,
+                amk: &AMK,
+                ring: &mut self.ring,
+                client: &mut self.client,
+                now: self.now,
+                purge_trash: false,
+                media: Some(&self.media),
+            }
+            .pull(&mut s)
             .unwrap();
             s
         }
@@ -727,6 +942,12 @@ mod tests {
             self.media
                 .export(owner(), id, &m, Some(&mut self.client), &mut out)
                 .map(|_| out)
+        }
+        /// `privatale forget` on a synced profile: the epoch is made by the
+        /// next round, after its pull (sync-v1 §5.7).
+        fn forget(&mut self, id: DocumentId) {
+            let revision = self.store.load(id).unwrap().unwrap().revision;
+            self.store.request_forget(id, revision).unwrap();
         }
         /// `privatale rm` then `privatale purge --yes`.
         fn purge_record(&mut self, id: DocumentId) {
@@ -1035,8 +1256,20 @@ mod tests {
         assert_eq!(added, 1);
         assert_eq!(joined.get(&AMK, 2), a.ring.get(&AMK, 2));
         // Without an envelope (it registered after the rotation) a device
-        // cannot read version-2 items and says so instead of guessing.
-        assert_eq!(joiner.try_round(), Err(Failure::MissingKey));
+        // cannot read version-2 items: it puts them aside with a notice
+        // (KEY-03) and goes on; joining again with the recovery code (above)
+        // gives it the version.
+        let s = joiner.round();
+        assert_eq!(s.quarantined, 1, "{s:?}");
+        assert_eq!(joiner.store.unverified().unwrap().len(), 1);
+        assert!(
+            joiner
+                .store
+                .notices()
+                .unwrap()
+                .iter()
+                .any(|n| n.reason == Some(privatale_core::documents::RecoveryReason::Unverified))
+        );
         // A concurrent rotation to the same version adopts the stored AMK.
         let race = keyring::rotate(&mut a.ring, &AMK, &mut a.client, owner(), recovery).unwrap();
         assert_eq!(race.key_version, 3);
@@ -1604,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_over_the_media_quota_holds_back_its_change_conf12_sto12() {
+    fn a_file_over_the_media_quota_holds_back_only_its_record_conf12_sto12() {
         let server = Shared::new();
         let (mut a, mut b) = (dev(&server), dev(&server));
         let id = a.add("record");
@@ -1612,11 +1845,23 @@ mod tests {
         b.round();
         server.0.lock().unwrap().set_media_quota(owner(), 64 * 1024);
         let att = a.attach(id, &file(100_000, 10));
-        assert!(matches!(
-            a.try_round(),
-            Err(Failure::Sync(SyncError::QuotaExceeded { .. }))
-        ));
+        let theirs = b.add("B record");
         b.round();
+        let mine = a.add("A unrelated record");
+        // Н5: the record with the file waits; pull and other records go on.
+        let s = a.round();
+        assert_eq!((s.media_held, s.media_uploaded, s.held), (1, 0, 1), "{s:?}");
+        assert_eq!(
+            a.text(theirs).as_deref(),
+            Some("B record"),
+            "the pull stopped"
+        );
+        // Removing the file does not free the record: a restore must find it.
+        let now = a.now;
+        a.edit(id, |e| e.remove_attachment(att, now));
+        assert_eq!(a.round().media_held, 1);
+        b.round();
+        assert_eq!(b.text(mine).as_deref(), Some("A unrelated record"));
         assert!(
             b.store
                 .load(id)
@@ -1628,10 +1873,1240 @@ mod tests {
                 .is_none(),
             "the change went out without its file"
         );
-        // Purging the record drops the queued change and the upload with it.
+        // Purging the record drops the queued changes and the upload with it.
         a.purge_record(id);
         let s = a.round();
-        assert_eq!((s.media_uploaded, s.pushed), (0, 1));
+        assert_eq!((s.media_uploaded, s.pushed, s.held), (0, 1, 0), "{s:?}");
         assert!(a.media.pending().unwrap().is_empty());
+    }
+
+    /// Forwards every request, then loses the response of the first `n`
+    /// requests whose path starts with `path` and whose body contains `mark`.
+    struct LoseResponse(Shared, &'static str, &'static str, usize);
+    impl Exchange for LoseResponse {
+        fn send(
+            &mut self,
+            method: &str,
+            target: &str,
+            bearer: &str,
+            body: Option<&[u8]>,
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            let out = self.0.send(method, target, bearer, body)?;
+            let marked = self.2.is_empty()
+                || body.is_some_and(|b| b.windows(self.2.len()).any(|w| w == self.2.as_bytes()));
+            if self.3 > 0 && target.starts_with(self.1) && marked {
+                self.3 -= 1;
+                return Err(SyncError::Transient);
+            }
+            Ok(out)
+        }
+    }
+
+    /// Н1 (R1): an edit another device stored before the forget survives it,
+    /// on every device, also when it lands between this device's pull and its
+    /// push (the server refuses the epoch, `stale_base`, and it is made again).
+    #[test]
+    fn a_forget_never_drops_an_edit_its_device_had_not_seen_conf08() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("base line");
+        a.round();
+        b.round();
+        b.append(id, " B-STORED-EDIT");
+        assert_eq!(b.round().pushed, 1);
+        // A has not pulled B's edit; the next round pulls before the epoch.
+        a.forget(id);
+        let s = a.round();
+        assert_eq!((s.forgets, s.held), (1, 0), "{s:?}");
+        assert_eq!(a.text(id).as_deref(), Some("base line B-STORED-EDIT"));
+        // B's second edit lands after A made its epoch and before it is sent.
+        b.append(id, " SECOND");
+        a.forget(id);
+        let (amk, v) = a.ring.current(&AMK);
+        assert_eq!(a.store.prepare_forgets(amk, v).unwrap(), 1);
+        b.round();
+        let s = a.push_only();
+        assert_eq!((s.rejected, s.pushed), (1, 0), "{s:?}");
+        assert!(
+            a.store.forget_requested(id).unwrap(),
+            "the request was lost"
+        );
+        let s = a.round();
+        assert_eq!((s.forgets, s.pushed), (1, 1), "{s:?}");
+        b.round();
+        let mut c = dev(&server);
+        c.round();
+        for d in [&a, &b, &c] {
+            assert_eq!(
+                d.text(id).as_deref(),
+                Some("base line B-STORED-EDIT SECOND")
+            );
+            assert!(d.store.notices().unwrap().is_empty());
+        }
+        assert_eq!(retained(&server, id), [(Kind::Epoch, 3)]);
+    }
+
+    /// Н1 (R2): a file attached by another device stays attached through a
+    /// forget made by a device that had not pulled it.
+    #[test]
+    fn a_forget_keeps_an_attachment_its_device_had_not_pulled_conf08_conf12() {
+        let server = Shared::new();
+        let (mut a, mut b, mut c) = (dev(&server), dev(&server), dev(&server));
+        let id = a.add("base");
+        a.round();
+        b.round();
+        c.round();
+        let att = c.attach(id, &file(1000, 1));
+        c.round();
+        b.round();
+        a.forget(id);
+        a.round();
+        for d in [&mut b, &mut c] {
+            let s = d.round();
+            assert_eq!((s.notices, s.needs_review), (0, false), "{s:?}");
+        }
+        let later = a.add("later record");
+        a.round();
+        b.round();
+        assert_eq!(b.text(later).as_deref(), Some("later record"));
+        assert_eq!(b.fetch(id, att).unwrap(), file(1000, 1));
+        assert_eq!(a.meta(id, att).blob_id, c.meta(id, att).blob_id);
+    }
+
+    /// Н2 (R7): edits made after the request and before the next round are
+    /// part of the epoch; nothing is refused and nothing is held.
+    #[test]
+    fn edits_after_a_forget_request_go_with_its_epoch_conf08() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let ids: Vec<_> = (0..8).map(|i| a.add(&format!("record {i}"))).collect();
+        a.round();
+        b.round();
+        for &id in &ids {
+            a.append(id, " typed then forgotten");
+            a.forget(id);
+            a.append(id, " edited after forget");
+        }
+        let s = a.round();
+        // Only the epochs leave the device: no change of the old history.
+        assert_eq!(
+            (s.forgets, s.pushed, s.rejected, s.held),
+            (8, 8, 0, 0),
+            "{s:?}"
+        );
+        b.round();
+        for &id in &ids {
+            assert!(a.text(id).unwrap().ends_with(" edited after forget"));
+            assert_eq!(b.text(id), a.text(id));
+            assert_eq!(retained(&server, id), [(Kind::Epoch, 2)]);
+        }
+        let later = a.add("A later record");
+        a.round();
+        b.round();
+        assert_eq!(b.text(later).as_deref(), Some("A later record"));
+    }
+
+    /// Н2 (R10): two devices forget the same record; the second one's epoch is
+    /// refused, it installs the first one's and both converge.
+    #[test]
+    fn two_devices_forgetting_one_record_converge_conf08() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("record");
+        a.round();
+        b.round();
+        a.forget(id);
+        b.forget(id);
+        b.append(id, " B offline");
+        let (amk, v) = b.ring.current(&AMK);
+        assert_eq!(b.store.prepare_forgets(amk, v).unwrap(), 1);
+        a.round();
+        let s = b.push_only();
+        assert_eq!(s.rejected, 1, "{s:?}");
+        let s = b.round();
+        assert_eq!((s.forgets, s.held), (0, 0), "{s:?}");
+        assert!(!b.store.forget_requested(id).unwrap());
+        let later = b.add("B later record");
+        b.round();
+        a.round();
+        assert_eq!(a.text(later).as_deref(), Some("B later record"));
+        assert_eq!(a.text(id), b.text(id));
+        assert!(
+            b.text(id).unwrap().contains("B offline"),
+            "{:?}",
+            b.text(id)
+        );
+    }
+
+    /// Н2 (R5, R5b): two devices purge the same record before either sees the
+    /// other's marker; the second marker is done, nothing stays queued.
+    #[test]
+    fn two_devices_purging_one_record_both_finish_conf06() {
+        for automatic in [false, true] {
+            let server = Shared::new();
+            let (mut a, mut b) = (dev(&server), dev(&server));
+            let id = a.add("to be purged");
+            a.round();
+            b.round();
+            let now = a.now;
+            a.edit(id, |e| e.mark_deleted(now));
+            a.round();
+            b.round();
+            if automatic {
+                a.now += 31 * DAY;
+                b.now += 31 * DAY;
+            } else {
+                a.purge_record(id);
+                b.purge_record(id);
+            }
+            assert_eq!(a.round().held, 0);
+            if automatic {
+                // The 30-day purge runs after the pull (Н17): B takes A's
+                // marker first and has nothing left to purge.
+                let s = b.round();
+                assert_eq!((s.purged, s.rejected, s.held), (0, 0, 0), "{s:?}");
+            } else {
+                // Refused with `doc_purged`, the marker is done at once,
+                // before any pull brings the other device's marker.
+                let s = b.push_only();
+                assert_eq!(s.rejected, 1, "{s:?}");
+                let queue = LockedMailbox::open(&b.db, owner())
+                    .unwrap()
+                    .outbox()
+                    .unwrap();
+                assert!(queue.is_empty(), "the refused marker stayed queued");
+                assert_eq!(b.round().held, 0);
+            }
+            let later = b.add("B later record");
+            b.round();
+            a.round();
+            assert_eq!(a.text(later).as_deref(), Some("B later record"));
+            assert!(a.store.is_retired(id).unwrap() && b.store.is_retired(id).unwrap());
+            assert_eq!(retained(&server, id), [(Kind::Purge, 1)]);
+        }
+    }
+
+    /// Н2 (R6): a purge from the epoch a device last saw still purges a
+    /// record another device forgot meanwhile.
+    #[test]
+    fn a_purge_from_an_older_epoch_still_purges_conf06_conf08() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("record");
+        a.round();
+        b.round();
+        a.forget(id);
+        a.round();
+        b.purge_record(id);
+        let s = b.round();
+        assert_eq!((s.rejected, s.held), (0, 0), "{s:?}");
+        a.round();
+        assert_eq!((a.text(id), b.text(id)), (None, None));
+        assert_eq!(retained(&server, id), [(Kind::Purge, 1)]);
+        let later = b.add("B later record");
+        b.round();
+        a.round();
+        assert_eq!(a.text(later).as_deref(), Some("B later record"));
+    }
+
+    /// Н3 (R3): an item sealed with a key version no envelope delivers is put
+    /// aside (KEY-03) on every device; sync goes on.
+    #[test]
+    fn an_item_with_an_unknown_key_version_is_put_aside_key03() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("base");
+        a.round();
+        b.round();
+        let token = format!("attacker-{}", crate::hex(&crate::uuid().unwrap()));
+        server.0.lock().unwrap().issue_session(owner(), &token);
+        let evil_device = crate::uuid().unwrap();
+        let mut evil = Client::new(server.clone(), Zeroizing::new(token), evil_device, owner());
+        let context = privatale_core::sync_item_v1::Context {
+            owner_id: owner(),
+            doc_id: id,
+            item_id: crate::uuid().unwrap(),
+            device_id: evil_device,
+            key_version: 9,
+            kind: Kind::Change,
+            epoch: 1,
+            covers_up_to_seq: None,
+        };
+        let note = EncryptedItem {
+            ciphertext: privatale_core::sync_item_v1::seal(&[0x66; 32], &context, b"x").unwrap(),
+            context,
+        };
+        evil.push(&[note]).unwrap();
+        let later = a.add("later record");
+        for d in [&mut a, &mut b] {
+            let s = d.round();
+            assert_eq!(s.quarantined, 1, "{s:?}");
+            assert_eq!(d.store.unverified().unwrap().len(), 1);
+        }
+        assert_eq!(b.text(later).as_deref(), Some("later record"));
+        assert_eq!(b.text(id).as_deref(), Some("base"));
+    }
+
+    /// Н4: a checkpoint snapshot that does not decrypt is left aside; the full
+    /// sync installs everything else and the pull puts it aside (KEY-03).
+    #[test]
+    fn a_full_sync_goes_past_a_snapshot_that_does_not_open_key03_conf09() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        let bad = a.add("will be covered by a planted snapshot");
+        a.append(bad, " more");
+        let good = a.add("good record");
+        a.round();
+        let token = format!("attacker-{}", crate::hex(&crate::uuid().unwrap()));
+        server.0.lock().unwrap().issue_session(owner(), &token);
+        let evil_device = crate::uuid().unwrap();
+        let mut evil = Client::new(server.clone(), Zeroizing::new(token), evil_device, owner());
+        let covers = a.store.cursor().unwrap();
+        let context = privatale_core::sync_item_v1::Context {
+            owner_id: owner(),
+            doc_id: bad,
+            item_id: crate::uuid().unwrap(),
+            device_id: evil_device,
+            key_version: 1,
+            kind: Kind::Snapshot,
+            epoch: 1,
+            covers_up_to_seq: Some(covers),
+        };
+        let planted = EncryptedItem {
+            ciphertext: privatale_core::sync_item_v1::seal(&[0x66; 32], &context, b"x").unwrap(),
+            context,
+        };
+        evil.snapshot(&planted).unwrap();
+        let mut c = dev(&server);
+        let s = c.round();
+        assert_eq!((s.resets, s.quarantined), (1, 1), "{s:?}");
+        assert_eq!(c.text(good).as_deref(), Some("good record"));
+        assert_eq!(c.text(bad), None);
+        assert_eq!(c.store.unverified().unwrap().len(), 1);
+    }
+
+    /// Н6 (R8): a compaction snapshot whose response was lost is sent again;
+    /// its seq counts as this device's, so no false restore is reported.
+    #[test]
+    fn a_lost_snapshot_response_is_sent_again_conf10() {
+        let server = Shared::new();
+        let mut a = dev_via(&server, |s| LoseResponse(s, "/sync/v1/snapshot", "", 1));
+        let id = a.add(&letters(300 * 1024, 7));
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+        for _ in 0..3 {
+            let s = a.round();
+            assert!(!s.needs_review, "{s:?}");
+        }
+        assert!(a.store.inflight_snapshots().unwrap().is_empty());
+        assert!(a.text(id).is_some());
+    }
+
+    /// An epoch stored with its response lost is sent again (`duplicate`), and
+    /// an edit made in between is rebased onto it (sync-v1 §5.7).
+    #[test]
+    fn a_stored_epoch_with_a_lost_response_completes_conf08() {
+        let server = Shared::new();
+        let mut a = dev_via(&server, |s| {
+            LoseResponse(s, "/sync/v1/push", "\"kind\":\"epoch\"", 1)
+        });
+        let mut b = dev(&server);
+        let id = a.add("Line with SECRET-OLD");
+        a.round();
+        b.round();
+        a.edit(id, |e| e.update_markdown("Line with [removed]"));
+        a.forget(id);
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+        // Edited before the next round: not queued, carried onto the epoch.
+        a.append(id, " later");
+        let s = a.round();
+        assert_eq!((s.duplicates, s.pushed, s.held), (1, 1, 0), "{s:?}");
+        assert!(!a.store.forget_requested(id).unwrap());
+        b.round();
+        assert_eq!(b.text(id).as_deref(), Some("Line with [removed] later"));
+        assert_eq!(a.text(id), b.text(id));
+        assert_eq!(retained(&server, id), [(Kind::Epoch, 2), (Kind::Change, 2)]);
+    }
+
+    /// Н8: a planted recovery envelope for a version the account never had
+    /// does not stop a join with the recovery code; the chain ends there.
+    #[test]
+    fn a_planted_recovery_envelope_does_not_stop_a_join_key03() {
+        use crate::sync_v1::wire::{Envelope, b64_encode, uuid_string};
+        let server = Shared::new();
+        let mut a = dev(&server);
+        let recovery_secret = [9u8; 32];
+        let recovery_id = crate::uuid().unwrap();
+        let recovery_sk = keyring::recovery_secret_key(&recovery_secret, owner(), recovery_id);
+        let recovery_pk = privatale_core::amk_v1::device_public_key(&recovery_sk).unwrap();
+        let eid = keyring::envelope_id(owner(), 2, keyring::RECOVERY, recovery_id);
+        let sealed = privatale_core::amk_v1::chained_device_seal(
+            &keyring::context(owner(), eid, 2),
+            &recovery_id,
+            &recovery_pk,
+            &[0x66; 32],
+            &[0; 32],
+        )
+        .unwrap();
+        a.client
+            .put_envelopes(vec![Envelope {
+                envelope_id: uuid_string(&eid),
+                key_version: 2,
+                recipient_type: "recovery".into(),
+                recipient_id: uuid_string(&recovery_id),
+                ciphertext: b64_encode(&sealed),
+            }])
+            .unwrap();
+        let envelopes = a.client.envelopes(1).unwrap();
+        let mut joined = Ring::default();
+        crate::account::join_chain(
+            &mut joined,
+            &AMK,
+            owner(),
+            &envelopes,
+            recovery_id,
+            &recovery_sk,
+        )
+        .unwrap();
+        assert!(
+            joined.get(&AMK, 2).is_none(),
+            "the planted version was adopted"
+        );
+        assert_eq!(joined.current(&AMK).1, 1);
+    }
+
+    /// While a forget request waits, a pulled change moves the recovery base,
+    /// so another device's epoch that arrives first rebases exactly the work
+    /// the request held back (no conflict copy of text the epoch already has).
+    #[test]
+    fn a_forget_request_overtaken_by_another_epoch_rebases_its_work_conf08() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("record");
+        a.round();
+        b.round();
+        // Different positions, so the merged order does not depend on peers.
+        a.edit(id, |e| e.splice(0, 0, "A-edit "));
+        a.round();
+        b.forget(id);
+        b.append(id, " B-offline");
+        b.pull_only();
+        assert_eq!(b.text(id).as_deref(), Some("A-edit record B-offline"));
+        a.forget(id);
+        assert_eq!(a.round().forgets, 1);
+        let s = b.round();
+        assert_eq!((s.forgets, s.notices, s.held), (0, 0, 0), "{s:?}");
+        a.round();
+        assert_eq!(a.text(id).as_deref(), Some("A-edit record B-offline"));
+        assert_eq!(a.text(id), b.text(id));
+        assert!(!b.store.forget_requested(id).unwrap());
+    }
+
+    /// A blob that never committed: the item is refused (`blob_missing`) and
+    /// waits, and a record queued after it still goes out in the same round.
+    struct NoCommit(Shared, std::sync::Arc<std::sync::Mutex<bool>>);
+    impl Exchange for NoCommit {
+        fn send(
+            &mut self,
+            method: &str,
+            target: &str,
+            bearer: &str,
+            body: Option<&[u8]>,
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            if *self.1.lock().unwrap()
+                && target.starts_with("/blobs/v1/")
+                && target.contains("/commit")
+            {
+                return Ok((204, Vec::new()));
+            }
+            self.0.send(method, target, bearer, body)
+        }
+    }
+
+    /// Н2: one refused record never holds back the others (sync-v1 §5.1).
+    #[test]
+    fn a_refused_record_does_not_hold_back_the_others() {
+        let server = Shared::new();
+        let sabotage = std::sync::Arc::new(std::sync::Mutex::new(true));
+        let flag = sabotage.clone();
+        let mut a = dev_via(&server, |s| NoCommit(s, flag));
+        let mut b = dev(&server);
+        let large = a.add(&letters(1500 * 1024, 3));
+        let small = a.add("small record queued after it");
+        let s = a.round();
+        assert_eq!((s.rejected, s.held), (2, 1), "{s:?}");
+        b.round();
+        assert_eq!(
+            b.text(small).as_deref(),
+            Some("small record queued after it")
+        );
+        assert_eq!(b.text(large), None);
+        *sabotage.lock().unwrap() = false;
+        assert_eq!(a.round().held, 0);
+        b.round();
+        assert_eq!(b.text(large), a.text(large));
+    }
+
+    /// sync-v1 §5.1: the outbox leaves in the order it was queued (random item
+    /// ids never reorder a record's items).
+    #[test]
+    fn the_outbox_leaves_in_the_order_it_was_queued() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        let mut queued = Vec::new();
+        for i in 0..12 {
+            let id = crate::uuid().unwrap();
+            let e = Entry::create(
+                id,
+                1,
+                a.store.replica(),
+                crate::profile::BUDGET,
+                1,
+                "2026-11-14",
+                &format!("record {i}"),
+            )
+            .unwrap();
+            let (amk, v) = a.ring.current(&AMK);
+            queued.push(a.store.local_commit(&e, None, amk, v).unwrap().item_id);
+        }
+        assert_eq!(a.push_only().pushed, 12);
+        let page = dev(&server).client.pull(0, 256).unwrap();
+        let stored: Vec<_> = page
+            .deliveries
+            .iter()
+            .map(|d| d.item.context.item_id)
+            .collect();
+        assert_eq!(stored, queued);
+    }
+
+    /// A rotates to AMK version 2, sealing envelopes for the devices that have
+    /// registered a key so far (a device made later is left out, sync-v1 §6.1).
+    fn rotate_to_v2(a: &mut Dev) {
+        let recovery_id = crate::uuid().unwrap();
+        let recovery_sk = keyring::recovery_secret_key(&[9; 32], owner(), recovery_id);
+        let recovery = (
+            recovery_id,
+            privatale_core::amk_v1::device_public_key(&recovery_sk).unwrap(),
+        );
+        let rot = keyring::rotate(&mut a.ring, &AMK, &mut a.client, owner(), recovery).unwrap();
+        assert_eq!(rot.key_version, 2);
+    }
+
+    /// Н11 (R11): a device left out of a rotation puts the newer items aside
+    /// (KEY-03); it has not seen them, so its forget waits instead of deleting
+    /// them for every device.
+    #[test]
+    fn a_device_left_out_of_a_rotation_never_forgets_what_it_put_aside_conf08_key03() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("base");
+        a.round();
+        b.round();
+        rotate_to_v2(&mut a);
+        let mut c = dev(&server);
+        a.append(id, " A-AFTER-ROTATION");
+        a.round();
+        b.round();
+        assert_eq!(c.round().quarantined, 1);
+        c.forget(id);
+        let s = c.round();
+        assert_eq!((s.forgets, s.forgets_waiting, s.pushed), (0, 1, 0), "{s:?}");
+        assert!(c.store.forget_requested(id).unwrap());
+        for d in [&mut a, &mut b] {
+            let s = d.round();
+            assert_eq!((s.notices, s.needs_review), (0, false), "{s:?}");
+            assert_eq!(d.text(id).as_deref(), Some("base A-AFTER-ROTATION"));
+        }
+        assert!(retained(&server, id).contains(&(Kind::Change, 1)));
+        // Its other records are not held back by the request.
+        let later = c.add("C later record");
+        c.round();
+        a.round();
+        assert_eq!(a.text(later).as_deref(), Some("C later record"));
+    }
+
+    /// Н11 (R11b): the left-out device never compacts a record over an item it
+    /// put aside; a device with the version still gets every edit.
+    #[test]
+    fn a_device_left_out_of_a_rotation_never_compacts_what_it_put_aside_sto05_key03() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("base");
+        a.round();
+        b.round();
+        rotate_to_v2(&mut a);
+        let mut c = dev(&server);
+        a.append(id, " A-AFTER-ROTATION");
+        a.round();
+        b.round();
+        assert_eq!(c.round().quarantined, 1);
+        for _ in 0..205 {
+            c.append(id, "c");
+        }
+        assert_eq!(c.round().compacted, 0);
+        assert_eq!(c.round().compacted, 0);
+        // A device that holds version 2 (as after a join with the code).
+        let mut e = dev(&server);
+        let k2 = *a.ring.get(&AMK, 2).unwrap();
+        e.ring.insert(2, &k2);
+        e.round();
+        assert!(e.text(id).unwrap().contains("A-AFTER-ROTATION"));
+        a.round();
+        a.append(id, " A-LATER");
+        let later = a.add("A unrelated later record");
+        a.round();
+        let s = e.round();
+        assert!(!s.pending_dependencies, "{s:?}");
+        assert_eq!(e.text(later).as_deref(), Some("A unrelated later record"));
+        assert!(e.text(id).unwrap().ends_with(" A-LATER"));
+    }
+
+    /// Н12 (R13): a metadata edit made after the own epoch was built (its
+    /// answer was lost) is carried onto it like any edit: no review.
+    #[test]
+    fn a_metadata_edit_after_a_lost_epoch_answer_is_carried_conf08() {
+        let server = Shared::new();
+        let mut a = dev_via(&server, |s| {
+            LoseResponse(s, "/sync/v1/push", "\"kind\":\"epoch\"", 1)
+        });
+        let mut b = dev(&server);
+        let id = a.add("record");
+        a.round();
+        b.round();
+        a.forget(id);
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+        let now = a.now;
+        a.edit(id, |e| e.mark_deleted(now));
+        let s = a.round();
+        assert_eq!(
+            (s.duplicates, s.needs_review, s.notices, s.held),
+            (1, false, 0, 0),
+            "{s:?}"
+        );
+        let s = b.round();
+        assert_eq!((s.needs_review, s.notices), (false, 0), "{s:?}");
+        for store in [&a.store, &b.store] {
+            let e = store.load(id).unwrap().unwrap().entry;
+            assert!(e.is_deleted().unwrap());
+            assert_eq!(e.epoch(), 2);
+        }
+        let later = b.add("B later record");
+        b.round();
+        a.round();
+        assert_eq!(a.text(later).as_deref(), Some("B later record"));
+    }
+
+    /// Н12 (R12): the own epoch pulled back while its record is held (a file
+    /// over the media quota) completes the request; nothing waits for review.
+    #[test]
+    fn an_own_epoch_pulled_back_while_its_record_is_held_completes_conf08_conf12() {
+        let server = Shared::new();
+        let mut a = dev_via(&server, |s| {
+            LoseResponse(s, "/sync/v1/push", "\"kind\":\"epoch\"", 1)
+        });
+        let mut b = dev(&server);
+        let id = a.add("record");
+        a.round();
+        b.round();
+        a.forget(id);
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+        server.0.lock().unwrap().set_media_quota(owner(), 64 * 1024);
+        let att = a.attach(id, &file(100_000, 10));
+        let s = a.round();
+        assert_eq!(
+            (s.needs_review, s.media_held, s.forgets_waiting),
+            (false, 1, 0),
+            "{s:?}"
+        );
+        assert!(!a.store.forget_requested(id).unwrap());
+        let later = b.add("B later record");
+        b.round();
+        a.round();
+        assert_eq!(a.text(later).as_deref(), Some("B later record"));
+        // With room again the file goes first, then the carried change.
+        server.0.lock().unwrap().set_media_quota(owner(), 1 << 30);
+        assert_eq!(a.round().held, 0);
+        b.round();
+        assert_eq!(b.fetch(id, att).unwrap(), file(100_000, 10));
+        assert_eq!(b.store.load(id).unwrap().unwrap().entry.epoch(), 2);
+    }
+
+    /// A server whose every push answer is `rejected:not_processed`.
+    struct NeverSettles(Shared, std::sync::Arc<std::sync::Mutex<usize>>);
+    impl Exchange for NeverSettles {
+        fn send(
+            &mut self,
+            method: &str,
+            target: &str,
+            bearer: &str,
+            body: Option<&[u8]>,
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            if method == "POST" && target.starts_with("/sync/v1/push") {
+                let mut n = self.1.lock().unwrap();
+                *n += 1;
+                if *n > 50 {
+                    return Err(SyncError::Transient);
+                }
+                drop(n);
+                let req: serde_json::Value = serde_json::from_slice(body.unwrap()).unwrap();
+                let results: Vec<_> = req["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| serde_json::json!({"itemId": i["itemId"], "seq": null, "status": "rejected:not_processed"}))
+                    .collect();
+                let resp = serde_json::json!({"results": results, "headSeq": 1});
+                return Ok((200, serde_json::to_vec(&resp).unwrap()));
+            }
+            self.0.send(method, target, bearer, body)
+        }
+    }
+
+    /// Н14 (R14): `not_processed` without a refusal before it is a protocol
+    /// error, never a reason to send again (the loop would never end).
+    #[test]
+    fn a_push_answer_that_settles_nothing_is_a_protocol_error() {
+        let server = Shared::new();
+        let count = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let seen = count.clone();
+        let mut a = dev_via(&server, |s| NeverSettles(s, seen));
+        a.add("record");
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Protocol)));
+        assert_eq!(*count.lock().unwrap(), 1);
+    }
+
+    /// Н13 (R15): a record held for its file does not stop the restore check:
+    /// its items were never sent, so they are known not to be stored.
+    #[test]
+    fn a_restored_database_is_caught_while_a_record_is_held_conf10() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        let id = a.add("record");
+        a.round();
+        server.0.lock().unwrap().set_media_quota(owner(), 64 * 1024);
+        a.attach(id, &file(100_000, 10));
+        let s = a.round();
+        assert_eq!((s.media_held, s.held), (1, 1), "{s:?}");
+        let backup = a.base.join("backup");
+        copy_dir(&a.base.join("db"), &backup);
+        a.add("written after the backup");
+        a.round();
+        let device = a.client.device();
+        a.store = SyncStore::new(
+            Store::open(
+                &backup,
+                &[4; 32],
+                owner(),
+                device,
+                [3; 32],
+                crate::profile::BUDGET,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        a.db = backup;
+        assert_eq!(a.try_round(), Err(Failure::RestoreRequired));
+    }
+
+    /// Н15 (R16): more forget requests than the queue holds are made over
+    /// several rounds; no round fails.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "minutes unoptimized; scripts/check-p4.sh runs it with --release"
+    )]
+    fn forget_requests_beyond_the_queue_limit_finish_over_rounds_conf08() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            for _ in 0..2049 {
+                ids.push(a.add("r"));
+            }
+            a.round();
+        }
+        for &id in &ids {
+            a.forget(id);
+        }
+        let mut made = 0;
+        for _ in 0..3 {
+            let s = a.round();
+            made += s.forgets;
+            if s.forgets_waiting == 0 {
+                break;
+            }
+        }
+        assert_eq!(made, 4098);
+        assert_eq!(a.store.forget_requests().unwrap(), 0);
+    }
+
+    /// Н11 boundary: an item that fails to decrypt under a version this device
+    /// holds is unreadable everywhere, so it does not stop a forget.
+    #[test]
+    fn a_garbage_item_under_a_held_version_does_not_stop_a_forget_key03() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        let id = a.add("base");
+        a.round();
+        let token = format!("attacker-{}", crate::hex(&crate::uuid().unwrap()));
+        server.0.lock().unwrap().issue_session(owner(), &token);
+        let evil_device = crate::uuid().unwrap();
+        let mut evil = Client::new(server.clone(), Zeroizing::new(token), evil_device, owner());
+        let context = privatale_core::sync_item_v1::Context {
+            owner_id: owner(),
+            doc_id: id,
+            item_id: crate::uuid().unwrap(),
+            device_id: evil_device,
+            key_version: 1,
+            kind: Kind::Change,
+            epoch: 1,
+            covers_up_to_seq: None,
+        };
+        let garbage = EncryptedItem {
+            ciphertext: privatale_core::sync_item_v1::seal(&[0x66; 32], &context, b"x").unwrap(),
+            context,
+        };
+        evil.push(&[garbage]).unwrap();
+        assert_eq!(a.round().quarantined, 1);
+        a.forget(id);
+        let s = a.round();
+        assert_eq!((s.forgets, s.forgets_waiting), (1, 0), "{s:?}");
+        assert_eq!(retained(&server, id), [(Kind::Epoch, 2)]);
+    }
+
+    /// Н13/Н22 boundary: an item sent without a seen answer might be stored.
+    /// A record held for its files after that still sends it again (its files
+    /// were there the first time), so its outcome is known and the restore
+    /// check gives no false `E_RESTORE_REQUIRED`; only the new items wait.
+    #[test]
+    fn an_unanswered_item_of_a_held_record_is_settled_while_its_files_wait_conf10() {
+        let server = Shared::new();
+        let mut a = dev_via(&server, |s| LoseResponse(s, "/sync/v1/push", "", 1));
+        let id = a.add("record");
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+        server.0.lock().unwrap().set_media_quota(owner(), 64 * 1024);
+        a.attach(id, &file(100_000, 10));
+        let s = a.round();
+        assert_eq!((s.media_held, s.duplicates, s.held), (1, 1, 1), "{s:?}");
+        assert_eq!(retained(&server, id), [(Kind::Change, 1)]);
+        server.0.lock().unwrap().set_media_quota(owner(), 1 << 30);
+        let s = a.round();
+        assert_eq!((s.duplicates, s.pushed, s.held), (0, 1, 0), "{s:?}");
+    }
+
+    /// Н17 (R17, R17b): a device left out of a rotation never sees another
+    /// device restore and edit a trashed record; it neither purges it after 30
+    /// days nor lets an explicit purge delete it for everyone.
+    #[test]
+    fn a_device_left_out_of_a_rotation_never_purges_a_restored_record_conf06() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("important record");
+        let now = a.now;
+        a.edit(id, |e| e.mark_deleted(now));
+        a.round();
+        b.round();
+        rotate_to_v2(&mut a);
+        let mut c = dev(&server);
+        c.round();
+        a.edit(id, |e| e.restore());
+        a.append(id, " RESTORED-AND-EDITED");
+        a.round();
+        b.round();
+        assert_eq!(c.round().quarantined, 2);
+        assert!(
+            c.store
+                .load(id)
+                .unwrap()
+                .unwrap()
+                .entry
+                .is_deleted()
+                .unwrap()
+        );
+        // An explicit purge is refused; the 30-day purge skips the record.
+        let d = c.store.load(id).unwrap().unwrap();
+        let (amk, v) = c.ring.current(&AMK);
+        assert_eq!(
+            c.store.purge(id, d.revision, amk, v, c.now),
+            Err(StoreError::Unseen)
+        );
+        c.now += 31 * DAY;
+        let s = c.round();
+        assert_eq!((s.purged, s.pushed), (0, 0), "{s:?}");
+        for d in [&mut a, &mut b] {
+            d.round();
+            assert_eq!(
+                d.text(id).as_deref(),
+                Some("important record RESTORED-AND-EDITED")
+            );
+        }
+        assert!(!retained(&server, id).contains(&(Kind::Purge, 1)));
+    }
+
+    /// Н17 (R17c): the 30-day purge runs after the pull, so a device back after
+    /// a month first takes the restore it missed and purges nothing.
+    #[test]
+    fn a_device_back_after_30_days_takes_a_restore_before_any_purge_conf06() {
+        let server = Shared::new();
+        let (mut a, mut d) = (dev(&server), dev(&server));
+        let id = a.add("important record");
+        let now = a.now;
+        a.edit(id, |e| e.mark_deleted(now));
+        a.round();
+        d.round();
+        a.now += 10 * DAY;
+        a.edit(id, |e| e.restore());
+        a.append(id, " RESTORED-AND-EDITED");
+        a.round();
+        d.now += 31 * DAY;
+        let s = d.round();
+        assert_eq!((s.purged, s.pushed), (0, 0), "{s:?}");
+        assert_eq!(
+            d.text(id).as_deref(),
+            Some("important record RESTORED-AND-EDITED")
+        );
+        a.round();
+        assert_eq!(
+            a.text(id).as_deref(),
+            Some("important record RESTORED-AND-EDITED")
+        );
+    }
+
+    /// Two devices remove / re-caption one attachment concurrently: a CONF-12
+    /// review on both. Returns (record, attachment).
+    fn attachment_under_review<E: Exchange>(
+        a: &mut Dev<E>,
+        b: &mut Dev,
+    ) -> (DocumentId, AttachmentId) {
+        let id = a.add("record");
+        let att = a.attach(id, &file(5000, 2));
+        a.round();
+        b.round();
+        let now = a.now;
+        a.edit(id, |e| e.remove_attachment(att, now));
+        b.edit(id, |e| e.set_attachment_caption(att, "caption from B"));
+        a.round();
+        b.round();
+        a.round();
+        assert!(a.review(id, att) && b.review(id, att));
+        (id, att)
+    }
+
+    /// Н18, Н19 (R18, R19): a review decided after the own epoch was built (its
+    /// answer lost) is carried onto it as the decision itself, also while the
+    /// record is held and the epoch comes back by pull; nothing stops.
+    #[test]
+    fn a_review_decided_after_a_lost_epoch_answer_is_carried_conf05_conf08() {
+        for (choice, held) in [
+            (ReviewChoice::Restore, true),
+            (ReviewChoice::KeepDeleted, false),
+        ] {
+            let server = Shared::new();
+            let mut a = dev_via(&server, |s| {
+                LoseResponse(s, "/sync/v1/push", "\"kind\":\"epoch\"", 1)
+            });
+            let mut b = dev(&server);
+            let (id, att) = attachment_under_review(&mut a, &mut b);
+            a.forget(id);
+            assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+            a.edit(id, |e| {
+                let r = e
+                    .attachment_review(att)?
+                    .ok_or(privatale_core::documents::Error::StaleReview)?;
+                e.resolve_review(&r.token, choice)
+            });
+            if held {
+                server.0.lock().unwrap().set_media_quota(owner(), 64 * 1024);
+                a.attach(id, &file(100_000, 10));
+            }
+            let s = a.round();
+            assert_eq!(
+                (s.needs_review, s.forgets_waiting, s.pending_dependencies),
+                (false, 0, false),
+                "{choice:?}: {s:?}"
+            );
+            assert_eq!(a.store.load(id).unwrap().unwrap().entry.epoch(), 2);
+            if held {
+                server.0.lock().unwrap().set_media_quota(owner(), 1 << 30);
+                assert_eq!(a.round().held, 0);
+            }
+            b.round();
+            let later = b.add("B later record");
+            b.round();
+            a.round();
+            assert_eq!(a.text(later).as_deref(), Some("B later record"));
+            let deleted = choice == ReviewChoice::KeepDeleted;
+            for d in [a.meta(id, att), b.meta(id, att)] {
+                assert_eq!(d.deleted, deleted, "{choice:?}");
+            }
+            assert!(
+                !a.review(id, att) && !b.review(id, att),
+                "{choice:?}: the review came back"
+            );
+        }
+    }
+
+    /// Н18 (R21, R21b): a replacement in a record near the text budget, made
+    /// after a lost epoch answer, is carried without passing the budget, also
+    /// while the record is held.
+    #[test]
+    fn a_near_budget_replacement_after_a_lost_epoch_answer_is_carried_conf08() {
+        for held in [false, true] {
+            let server = Shared::new();
+            let mut a = dev_via(&server, |s| {
+                LoseResponse(s, "/sync/v1/push", "\"kind\":\"epoch\"", 1)
+            });
+            let mut b = dev(&server);
+            let id = a.add(&letters(crate::profile::BUDGET.text_bytes - 100, 3));
+            a.round();
+            b.round();
+            a.forget(id);
+            assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+            let replacement: String = std::iter::repeat_n('Z', 2000).collect();
+            a.edit(id, |e| e.splice(1000, 2000, &replacement));
+            if held {
+                server.0.lock().unwrap().set_media_quota(owner(), 64 * 1024);
+                a.attach(id, &file(100_000, 10));
+            }
+            let s = a.round();
+            assert_eq!(
+                (s.needs_review, s.notices, s.pending_dependencies),
+                (false, 0, false),
+                "{held}: {s:?}"
+            );
+            if held {
+                server.0.lock().unwrap().set_media_quota(owner(), 1 << 30);
+                assert_eq!(a.round().held, 0);
+            }
+            b.round();
+            assert!(b.text(id).unwrap().contains(&replacement), "{held}");
+            assert_eq!(a.text(id), b.text(id));
+            assert_eq!(
+                (a.docs().len(), b.docs().len()),
+                (1, 1),
+                "a conflict copy was made"
+            );
+        }
+    }
+
+    /// Н20 (CONF-06): a review stops the pull on its first page. The record in
+    /// the trash was restored by another device on a later page, so the 30-day
+    /// purge waits for a complete pull instead of deleting it for everyone.
+    #[test]
+    fn the_30_day_purge_waits_for_a_complete_pull_conf06() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let blocker = a.add("blocker");
+        let id = a.add("restored elsewhere");
+        let now = a.now;
+        a.edit(id, |e| e.mark_deleted(now));
+        a.round();
+        b.round();
+        a.edit(blocker, |e| e.set_tag("offline-tag", true));
+        b.forget(blocker);
+        b.round();
+        for _ in 0..130 {
+            b.add("page filler");
+        }
+        b.round();
+        b.edit(id, |e| e.restore());
+        b.append(id, " RESTORED-B");
+        b.round();
+        a.now += 31 * DAY;
+        let s = a.round();
+        assert!(s.needs_review, "the pull stopped before the restore");
+        assert_eq!((s.purged, s.pushed), (0, 0));
+        assert!(retained(&server, id).iter().all(|(k, _)| *k != Kind::Purge));
+        b.round();
+        assert_eq!(b.text(id).as_deref(), Some("restored elsewhere RESTORED-B"));
+    }
+
+    /// Н21 (CONF-06): the own forget epoch was stored with a lost answer; the
+    /// record was then restored and deleted again. The 30 days count from the
+    /// last deletion, also after the epoch is installed.
+    #[test]
+    fn a_repeated_deletion_keeps_its_30_days_after_the_own_epoch_conf06() {
+        let server = Shared::new();
+        let mut a = dev_via(&server, |s| {
+            LoseResponse(s, "/sync/v1/push", "\"kind\":\"epoch\"", 1)
+        });
+        let mut b = dev(&server);
+        let id = a.add("deleted twice");
+        let first = a.now;
+        a.edit(id, |e| e.mark_deleted(first));
+        a.round();
+        b.round();
+        a.forget(id);
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+        a.now = first + 20 * DAY;
+        a.edit(id, |e| e.restore());
+        let again = a.now;
+        a.edit(id, |e| e.mark_deleted(again));
+        a.now = first + 31 * DAY;
+        let s = a.round();
+        assert_eq!((s.duplicates, s.purged, s.needs_review), (1, 0, false));
+        b.now = a.now;
+        b.round();
+        assert!(a.text(id).is_some() && b.text(id).is_some());
+        // Thirty days after the second deletion it goes.
+        a.now = again + 30 * DAY;
+        assert_eq!(a.round().purged, 1);
+    }
+
+    /// Н22 (CONF-10/CONF-12): a record whose first push got no answer is then
+    /// held for a file over the quota and spends 30 days in the trash. Its
+    /// sent item is settled, its purge marker is not held for the file, and
+    /// the database is not taken for a restored copy.
+    #[test]
+    fn the_purge_of_a_held_record_with_an_unanswered_push_conf10() {
+        let server = Shared::new();
+        let mut a = dev_via(&server, |s| LoseResponse(s, "/sync/v1/push", "", 1));
+        let id = a.add("unanswered create");
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+        server.0.lock().unwrap().set_media_quota(owner(), 64 * 1024);
+        a.attach(id, &file(100_000, 10));
+        let now = a.now;
+        a.edit(id, |e| e.mark_deleted(now));
+        a.now += 31 * DAY;
+        let s = a.round();
+        assert_eq!((s.duplicates, s.purged, s.pushed, s.held), (1, 1, 1, 0));
+        assert_eq!(
+            retained(&server, id)
+                .iter()
+                .map(|(k, _)| *k)
+                .collect::<Vec<_>>(),
+            [Kind::Purge]
+        );
+        assert_eq!(a.round().pushed, 0);
+    }
+
+    /// Н23 (CONF-10): an older copy of the database with a record 30 days in
+    /// the trash. The purge marker this round would store must not hide that
+    /// the server holds more from this device than the copy knows.
+    #[test]
+    fn the_30_day_purge_does_not_hide_a_restored_copy_conf10() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        let id = a.add("trash");
+        let now = a.now;
+        a.edit(id, |e| e.mark_deleted(now));
+        a.round();
+        let backup = a.base.join("backup");
+        copy_dir(&a.db, &backup);
+        a.add("written after the backup");
+        a.round();
+        let device = a.client.device();
+        a.store = SyncStore::new(
+            Store::open(
+                &backup,
+                &[4; 32],
+                owner(),
+                device,
+                [3; 32],
+                crate::profile::BUDGET,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        a.db = backup;
+        a.now += 31 * DAY;
+        assert_eq!(a.try_round(), Err(Failure::RestoreRequired));
+        assert!(retained(&server, id).iter().all(|(k, _)| *k != Kind::Purge));
+    }
+
+    /// CONF-10 boundary: a record is stored without a seen answer, then purged
+    /// (or its history forgotten) by another device before this one sends it
+    /// again. The server no longer holds the item, yet counts its seq
+    /// as this device's: no false `E_RESTORE_REQUIRED`.
+    #[test]
+    fn an_unanswered_item_deleted_elsewhere_is_no_restored_copy_conf10() {
+        for forget in [false, true] {
+            let server = Shared::new();
+            let mut a = dev_via(&server, |s| LoseResponse(s, "/sync/v1/push", "", 1));
+            let mut b = dev(&server);
+            let id = a.add("record");
+            assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+            b.round();
+            if forget {
+                b.forget(id);
+            } else {
+                b.purge_record(id);
+            }
+            b.round();
+            for _ in 0..3 {
+                let r = a.try_round();
+                assert!(r.is_ok(), "forget={forget}: {r:?}");
+            }
+            a.add("still writes");
+            assert_eq!(a.round().pushed, 1);
+        }
+    }
+
+    /// CONF-10 boundary: a record is stored without a seen answer and this
+    /// device then forgets its history or purges it, which drops the queued
+    /// item: no false `E_RESTORE_REQUIRED` in this round or the next ones.
+    #[test]
+    fn an_unanswered_item_dropped_here_is_no_restored_copy_conf10() {
+        for forget in [false, true] {
+            let server = Shared::new();
+            let mut a = dev_via(&server, |s| LoseResponse(s, "/sync/v1/push", "", 1));
+            let id = a.add("record");
+            a.add("another record");
+            assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+            if forget {
+                a.forget(id);
+            } else {
+                a.purge_record(id);
+            }
+            for _ in 0..3 {
+                let r = a.try_round();
+                assert!(r.is_ok(), "forget={forget}: {r:?}");
+            }
+        }
+    }
+
+    /// Н24 (CONF-10/CONF-06): a record stored without a seen answer is purged
+    /// here (which drops the unanswered item) and on another device, whose
+    /// marker comes first. This device's marker is refused and the queue is
+    /// empty while the server still counts the lost item as its own: it is no
+    /// restored copy, and it syncs on.
+    #[test]
+    fn a_refused_purge_after_an_unanswered_push_is_no_restored_copy_conf10() {
+        let server = Shared::new();
+        let mut a = dev_via(&server, |s| LoseResponse(s, "/sync/v1/push", "", 1));
+        let mut b = dev(&server);
+        let id = a.add("record");
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+        b.round();
+        a.purge_record(id);
+        b.purge_record(id);
+        b.round();
+        let s = a.round();
+        assert_eq!((s.rejected, s.held), (1, 0), "{s:?}");
+        a.round();
+        assert_eq!(a.text(id), None);
+        let other = a.add("unrelated record");
+        assert_eq!(a.round().pushed, 1);
+        b.round();
+        assert_eq!(b.text(other).as_deref(), Some("unrelated record"));
+        // The check is whole again: an older copy of this database is caught.
+        let backup = a.base.join("backup");
+        copy_dir(&a.db, &backup);
+        a.add("written after the backup");
+        a.round();
+        let device = a.client.device();
+        a.store = SyncStore::new(
+            Store::open(
+                &backup,
+                &[4; 32],
+                owner(),
+                device,
+                [3; 32],
+                crate::profile::BUDGET,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        a.db = backup;
+        assert_eq!(a.try_round(), Err(Failure::RestoreRequired));
     }
 }

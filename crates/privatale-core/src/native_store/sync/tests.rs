@@ -1631,3 +1631,83 @@ fn key03_unverified_item_is_quarantined_and_later_items_still_apply() {
     assert_eq!(s.unverified().unwrap().len(), 3);
     assert_eq!(s.quarantine_next().unwrap(), None);
 }
+
+/// Н18 (sync-v1 §5.7): when the later edits cannot be carried onto this
+/// device's own epoch as it comes back by pull (here the stored base position
+/// is unusable), only a notice is written and the cursor does not pass the
+/// epoch; the next attempt installs it the usual way.
+#[test]
+fn a_pulled_own_epoch_that_cannot_carry_keeps_the_cursor() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.request_forget(ID, rev).unwrap();
+    assert_eq!(s.prepare_forgets(&A, 1).unwrap(), 1);
+    let epoch = LockedMailbox::open(&f.path(), O)
+        .unwrap()
+        .outbox()
+        .unwrap()
+        .remove(0);
+    assert_eq!(epoch.context.kind, sync_item_v1::Kind::Epoch);
+    let mut d = s.load(ID).unwrap().unwrap();
+    d.entry.splice(0, 0, "later ").unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    s.store
+        .db
+        .execute(
+            "UPDATE sync_forget SET frontiers=?1",
+            [loro::Frontiers::default().encode()],
+        )
+        .unwrap();
+    f.transport()
+        .receive(&Delivery {
+            seq: 2,
+            item: epoch,
+        })
+        .unwrap();
+    assert_eq!(
+        s.apply_next_at(&A, 1, 9).unwrap(),
+        ApplyResult::NeedsReview(2)
+    );
+    assert_eq!(s.cursor().unwrap(), 1);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 1);
+    assert!(
+        s.notices()
+            .unwrap()
+            .iter()
+            .any(|n| n.reason == Some(RecoveryReason::MetadataNeedsReview))
+    );
+    assert!(!s.forget_requested(ID).unwrap());
+    // Asked again, the epoch installs with the later edit rebased (CONF-08).
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Applied(2));
+    let e = s.load(ID).unwrap().unwrap().entry;
+    assert_eq!((e.epoch(), e.markdown().as_str()), (2, "later SECRET"));
+}
+
+/// Н17 (sync-v1 §5.7): a purge deletes the record for every device, so it waits
+/// while a received item of it is not applied yet (it may be a restore).
+#[test]
+fn a_purge_waits_for_a_received_item_not_yet_applied() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    // A remote change whose dependency has not arrived: it waits in the inbox.
+    let mut r = remote(&e);
+    r.splice(0, 0, "first ").unwrap();
+    let first = r.version();
+    r.splice(0, 0, "second ").unwrap();
+    f.transport()
+        .receive(&delivery(&r.changes_since(&first).unwrap(), 2))
+        .unwrap();
+    assert_eq!(
+        s.apply_next(&A, 1).unwrap(),
+        ApplyResult::PendingDependencies
+    );
+    let mut d = s.load(ID).unwrap().unwrap();
+    d.entry.mark_deleted(5).unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    assert_eq!(s.purge(ID, rev, &A, 1, 9), Err(Error::Unseen));
+    assert!(!s.is_retired(ID).unwrap());
+}

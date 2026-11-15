@@ -61,6 +61,11 @@ pub enum Error {
     QueueFull,
     /// An item needs an AMK version the caller has not provided (CONF-13).
     MissingKey,
+    /// The document holds an item this device has not applied: one it put
+    /// aside for a missing AMK version (KEY-03) or one still waiting in its
+    /// inbox. It has not seen everything, so it must not delete the document
+    /// for everyone (sync-v1 §5.7).
+    Unseen,
 }
 
 pub struct StoredEntry {
@@ -468,31 +473,36 @@ impl Store {
             params![entry.id().as_slice(), entry.epoch().to_be_bytes().as_slice(), snapshot.bytes,
                 revision.to_be_bytes().as_slice()]).map_err(|_| Error::Database)?;
         stage(Stage::State);
-        tx.execute(
-            "INSERT INTO mailbox.outbox VALUES(?1,?2,?3,?4,?5,?6)",
-            params![
-                item_id.as_slice(),
-                entry.id().as_slice(),
-                self.replica.device_id.as_slice(),
-                key_version,
-                entry.epoch().to_be_bytes().as_slice(),
-                ciphertext
-            ],
-        )
-        .map_err(|_| Error::Database)?;
-        if sync::enabled(&tx)? {
-            sync::check_outbox(&tx)?;
+        // sync-v1 §5.7: while a forget request waits, the change stays local;
+        // the epoch made after the next pull carries its result.
+        if !sync::forget_pending(&tx, entry.id())? {
             tx.execute(
-                "INSERT INTO sync_pending VALUES(?1,?2,?3,?4,?5,0)",
+                "INSERT INTO mailbox.outbox VALUES(?1,?2,?3,?4,?5,?6)",
                 params![
                     item_id.as_slice(),
                     entry.id().as_slice(),
-                    revision.to_be_bytes().as_slice(),
+                    self.replica.device_id.as_slice(),
+                    key_version,
                     entry.epoch().to_be_bytes().as_slice(),
-                    &snapshot.bytes
+                    ciphertext
                 ],
             )
             .map_err(|_| Error::Database)?;
+            if sync::enabled(&tx)? {
+                sync::order(&tx, item_id, None)?;
+                sync::check_outbox(&tx)?;
+                tx.execute(
+                    "INSERT INTO sync_pending VALUES(?1,?2,?3,?4,?5,0)",
+                    params![
+                        item_id.as_slice(),
+                        entry.id().as_slice(),
+                        revision.to_be_bytes().as_slice(),
+                        entry.epoch().to_be_bytes().as_slice(),
+                        &snapshot.bytes
+                    ],
+                )
+                .map_err(|_| Error::Database)?;
+            }
         }
         stage(Stage::Outbox);
         tx.execute(
@@ -524,12 +534,26 @@ impl LockedMailbox {
         Ok(Self { db, owner })
     }
     pub fn outbox(&self) -> Result<Vec<EncryptedItem>, Error> {
-        let mut stmt = self
+        Ok(self.queued()?.into_iter().map(|q| q.item).collect())
+    }
+    /// The outbox in the order it was queued, with each `epoch` item's
+    /// `baseSeq` (sync-v1 §3) and whether it was ever sent; items queued before
+    /// the order was kept come first and count as sent.
+    pub fn queued(&self) -> Result<Vec<Queued>, Error> {
+        let ordered: bool = self
             .db
-            .prepare(
-                "SELECT item,doc,device,key_version,epoch,ciphertext FROM outbox ORDER BY item",
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox_order')",
+                [],
+                |r| r.get(0),
             )
             .map_err(|_| Error::Database)?;
+        let sql = if ordered {
+            "SELECT o.item,o.doc,o.device,o.key_version,o.epoch,o.ciphertext,q.base,coalesce(q.sent,1) FROM outbox o LEFT JOIN outbox_order q ON o.item=q.item ORDER BY q.n IS NOT NULL,q.n,o.item"
+        } else {
+            "SELECT item,doc,device,key_version,epoch,ciphertext,NULL,1 FROM outbox ORDER BY item"
+        };
+        let mut stmt = self.db.prepare(sql).map_err(|_| Error::Database)?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -539,33 +563,49 @@ impl LockedMailbox {
                     r.get::<_, u32>(3)?,
                     r.get::<_, Vec<u8>>(4)?,
                     r.get::<_, Vec<u8>>(5)?,
+                    r.get::<_, Option<Vec<u8>>>(6)?,
+                    r.get::<_, bool>(7)?,
                 ))
             })
             .map_err(|_| Error::Database)?;
         let mut result = Vec::new();
         for row in rows {
-            let (item, doc, device, version, epoch, ciphertext) =
+            let (item, doc, device, version, epoch, ciphertext, base, sent) =
                 row.map_err(|_| Error::Database)?;
             if version == 0 || !sync::well_formed(&ciphertext) {
                 return Err(Error::InvalidSchema);
             }
             let kind = sync::outbox_kind(&self.db, array(item.clone())?)?;
-            result.push(EncryptedItem {
-                context: sync_item_v1::Context {
-                    owner_id: self.owner,
-                    doc_id: array(doc)?,
-                    item_id: array(item)?,
-                    device_id: array(device)?,
-                    key_version: version,
-                    kind,
-                    epoch: number(epoch)?,
-                    covers_up_to_seq: None,
+            let base_seq = base.map(number).transpose()?;
+            result.push(Queued {
+                item: EncryptedItem {
+                    context: sync_item_v1::Context {
+                        owner_id: self.owner,
+                        doc_id: array(doc)?,
+                        item_id: array(item)?,
+                        device_id: array(device)?,
+                        key_version: version,
+                        kind,
+                        epoch: number(epoch)?,
+                        covers_up_to_seq: None,
+                    },
+                    ciphertext,
                 },
-                ciphertext,
+                base_seq,
+                sent,
             });
         }
         Ok(result)
     }
+}
+/// One queued item ([`LockedMailbox::queued`]).
+pub struct Queued {
+    pub item: EncryptedItem,
+    /// `baseSeq` of an `epoch` item (sync-v1 §3).
+    pub base_seq: Option<u64>,
+    /// It was part of a push request, whatever the answer: an item never sent
+    /// was never stored.
+    pub sent: bool,
 }
 
 fn valid_identity(owner: [u8; 16], device: [u8; 16], marker: [u8; 32]) -> Result<(), Error> {

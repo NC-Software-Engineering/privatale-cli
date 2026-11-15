@@ -190,6 +190,21 @@ else
   pv b show "$F" | grep -q 'B: offline edit' || fail "forget-rebased"
 fi; ok
 
+# CONF-08 (sync-v1 §5.7): an edit B stored that A had not pulled survives A's
+# forget on every device; with an account the forget is made by the next sync.
+H=$(printf 'Record before the forget\n' | pv a add --date 2026-11-17)
+pv a sync >/dev/null; pv b sync >/dev/null; pv c sync >/dev/null
+printf 'printf "B: stored before the forget\\n" >>"$1"\n' >"$W/edit-b-stored.sh"
+VISUAL="sh $W/edit-b-stored.sh" pv b edit "$H" >/dev/null
+pv b sync >/dev/null
+[ "$(pv a forget "$H")" = "forget-pending" ] || fail "forget-pending"
+pv a sync >"$W/s"; [ "$(field forgets <"$W/s")" = 1 ] && [ "$(field held <"$W/s")" = 0 ] || fail "forget-after-pull"; ok
+pv b sync >/dev/null; pv c sync >/dev/null
+for p in a b c; do
+  pv "$p" show "$H" | grep -q 'B: stored before the forget' || fail "forget-kept-unseen-edit-$p"
+done
+same a b "$H" && same a c "$H" || fail "forget-converged"; ok
+
 # SYNC-08: after 91 idle days the server answers cursor_expired; a full sync
 # keeps local state and converges.
 "$PRIVATALE_MINT" --advance-days 91
@@ -369,7 +384,7 @@ for k in "$CODE" "$CODE2"; do
   ! grep -qF "$k" "$LOG" || fail "code-in-log"
   ! grep -rqF "$k" "$W/a" "$W/b" "$W/c" "$W/d" "$W/x" "$W/y" "$W/z" || fail "code-plaintext-at-rest"
 done
-for t in 'offline edit' 'SECRET-OLD-4821' 'unsent while offline' 'after rotation' 'after the backup' "$BIGLINE" 'MEDIA-PLAINTEXT-MARKER-4821' 'caption from C'; do
+for t in 'offline edit' 'SECRET-OLD-4821' 'unsent while offline' 'after rotation' 'after the backup' "$BIGLINE" 'MEDIA-PLAINTEXT-MARKER-4821' 'caption from C' 'stored before the forget'; do
   ! grep -rqF "$t" "$W/a" "$W/b" "$W/c" "$W/d" "$W/x" "$W/y" "$W/z" || fail "journal-plaintext-at-rest"
   ! grep -qF "$t" "$LOG" || fail "journal-in-log"
 done

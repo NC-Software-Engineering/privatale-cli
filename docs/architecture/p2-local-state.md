@@ -292,7 +292,12 @@ and cursor remain unchanged. Original same-epoch unacknowledged new local record
 absent from the server checkpoint are retained, not inferred purged.
 
 The user's own `SyncStore::forget_history` publishes an Epoch item atomically with
-its shallow replacement and old-queue quarantine. Recovery of an already-published
+its shallow replacement and old-queue quarantine; that is the path for a store
+without a server. A synced store uses `request_forget` instead (sync-v1 §5.7):
+the queue is fenced at the request, the document keeps its history and later
+changes stay unqueued, `prepare_forgets` makes the Epoch item after a pull
+(`baseSeq` = cursor), and the replacement happens only when its acknowledgement
+arrives; a refusal (`refused`) drops the item and keeps the request. Recovery of an already-published
 new epoch does **not** publish another Epoch: only new rebased local work/copies
 are queued as Change items. Retired IDs cannot be re-created through raw Store
 commits or stale inbound packets. Stale inbound data is quarantined with complete
