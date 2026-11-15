@@ -50,7 +50,7 @@ impl fmt::Debug for FileKey {
 /// Concurrent independent creation of the same ID is a collision, not an update.
 pub struct AttachmentSpec {
     pub id: AttachmentId,
-    pub blob_id: [u8; 32],
+    pub blob_id: [u8; 16],
     pub mime: String,
     pub size: u64,
     pub created_at: u64,
@@ -60,7 +60,7 @@ pub struct AttachmentSpec {
 
 pub struct AttachmentMetadata {
     pub id: AttachmentId,
-    pub blob_id: [u8; 32],
+    pub blob_id: [u8; 16],
     pub mime: String,
     pub size: u64,
     pub created_at: u64,

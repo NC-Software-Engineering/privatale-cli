@@ -60,7 +60,13 @@ jobs:
       - name: Pinned isolated Secret Service test provider
         run: cargo install --locked --version 0.7.1 --root .tools --no-default-features --features native_crypto --bin oo7-daemon oo7-daemon
       - name: P3 local Linux CLI and actual isolated Secret Service
-        run: bash scripts/check-p3.sh
+        # The agent locks all its memory and refuses to start below a 64 MiB
+        # memlock limit; raise this shell's limit when the runner's is lower.
+        run: |
+          if [ "$(ulimit -l)" != unlimited ] && [ "$(ulimit -l)" -lt 65536 ]; then
+            sudo prlimit --pid "$$" --memlock=67108864:67108864
+          fi
+          bash scripts/check-p3.sh
       - name: P4 public sync-v1 contract and reference conformance
         run: bash scripts/check-p4.sh
       - name: Real browser

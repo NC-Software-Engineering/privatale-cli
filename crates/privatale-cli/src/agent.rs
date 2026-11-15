@@ -22,14 +22,17 @@ use crate::{
     wire::{self, Reply, Request},
 };
 use privatale_core::{
-    documents::Entry,
+    documents::{AttachmentSpec, Entry, ReviewChoice},
     native_store::{Store, SyncStore},
 };
 use std::{
     fs,
-    os::unix::{
-        fs::{FileTypeExt, MetadataExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
+    os::{
+        fd::{AsFd, AsRawFd, OwnedFd},
+        unix::{
+            fs::{FileTypeExt, MetadataExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
     },
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -78,6 +81,9 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
     if timeout.is_zero() || timeout > Duration::from_secs(86400) {
         return Err("E_TIMEOUT");
     }
+    // Every allocation is locked (MCL_FUTURE): refuse to start rather than
+    // abort halfway through a write when the limit is too low.
+    secure::memlock_budget()?;
     // Process-local, before every SQLite use, including profile init/restore.
     allocation::install()?;
     signals()?;
@@ -112,10 +118,10 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
                     .map(|a| a.last + timeout)
                     .unwrap_or_else(|| Instant::now() + Duration::from_secs(2))
                     .min(Instant::now() + Duration::from_secs(2));
-                let request: Result<Request> = wire::recv_deadline(&mut stream, frame_deadline);
+                let request = wire::recv_deadline::<Request>(&mut stream, frame_deadline);
                 expire(&mut active, timeout);
                 let reply = match request {
-                    Ok(request) => match dispatch(p, &mut c, &mut active, &request) {
+                    Ok((request, fd)) => match dispatch(p, &mut c, &mut active, &request, fd) {
                         Ok(r) => r,
                         Err(e) => {
                             eprintln!("{e}");
@@ -144,17 +150,37 @@ fn expire(a: &mut Option<Active>, timeout: Duration) {
     }
 }
 pub fn call(p: &Paths, request: &Request) -> Result<Reply> {
+    call_with(p, request, None)
+}
+/// Like [`call`], passing `fd` with the request (attachment files, CONF-12).
+pub fn call_with_fd(p: &Paths, request: &Request, fd: std::os::fd::BorrowedFd) -> Result<Reply> {
+    call_with(p, request, Some(fd))
+}
+fn call_with(p: &Paths, request: &Request, fd: Option<std::os::fd::BorrowedFd>) -> Result<Reply> {
     let m = fs::symlink_metadata(p.socket()).safe("E_AGENT_UNAVAILABLE")?;
     if !m.file_type().is_socket() || m.uid() != secure::uid() || m.mode() & 0o777 != 0o600 {
         return Err("E_SOCKET");
     }
     let mut s = UnixStream::connect(p.socket()).safe("E_AGENT_UNAVAILABLE")?;
     wire::configure(&s)?;
-    if matches!(request.op.as_str(), "unlock" | "init" | "restore") {
-        s.set_read_timeout(Some(Duration::from_secs(120)))
+    // The single-threaded agent answers when done. Only the liveness probe
+    // keeps the 2 s frame timeout; a loaded machine must not fail an edit.
+    // Network rounds and whole-file encryption take as long as they take.
+    let wait = match request.op.as_str() {
+        "status" => None,
+        "sync" | "devices" | "revoke" | "rotate" | "attachment-add" | "attachment-get" => {
+            Some(3600)
+        }
+        _ => Some(120),
+    };
+    if let Some(seconds) = wait {
+        s.set_read_timeout(Some(Duration::from_secs(seconds)))
             .safe("E_IPC")?;
     }
-    wire::send(&mut s, request)?;
+    match fd {
+        Some(fd) => wire::send_with_fd(&mut s, request, fd)?,
+        None => wire::send(&mut s, request)?,
+    }
     let r: Reply = wire::recv(&mut s)?;
     if r.version != 1 {
         return Err("E_PROTOCOL");
@@ -174,9 +200,29 @@ fn dispatch(
     config: &mut Option<Config>,
     active: &mut Option<Active>,
     r: &Request,
+    fd: Option<OwnedFd>,
 ) -> Result<Reply> {
     if r.version != 1 {
         return Err("E_PROTOCOL");
+    }
+    // Only attachment add/get take a file; anything else with one is refused.
+    if fd.is_some() && !matches!(r.op.as_str(), "attachment-add" | "attachment-get") {
+        return Err("E_PROTOCOL");
+    }
+    if r.op.starts_with("attachment-") {
+        let a = active.as_mut().ok_or("E_LOCKED")?;
+        let c = config.as_ref().ok_or("E_PROFILE")?;
+        if !r.password.is_empty()
+            || !r.token.is_empty()
+            || !r.server.is_empty()
+            || !r.ca.is_empty()
+            || !r.code.is_empty()
+        {
+            return Err("E_PROTOCOL");
+        }
+        let reply = attachment(p, c, a, r, fd)?;
+        a.last = Instant::now();
+        return Ok(reply);
     }
     if r.op == "init" {
         if config.is_some() {
@@ -358,6 +404,8 @@ fn dispatch(
                 if !e.entry.is_deleted().safe("E_DOCUMENT")? {
                     return Err("E_NOT_DELETED");
                 }
+                // CONF-12: its files are deleted once the purge marker is stored.
+                crate::media::Media::open(&p.root())?.note_purge(id, &e.entry)?;
                 let (amk, v) = a.ring.current(a.keys.amk());
                 a.store
                     .purge(id, e.revision, amk, v, now_ms()? / 1000)
@@ -411,6 +459,7 @@ fn dispatch(
             a.ring.device_secret = account.device_secret.map(zeroize::Zeroizing::new);
             match r.op.as_str() {
                 "sync" => {
+                    let media = crate::media::Media::open(&p.root())?;
                     let summary = crate::sync_engine::Engine {
                         dir: &p.store(),
                         owner: c.owner,
@@ -422,6 +471,7 @@ fn dispatch(
                         purge_trash: a
                             .last_trash_check
                             .is_none_or(|t| t.elapsed() >= TRASH_CHECK),
+                        media: Some(&media),
                     }
                     .round();
                     if summary.is_ok() {
@@ -439,6 +489,7 @@ fn dispatch(
                         crate::sync_engine::Failure::Store => "E_STORE",
                         crate::sync_engine::Failure::MissingKey => "E_KEY_MISSING",
                         crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
+                        crate::sync_engine::Failure::Media => "E_MEDIA",
                     })?;
                     Reply::success(serde_json::to_string(&summary).safe("E_PROTOCOL")?)
                 }
@@ -490,6 +541,184 @@ fn dispatch(
     };
     a.last = Instant::now();
     Ok(result)
+}
+
+/// Typed core errors of attachment operations, as fixed codes.
+fn attachment_error(e: privatale_core::documents::Error) -> &'static str {
+    use privatale_core::documents::Error as D;
+    match e {
+        D::InvalidAttachment => "E_ATTACHMENT",
+        D::NotFound | D::DocumentPurged => "E_NOT_FOUND",
+        D::ReviewRequired => "E_REVIEW_REQUIRED",
+        D::StaleReview => "E_REVIEW",
+        D::TooLarge => "E_LIMIT",
+        _ => "E_DOCUMENT",
+    }
+}
+
+/// The passed file must be a regular file opened as required. The plaintext
+/// output must also be an empty unlinked `O_TMPFILE`, so that a failed
+/// export never leaves part of a file behind (the CLI links it on success).
+fn passed_file(fd: Option<OwnedFd>, write: bool) -> Result<fs::File> {
+    let fd = fd.ok_or("E_PROTOCOL")?;
+    let file = fs::File::from(fd);
+    let m = file.metadata().safe("E_FILE")?;
+    // SAFETY: F_GETFL on a descriptor this function owns.
+    let flags = unsafe { libc::fcntl(file.as_fd().as_raw_fd(), libc::F_GETFL) };
+    let mode = flags & libc::O_ACCMODE;
+    let ok = if write {
+        m.nlink() == 0 && m.len() == 0 && (mode == libc::O_WRONLY || mode == libc::O_RDWR)
+    } else {
+        mode == libc::O_RDONLY || mode == libc::O_RDWR
+    };
+    if flags < 0 || !m.is_file() || !ok {
+        return Err("E_FILE");
+    }
+    Ok(file)
+}
+
+/// CONF-12 attachment operations on record `r.id` (sync-v1 §7.1).
+fn attachment(
+    p: &Paths,
+    c: &Config,
+    a: &mut Active,
+    r: &Request,
+    fd: Option<OwnedFd>,
+) -> Result<Reply> {
+    let id = crate::id(&r.id)?;
+    let media = crate::media::Media::open(&p.root())?;
+    let mut e = a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?;
+    if r.op == "attachment-list" {
+        // Captions are record text: same plaintext policy as `show`.
+        e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
+        let mut rows = Vec::new();
+        for (aid, m) in e.entry.attachments().map_err(attachment_error)? {
+            rows.push(serde_json::json!({
+                "id": crate::hex(&aid),
+                "mime": m.mime,
+                "size": m.size,
+                "createdAt": m.created_at,
+                "caption": m.caption,
+                "deleted": m.deleted,
+                "review": e.entry.attachment_review(aid).map_err(attachment_error)?.is_some(),
+                "local": media.has(id, m.blob_id),
+            }));
+        }
+        let mut reply = Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?);
+        reply.revision = Some(e.revision);
+        return Ok(reply);
+    }
+    if r.op == "attachment-get" {
+        let mut out = passed_file(fd, true)?;
+        e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
+        let aid = crate::id(&r.attachment)?;
+        let m = e
+            .entry
+            .attachment(aid)
+            .map_err(attachment_error)?
+            .ok_or("E_NOT_FOUND")?;
+        if m.deleted {
+            return Err("E_DELETED");
+        }
+        // Download only what is not stored here; that needs the account.
+        let mut client = if media.has(id, m.blob_id) {
+            None
+        } else {
+            let account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
+            Some(crate::account::client(
+                &account.server,
+                &account.ca_pem,
+                &account.token,
+                c.device,
+                c.owner,
+            )?)
+        };
+        use crate::media::Fetch;
+        media
+            .export(c.owner, id, &m, client.as_mut(), &mut out)
+            .map_err(|f| match f {
+                Fetch::Crypto => "E_CRYPTO",
+                Fetch::Missing => "E_MEDIA_MISSING",
+                Fetch::Sync(e) => crate::account::sync_error(e),
+                Fetch::Io(code) => code,
+            })?;
+        out.sync_all().safe("E_OUTPUT")?;
+        return Ok(Reply::success("saved".into()));
+    }
+    // Every change is bound to the revision the CLI read just before.
+    if r.revision != Some(e.revision) {
+        return Err("E_STALE_REVISION");
+    }
+    if e.entry.is_deleted().safe("E_DOCUMENT")? {
+        return Err("E_DELETED");
+    }
+    let stamp = now_ms()?;
+    let (amk, v) = a.ring.current(a.keys.amk());
+    let mut reply = "saved".to_string();
+    match r.op.as_str() {
+        "attachment-add" => {
+            let mut input = passed_file(fd, false)?;
+            let size = input.metadata().safe("E_FILE")?.len();
+            let mime = if r.mime.is_empty() {
+                "application/octet-stream"
+            } else {
+                r.mime.as_str()
+            };
+            let sealed = media.seal(c.owner, id, &mut input, size)?;
+            let spec = AttachmentSpec {
+                id: crate::random::<16>()?,
+                blob_id: sealed.blob_id,
+                mime: mime.into(),
+                size,
+                created_at: stamp / 1000,
+                caption: String::new(),
+                file_key: sealed.file_key,
+            };
+            let added = e
+                .entry
+                .edit_at(stamp, |entry| entry.add_attachment(&spec))
+                .map_err(attachment_error)
+                .and_then(|_| {
+                    a.store
+                        .local_commit(&e.entry, Some(e.revision), amk, v)
+                        .safe("E_STORE")
+                });
+            if let Err(code) = added {
+                media.discard(id, sealed.blob_id);
+                return Err(code);
+            }
+            reply = crate::hex(&spec.id);
+        }
+        op => {
+            let aid = crate::id(&r.attachment)?;
+            e.entry
+                .edit_at(stamp, |entry| match op {
+                    "attachment-caption" => entry.set_attachment_caption(aid, &r.body),
+                    "attachment-remove" => entry.remove_attachment(aid, stamp / 1000),
+                    "attachment-restore" => entry.restore_attachment(aid),
+                    "attachment-review" => {
+                        let choice = match r.choice.as_str() {
+                            "keep-deleted" => ReviewChoice::KeepDeleted,
+                            "restore" => ReviewChoice::Restore,
+                            _ => return Err(privatale_core::documents::Error::InvalidSchema),
+                        };
+                        let review = entry
+                            .attachment_review(aid)?
+                            .ok_or(privatale_core::documents::Error::StaleReview)?;
+                        entry.resolve_review(&review.token, choice)
+                    }
+                    _ => Err(privatale_core::documents::Error::InvalidSchema),
+                })
+                .map_err(|e| match e {
+                    privatale_core::documents::Error::InvalidSchema => "E_COMMAND",
+                    e => attachment_error(e),
+                })?;
+            a.store
+                .local_commit(&e.entry, Some(e.revision), amk, v)
+                .safe("E_STORE")?;
+        }
+    }
+    Ok(Reply::success(reply))
 }
 
 #[cfg(test)]
@@ -545,12 +774,12 @@ mod tests {
         let mut init = Request::new("init");
         init.headless = true;
         init.password = "synthetic-local-test-passphrase".into();
-        let reply = dispatch(&f.paths, &mut cfg, &mut active, &init).unwrap();
+        let reply = dispatch(&f.paths, &mut cfg, &mut active, &init, None).unwrap();
         assert_eq!(reply.body, "created");
         assert!(active.is_none());
         let mut unlock = Request::new("unlock");
         unlock.password = init.password.clone();
-        dispatch(&f.paths, &mut cfg, &mut active, &unlock).unwrap();
+        dispatch(&f.paths, &mut cfg, &mut active, &unlock, None).unwrap();
         let a = active.as_mut().unwrap();
         let id = crate::uuid().unwrap();
         let mut e = Entry::create(
@@ -569,23 +798,23 @@ mod tests {
         let mut begin = Request::new("begin-edit");
         begin.id = crate::hex(&id);
         assert!(matches!(
-            dispatch(&f.paths, &mut cfg, &mut active, &begin),
+            dispatch(&f.paths, &mut cfg, &mut active, &begin, None),
             Err("E_ENCRYPTED_ONLY")
         ));
         begin.op = "show".into();
         assert!(matches!(
-            dispatch(&f.paths, &mut cfg, &mut active, &begin),
+            dispatch(&f.paths, &mut cfg, &mut active, &begin, None),
             Err("E_ENCRYPTED_ONLY")
         ));
         begin.op = "view".into();
         assert!(
-            dispatch(&f.paths, &mut cfg, &mut active, &begin)
+            dispatch(&f.paths, &mut cfg, &mut active, &begin, None)
                 .unwrap()
                 .ok
         );
         begin.op = "revision".into();
         assert!(
-            dispatch(&f.paths, &mut cfg, &mut active, &begin)
+            dispatch(&f.paths, &mut cfg, &mut active, &begin, None)
                 .unwrap()
                 .body
                 .is_empty()
@@ -593,23 +822,194 @@ mod tests {
         let mut wrong = Request::new("status");
         wrong.version = 2;
         assert!(matches!(
-            dispatch(&f.paths, &mut cfg, &mut active, &wrong),
+            dispatch(&f.paths, &mut cfg, &mut active, &wrong, None),
             Err("E_PROTOCOL")
         ));
         let old_peer = active.as_ref().unwrap().store.replica().peer_id;
-        dispatch(&f.paths, &mut cfg, &mut active, &Request::new("lock")).unwrap();
+        dispatch(&f.paths, &mut cfg, &mut active, &Request::new("lock"), None).unwrap();
         assert!(active.is_none());
         assert!(matches!(
-            dispatch(&f.paths, &mut cfg, &mut active, &begin),
+            dispatch(&f.paths, &mut cfg, &mut active, &begin, None),
             Err("E_LOCKED")
         ));
         let mut restore = Request::new("restore");
         restore.password = init.password.clone();
-        dispatch(&f.paths, &mut cfg, &mut active, &restore).unwrap();
-        dispatch(&f.paths, &mut cfg, &mut active, &unlock).unwrap();
+        dispatch(&f.paths, &mut cfg, &mut active, &restore, None).unwrap();
+        dispatch(&f.paths, &mut cfg, &mut active, &unlock, None).unwrap();
         assert_ne!(old_peer, active.as_ref().unwrap().store.replica().peer_id);
         active = None;
         assert!(active.is_none());
+    }
+    /// CONF-12 through the real dispatch: a file passed as a descriptor, a
+    /// removal concurrent with a caption change from another replica, the
+    /// review shown in the list and resolved, and an export into an unlinked
+    /// temporary file.
+    #[test]
+    fn attachments_go_through_dispatch_with_passed_files_conf12() {
+        if std::env::var_os("P3_AGENT_PROBE").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agent::tests::attachments_go_through_dispatch_with_passed_files_conf12",
+                    "--test-threads=1",
+                ])
+                .env("P3_AGENT_PROBE", "isolated")
+                .env("RUST_MIN_STACK", "262144")
+                .env("MALLOC_ARENA_MAX", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        use std::io::{Read, Seek, Write};
+        use std::os::fd::FromRawFd;
+        secure::harden().unwrap();
+        allocation::install().unwrap();
+        let f = Fixture::new();
+        let _lease = f.paths.lease().unwrap();
+        let (mut cfg, mut active) = (None, None);
+        let mut init = Request::new("init");
+        init.headless = true;
+        init.password = "synthetic-local-test-passphrase".into();
+        dispatch(&f.paths, &mut cfg, &mut active, &init, None).unwrap();
+        let mut unlock = Request::new("unlock");
+        unlock.password = init.password.clone();
+        dispatch(&f.paths, &mut cfg, &mut active, &unlock, None).unwrap();
+        macro_rules! run {
+            ($r:expr) => {
+                dispatch(&f.paths, &mut cfg, &mut active, $r, None)
+            };
+            ($r:expr, $fd:expr) => {
+                dispatch(&f.paths, &mut cfg, &mut active, $r, Some($fd))
+            };
+        }
+        let mut add = Request::new("add");
+        add.body = "record".into();
+        add.date = "2026-11-15".into();
+        let record = run!(&add).unwrap().body.clone();
+        macro_rules! revision {
+            () => {{
+                let mut r = Request::new("revision");
+                r.id = record.clone();
+                run!(&r).unwrap().revision
+            }};
+        }
+        let memfd = |bytes: &[u8]| {
+            // SAFETY: a valid C string; the descriptor is owned by the file.
+            let fd = unsafe { libc::memfd_create(c"attachment".as_ptr(), libc::MFD_CLOEXEC) };
+            let mut file = unsafe { fs::File::from_raw_fd(fd) };
+            file.write_all(bytes).unwrap();
+            file.rewind().unwrap();
+            OwnedFd::from(file)
+        };
+        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut attach = Request::new("attachment-add");
+        attach.id = record.clone();
+        attach.mime = "image/png".into();
+        // Without a file, or with a stale revision, nothing is attached.
+        assert!(matches!(
+            run!(&attach),
+            Err("E_STALE_REVISION") | Err("E_PROTOCOL")
+        ));
+        attach.revision = revision!();
+        assert!(matches!(run!(&attach), Err("E_PROTOCOL")));
+        let aid = run!(&attach, memfd(&bytes)).unwrap().body.clone();
+        // A descriptor on any other operation is refused.
+        assert!(matches!(
+            run!(&Request::new("status"), memfd(b"x")),
+            Err("E_PROTOCOL")
+        ));
+        // Another replica changes the caption while this one removes it.
+        let a = active.as_mut().unwrap();
+        let id = crate::id(&record).unwrap();
+        let base = a.store.load(id).unwrap().unwrap();
+        let other = privatale_core::documents::Replica {
+            device_id: [0x77; 16],
+            peer_id: 0x7777,
+        };
+        let mut b = Entry::from_snapshot(&base.entry.snapshot().unwrap(), other, BUDGET).unwrap();
+        let version = b.version();
+        let att = crate::id(&aid).unwrap();
+        b.edit_at(now_ms().unwrap(), |e| {
+            e.set_attachment_caption(att, "from B")
+        })
+        .unwrap();
+        let mut remove = Request::new("attachment-remove");
+        remove.id = record.clone();
+        remove.attachment = aid.clone();
+        remove.revision = revision!();
+        run!(&remove).unwrap();
+        let a = active.as_mut().unwrap();
+        let mut merged = a.store.load(id).unwrap().unwrap();
+        merged
+            .entry
+            .apply(&b.changes_since(&version).unwrap())
+            .unwrap();
+        a.store
+            .local_commit(&merged.entry, Some(merged.revision), a.keys.amk(), 1)
+            .unwrap();
+        let mut list = Request::new("attachment-list");
+        list.id = record.clone();
+        let listed = run!(&list).unwrap().body.clone();
+        assert!(
+            listed.contains("\"review\":true") && listed.contains("\"deleted\":true"),
+            "{listed}"
+        );
+        // A removed attachment cannot be exported; restoring needs the review.
+        let tmp = |dir: &std::path::Path| {
+            let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a valid C string; the descriptor is owned by the file.
+            let fd = unsafe {
+                libc::open(
+                    path.as_ptr(),
+                    libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            assert!(fd >= 0);
+            unsafe { fs::File::from_raw_fd(fd) }
+        };
+        let mut get = Request::new("attachment-get");
+        get.id = record.clone();
+        get.attachment = aid.clone();
+        let out = tmp(&f.ram);
+        assert!(matches!(
+            run!(&get, OwnedFd::from(out.try_clone().unwrap())),
+            Err("E_DELETED")
+        ));
+        let mut restore = Request::new("attachment-restore");
+        restore.id = record.clone();
+        restore.attachment = aid.clone();
+        restore.revision = revision!();
+        assert!(matches!(run!(&restore), Err("E_REVIEW_REQUIRED")));
+        let mut review = Request::new("attachment-review");
+        review.id = record.clone();
+        review.attachment = aid.clone();
+        review.choice = "restore".into();
+        review.revision = revision!();
+        run!(&review).unwrap();
+        let listed = run!(&list).unwrap().body.clone();
+        assert!(
+            listed.contains("\"review\":false")
+                && listed.contains("\"deleted\":false")
+                && listed.contains("\"caption\":\"from B\"")
+                && listed.contains("\"local\":true"),
+            "{listed}"
+        );
+        // Plaintext only into an unlinked temporary file; then it is complete.
+        let linked = f.ram.join("linked");
+        let named = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&linked)
+            .unwrap();
+        assert!(matches!(run!(&get, OwnedFd::from(named)), Err("E_FILE")));
+        let mut out = tmp(&f.ram);
+        run!(&get, OwnedFd::from(out.try_clone().unwrap())).unwrap();
+        out.rewind().unwrap();
+        let mut back = Vec::new();
+        out.read_to_end(&mut back).unwrap();
+        assert!(back == bytes, "exported {} bytes", back.len());
     }
     #[test]
     fn unsafe_files_and_profile_names_are_refused_without_following_links() {

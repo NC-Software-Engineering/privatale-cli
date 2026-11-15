@@ -39,7 +39,7 @@ No request field names an owner. A client that encrypted items for a different
 owner simply produces items that other devices of this owner fail to decrypt.
 
 Every request also names the calling device, as `deviceId` in a POST/PUT body
-or as a `deviceId` query parameter for GET. The first sync request of a session
+or as a `deviceId` query parameter for GET and DELETE. The first sync request of a session
 binds that session to the `deviceId` and registers the device as `active` for
 the owner. After that:
 
@@ -125,7 +125,7 @@ Items are processed in order. `status` is one of:
 | `rejected:stale_epoch` | `epoch` is lower than the document's current epoch (CONF-08) | `null` |
 | `rejected:epoch_ahead` | A non-`epoch` item with an epoch higher than the document's current one | `null` |
 | `rejected:item_conflict` | Same `itemId`, different content | `null` |
-| `rejected:blob_missing` | `blobRef` names no committed blob of this owner, or one another item already references | `null` |
+| `rejected:blob_missing` | `blobRef` names no committed `item` blob of this owner (§7), or one another item already references | `null` |
 | `rejected:not_processed` | An earlier item in this request was rejected | `null` |
 
 Processing stops at the first rejection; every later item is `not_processed`
@@ -345,22 +345,33 @@ account interoperate:
   envelopes; closing that needs device approval with signed device keys
   (KEY-06), which v1 does not have.
 
-## 7. Blobs (STO-06, STO-09, STO-12)
+## 7. Blobs (STO-06, STO-09, STO-12, CONF-12)
 
-Blobs hold large encrypted items (§3); media attachments use the same
-endpoints later. All blob bytes are ciphertext. Chunks are 4,194,304 bytes
-(4 MiB); every chunk except the last has exactly that size.
+All blob bytes are ciphertext. Chunks are 4,194,304 bytes (4 MiB); every chunk
+except the last has exactly that size. A blob's `purpose` is fixed when its
+upload starts:
+
+- `item`: the class-2 stream of one large item (§3). That item's `blobRef`
+  references it, and it is deleted together with the item.
+- `media`: the class-1 `PTM1` stream of one attachment
+  ([crypto profile](crypto-v1.md#streaming-blobs)), keyed by the attachment's
+  own random file key. No item references it, so the server never learns
+  which record uses which media. It stays until a client deletes it.
+
+Endpoints:
 
 - `POST /blobs/v1` with
-  `{"deviceId", "blobId", "totalSize", "chunkCount", "ciphertextSha256": base64(32)}`
+  `{"deviceId", "blobId", "purpose": "item" | "media", "totalSize", "chunkCount", "ciphertextSha256": base64(32)}`
   starts an upload. Response `204`. `totalSize` is 1..=5,036,236,845 (the
   ciphertext of a 5 GB file, STO-12); a larger value is `413 blob_too_large`.
   `chunkCount` must be `ceil(totalSize / 4 MiB)`, otherwise `400
-  invalid_request`. The same `blobId` with the same values again is `204` in
-  any state; different values are `409 blob_conflict`. The owner's media quota
-  (default 20 GB) is checked here, before any chunk: if the sum of `totalSize`
-  over its live uploads, its committed blobs and this one exceeds it, the
-  response is `507 quota_exceeded` with `usedBytes` and `quotaBytes`.
+  invalid_request`; a missing or other `purpose` is `400 invalid_request` too.
+  The same `blobId` with the same values again is `204` in any state but
+  deleted; different values (`purpose` included) are `409 blob_conflict`. The
+  owner's media quota (default 20 GB) is checked here, before any chunk: if
+  the sum of `totalSize` over its live uploads, its committed blobs (both
+  purposes) and this one exceeds it, the response is `507 quota_exceeded`
+  with `usedBytes` and `quotaBytes`.
 - `PUT /blobs/v1/{blobId}/chunks/{n}?deviceId=` with an
   `application/octet-stream` body uploads chunk `n` (zero-based). A wrong size
   or `n >= chunkCount` is `400 invalid_request`, an unknown blob `404
@@ -374,15 +385,50 @@ endpoints later. All blob bytes are ciphertext. Chunks are 4,194,304 bytes
   `blob_mismatch`.
 - `GET /blobs/v1/{blobId}/chunks/{n}?deviceId=` returns one chunk of a
   committed blob as `application/octet-stream`. Anything else is `404 not_found`.
+- `DELETE /blobs/v1/{blobId}?deviceId=` deletes a `media` blob in any state:
+  its chunks are removed and it no longer counts toward the quota. Response
+  `204`, also when it was already deleted. An unknown `blobId` and an `item`
+  blob (it goes only with its item) are `404 not_found`.
+- A deleted media blob stays known: starting it again, uploading or reading a
+  chunk and committing it are `410 blob_deleted`. Clients treat that as final.
+
+Expiry and references:
+
 - An upload that is not committed within 24 hours of its start expires: it no
   longer counts toward the quota and is `404 not_found` (STO-09).
-- A committed blob that no item references 24 hours after its commit is
+- A committed `item` blob that no item references 24 hours after its commit is
   deleted the same way (for example the blob of an item that was rejected and
   rebased with a new blob). A client whose push then reports `blob_missing`
-  uploads the blob again.
-- Only committed blobs may be referenced by `blobRef`. A referenced blob is
-  deleted together with its item (§5.1). Clients verify the blob by decrypting
-  it; the server's hash check is only an upload integrity check.
+  uploads the blob again. Committed `media` blobs never expire.
+- Only committed `item` blobs may be referenced by `blobRef`; a `media` blob
+  there is `blob_missing`. A referenced blob is deleted together with its item
+  (§5.1). Clients verify a blob by decrypting it; the server's hash check is
+  only an upload integrity check.
+
+### 7.1 Media attachments (client rules, CONF-12)
+
+A record's attachment metadata (blob id, MIME type, size, creation time and
+file key, plus a caption and a `deleted` flag) is part of the encrypted
+document; the file itself is a `media` blob. These rules keep every reference
+valid: a device either finds the file or knows that the record is gone.
+
+- **Upload first.** A device uploads and commits an attachment's blob before
+  it pushes any item that adds the attachment. A blob whose attachment never
+  reached the document (an interrupted attach) is not uploaded.
+- **Removal is reversible.** Removing an attachment only sets its `deleted`
+  flag; its file stays. A removal concurrent with a caption change is shown for
+  review ("keep deleted" or "restore") as in CONF-05, and a caption change
+  alone follows CONF-03. Restoring therefore never meets a missing file.
+- **Files go with the record.** Once a record's purge marker is stored
+  (CONF-06), the purging device deletes the blob of every attachment the
+  record has there (`DELETE`, repeated safely). A device that learns of the
+  purge by pull deletes the blobs it holds, so the device that attached a file
+  the purging device never saw still removes it. A blob that only a lost
+  device held stays in the quota.
+- **Verify before use.** The attachment's `size` fixes the stream length; a
+  device decrypts the whole stream (`finish`) before it keeps the file or
+  hands out its contents. A `410 blob_deleted` or `404 not_found` for a live
+  attachment means its record was purged; the next pull brings the marker.
 
 ## 8. Limits and retries
 

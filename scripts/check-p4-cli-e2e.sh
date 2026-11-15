@@ -27,13 +27,19 @@ set -euo pipefail
 : "${PRIVATALE_E2E_OWNER:?}" "${PRIVATALE_E2E_OTHER:?}"
 umask 077
 W=$(mktemp -d)
-trap 'for p in a b c d w x y z; do pv "$p" agent stop >/dev/null 2>&1 || true; done; rm -rf "$W"' EXIT
+trap 'for p in a b c d m w x y z; do pv "$p" agent stop >/dev/null 2>&1 || true; done; rm -rf "$W"' EXIT
 LOG="$W/log"
 PASS='synthetic-e2e-passphrase-4821'
 checks=0
 # fd 3 keeps the result line visible even when a failing command's stdout is redirected.
 exec 3>&1
-fail() { printf '{"status":"FAIL","check":"%s","passed":%d}\n' "$1" "$checks" >&3; exit 1; }
+# The last fixed error code (E_...) the CLI printed is reported too; never other output.
+fail() {
+  local code
+  code=$(grep -Ex 'E_[A-Z_]+' "$LOG" 2>/dev/null | tail -1)
+  printf '{"status":"FAIL","check":"%s","passed":%d,"lastCode":"%s"}\n' "$1" "$checks" "$code" >&3
+  exit 1
+}
 # Any unexpected command failure reports its line only (never output or secrets).
 set -E
 trap 'fail "line-$LINENO"' ERR
@@ -99,6 +105,10 @@ RwIgYQSUld26cFa/UiskXbyka+iEjciEP+61auLb6akgvaU=
 -----END CERTIFICATE-----
 PEM
 expect_fail E_SYNC_TLS pverr w account join --headless --password-stdin --code-stdin --server "$PRIVATALE_SYNC_URL" --ca "$W/unrelated-ca.pem" --token-file "$W/b.token" <<<"$PASS"$'\n'"$CODE"
+# The agent locks all its memory: below a 64 MiB memlock limit it refuses to
+# start instead of aborting halfway through a large write.
+low() { (ulimit -S -l 8192 && pverr "$@"); }
+expect_fail E_MEMLOCK_LIMIT low m profile init --headless --password-stdin <<<"$PASS"
 # Another account cannot open this account's recovery envelope.
 expect_fail E_RECOVERY_CODE pverr x account join --headless --password-stdin --code-stdin "${server[@]}" --token-file "$W/x.token" <<<"$PASS"$'\n'"$CODE"
 
@@ -197,6 +207,47 @@ pv b sync >/dev/null; pv c sync >/dev/null
 GH=$(pv a show "$G" | sha256sum)
 same a b "$G" && same a c "$G" || fail "large-replicated"
 [ "$(pv b show "$G" | wc -c)" -gt 1100000 ] || fail "large-size"; ok
+
+# CONF-12: an attachment's file is uploaded (as a media blob) before the change
+# that adds it; another device downloads and verifies it.
+head -c 9437201 /dev/urandom >"$W/file.bin" # three 4 MiB upload chunks
+printf 'MEDIA-PLAINTEXT-MARKER-4821' >>"$W/file.bin"
+FSUM=$(sha256sum <"$W/file.bin")
+M=$(printf 'Record with a file\n' | pv a add --date 2026-11-21)
+AT=$(pv a attachment add "$M" "$W/file.bin" --mime application/octet-stream)
+[ "${#AT}" = 32 ] || fail "attach"; ok
+pv a sync >"$W/s"; [ "$(field mediaUploaded <"$W/s")" = 1 ] || fail "media-uploaded"; ok
+pv b sync >/dev/null; pv c sync >/dev/null
+pv b attachment list "$M" | grep -q "\"id\":\"$AT\"" || fail "attachment-listed"
+pv b attachment get "$M" "$AT" --out "$W/b-file.bin" >/dev/null
+[ "$(sha256sum <"$W/b-file.bin")" = "$FSUM" ] || fail "attachment-bytes"; ok
+expect_fail E_EXISTS pverr b attachment get "$M" "$AT" --out "$W/b-file.bin"
+rm -f "$W/b-file.bin"
+# A removes the file while C renames it, both offline: a review on both, as
+# for CONF-05. C restores it, and the file is still there for everyone.
+pv a attachment remove "$M" "$AT" >/dev/null
+printf 'caption from C' | pv c attachment caption "$M" "$AT" >/dev/null
+pv a sync >/dev/null; pv c sync >/dev/null; pv a sync >/dev/null
+for p in a c; do pv "$p" attachment list "$M" | grep -q '"review":true' || fail "attachment-review-$p"; done; ok
+expect_fail E_DELETED pverr c attachment get "$M" "$AT" --out "$W/c-file.bin"
+expect_fail E_REVIEW_REQUIRED pverr a attachment restore "$M" "$AT"
+pv c attachment review "$M" "$AT" --restore >/dev/null
+pv c sync >/dev/null; pv a sync >/dev/null; pv b sync >/dev/null
+for p in a b c; do
+  pv "$p" attachment list "$M" >"$W/al"
+  grep -q '"caption":"caption from C"' "$W/al" && grep -q '"deleted":false' "$W/al" && grep -q '"review":false' "$W/al" || fail "attachment-restored-$p"
+done
+pv c attachment get "$M" "$AT" --out "$W/c-file.bin" >/dev/null
+[ "$(sha256sum <"$W/c-file.bin")" = "$FSUM" ] || fail "restored-file"; ok
+rm -f "$W/c-file.bin" "$W/al"
+# Purging the record deletes its file on the server and on every device.
+pv a rm "$M" >/dev/null; pv a purge "$M" --yes >/dev/null
+pv a sync >"$W/s"; [ "$(field mediaReleased <"$W/s")" = 1 ] || fail "media-released"; ok
+pv b sync >/dev/null; pv c sync >/dev/null
+for p in a b c; do
+  [ -z "$(find "$W/$p/data" -path '*/media/*' -type f)" ] || fail "media-left-$p"
+done; ok
+expect_fail E_NOT_FOUND pverr b attachment list "$M"
 
 # SYNC-12/CONF-14/KEY-07/CONF-13: devices, revoke with AMK rotation, an
 # offline device that still sends with the previous key version.
@@ -318,17 +369,17 @@ for k in "$CODE" "$CODE2"; do
   ! grep -qF "$k" "$LOG" || fail "code-in-log"
   ! grep -rqF "$k" "$W/a" "$W/b" "$W/c" "$W/d" "$W/x" "$W/y" "$W/z" || fail "code-plaintext-at-rest"
 done
-for t in 'offline edit' 'SECRET-OLD-4821' 'unsent while offline' 'after rotation' 'after the backup' "$BIGLINE"; do
+for t in 'offline edit' 'SECRET-OLD-4821' 'unsent while offline' 'after rotation' 'after the backup' "$BIGLINE" 'MEDIA-PLAINTEXT-MARKER-4821' 'caption from C'; do
   ! grep -rqF "$t" "$W/a" "$W/b" "$W/c" "$W/d" "$W/x" "$W/y" "$W/z" || fail "journal-plaintext-at-rest"
   ! grep -qF "$t" "$LOG" || fail "journal-in-log"
 done
-for t in 'B: offline edit' 'SECRET-OLD-4821' 'Y: unsent while offline' "$PASS" "$CODE"; do
+for t in 'B: offline edit' 'SECRET-OLD-4821' 'Y: unsent while offline' 'MEDIA-PLAINTEXT-MARKER-4821' "$PASS" "$CODE"; do
   while IFS= read -r e; do
     [ -n "$e" ] || continue
     ! grep -rqF "$e" "$W/a" "$W/b" "$W/c" "$W/d" "$W/x" "$W/y" "$W/z" "$LOG" || fail "encoded-secret-at-rest"
   done < <(encodings "$t")
 done
 ! grep -qF "$BIGLINE" "$LOG" || fail "journal-in-log"
-rm -f "$W/big.txt"
+rm -f "$W/big.txt" "$W/file.bin"
 ok
 printf '{"status":"PASS","checks":%d}\n' "$checks" >&3

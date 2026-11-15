@@ -129,6 +129,11 @@ impl Exchange for HttpExchange {
                 .get(&url)
                 .header("Authorization", auth.as_str())
                 .call(),
+            ("DELETE", None) => self
+                .agent
+                .delete(&url)
+                .header("Authorization", auth.as_str())
+                .call(),
             ("POST", Some(b)) => self
                 .agent
                 .post(&url)

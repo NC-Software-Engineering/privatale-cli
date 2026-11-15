@@ -568,6 +568,11 @@ impl SyncStore {
     pub fn load(&self, id: DocumentId) -> Result<Option<StoredEntry>, Error> {
         self.store.load(id)
     }
+    /// True once the document is purged here (locally or by a pulled purge
+    /// marker): final, unlike a document this store has simply not seen.
+    pub fn is_retired(&self, id: DocumentId) -> Result<bool, Error> {
+        is_retired(&self.store.db, id)
+    }
     pub fn cursor(&self) -> Result<u64, Error> {
         self.store.cursor()
     }

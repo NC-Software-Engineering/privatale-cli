@@ -32,11 +32,12 @@ Google sign-in or hosted account is implied.
 ## `privatale sync`
 
 One round inside the unlocked agent: purge records due after 30 days in the
-trash (at most hourly), push the durable outbox in batches below the 4 MiB
-request limit, pull pages, durably receive them, apply in sequence (skipping
-only numbers the pages attested empty), acknowledge, compact, push again, and
-with nothing left to send compare this device's progress with the server's
-(CONF-10). The reply is a JSON summary of counts only.
+trash (at most hourly), upload attachment files still due, push the durable
+outbox in batches below the 4 MiB request limit, pull pages, durably receive
+them, apply in sequence (skipping only numbers the pages attested empty),
+acknowledge, compact, push again, and with nothing left to send compare this
+device's progress with the server's (CONF-10) and delete the files of purged
+records. The reply is a JSON summary of counts only.
 
 - **Refused pushes** (`doc_purged`, `stale_epoch`) stay in the outbox until the
   pull brings the purge marker or the new epoch; the store then converts them.
@@ -95,6 +96,44 @@ with nothing left to send compare this device's progress with the server's
 - **Errors**: a failed TLS handshake is `E_SYNC_TLS` (configuration), not the
   retryable `E_SYNC_UNAVAILABLE`.
 
+## Attachments (CONF-12)
+
+- `privatale attachment add <record> <file> [--mime type]` seals the file (up to
+  5 GB) as a class-1 `PTM1` stream with a fresh random blob id and file key and
+  stores that ciphertext under the profile (`media/<record>/<blob>`, LOC-01);
+  the record gets the attachment metadata (blob id, MIME type, size, creation
+  time, file key; empty caption). The CLI opens the file and passes the
+  descriptor to the agent over the socket (`SCM_RIGHTS`), so the agent never
+  resolves a user path. Files are processed one 64 KiB record or one 4 MiB
+  chunk at a time.
+- A sync round uploads and commits every pending file (`purpose: media`)
+  before it pushes anything, so no device sees an attachment whose file is
+  missing (contract §7.1). A file whose attach was interrupted before the
+  record referenced it is dropped, never uploaded. A file over the media quota
+  stops the round with `E_SYNC_QUOTA` before the push.
+- `privatale attachment list <record>` shows id, MIME type, size, caption,
+  `deleted`, `review` and whether the file is stored here (captions follow
+  the same plaintext policy as `show`).
+- `privatale attachment get <record> <id> --out <file>` downloads the file if
+  it is not stored here, decrypts the whole stream and only then keeps it.
+  The agent writes the plaintext into an unlinked `O_TMPFILE` the CLI opened
+  next to `--out` (its filesystem must support `O_TMPFILE`, as ext4, xfs,
+  btrfs and tmpfs do); the CLI links it only after success, so a failed or
+  interrupted export leaves no file. An existing `--out` is never replaced;
+  a removed attachment is `E_DELETED`; a file the server no longer has is
+  `E_MEDIA_MISSING` (its record was purged elsewhere).
+- `caption` (text from stdin), `remove` and `restore` change the record like
+  any edit. Removal only sets `deleted`: the file stays, locally and on the
+  server. A removal concurrent with a caption change is shown as
+  `"review": true` on every device; `privatale attachment review <record>
+  <id> --keep-deleted|--restore` resolves it (CONF-05 rules). A caption change
+  alone follows CONF-03.
+- The files go only with their record. Before a local purge the agent notes
+  every attachment's blob; once the purge marker is stored (nothing left to
+  send), the round deletes those blobs on the server (`DELETE /blobs/v1`) and
+  the local directory. A device that learns of the purge by pull deletes the
+  blobs it holds, then its directory (`mediaReleased` in the summary).
+
 ## Record commands
 
 - `privatale forget <id>`: "forget history" (CONF-08). A new epoch whose
@@ -138,22 +177,29 @@ with the recovery code. Rotation does not re-encrypt stored items; the next
 compaction snapshot uses the new version. An account with more than 63 active
 keyed devices cannot rotate (64 envelopes per request).
 
-Not yet implemented: device approval (KEY-06 device path), media attachments
-over blobs (CONF-12), background or periodic sync, acknowledging notices or
-resolving a `NeedsReview` stop from the CLI (that device's sync stays stopped).
+Not yet implemented: device approval (KEY-06 device path), background or
+periodic sync, acknowledging notices or resolving a `NeedsReview` stop from
+the CLI (that device's sync stays stopped), thumbnails or a media cache
+limit (D13/LOC-09 are web rules). A removed attachment keeps its file, and
+its media quota, until the record is purged.
 
 ## Checks
 
-`bash scripts/check-p4.sh` runs the contract (30 scenarios) against the
+`bash scripts/check-p4.sh` runs the contract (34 scenarios) against the
 in-memory reference server, the core lifecycle and AMK tests and the CLI sync
 engine tests (1000 edits compacted, a pull page larger than the inbox, a
 planted AMK version, an unverified item, a push whose answer was lost, a
-restored database, 30-day purge, CONF-06/08/09, SYNC-08; release mode); a test
-filter that matches nothing fails. `scripts/check-p4-cli-e2e.sh` runs the
+restored database, 30-day purge, CONF-06/08/09, SYNC-08, and CONF-12: a file
+committed before its change, review of removal against a caption change,
+purge deleting files on every device, an interrupted attach, a corrupted
+download, the media quota; release mode); a test filter that matches nothing
+fails. `scripts/check-p4-cli-e2e.sh` runs the
 end-to-end CLI scenario (create, confirm, join, offline edits, two and
 three profiles converging, lock/unlock, purge with an offline edit, forget
 history with an offline edit, 91-day inactivity, a 1.2 MiB record through
-blobs, devices, revoke with rotation while another device is offline with an
+blobs, a 9 MiB attachment with a concurrent removal and caption change and
+its deletion with the record, the memlock refusal, devices, revoke with
+rotation while another device is offline with an
 old-key edit, the revoked device refused, a recovery join after rotation, a
 second rotation reaching every device, a certificate from another CA refused
 as `E_SYNC_TLS`, a database rolled back in place caught by `pushedSeq` and

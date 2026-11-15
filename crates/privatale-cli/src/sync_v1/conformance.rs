@@ -41,8 +41,8 @@ pub trait Harness {
     fn session(&mut self, owner: u8) -> (Self::Ex, Zeroizing<String>);
     fn advance_days(&mut self, days: u64);
     fn set_quota(&mut self, owner: u8, bytes: u64);
-    /// Set the media quota of `owner` (STO-12). Slot 6 is used only by the
-    /// blob quota scenario.
+    /// Set the media quota of `owner` (STO-12). Slots 6 and 10 are used only
+    /// by the blob quota and media deletion scenarios.
     fn set_media_quota(&mut self, owner: u8, bytes: u64);
     /// Make the next snapshot skip its compaction (simulated crash). Returns
     /// false when the environment cannot inject that fault.
@@ -223,7 +223,11 @@ pub fn run_all<H: Harness>(h: &mut H) -> Vec<(&'static str, Outcome)> {
         pull_cursor_and_query_rules,
         unreferenced_blobs_expire,
         devices_report_their_pushed_seq,
-        embeddings_survive_compaction
+        embeddings_survive_compaction,
+        media_blobs_never_expire_and_back_no_item,
+        deleting_a_media_blob_is_final,
+        blob_purpose_is_part_of_the_upload,
+        media_deletes_stay_with_their_owner
     );
     out
 }
@@ -934,22 +938,28 @@ fn blob_upload_commit_and_reference<H: Harness>(h: &mut H) -> Outcome {
     let count = total.div_ceil(MAX_CHUNK_BYTES as u64);
     ensure!(count == 2, "fixture spans two chunks");
     let sha = privatale_core::sha256(&bytes);
-    a.start_blob(blob, total, count, &sha)
+    a.start_blob(blob, Purpose::Item, total, count, &sha)
         .map_err(|e| format!("start: {e:?}"))?;
-    a.start_blob(blob, total, count, &sha)
+    a.start_blob(blob, Purpose::Item, total, count, &sha)
         .map_err(|e| format!("start is not idempotent: {e:?}"))?;
     ensure!(
-        a.start_blob(blob, total + 1, count, &sha) == Err(SyncError::Conflict),
+        a.start_blob(blob, Purpose::Item, total + 1, count, &sha) == Err(SyncError::Conflict),
         "changed manifest accepted"
     );
     ensure!(
-        a.start_blob(crate::uuid().expect("entropy"), total, count + 1, &sha)
-            == Err(SyncError::InvalidRequest),
+        a.start_blob(
+            crate::uuid().expect("entropy"),
+            Purpose::Item,
+            total,
+            count + 1,
+            &sha
+        ) == Err(SyncError::InvalidRequest),
         "wrong chunk count accepted"
     );
     ensure!(
         a.start_blob(
             crate::uuid().expect("entropy"),
+            Purpose::Item,
             MAX_BLOB_BYTES + 1,
             1201,
             &sha
@@ -1084,9 +1094,9 @@ fn blob_quota_and_expiry<H: Harness>(h: &mut H) -> Outcome {
     let six = (6 << 20) as u64;
     let sha = [1; 32];
     let first = crate::uuid().expect("entropy");
-    a.start_blob(first, six, 2, &sha)
+    a.start_blob(first, Purpose::Item, six, 2, &sha)
         .map_err(|e| format!("start: {e:?}"))?;
-    match a.start_blob(crate::uuid().expect("entropy"), six, 2, &sha) {
+    match a.start_blob(crate::uuid().expect("entropy"), Purpose::Item, six, 2, &sha) {
         Err(SyncError::QuotaExceeded { used, quota }) => {
             ensure!(
                 used == six && quota == 10 << 20,
@@ -1107,7 +1117,7 @@ fn blob_quota_and_expiry<H: Harness>(h: &mut H) -> Outcome {
         a.commit_blob(first) == Err(SyncError::NotFound),
         "expired upload committable"
     );
-    a.start_blob(crate::uuid().expect("entropy"), six, 2, &sha)
+    a.start_blob(crate::uuid().expect("entropy"), Purpose::Item, six, 2, &sha)
         .map_err(|e| format!("quota not freed by expiry: {e:?}"))?;
     Ok(())
 }
@@ -1362,7 +1372,7 @@ fn revoked_device_is_refused_everywhere<H: Harness>(h: &mut H) -> Outcome {
     let doc = doc_id();
     put(&mut r, 0, doc, 1, "r")?;
     let blob = crate::uuid().expect("entropy");
-    r.start_blob(blob, 8, 1, &privatale_core::sha256(&[7; 8]))
+    r.start_blob(blob, Purpose::Item, 8, 1, &privatale_core::sha256(&[7; 8]))
         .map_err(|e| format!("{e:?}"))?;
     b.revoke(r.device()).map_err(|e| format!("{e:?}"))?;
     let revoked = |name: &str, res: Result<(), SyncError>| -> Outcome {
@@ -1400,11 +1410,18 @@ fn revoked_device_is_refused_everywhere<H: Harness>(h: &mut H) -> Outcome {
     revoked("envelope put", r.put_envelopes(vec![env]))?;
     revoked(
         "blob start",
-        r.start_blob(crate::uuid().expect("entropy"), 8, 1, &[0; 32]),
+        r.start_blob(
+            crate::uuid().expect("entropy"),
+            Purpose::Item,
+            8,
+            1,
+            &[0; 32],
+        ),
     )?;
     revoked("chunk put", r.put_chunk(blob, 0, &[7; 8]))?;
     revoked("blob commit", r.commit_blob(blob))?;
     revoked("chunk get", r.get_chunk(blob, 0).map(|_| ()))?;
+    revoked("blob delete", r.delete_blob(blob))?;
     // Admission comes before validation: a malformed request says 403 too.
     revoked(
         "invalid push",
@@ -1568,7 +1585,13 @@ fn unreferenced_blobs_expire<H: Harness>(h: &mut H) -> Outcome {
     a.upload_blob(orphan, &body).map_err(|e| format!("{e:?}"))?;
     ensure!(
         matches!(
-            a.start_blob(kept, body.len() as u64, 2, &privatale_core::sha256(&body)),
+            a.start_blob(
+                kept,
+                Purpose::Item,
+                body.len() as u64,
+                2,
+                &privatale_core::sha256(&body)
+            ),
             Err(SyncError::QuotaExceeded { .. })
         ),
         "the committed blob does not count toward the media quota"
@@ -1668,6 +1691,201 @@ fn embeddings_survive_compaction<H: Harness>(h: &mut H) -> Outcome {
     ensure!(
         !got.iter().any(|(s, _)| *s == c1),
         "the covered change {c1} was kept"
+    );
+    Ok(())
+}
+
+/// Upload and commit a media blob (§7) of `bytes`.
+fn upload_media<E: Exchange>(c: &mut Client<E>, blob: [u8; 16], bytes: &[u8]) -> Outcome {
+    let count = (bytes.len() as u64).div_ceil(MAX_CHUNK_BYTES as u64);
+    c.start_blob(
+        blob,
+        Purpose::Media,
+        bytes.len() as u64,
+        count,
+        &privatale_core::sha256(bytes),
+    )
+    .map_err(|e| format!("media start: {e:?}"))?;
+    for (n, chunk) in bytes.chunks(MAX_CHUNK_BYTES).enumerate() {
+        c.put_chunk(blob, n as u64, chunk)
+            .map_err(|e| format!("media chunk {n}: {e:?}"))?;
+    }
+    c.commit_blob(blob)
+        .map_err(|e| format!("media commit: {e:?}"))
+}
+
+/// CONF-12: nothing references a media blob, so the unreferenced sweep never
+/// takes it; and it cannot stand in for a large item.
+fn media_blobs_never_expire_and_back_no_item<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 0);
+    let (media, item_blob) = (
+        crate::uuid().expect("entropy"),
+        crate::uuid().expect("entropy"),
+    );
+    let bytes = blob_bytes(5000, 3);
+    upload_media(&mut a, media, &bytes)?;
+    a.upload_blob(item_blob, &bytes[..100])
+        .map_err(|e| format!("item blob: {e:?}"))?;
+    h.advance_days(2);
+    ensure!(
+        a.get_chunk(media, 0).map_err(|e| format!("{e:?}"))? == bytes,
+        "a committed media blob expired or changed"
+    );
+    ensure!(
+        a.get_chunk(item_blob, 0) == Err(SyncError::NotFound),
+        "an unreferenced item blob outlived 24 hours"
+    );
+    let doc = doc_id();
+    let change = blob_item(&a, 0, doc, Kind::Change, None, media);
+    let (r, _) = a
+        .push(std::slice::from_ref(&change))
+        .map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        r[0].status == PushStatus::BlobMissing,
+        "a media blob backed a change: {:?}",
+        r[0].status
+    );
+    let first = put(&mut a, 0, doc, 1, "m")?;
+    let snap = blob_item(&a, 0, doc, Kind::Snapshot, Some(first), media);
+    ensure!(
+        a.snapshot(&snap) == Err(SyncError::BlobMissing),
+        "a media blob backed a snapshot"
+    );
+    ensure!(
+        a.get_chunk(media, 0).map_err(|e| format!("{e:?}"))? == bytes,
+        "a refused reference consumed the media blob"
+    );
+    Ok(())
+}
+
+/// CONF-12/STO-12: a deleted media blob frees the quota and stays deleted.
+fn deleting_a_media_blob_is_final<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 10);
+    a.account().map_err(|e| format!("{e:?}"))?;
+    h.set_media_quota(10, 3 * MAX_CHUNK_BYTES as u64);
+    let two = blob_bytes(2 * MAX_CHUNK_BYTES, 4);
+    let sha = privatale_core::sha256(&two);
+    let (first, second) = (
+        crate::uuid().expect("entropy"),
+        crate::uuid().expect("entropy"),
+    );
+    upload_media(&mut a, first, &two)?;
+    ensure!(
+        matches!(
+            a.start_blob(second, Purpose::Media, two.len() as u64, 2, &sha),
+            Err(SyncError::QuotaExceeded { .. })
+        ),
+        "the committed media blob does not count toward the quota"
+    );
+    a.delete_blob(first).map_err(|e| format!("delete: {e:?}"))?;
+    a.delete_blob(first)
+        .map_err(|e| format!("repeated delete: {e:?}"))?;
+    a.start_blob(second, Purpose::Media, two.len() as u64, 2, &sha)
+        .map_err(|e| format!("the delete freed no quota: {e:?}"))?;
+    ensure!(
+        a.get_chunk(first, 0) == Err(SyncError::BlobDeleted),
+        "a deleted blob is readable or not marked deleted"
+    );
+    ensure!(
+        a.put_chunk(first, 0, &two[..MAX_CHUNK_BYTES]) == Err(SyncError::BlobDeleted),
+        "a deleted blob takes chunks"
+    );
+    ensure!(
+        a.commit_blob(first) == Err(SyncError::BlobDeleted),
+        "a deleted blob can be committed"
+    );
+    ensure!(
+        a.start_blob(first, Purpose::Media, two.len() as u64, 2, &sha)
+            == Err(SyncError::BlobDeleted),
+        "a deleted blob can be started again"
+    );
+    // An upload in progress is deleted the same way.
+    a.put_chunk(second, 0, &two[..MAX_CHUNK_BYTES])
+        .map_err(|e| format!("{e:?}"))?;
+    a.delete_blob(second)
+        .map_err(|e| format!("delete while uploading: {e:?}"))?;
+    ensure!(
+        a.put_chunk(second, 1, &two[MAX_CHUNK_BYTES..]) == Err(SyncError::BlobDeleted),
+        "a deleted upload takes chunks"
+    );
+    ensure!(
+        a.delete_blob(crate::uuid().expect("entropy")) == Err(SyncError::NotFound),
+        "an unknown blob was deleted"
+    );
+    // Item blobs go only with their item.
+    let item_blob = crate::uuid().expect("entropy");
+    let small = blob_bytes(300, 5);
+    a.upload_blob(item_blob, &small)
+        .map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        a.delete_blob(item_blob) == Err(SyncError::NotFound),
+        "an item blob was deleted directly"
+    );
+    ensure!(
+        a.get_chunk(item_blob, 0).map_err(|e| format!("{e:?}"))? == small,
+        "a refused delete changed the item blob"
+    );
+    Ok(())
+}
+
+/// §7: `purpose` is required, closed, and part of the upload's identity.
+fn blob_purpose_is_part_of_the_upload<H: Harness>(h: &mut H) -> Outcome {
+    let (mut ex, token, dev) = raw(h, 0);
+    let blob = uuid_string(&crate::uuid().expect("entropy"));
+    let sha = b64_encode(&privatale_core::sha256(&[1; 8]));
+    for (name, purpose) in [("missing", None), ("unknown", Some("photo"))] {
+        let mut body = serde_json::json!({
+            "deviceId": dev, "blobId": blob, "totalSize": 8, "chunkCount": 1,
+            "ciphertextSha256": sha,
+        });
+        if let Some(p) = purpose {
+            body["purpose"] = p.into();
+        }
+        let (status, _) = ex
+            .send(
+                "POST",
+                "/blobs/v1",
+                &token,
+                Some(&serde_json::to_vec(&body).expect("json")),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        ensure!(status == 400, "{name} purpose: {status}");
+    }
+    let mut a = device(h, 0);
+    let id = crate::uuid().expect("entropy");
+    let sha = privatale_core::sha256(&[1; 8]);
+    a.start_blob(id, Purpose::Media, 8, 1, &sha)
+        .map_err(|e| format!("{e:?}"))?;
+    a.start_blob(id, Purpose::Media, 8, 1, &sha)
+        .map_err(|e| format!("same values: {e:?}"))?;
+    ensure!(
+        a.start_blob(id, Purpose::Item, 8, 1, &sha) == Err(SyncError::Conflict),
+        "the same blob id changed its purpose"
+    );
+    Ok(())
+}
+
+/// Owner isolation and admission for DELETE.
+fn media_deletes_stay_with_their_owner<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 0);
+    let mut r = device(h, 0);
+    let mut x = device(h, 1);
+    let blob = crate::uuid().expect("entropy");
+    let bytes = blob_bytes(700, 6);
+    upload_media(&mut a, blob, &bytes)?;
+    ensure!(
+        x.delete_blob(blob) == Err(SyncError::NotFound),
+        "another owner deleted the blob"
+    );
+    r.account().map_err(|e| format!("{e:?}"))?;
+    a.revoke(r.device()).map_err(|e| format!("{e:?}"))?;
+    ensure!(
+        r.delete_blob(blob) == Err(SyncError::DeviceRevoked),
+        "a revoked device deleted the blob"
+    );
+    ensure!(
+        a.get_chunk(blob, 0).map_err(|e| format!("{e:?}"))? == bytes,
+        "a refused delete removed the blob"
     );
     Ok(())
 }

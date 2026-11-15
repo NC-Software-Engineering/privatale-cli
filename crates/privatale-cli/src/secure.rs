@@ -57,6 +57,26 @@ pub fn harden() -> Result<()> {
     }
     Ok(())
 }
+/// The agent locks every page it maps (`MCL_FUTURE`). Below this limit a
+/// large record or an attachment chunk makes an allocation fail, which aborts
+/// the agent in the middle of an operation; it refuses to start instead.
+pub const MIN_MEMLOCK: u64 = 64 << 20;
+/// `E_MEMLOCK_LIMIT` unless `RLIMIT_MEMLOCK` allows [`MIN_MEMLOCK`]. The limit
+/// is never raised here (fail closed, docs/architecture/p3-linux-cli.md).
+pub fn memlock_budget() -> Result<()> {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one correctly sized struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut l) } != 0 {
+        return Err("E_MEMLOCK_LIMIT");
+    }
+    if l.rlim_cur != libc::RLIM_INFINITY && l.rlim_cur < MIN_MEMLOCK {
+        return Err("E_MEMLOCK_LIMIT");
+    }
+    Ok(())
+}
 pub fn uid() -> u32 {
     unsafe { libc::getuid() }
 }

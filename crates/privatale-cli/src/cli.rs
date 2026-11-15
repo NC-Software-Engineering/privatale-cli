@@ -119,6 +119,46 @@ enum Action {
     },
     /// Нова версия на AMK за всички активни устройства (KEY-07, CONF-13).
     RotateKey,
+    /// Прикачени файлове на запис (CONF-12): криптират се локално, качват се при sync.
+    Attachment {
+        #[command(subcommand)]
+        action: AttachmentAction,
+    },
+}
+#[derive(Subcommand)]
+enum AttachmentAction {
+    /// Прикачване на файл (до 5 GB) към запис; извежда id на прикачения файл.
+    Add {
+        record: String,
+        file: PathBuf,
+        /// MIME тип; по подразбиране application/octet-stream.
+        #[arg(long)]
+        mime: Option<String>,
+    },
+    /// Прикачените файлове на запис като JSON.
+    List { record: String },
+    /// Нов надпис от stdin (не от аргумент).
+    Caption { record: String, attachment: String },
+    /// Махане; файлът остава, докато записът не бъде окончателно изтрит.
+    Remove { record: String, attachment: String },
+    /// Връщане на махнат файл.
+    Restore { record: String, attachment: String },
+    /// Решение при едновременно махане и смяна на надписа (CONF-12/CONF-05).
+    Review {
+        record: String,
+        attachment: String,
+        #[arg(long, conflicts_with = "restore", required_unless_present = "restore")]
+        keep_deleted: bool,
+        #[arg(long)]
+        restore: bool,
+    },
+    /// Дешифриране на файла в нов файл --out (не презаписва съществуващ).
+    Get {
+        record: String,
+        attachment: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 #[derive(Subcommand)]
 enum AccountAction {
@@ -418,10 +458,142 @@ pub fn run() -> Result<()> {
             emit(request(&p, r)?, true)
         }
         Action::RotateKey => emit(request(&p, Request::new("rotate"))?, true),
+        Action::Attachment { action } => attachment(&p, action),
     }
+}
+fn attachment(p: &Paths, action: AttachmentAction) -> Result<()> {
+    match action {
+        AttachmentAction::Add { record, file, mime } => {
+            crate::id(&record)?;
+            // The CLI opens the file; the agent only reads the descriptor.
+            let f = File::open(&file).safe("E_FILE")?;
+            if !f.metadata().safe("E_FILE")?.is_file() {
+                return Err("E_FILE");
+            }
+            let mut show = Request::new("revision");
+            show.id = record.clone();
+            let current = request(p, show)?;
+            check(&current)?;
+            let mut r = Request::new("attachment-add");
+            r.id = record;
+            r.mime = mime.unwrap_or_default();
+            r.revision = current.revision;
+            use std::os::fd::AsFd;
+            emit(agent::call_with_fd(p, &r, f.as_fd())?, true)
+        }
+        AttachmentAction::List { record } => {
+            crate::id(&record)?;
+            let mut r = Request::new("attachment-list");
+            r.id = record;
+            emit(request(p, r)?, true)
+        }
+        AttachmentAction::Caption { record, attachment } => {
+            let caption = input()?;
+            revised_with(p, "attachment-caption", record, |r| {
+                r.attachment = attachment;
+                r.body = caption.to_string();
+            })
+        }
+        AttachmentAction::Remove { record, attachment } => {
+            revised_with(p, "attachment-remove", record, |r| {
+                r.attachment = attachment
+            })
+        }
+        AttachmentAction::Restore { record, attachment } => {
+            revised_with(p, "attachment-restore", record, |r| {
+                r.attachment = attachment
+            })
+        }
+        AttachmentAction::Review {
+            record,
+            attachment,
+            keep_deleted,
+            restore: _,
+        } => revised_with(p, "attachment-review", record, |r| {
+            r.attachment = attachment;
+            r.choice = if keep_deleted {
+                "keep-deleted"
+            } else {
+                "restore"
+            }
+            .into();
+        }),
+        AttachmentAction::Get {
+            record,
+            attachment,
+            out,
+        } => {
+            crate::id(&record)?;
+            crate::id(&attachment)?;
+            get_attachment(p, record, attachment, &out)
+        }
+    }
+}
+/// The agent writes the plaintext into an unlinked `O_TMPFILE` in the target
+/// directory; only a complete, verified export is linked as `out`.
+fn get_attachment(
+    p: &Paths,
+    record: String,
+    attachment: String,
+    out: &std::path::Path,
+) -> Result<()> {
+    use std::os::{fd::AsFd, unix::ffi::OsStrExt};
+    if std::fs::symlink_metadata(out).is_ok() {
+        return Err("E_EXISTS");
+    }
+    let parent = match out.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    let dir = std::ffi::CString::new(parent.as_os_str().as_bytes()).safe("E_PATH")?;
+    // SAFETY: a valid C string; the returned descriptor is owned by `tmp`.
+    let fd = unsafe {
+        libc::open(
+            dir.as_ptr(),
+            libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err("E_OUTPUT");
+    }
+    let tmp = unsafe { File::from_raw_fd(fd) };
+    let mut r = Request::new("attachment-get");
+    r.id = record;
+    r.attachment = attachment;
+    check(&agent::call_with_fd(p, &r, tmp.as_fd())?)?;
+    let from = std::ffi::CString::new(format!("/proc/self/fd/{fd}")).safe("E_OUTPUT")?;
+    let to = std::ffi::CString::new(out.as_os_str().as_bytes()).safe("E_PATH")?;
+    // SAFETY: valid C strings; links the descriptor's inode, never a path.
+    if unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    } != 0
+    {
+        return Err(
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                "E_EXISTS"
+            } else {
+                "E_OUTPUT"
+            },
+        );
+    }
+    File::open(parent)
+        .safe("E_OUTPUT")?
+        .sync_all()
+        .safe("E_OUTPUT")?;
+    output("saved\n")
 }
 /// An operation bound to the record's current revision (stale writes are refused).
 fn revised(p: &Paths, op: &str, id: String) -> Result<()> {
+    revised_with(p, op, id, |_| {})
+}
+fn revised_with(p: &Paths, op: &str, id: String, fill: impl FnOnce(&mut Request)) -> Result<()> {
     crate::id(&id)?;
     let mut show = Request::new("revision");
     show.id = id.clone();
@@ -430,6 +602,7 @@ fn revised(p: &Paths, op: &str, id: String) -> Result<()> {
     let mut r = Request::new(op);
     r.id = id;
     r.revision = current.revision;
+    fill(&mut r);
     emit(request(p, r)?, true)
 }
 fn add(p: &Paths, body: &str, date: Option<String>) -> Result<()> {
@@ -485,6 +658,16 @@ fn check(r: &Reply) -> Result<()> {
         "E_RECOVERY_KEY" => "E_RECOVERY_KEY",
         "E_DEVICE_ID" => "E_DEVICE_ID",
         "E_REVOKE_SELF" => "E_REVOKE_SELF",
+        "E_ATTACHMENT" => "E_ATTACHMENT",
+        "E_MEDIA" => "E_MEDIA",
+        "E_MEDIA_MISSING" => "E_MEDIA_MISSING",
+        "E_REVIEW" => "E_REVIEW",
+        "E_REVIEW_REQUIRED" => "E_REVIEW_REQUIRED",
+        "E_FILE" => "E_FILE",
+        "E_INPUT_CHANGED" => "E_INPUT_CHANGED",
+        "E_LIMIT" => "E_LIMIT",
+        "E_MEMLOCK_LIMIT" => "E_MEMLOCK_LIMIT",
+        "E_COMMAND" => "E_COMMAND",
         _ => "E_AGENT",
     })
 }
@@ -505,6 +688,13 @@ fn start(p: &Paths, timeout: u64) -> Result<()> {
     }
     if agent::call(p, &Request::new("status")).is_ok() {
         return Ok(());
+    }
+    // The agent inherits this limit and refuses below it; say why here.
+    if let Err(code) = secure::memlock_budget() {
+        eprintln!(
+            "Агентът заключва паметта си: нужен е memlock лимит поне 64 MiB (виж README, „memlock“)."
+        );
+        return Err(code);
     }
     // argv contains public selectors only. AMK, password and diary never appear.
     let mut child = Command::new(std::env::current_exe().safe("E_AGENT")?)

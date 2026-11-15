@@ -50,7 +50,7 @@ fn copy_id() -> CopyIdentity {
 fn spec(n: u8) -> AttachmentSpec {
     AttachmentSpec {
         id: [n; 16],
-        blob_id: [n; 32],
+        blob_id: [n; 16],
         mime: "image/png".to_owned(),
         size: 123,
         created_at: 100,
@@ -375,7 +375,7 @@ fn attachment_independent_adds_merge_and_file_key_debug_is_redacted() {
     for d in [&a, &b] {
         assert_eq!(d.attachments().unwrap().len(), 2);
         let m = d.attachment([11; 16]).unwrap().unwrap();
-        assert_eq!(m.blob_id, [11; 32]);
+        assert_eq!(m.blob_id, [11; 16]);
         assert_eq!(m.size, 123);
         assert_eq!(m.file_key.as_bytes(), &[9; 32]);
         assert!(!m.deleted);
@@ -402,7 +402,7 @@ fn attachment_remove_caption_review_both_choices_retain_valid_reference() {
             let m = d.attachment([11; 16]).unwrap().unwrap();
             assert!(m.deleted);
             assert_eq!(m.caption, "offline caption 🦀");
-            assert_eq!(m.blob_id, [11; 32]);
+            assert_eq!(m.blob_id, [11; 16]);
             assert_eq!(m.file_key.as_bytes(), &[9; 32]);
             assert!(d.attachment_review([11; 16]).unwrap().is_some());
         }
@@ -504,7 +504,7 @@ fn attachment_malformed_metadata_or_immutable_mutation_is_atomic() {
     a.add_attachment(&spec(11)).unwrap();
     let before = a.snapshot().unwrap();
     for (field, value) in [
-        ("blobId", hex(&[12; 32])),
+        ("blobId", hex(&[12; 16])),
         ("fileKey", "bad".to_owned()),
         ("size", "000123".to_owned()),
     ] {
@@ -594,7 +594,7 @@ fn attachment_epoch_replacement_cannot_change_immutable_reference() {
     let base = b.recovery_base();
     let reset = a.forget_history().unwrap();
     let d = raw(&reset);
-    node(&d, [11; 16]).insert("blobId", hex(&[12; 32])).unwrap();
+    node(&d, [11; 16]).insert("blobId", hex(&[12; 16])).unwrap();
     let forged = packet(&d, &reset);
     let before = b.snapshot().unwrap();
     assert_eq!(

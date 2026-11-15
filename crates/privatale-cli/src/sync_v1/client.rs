@@ -47,6 +47,8 @@ pub enum SyncError {
     BlobMissing,
     /// `blob_mismatch`: the uploaded chunks do not match the manifest.
     BlobMismatch,
+    /// `410 blob_deleted`: a media blob that a client deleted (final, §7).
+    BlobDeleted,
     Conflict,
     /// Connection failure, `429` or `5xx`: safe to retry with backoff.
     Transient,
@@ -108,6 +110,22 @@ impl Exchange for Shared {
     }
 }
 
+/// What a blob holds (§7): a large item's stream, or an attachment's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    Item,
+    Media,
+}
+
+impl Purpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Purpose::Item => "item",
+            Purpose::Media => "media",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PushStatus {
     Stored,
@@ -165,6 +183,7 @@ fn status_error(status: u16, body: &[u8]) -> SyncError {
         (409, "blob_missing") => SyncError::BlobMissing,
         (409, "blob_mismatch") => SyncError::BlobMismatch,
         (409, _) => SyncError::Conflict,
+        (410, "blob_deleted") => SyncError::BlobDeleted,
         (410, "cursor_expired") => match e.and_then(|e| e.min_seq) {
             Some(min_seq) if min_seq <= MAX_SEQ => SyncError::CursorExpired { min_seq },
             _ => SyncError::Protocol,
@@ -492,6 +511,7 @@ impl<E: Exchange> Client<E> {
     pub fn start_blob(
         &mut self,
         blob_id: [u8; 16],
+        purpose: Purpose,
         total_size: u64,
         chunk_count: u64,
         sha256: &[u8; 32],
@@ -499,6 +519,7 @@ impl<E: Exchange> Client<E> {
         let req = BlobStartRequest {
             device_id: uuid_string(&self.device),
             blob_id: uuid_string(&blob_id),
+            purpose: purpose.as_str().into(),
             total_size,
             chunk_count,
             ciphertext_sha256: b64_encode(sha256),
@@ -545,12 +566,23 @@ impl<E: Exchange> Client<E> {
         Ok(out)
     }
 
-    /// Upload, then commit, the whole blob. Every step is idempotent, so a
-    /// retry after any failure repeats it safely.
+    /// Delete a media blob (§7). `204` also when it was already deleted.
+    pub fn delete_blob(&mut self, blob_id: [u8; 16]) -> Result<(), SyncError> {
+        let target = format!(
+            "/blobs/v1/{}?{}",
+            uuid_string(&blob_id),
+            self.device_query()
+        );
+        self.call::<()>("DELETE", &target, None::<&()>, 204)
+            .map(|_| ())
+    }
+
+    /// Upload, then commit, a whole large-item blob. Every step is
+    /// idempotent, so a retry after any failure repeats it safely.
     pub fn upload_blob(&mut self, blob_id: [u8; 16], bytes: &[u8]) -> Result<(), SyncError> {
         let sha = privatale_core::sha256(bytes);
         let count = (bytes.len() as u64).div_ceil(MAX_CHUNK_BYTES as u64);
-        self.start_blob(blob_id, bytes.len() as u64, count, &sha)?;
+        self.start_blob(blob_id, Purpose::Item, bytes.len() as u64, count, &sha)?;
         for (n, chunk) in bytes.chunks(MAX_CHUNK_BYTES).enumerate() {
             self.put_chunk(blob_id, n as u64, chunk)?;
         }

@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 NC Software Engineering
+//
+// This file is part of privatale-cli.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//! Attachment files (CONF-12, sync-v1 §7.1). Each file is a class-1 `PTM1`
+//! stream sealed with its own random file key, which only the encrypted
+//! record holds; the local copy is that ciphertext, never plaintext (LOC-01).
+//!
+//! Layout under the profile, one directory per record:
+//! `media/<doc>/<blob>` the complete stream, `<blob>.up` an upload still due
+//! (its ciphertext SHA-256), `<blob>.del` a server deletion still due (the
+//! record is being purged), `<blob>.part`/`<blob>.new` unfinished work.
+//! Streams are processed one 64 KiB record or one 4 MiB chunk at a time: the
+//! agent's memory is locked, so no file is ever held whole.
+use crate::{
+    Result, Safe, secure,
+    sync_v1::client::{Client, Exchange, Purpose, SyncError},
+    sync_v1::wire::MAX_CHUNK_BYTES,
+};
+use privatale_core::{
+    Sha256Stream,
+    blob_v1::{self, Context, Encoder, Reader},
+    documents::{AttachmentMetadata, DocumentId, Entry, FileKey},
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+use zeroize::Zeroizing;
+
+/// One record of the stream: nonce, 64 KiB of padded plaintext, tag.
+const RECORD: usize = 24 + blob_v1::CHUNK + 16;
+const HEADER: usize = 45;
+
+/// An upload still due: the record, the blob and its ciphertext SHA-256.
+pub struct Pending {
+    pub doc: DocumentId,
+    pub blob: [u8; 16],
+    pub sha: [u8; 32],
+}
+
+/// A file sealed into the local media store, ready to be referenced.
+pub struct Sealed {
+    pub blob_id: [u8; 16],
+    pub file_key: FileKey,
+}
+
+/// Why a download or export failed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Fetch {
+    /// The stream does not authenticate or has the wrong length.
+    Crypto,
+    /// The server has no such file (`404`/`410`): the record was purged.
+    Missing,
+    Sync(SyncError),
+    Io(&'static str),
+}
+
+/// Why an upload failed: the server, or the local stream (missing, short).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Upload {
+    Sync(SyncError),
+    Local,
+}
+
+impl From<SyncError> for Fetch {
+    fn from(e: SyncError) -> Self {
+        match e {
+            SyncError::NotFound | SyncError::BlobDeleted => Fetch::Missing,
+            e => Fetch::Sync(e),
+        }
+    }
+}
+
+fn context(owner: [u8; 16], doc: DocumentId, blob: [u8; 16]) -> Context {
+    Context::Media {
+        owner_id: owner,
+        doc_id: doc,
+        blob_id: blob,
+        format_version: 1,
+    }
+}
+
+/// Ciphertext length of a `size`-byte file and its number of records.
+fn stream_size(size: u64) -> Result<(u64, u64)> {
+    let (_, records, total) = blob_v1::sizes(size).safe("E_LIMIT")?;
+    Ok((total, records))
+}
+
+/// Read exactly `buf.len()` bytes; false when the input ended first.
+fn fill(input: &mut impl Read, mut buf: &mut [u8]) -> Result<bool> {
+    while !buf.is_empty() {
+        match input.read(buf) {
+            Ok(0) => return Ok(false),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err("E_INPUT"),
+        }
+    }
+    Ok(true)
+}
+
+fn create(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .safe("E_MEDIA")
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir).safe("E_MEDIA")?.sync_all().safe("E_MEDIA")
+}
+
+fn parse_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != N * 2
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let mut out = [0; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Decrypt a complete stream from `file` into `out` and require `finish`.
+/// `out` receives authenticated prefixes; callers discard it unless this
+/// returns Ok (sync-v1 §7.1: verify before use).
+fn open_stream(
+    owner: [u8; 16],
+    doc: DocumentId,
+    m: &AttachmentMetadata,
+    file: &mut File,
+    out: &mut dyn Write,
+) -> std::result::Result<(), Fetch> {
+    let (total, records) = stream_size(m.size).map_err(|_| Fetch::Crypto)?;
+    if file.metadata().map_err(|_| Fetch::Io("E_MEDIA"))?.len() != total {
+        return Err(Fetch::Crypto);
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| Fetch::Io("E_MEDIA"))?;
+    let mut header = [0; HEADER];
+    if !fill(file, &mut header).map_err(Fetch::Io)? {
+        return Err(Fetch::Crypto);
+    }
+    let mut reader = Reader::new(
+        context(owner, doc, m.blob_id),
+        m.file_key.as_bytes(),
+        &header,
+    )
+    .map_err(|_| Fetch::Crypto)?;
+    let padded = total - HEADER as u64 - 40 * records;
+    let mut buf = Zeroizing::new(vec![0; RECORD]);
+    for i in 0..records {
+        let len = 40 + (padded - i * blob_v1::CHUNK as u64).min(blob_v1::CHUNK as u64) as usize;
+        if !fill(file, &mut buf[..len]).map_err(Fetch::Io)? {
+            return Err(Fetch::Crypto);
+        }
+        let body = reader
+            .authenticated_prefix(&buf[..len])
+            .map_err(|_| Fetch::Crypto)?;
+        out.write_all(&body).map_err(|_| Fetch::Io("E_OUTPUT"))?;
+    }
+    reader.finish().map_err(|_| Fetch::Crypto)
+}
+
+pub struct Media {
+    dir: PathBuf,
+}
+
+impl Media {
+    /// `<profile root>/media`, created owner-only.
+    pub fn open(root: &Path) -> Result<Self> {
+        Ok(Self {
+            dir: secure::directory(&root.join("media"))?,
+        })
+    }
+
+    fn doc_dir(&self, doc: DocumentId) -> PathBuf {
+        self.dir.join(crate::hex(&doc))
+    }
+
+    fn path(&self, doc: DocumentId, blob: [u8; 16], ext: &str) -> PathBuf {
+        let name = crate::hex(&blob);
+        self.doc_dir(doc).join(if ext.is_empty() {
+            name
+        } else {
+            format!("{name}.{ext}")
+        })
+    }
+
+    /// Whether the complete stream is stored here.
+    pub fn has(&self, doc: DocumentId, blob: [u8; 16]) -> bool {
+        fs::symlink_metadata(self.path(doc, blob, "")).is_ok_and(|m| m.is_file())
+    }
+
+    /// Seal `size` bytes of `input` for record `doc` with a fresh blob id and
+    /// file key. The stream is stored and marked for upload before the caller
+    /// may reference it; a caller that fails to commit the reference calls
+    /// [`Media::discard`].
+    pub fn seal(
+        &self,
+        owner: [u8; 16],
+        doc: DocumentId,
+        input: &mut impl Read,
+        size: u64,
+    ) -> Result<Sealed> {
+        let (total, records) = stream_size(size)?;
+        let blob_id = crate::uuid()?;
+        let file_key = FileKey::new(crate::random::<32>()?);
+        secure::directory(&self.doc_dir(doc))?;
+        let part = self.path(doc, blob_id, "new");
+        let mut out = create(&part)?;
+        let result = (|| {
+            let mut enc = Encoder::new(context(owner, doc, blob_id), file_key.as_bytes(), size)
+                .safe("E_CRYPTO")?;
+            let mut sha = Sha256Stream::default();
+            let header = enc.header();
+            sha.update(&header);
+            out.write_all(&header).safe("E_MEDIA")?;
+            let mut buf = Zeroizing::new(vec![0; blob_v1::CHUNK]);
+            for _ in 0..records {
+                let n = enc.next_body_len().safe("E_CRYPTO")?;
+                if !fill(input, &mut buf[..n])? {
+                    return Err("E_INPUT_CHANGED");
+                }
+                let record = enc.next(&buf[..n]).safe("E_CRYPTO")?;
+                sha.update(&record);
+                out.write_all(&record).safe("E_MEDIA")?;
+            }
+            enc.finish().safe("E_CRYPTO")?;
+            // The file must not have grown while it was read.
+            if fill(input, &mut [0])? {
+                return Err("E_INPUT_CHANGED");
+            }
+            out.sync_all().safe("E_MEDIA")?;
+            if out.metadata().safe("E_MEDIA")?.len() != total {
+                return Err("E_MEDIA");
+            }
+            Ok(sha.finish())
+        })();
+        let sha = match result {
+            Ok(sha) => sha,
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                return Err(e);
+            }
+        };
+        // Upload marker first: a stream without one is never uploaded.
+        if let Err(e) = secure::create(&self.path(doc, blob_id, "up"), &sha) {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
+        fs::rename(&part, self.path(doc, blob_id, "")).safe("E_MEDIA")?;
+        sync_dir(&self.doc_dir(doc))?;
+        Ok(Sealed { blob_id, file_key })
+    }
+
+    /// Forget a sealed stream that no record references (failed attach).
+    pub fn discard(&self, doc: DocumentId, blob: [u8; 16]) {
+        for ext in ["up", "", "new", "part"] {
+            let _ = fs::remove_file(self.path(doc, blob, ext));
+        }
+    }
+
+    /// Record directories present here.
+    fn docs(&self) -> Result<Vec<DocumentId>> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(&self.dir).safe("E_MEDIA")? {
+            let e = e.safe("E_MEDIA")?;
+            if let Some(doc) = e.file_name().to_str().and_then(parse_hex::<16>) {
+                out.push(doc);
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// (blob, extension) of every file in a record directory.
+    fn files(&self, doc: DocumentId) -> Result<Vec<([u8; 16], String)>> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(self.doc_dir(doc)).safe("E_MEDIA")? {
+            let name = e.safe("E_MEDIA")?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let (stem, ext) = name.split_once('.').unwrap_or((name, ""));
+            if let Some(blob) = parse_hex::<16>(stem) {
+                out.push((blob, ext.to_owned()));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Uploads still due.
+    pub fn pending(&self) -> Result<Vec<Pending>> {
+        let mut out = Vec::new();
+        for doc in self.docs()? {
+            for (blob, ext) in self.files(doc)? {
+                if ext == "up" {
+                    let sha = secure::read(&self.path(doc, blob, "up"))?;
+                    out.push(Pending {
+                        doc,
+                        blob,
+                        sha: sha.as_slice().try_into().safe("E_MEDIA")?,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Upload and commit one stream (§7: before any item that references
+    /// it), one chunk at a time, then drop its marker. A blob the server
+    /// already deleted (its record was purged elsewhere) only loses the marker.
+    pub fn upload<E: Exchange>(
+        &self,
+        client: &mut Client<E>,
+        doc: DocumentId,
+        blob: [u8; 16],
+        sha: [u8; 32],
+    ) -> std::result::Result<(), Upload> {
+        let mut file = File::open(self.path(doc, blob, "")).map_err(|_| Upload::Local)?;
+        let total = file.metadata().map_err(|_| Upload::Local)?.len();
+        let count = total.div_ceil(MAX_CHUNK_BYTES as u64);
+        let mut buf = vec![0; MAX_CHUNK_BYTES];
+        // An upload left unfinished for a day expires (STO-09): start again once.
+        let mut restarted = false;
+        let result = 'upload: loop {
+            if let Err(e) = client.start_blob(blob, Purpose::Media, total, count, &sha) {
+                break 'upload Err(e);
+            }
+            file.seek(SeekFrom::Start(0)).map_err(|_| Upload::Local)?;
+            for n in 0..count {
+                let len = (total - n * MAX_CHUNK_BYTES as u64).min(MAX_CHUNK_BYTES as u64) as usize;
+                if !fill(&mut file, &mut buf[..len]).map_err(|_| Upload::Local)? {
+                    return Err(Upload::Local);
+                }
+                match client.put_chunk(blob, n, &buf[..len]) {
+                    Ok(()) => {}
+                    Err(SyncError::NotFound) if !restarted => {
+                        restarted = true;
+                        continue 'upload;
+                    }
+                    Err(e) => break 'upload Err(e),
+                }
+            }
+            match client.commit_blob(blob) {
+                Err(SyncError::NotFound) if !restarted => restarted = true,
+                other => break 'upload other,
+            }
+        };
+        match result {
+            Ok(()) | Err(SyncError::BlobDeleted) => {
+                fs::remove_file(self.path(doc, blob, "up")).map_err(|_| Upload::Local)
+            }
+            Err(e) => Err(Upload::Sync(e)),
+        }
+    }
+
+    /// Before a local purge: every attachment of the record gets its blob
+    /// deleted once the purge marker is on the server (§7.1).
+    pub fn note_purge(&self, doc: DocumentId, entry: &Entry) -> Result<()> {
+        let attachments = entry.attachments().safe("E_DOCUMENT")?;
+        if attachments.is_empty() {
+            return Ok(());
+        }
+        secure::directory(&self.doc_dir(doc))?;
+        for m in attachments.values() {
+            let marker = self.path(doc, m.blob_id, "del");
+            if fs::symlink_metadata(&marker).is_err() {
+                secure::create(&marker, &[])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records with local media that this store has retired (purged).
+    pub fn retired(
+        &self,
+        store: &privatale_core::native_store::SyncStore,
+    ) -> Result<Vec<DocumentId>> {
+        let mut out = Vec::new();
+        for doc in self.docs()? {
+            if store.is_retired(doc).safe("E_STORE")? {
+                out.push(doc);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete on the server every blob of a purged record known here, then
+    /// the local directory. Returns how many blobs were named.
+    pub fn release<E: Exchange>(
+        &self,
+        client: &mut Client<E>,
+        doc: DocumentId,
+    ) -> std::result::Result<u64, SyncError> {
+        let mut blobs: Vec<[u8; 16]> = self
+            .files(doc)
+            .map_err(|_| SyncError::Protocol)?
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect();
+        blobs.dedup();
+        for blob in &blobs {
+            match client.delete_blob(*blob) {
+                Ok(()) | Err(SyncError::NotFound) | Err(SyncError::BlobDeleted) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        fs::remove_dir_all(self.doc_dir(doc)).map_err(|_| SyncError::Protocol)?;
+        Ok(blobs.len() as u64)
+    }
+
+    /// Decrypt an attachment into `out`, downloading and verifying its
+    /// stream first when it is not stored here. A downloaded stream is kept
+    /// only after it decrypted completely.
+    pub fn export<E: Exchange>(
+        &self,
+        owner: [u8; 16],
+        doc: DocumentId,
+        m: &AttachmentMetadata,
+        client: Option<&mut Client<E>>,
+        out: &mut dyn Write,
+    ) -> std::result::Result<(), Fetch> {
+        let full = self.path(doc, m.blob_id, "");
+        if let Ok(mut file) = File::open(&full) {
+            return open_stream(owner, doc, m, &mut file, out);
+        }
+        let client = client.ok_or(Fetch::Io("E_NO_ACCOUNT"))?;
+        let (total, _) = stream_size(m.size).map_err(|_| Fetch::Crypto)?;
+        secure::directory(&self.doc_dir(doc)).map_err(Fetch::Io)?;
+        let part = self.path(doc, m.blob_id, "part");
+        let _ = fs::remove_file(&part);
+        let mut file = create(&part).map_err(Fetch::Io)?;
+        let result = (|| {
+            for n in 0..total.div_ceil(MAX_CHUNK_BYTES as u64) {
+                let chunk = client.get_chunk(m.blob_id, n)?;
+                let len = (total - n * MAX_CHUNK_BYTES as u64).min(MAX_CHUNK_BYTES as u64);
+                // Every chunk has its exact size (§7).
+                if chunk.len() as u64 != len {
+                    return Err(Fetch::Crypto);
+                }
+                file.write_all(&chunk).map_err(|_| Fetch::Io("E_MEDIA"))?;
+            }
+            file.sync_all().map_err(|_| Fetch::Io("E_MEDIA"))?;
+            open_stream(owner, doc, m, &mut file, out)
+        })();
+        match result {
+            Ok(()) => {
+                fs::rename(&part, &full).map_err(|_| Fetch::Io("E_MEDIA"))?;
+                sync_dir(&self.doc_dir(doc)).map_err(Fetch::Io)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                Err(e)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_sizes_follow_the_blob_profile() {
+        // 0 bytes still makes one 256-byte padded record.
+        assert_eq!(stream_size(0).unwrap(), (45 + 256 + 40, 1));
+        let (total, records) = stream_size(9 << 20).unwrap();
+        assert_eq!(records, (total - 45).div_ceil(RECORD as u64));
+        assert!(stream_size(blob_v1::MAX_BODY + 1).is_err());
+    }
+}

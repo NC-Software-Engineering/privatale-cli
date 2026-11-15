@@ -63,7 +63,7 @@ fn projection(e: &Entry) -> String {
     let attachment = e.attachment([7; 16]).unwrap().map(|a| {
         // Verify the SYNTHETIC key without ever putting key bytes in the report.
         assert!(a.file_key.as_bytes() == &[9; 32]);
-        assert_eq!(a.blob_id, [8; 32]);
+        assert_eq!(a.blob_id, [8; 16]);
         assert_eq!(a.mime, "image/png");
         assert_eq!(a.size, 42);
         assert_eq!(a.created_at, 123);
@@ -90,7 +90,7 @@ fn projection(e: &Entry) -> String {
 fn spec() -> AttachmentSpec {
     AttachmentSpec {
         id: [7; 16],
-        blob_id: [8; 32],
+        blob_id: [8; 16],
         mime: "image/png".into(),
         size: 42,
         created_at: 123,

@@ -26,7 +26,12 @@
 //! pulled reference is downloaded before the item is received. An item sealed
 //! with an AMK version this device lacks makes it fetch its envelope first
 //! (CONF-13); new items always use the newest version.
+//!
+//! Attachment files (CONF-12) are uploaded before any push, so no item that
+//! references one reaches the server first; a purged record's files are
+//! deleted once its purge marker is stored (sync-v1 §7.1).
 use crate::keyring::{self, KeyError, Ring};
+use crate::media::{Media, Upload};
 use crate::sync_v1::client::{Client, Exchange, PushStatus, SyncError};
 use privatale_core::{
     blob_v1,
@@ -99,6 +104,10 @@ pub struct Summary {
     pub compacted: u64,
     /// Records purged by this round after 30 days in the trash (CONF-06).
     pub purged: u64,
+    /// Attachment files uploaded by this round (CONF-12).
+    pub media_uploaded: u64,
+    /// Attachment files of purged records deleted on the server.
+    pub media_released: u64,
     pub needs_review: bool,
     pub notices: u64,
     pub cursor: u64,
@@ -115,6 +124,9 @@ pub enum Failure {
     /// The server saw later items from this device than its local state
     /// knows: a restored or cloned database (CONF-10).
     RestoreRequired,
+    /// A referenced attachment file is missing or unreadable here, so the
+    /// item that adds it cannot be sent (CONF-12).
+    Media,
 }
 
 impl From<SyncError> for Failure {
@@ -154,6 +166,8 @@ pub struct Engine<'a, E: Exchange> {
     /// Also purge records that spent 30 days in the trash (CONF-06); the
     /// caller limits how often, as it reads every record.
     pub purge_trash: bool,
+    /// Local attachment files; `None` for a profile without media.
+    pub media: Option<&'a Media>,
 }
 
 impl<E: Exchange> Engine<'_, E> {
@@ -403,6 +417,55 @@ impl<E: Exchange> Engine<'_, E> {
         Ok(())
     }
 
+    /// CONF-12: upload every attachment file still due, before any push.
+    /// A file that no record references (an interrupted attach, a purged
+    /// record) is dropped instead.
+    fn upload_media(&mut self, s: &mut Summary) -> Result<(), Failure> {
+        let Some(media) = self.media else {
+            return Ok(());
+        };
+        for crate::media::Pending { doc, blob, sha } in
+            media.pending().map_err(|_| Failure::Media)?
+        {
+            let referenced = match store_err(self.store.load(doc))? {
+                Some(d) => d
+                    .entry
+                    .attachments()
+                    .map_err(|_| Failure::Store)?
+                    .values()
+                    .any(|a| a.blob_id == blob),
+                None => false,
+            };
+            if !referenced {
+                media.discard(doc, blob);
+                continue;
+            }
+            match media.upload(self.client, doc, blob, sha) {
+                Ok(()) => s.media_uploaded += 1,
+                Err(Upload::Sync(e)) => return Err(e.into()),
+                Err(Upload::Local) => return Err(Failure::Media),
+            }
+        }
+        Ok(())
+    }
+
+    /// CONF-12/CONF-06: delete the files of records purged here (locally or
+    /// by a pulled marker). Only with nothing left to send, so a local
+    /// purge's marker is already stored when its files go.
+    fn release_media(&mut self, s: &mut Summary) -> Result<(), Failure> {
+        let Some(media) = self.media else {
+            return Ok(());
+        };
+        let outbox = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.outbox()))?;
+        if !outbox.is_empty() {
+            return Ok(());
+        }
+        for doc in media.retired(self.store).map_err(|_| Failure::Media)? {
+            s.media_released += media.release(self.client, doc)?;
+        }
+        Ok(())
+    }
+
     /// CONF-06: purge every record that has been in the trash for 30 days.
     /// Its purge marker then syncs like any other item.
     fn purge_expired(&mut self, s: &mut Summary) -> Result<(), Failure> {
@@ -415,6 +478,9 @@ impl<E: Exchange> Engine<'_, E> {
                 Ok(PurgeEligibility::Ready(_))
             ) {
                 continue;
+            }
+            if let Some(media) = self.media {
+                media.note_purge(id, &d.entry).map_err(|_| Failure::Media)?;
             }
             let (amk, v) = self.current();
             store_err(self.store.purge(id, d.revision, &amk, v, self.now))?;
@@ -452,6 +518,7 @@ impl<E: Exchange> Engine<'_, E> {
         if self.purge_trash {
             self.purge_expired(&mut s)?;
         }
+        self.upload_media(&mut s)?;
         self.push(&mut s)?;
         self.pull(&mut s)?;
         if !s.needs_review {
@@ -459,6 +526,7 @@ impl<E: Exchange> Engine<'_, E> {
         }
         self.push(&mut s)?;
         self.verify_progress()?;
+        self.release_media(&mut s)?;
         s.notices = store_err(self.store.notices())?.len() as u64;
         s.cursor = store_err(self.store.cursor())?;
         Ok(s)
@@ -468,9 +536,12 @@ impl<E: Exchange> Engine<'_, E> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::media::Fetch;
     use crate::sync_v1::{client::Shared, conformance::owner_bytes, server::DAY};
     use privatale_core::{
-        documents::{DocumentId, Entry},
+        documents::{
+            AttachmentId, AttachmentMetadata, AttachmentSpec, DocumentId, Entry, ReviewChoice,
+        },
         native_store::Store,
         sync_item_v1::Kind,
     };
@@ -489,6 +560,9 @@ mod tests {
         now: u64,
         /// The store's directory (a test may switch to an older copy).
         db: PathBuf,
+        media: Media,
+        /// While true, a [`Switch`] exchange refuses every push.
+        client_down: std::sync::Arc<std::sync::Mutex<bool>>,
     }
     impl<E: Exchange> Drop for Dev<E> {
         fn drop(&mut self) {
@@ -529,6 +603,8 @@ mod tests {
         keyring::register(&mut client, owner(), &secret, &AMK, 1).unwrap();
         Dev {
             db: base.join("db"),
+            media: Media::open(&base).unwrap(),
+            client_down: Default::default(),
             base,
             store,
             client,
@@ -550,6 +626,7 @@ mod tests {
                 client: &mut self.client,
                 now: self.now,
                 purge_trash: true,
+                media: Some(&self.media),
             }
             .round()
         }
@@ -568,6 +645,7 @@ mod tests {
                 client: &mut self.client,
                 now: self.now,
                 purge_trash: false,
+                media: Some(&self.media),
             }
             .push(&mut s)
             .unwrap();
@@ -604,6 +682,95 @@ mod tests {
         fn docs(&self) -> Vec<DocumentId> {
             self.store.document_ids(100).unwrap()
         }
+        /// One local edit of record `id`, as the agent commits it.
+        fn edit(
+            &mut self,
+            id: DocumentId,
+            f: impl FnOnce(&mut Entry) -> Result<(), privatale_core::documents::Error>,
+        ) {
+            let mut d = self.store.load(id).unwrap().unwrap();
+            d.entry.edit_at(self.now * 1000, f).unwrap();
+            let (amk, v) = self.ring.current(&AMK);
+            self.store
+                .local_commit(&d.entry, Some(d.revision), amk, v)
+                .unwrap();
+        }
+        /// Attach `bytes` to record `id` the way `privatale attachment add` does.
+        fn attach(&mut self, id: DocumentId, bytes: &[u8]) -> AttachmentId {
+            let sealed = self
+                .media
+                .seal(owner(), id, &mut &bytes[..], bytes.len() as u64)
+                .unwrap();
+            let spec = AttachmentSpec {
+                id: crate::random().unwrap(),
+                blob_id: sealed.blob_id,
+                mime: "application/octet-stream".into(),
+                size: bytes.len() as u64,
+                created_at: self.now,
+                caption: String::new(),
+                file_key: sealed.file_key,
+            };
+            self.edit(id, |e| e.add_attachment(&spec));
+            spec.id
+        }
+        fn meta(&self, id: DocumentId, a: AttachmentId) -> AttachmentMetadata {
+            let d = self.store.load(id).unwrap().unwrap();
+            d.entry.attachment(a).unwrap().unwrap()
+        }
+        fn review(&self, id: DocumentId, a: AttachmentId) -> bool {
+            let d = self.store.load(id).unwrap().unwrap();
+            d.entry.attachment_review(a).unwrap().is_some()
+        }
+        fn fetch(&mut self, id: DocumentId, a: AttachmentId) -> Result<Vec<u8>, Fetch> {
+            let m = self.meta(id, a);
+            let mut out = Vec::new();
+            self.media
+                .export(owner(), id, &m, Some(&mut self.client), &mut out)
+                .map(|_| out)
+        }
+        /// `privatale rm` then `privatale purge --yes`.
+        fn purge_record(&mut self, id: DocumentId) {
+            let now = self.now;
+            self.edit(id, |e| e.mark_deleted(now));
+            let d = self.store.load(id).unwrap().unwrap();
+            self.media.note_purge(id, &d.entry).unwrap();
+            let (amk, v) = self.ring.current(&AMK);
+            self.store.purge(id, d.revision, amk, v, now).unwrap();
+        }
+    }
+    /// Records every request's method and path (no bodies) on its way through.
+    struct Recorder(Shared, std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    impl Exchange for Recorder {
+        fn send(
+            &mut self,
+            method: &str,
+            target: &str,
+            bearer: &str,
+            body: Option<&[u8]>,
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            let path = target.split('?').next().unwrap_or(target);
+            self.1.lock().unwrap().push(format!("{method} {path}"));
+            self.0.send(method, target, bearer, body)
+        }
+    }
+    /// A server whose push endpoint is unavailable while the flag is set.
+    struct Switch(Shared, std::sync::Arc<std::sync::Mutex<bool>>);
+    impl Exchange for Switch {
+        fn send(
+            &mut self,
+            method: &str,
+            target: &str,
+            bearer: &str,
+            body: Option<&[u8]>,
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            if *self.1.lock().unwrap() && target.starts_with("/sync/v1/push") {
+                return Ok((503, br#"{"error":"contention"}"#.to_vec()));
+            }
+            self.0.send(method, target, bearer, body)
+        }
+    }
+    fn media_blobs(server: &Shared) -> Vec<[u8; 16]> {
+        server.0.lock().unwrap().media_blobs(owner())
     }
     /// What the server retains for one document (kind, epoch), via a fresh device.
     fn retained(server: &Shared, id: DocumentId) -> Vec<(Kind, u64)> {
@@ -1209,5 +1376,262 @@ mod tests {
         // server's (CONF-10 does not mistake the lost answers for a restore).
         assert_eq!(b.round().applied, 0);
         a.round();
+    }
+
+    /// Synthetic file contents; `seed` keeps two files apart.
+    fn file(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed) ^ (i >> 13) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn an_attachment_reaches_the_server_after_its_file_and_its_file_never_expires_conf12() {
+        let server = Shared::new();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut a = dev_via(&server, |s| Recorder(s, log.clone()));
+        let mut b = dev(&server);
+        let id = a.add("with a file");
+        a.round();
+        // Three upload chunks: the middle one is a full 4 MiB, the last short.
+        let bytes = file((9 << 20) + 17, 1);
+        let att = a.attach(id, &bytes);
+        log.lock().unwrap().clear();
+        let s = a.round();
+        assert_eq!((s.media_uploaded, s.pushed), (1, 1));
+        let blob = crate::sync_v1::wire::uuid_string(&a.meta(id, att).blob_id);
+        let log = log.lock().unwrap().clone();
+        let at = |needle: &str| log.iter().position(|l| l == needle).unwrap();
+        assert!(
+            at(&format!("POST /blobs/v1/{blob}/commit")) < at("POST /sync/v1/push"),
+            "the change went out before its file was committed: {log:?}"
+        );
+        assert_eq!(media_blobs(&server).len(), 1);
+        b.round();
+        assert!(!b.meta(id, att).deleted);
+        assert_eq!(b.fetch(id, att).unwrap(), bytes);
+        assert!(
+            b.media.has(id, b.meta(id, att).blob_id),
+            "kept after verifying"
+        );
+        // Nothing references a media blob, and the sweep still keeps it.
+        server.0.lock().unwrap().advance(3 * DAY);
+        let mut c = dev(&server);
+        c.round();
+        assert_eq!(c.fetch(id, att).unwrap(), bytes);
+        assert_eq!(a.round().media_uploaded, 0, "uploaded once");
+    }
+
+    #[test]
+    fn removing_an_attachment_while_another_device_changes_its_caption_is_reviewed_conf12() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("record");
+        let (one, two) = (file(5000, 2), file(3000, 3));
+        let first = a.attach(id, &one);
+        let second = a.attach(id, &two);
+        a.round();
+        b.round();
+        let now = a.now;
+        // Offline on both devices: A removes, B renames (CONF-12 like CONF-05).
+        for att in [first, second] {
+            a.edit(id, |e| e.remove_attachment(att, now));
+            b.edit(id, |e| e.set_attachment_caption(att, "caption from B"));
+        }
+        a.round();
+        b.round();
+        a.round();
+        for d in [&a, &b] {
+            for att in [first, second] {
+                assert!(
+                    d.meta(id, att).deleted && d.review(id, att),
+                    "not under review"
+                );
+            }
+        }
+        let resolve = |d: &mut Dev, att, choice| {
+            d.edit(id, |e| {
+                let r = e
+                    .attachment_review(att)?
+                    .ok_or(privatale_core::documents::Error::StaleReview)?;
+                e.resolve_review(&r.token, choice)
+            })
+        };
+        resolve(&mut b, first, ReviewChoice::Restore);
+        resolve(&mut a, second, ReviewChoice::KeepDeleted);
+        b.round();
+        a.round();
+        b.round();
+        for d in [&mut a, &mut b] {
+            let restored = d.meta(id, first);
+            assert!(!restored.deleted && !d.review(id, first));
+            assert_eq!(restored.caption, "caption from B");
+            assert_eq!(d.fetch(id, first).unwrap(), one, "a restore found the file");
+            let kept = d.meta(id, second);
+            assert!(kept.deleted && !d.review(id, second));
+        }
+        // "Keep deleted" only hides it: the file stays until the record goes.
+        assert_eq!(media_blobs(&server).len(), 2);
+        a.edit(id, |e| e.restore_attachment(second));
+        a.round();
+        b.round();
+        assert_eq!(b.fetch(id, second).unwrap(), two);
+    }
+
+    #[test]
+    fn purging_a_record_deletes_its_files_on_every_device_conf12_conf06() {
+        let server = Shared::new();
+        let down = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let mut a = dev_via(&server, |s| Switch(s, down.clone()));
+        a.client_down = down;
+        let (mut b, mut c) = (dev(&server), dev(&server));
+        let id = a.add("record with files");
+        let keep = a.add("another record");
+        let (one, two) = (a.attach(id, &file(4000, 4)), a.attach(id, &file(6000, 5)));
+        let other = a.attach(keep, &file(100, 6));
+        a.round();
+        b.round();
+        c.round();
+        b.fetch(id, one).unwrap();
+        c.fetch(id, two).unwrap();
+        let (blob_one, blob_two) = (a.meta(id, one).blob_id, a.meta(id, two).blob_id);
+        a.purge_record(id);
+        // The files go only once the purge marker is stored: a round whose
+        // push fails deletes nothing.
+        *a.client_down.lock().unwrap() = true;
+        assert!(a.try_round().is_err());
+        assert_eq!(
+            media_blobs(&server).len(),
+            3,
+            "deleted before the marker was stored"
+        );
+        *a.client_down.lock().unwrap() = false;
+        let s = a.round();
+        assert_eq!(s.media_released, 2, "both files of the record");
+        assert_eq!(media_blobs(&server), [a.meta(keep, other).blob_id]);
+        // B learns it by pull and drops its local copy; repeating is harmless.
+        assert!(b.media.has(id, blob_one));
+        let s = b.round();
+        assert_eq!(s.media_released, 1);
+        assert!(b.text(id).is_none());
+        assert!(!b.media.has(id, blob_one));
+        assert!(b.media.pending().unwrap().is_empty());
+        assert_eq!(c.round().media_released, 1);
+        assert!(!c.media.has(id, blob_two));
+        assert_eq!(c.round().media_released, 0, "released once");
+        assert_eq!(b.fetch(keep, other).unwrap(), file(100, 6));
+    }
+
+    #[test]
+    fn a_purged_record_releases_a_file_the_purging_device_never_saw_conf12() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("record");
+        a.round();
+        b.round();
+        // B attaches a file and syncs; A purges without having pulled it.
+        let late = b.attach(id, &file(2000, 7));
+        b.round();
+        a.purge_record(id);
+        assert_eq!(a.round().media_released, 0, "A never knew the file");
+        let blob = b.meta(id, late).blob_id;
+        assert_eq!(media_blobs(&server), [blob]);
+        // B, which created it, deletes it when the purge reaches it.
+        assert_eq!(b.round().media_released, 1);
+        assert!(media_blobs(&server).is_empty());
+    }
+
+    #[test]
+    fn the_30_day_purge_deletes_files_this_device_never_downloaded_conf12_conf06() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("record");
+        a.attach(id, &file(3000, 11));
+        a.round();
+        b.round();
+        let now = b.now;
+        b.edit(id, |e| e.mark_deleted(now));
+        b.round();
+        b.now += 30 * DAY;
+        let s = b.round();
+        assert_eq!((s.purged, s.media_released), (1, 1));
+        assert!(
+            media_blobs(&server).is_empty(),
+            "the file outlived its record"
+        );
+        assert_eq!(a.round().media_released, 1, "the creator drops its copy");
+    }
+
+    #[test]
+    fn an_interrupted_attach_is_never_uploaded_conf12() {
+        let server = Shared::new();
+        let mut a = dev(&server);
+        let id = a.add("record");
+        // The file is sealed and marked, but the agent stopped before the
+        // record referenced it.
+        let bytes = file(1000, 8);
+        let sealed = a
+            .media
+            .seal(owner(), id, &mut &bytes[..], bytes.len() as u64)
+            .unwrap();
+        assert_eq!(a.media.pending().unwrap().len(), 1);
+        assert_eq!(a.round().media_uploaded, 0);
+        assert!(media_blobs(&server).is_empty());
+        assert!(a.media.pending().unwrap().is_empty());
+        assert!(!a.media.has(id, sealed.blob_id));
+    }
+
+    #[test]
+    fn a_corrupted_file_is_refused_and_not_kept_conf12() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("record");
+        let att = a.attach(id, &file(200_000, 9));
+        a.round();
+        b.round();
+        let blob = b.meta(id, att).blob_id;
+        assert!(
+            server
+                .0
+                .lock()
+                .unwrap()
+                .corrupt_blob(owner(), blob, 150_000)
+        );
+        assert_eq!(b.fetch(id, att), Err(Fetch::Crypto));
+        assert!(!b.media.has(id, blob), "an unverified download was kept");
+        // The device that holds the original still opens it.
+        assert_eq!(a.fetch(id, att).unwrap(), file(200_000, 9));
+    }
+
+    #[test]
+    fn a_file_over_the_media_quota_holds_back_its_change_conf12_sto12() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("record");
+        a.round();
+        b.round();
+        server.0.lock().unwrap().set_media_quota(owner(), 64 * 1024);
+        let att = a.attach(id, &file(100_000, 10));
+        assert!(matches!(
+            a.try_round(),
+            Err(Failure::Sync(SyncError::QuotaExceeded { .. }))
+        ));
+        b.round();
+        assert!(
+            b.store
+                .load(id)
+                .unwrap()
+                .unwrap()
+                .entry
+                .attachment(att)
+                .unwrap()
+                .is_none(),
+            "the change went out without its file"
+        );
+        // Purging the record drops the queued change and the upload with it.
+        a.purge_record(id);
+        let s = a.round();
+        assert_eq!((s.media_uploaded, s.pushed), (0, 1));
+        assert!(a.media.pending().unwrap().is_empty());
     }
 }

@@ -75,6 +75,25 @@ outside the checkout; the P1 command does not load profiles. No live credentials
 or personal journals belong in tests. Optional example service configuration
 does not configure an implemented remote service.
 
+## Agent memory limit (memlock)
+
+The `privatale` agent locks every page it maps, so its `RLIMIT_MEMLOCK` must
+allow at least 64 MiB; below that it refuses to start (`E_MEMLOCK_LIMIT`)
+instead of aborting halfway through a large record or attachment. Many
+distributions default to 8 MiB. On a systemd desktop, raise it for the user
+manager and its services, then log in again:
+
+```sh
+sudo install -d /etc/systemd/system/user@.service.d /etc/systemd/user.conf.d
+printf '[Service]\nLimitMEMLOCK=64M\n' | sudo tee /etc/systemd/system/user@.service.d/90-privatale-memlock.conf
+printf '[Manager]\nDefaultLimitMEMLOCK=64M\n' | sudo tee /etc/systemd/user.conf.d/90-privatale-memlock.conf
+sudo systemctl daemon-reload
+```
+
+Logins through PAM (a console or SSH) read `/etc/security/limits.d/` instead,
+for example `<user> - memlock 65536`. `bash scripts/check-p3.sh` runs the real
+agent and needs the same limit; CI raises it for that step.
+
 ## License
 
 Copyright (C) 2026 NC Software Engineering

@@ -456,6 +456,8 @@ pub struct DeviceKeyRequest {
 pub struct BlobStartRequest {
     pub device_id: String,
     pub blob_id: String,
+    /// `item` (a large item's stream) or `media` (an attachment, §7).
+    pub purpose: String,
     pub total_size: u64,
     pub chunk_count: u64,
     pub ciphertext_sha256: String,

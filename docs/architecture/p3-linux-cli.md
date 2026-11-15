@@ -200,6 +200,11 @@ most 16 times, then fails closed (also covering a genuine memlock shortfall).
 Other errors fail immediately. Diagnostics are fixed codes, errno and sizes
 only, never addresses, names or contents.
 
+Because every later allocation is locked, a low `RLIMIT_MEMLOCK` made the agent
+abort in the middle of a write: at the common 8 MiB default, already for a
+300 KB record. The CLI and the agent therefore refuse to start below 64 MiB
+(`E_MEMLOCK_LIMIT`, see the README); the limit is still never raised.
+
 ## Verification status (implementation not yet accepted)
 
 Acceptance of the local CLI/agent phase still requires the full sequential

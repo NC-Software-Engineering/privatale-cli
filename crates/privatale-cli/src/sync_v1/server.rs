@@ -58,6 +58,10 @@ struct Blob {
     committed: bool,
     started: u64,
     committed_at: u64,
+    /// A media blob backs no item: once committed it stays until deleted (§7).
+    media: bool,
+    /// A deleted media blob stays as a tombstone (`410 blob_deleted`).
+    deleted: bool,
 }
 
 /// Uploads not committed within a day expire (STO-09).
@@ -123,13 +127,16 @@ impl Owner {
         }
     }
 
-    /// Uncommitted uploads expire 24 h after their start, committed blobs
-    /// that no item references 24 h after their commit (§7).
+    /// Uncommitted uploads expire 24 h after their start, committed item
+    /// blobs that no item references 24 h after their commit (§7). Committed
+    /// media blobs and deleted tombstones stay.
     fn expire_uploads(&mut self, now: u64) {
         let refs = &self.blob_refs;
         self.blobs.retain(|id, b| {
-            if b.committed {
-                refs.contains_key(id) || now - b.committed_at < UPLOAD_TTL
+            if b.deleted {
+                true
+            } else if b.committed {
+                b.media || refs.contains_key(id) || now - b.committed_at < UPLOAD_TTL
             } else {
                 now - b.started < UPLOAD_TTL
             }
@@ -137,13 +144,19 @@ impl Owner {
     }
 
     fn media_used(&self) -> u64 {
-        self.blobs.values().map(|b| b.total).sum()
+        self.blobs
+            .values()
+            .filter(|b| !b.deleted)
+            .map(|b| b.total)
+            .sum()
     }
 
-    /// A `blobRef` is valid when it names a committed blob that no other
-    /// item references.
+    /// A `blobRef` is valid when it names a committed item blob that no
+    /// other item references.
     fn blob_usable(&self, blob: [u8; 16], item: [u8; 16]) -> bool {
-        self.blobs.get(&blob).is_some_and(|b| b.committed)
+        self.blobs
+            .get(&blob)
+            .is_some_and(|b| b.committed && !b.media && !b.deleted)
             && self.blob_refs.get(&blob).is_none_or(|i| *i == item)
     }
 
@@ -324,17 +337,49 @@ impl MemoryServer {
         self.now += seconds;
     }
 
-    /// Sizes of the owner's committed blobs.
+    /// Sizes of the owner's committed item blobs.
     pub fn committed_blobs(&self, owner: [u8; 16]) -> Vec<u64> {
         let mut v: Vec<u64> = self.owners.get(&owner).map_or(Vec::new(), |o| {
             o.blobs
                 .values()
-                .filter(|b| b.committed)
+                .filter(|b| b.committed && !b.media && !b.deleted)
                 .map(|b| b.total)
                 .collect()
         });
         v.sort_unstable();
         v
+    }
+
+    /// Ids of the owner's media blobs that are committed and not deleted.
+    pub fn media_blobs(&self, owner: [u8; 16]) -> Vec<[u8; 16]> {
+        let mut v: Vec<[u8; 16]> = self.owners.get(&owner).map_or(Vec::new(), |o| {
+            o.blobs
+                .iter()
+                .filter(|(_, b)| b.committed && b.media && !b.deleted)
+                .map(|(id, _)| *id)
+                .collect()
+        });
+        v.sort_unstable();
+        v
+    }
+
+    /// Flip one byte of a stored blob chunk (tests: a server that corrupts).
+    pub fn corrupt_blob(&mut self, owner: [u8; 16], blob: [u8; 16], offset: usize) -> bool {
+        let Some(b) = self
+            .owners
+            .get_mut(&owner)
+            .and_then(|o| o.blobs.get_mut(&blob))
+        else {
+            return false;
+        };
+        let n = (offset / MAX_CHUNK_BYTES) as u64;
+        match b.chunks.get_mut(&n) {
+            Some(c) if offset % MAX_CHUNK_BYTES < c.len() => {
+                c[offset % MAX_CHUNK_BYTES] ^= 1;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn set_media_quota(&mut self, owner: [u8; 16], bytes: u64) {
@@ -543,6 +588,11 @@ impl MemoryServer {
                 let r: BlobStartRequest = parse(body)?;
                 self.admit(token, owner, sid, &r.device_id)?;
                 let blob = id(&r.blob_id)?;
+                let media = match r.purpose.as_str() {
+                    "item" => false,
+                    "media" => true,
+                    _ => return Err(fail(400, "invalid_request")),
+                };
                 let sha: [u8; 32] = b64_decode(&r.ciphertext_sha256)
                     .ok()
                     .and_then(|v| v.try_into().ok())
@@ -559,7 +609,12 @@ impl MemoryServer {
                 let o = self.owners.get_mut(&owner).expect("owner");
                 o.expire_uploads(now);
                 if let Some(b) = o.blobs.get(&blob) {
-                    return if (b.total, b.count, b.sha) == (r.total_size, r.chunk_count, sha) {
+                    if b.deleted {
+                        return Err(fail(410, "blob_deleted"));
+                    }
+                    return if (b.total, b.count, b.sha, b.media)
+                        == (r.total_size, r.chunk_count, sha, media)
+                    {
                         Ok(Response {
                             status: 204,
                             body: vec![],
@@ -589,6 +644,8 @@ impl MemoryServer {
                         committed: false,
                         started: now,
                         committed_at: 0,
+                        media,
+                        deleted: false,
                     },
                 );
                 Ok(Response {
@@ -610,6 +667,9 @@ impl MemoryServer {
                 let o = self.owners.get_mut(&owner).expect("owner");
                 o.expire_uploads(now);
                 let b = o.blobs.get_mut(&blob).ok_or(fail(404, "not_found"))?;
+                if b.deleted {
+                    return Err(fail(410, "blob_deleted"));
+                }
                 if n >= b.count || body.len() as u64 != chunk_len(b.total, n) {
                     return Err(fail(400, "invalid_request"));
                 }
@@ -630,6 +690,9 @@ impl MemoryServer {
                 let o = self.owners.get_mut(&owner).expect("owner");
                 o.expire_uploads(now);
                 let b = o.blobs.get_mut(&blob).ok_or(fail(404, "not_found"))?;
+                if b.deleted {
+                    return Err(fail(410, "blob_deleted"));
+                }
                 if !b.committed {
                     let complete = (0..b.count).all(|n| b.chunks.contains_key(&n));
                     let all: Vec<u8> = b.chunks.values().flatten().copied().collect();
@@ -657,15 +720,42 @@ impl MemoryServer {
                 let now = self.now;
                 let o = self.owners.get_mut(&owner).expect("owner");
                 o.expire_uploads(now);
-                let b = o
-                    .blobs
-                    .get(&blob)
-                    .filter(|b| b.committed)
-                    .ok_or(fail(404, "not_found"))?;
+                let b = o.blobs.get(&blob).ok_or(fail(404, "not_found"))?;
+                if b.deleted {
+                    return Err(fail(410, "blob_deleted"));
+                }
+                if !b.committed {
+                    return Err(fail(404, "not_found"));
+                }
                 let chunk = b.chunks.get(&n).ok_or(fail(404, "not_found"))?;
                 Ok(Response {
                     status: 200,
                     body: chunk.clone(),
+                })
+            }
+            ("DELETE", ["blobs", "v1", blob]) => {
+                let q = query(q, &["deviceId"])?;
+                self.admit(
+                    token,
+                    owner,
+                    sid,
+                    q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
+                )?;
+                let blob = id(blob)?;
+                let now = self.now;
+                let o = self.owners.get_mut(&owner).expect("owner");
+                o.expire_uploads(now);
+                // Item blobs go only with their item (§7).
+                let b = o
+                    .blobs
+                    .get_mut(&blob)
+                    .filter(|b| b.media)
+                    .ok_or(fail(404, "not_found"))?;
+                b.deleted = true;
+                b.chunks.clear();
+                Ok(Response {
+                    status: 204,
+                    body: vec![],
                 })
             }
             ("PUT", ["keys", "v1", "envelopes"]) => {

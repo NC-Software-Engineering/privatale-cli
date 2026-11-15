@@ -31,6 +31,7 @@ pub mod keyring;
 compile_error!("build with --cfg getrandom_backend=\"linux_raw\" (see .cargo/config.toml)");
 
 pub mod cli;
+pub mod media;
 mod memory_lock;
 mod profile;
 mod secret_service;
