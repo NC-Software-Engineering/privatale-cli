@@ -2410,7 +2410,7 @@ fn merge(
     } else {
         // The dependency check decodes into its own document, dropped before
         // the entry is decoded: two decoded copies of a large record at once
-        // cost the agent's locked memory (Н7).
+        // cost the agent's locked memory.
         let pending = {
             let doc = loro::LoroDoc::new();
             doc.import(&packet.bytes)

@@ -54,7 +54,7 @@ pub fn harden() -> Result<()> {
         if libc::mallopt(libc::M_ARENA_MAX, 1) != 1 {
             return Err("E_HARDEN");
         }
-        // Н7: fixed thresholds instead of glibc's dynamic ones. After a large
+        // Fixed thresholds instead of glibc's dynamic ones. After a large
         // mmap'd block is freed, glibc raises the mmap threshold to its size
         // (up to 32 MiB) and the trim threshold to twice that, so later blocks
         // of that size come from the heap and stay there, locked, after free.
@@ -491,14 +491,37 @@ mod tests {
             .unwrap();
         assert!(status.success());
     }
-    /// Н7: with every new page locked (MCL_FUTURE), a large buffer must leave
+    /// With every new page locked (MCL_FUTURE), a large buffer must leave
     /// the locked budget when it is freed. glibc's dynamic mmap threshold
     /// would otherwise serve the next buffer of that size from the heap and
     /// keep it locked after free, so a full sync of large records ran out of
     /// RLIMIT_MEMLOCK. 3 MiB stays below the 8 MiB default limit.
     #[test]
     fn freed_large_buffers_leave_the_locked_budget() {
+        /// The environment variables glibc malloc reads; other allocators'
+        /// settings (for example `MALLOC_CONF`) do not affect it.
+        const GLIBC_MALLOC_ENV: [&str; 8] = [
+            "MALLOC_ARENA_MAX",
+            "MALLOC_ARENA_TEST",
+            "MALLOC_CHECK_",
+            "MALLOC_MMAP_MAX_",
+            "MALLOC_MMAP_THRESHOLD_",
+            "MALLOC_PERTURB_",
+            "MALLOC_TOP_PAD_",
+            "MALLOC_TRIM_THRESHOLD_",
+        ];
         if std::env::var_os("P3_MALLOC_PROBE").is_some() {
+            // Fail closed if the marker is inherited instead of set by the
+            // parent below: allocator settings from the environment would
+            // hide a regression in the thresholds set by `harden`.
+            assert_eq!(
+                std::env::var_os("GLIBC_TUNABLES").as_deref(),
+                Some(std::ffi::OsStr::new("glibc.malloc.arena_max=1")),
+                "inherited GLIBC_TUNABLES"
+            );
+            for name in GLIBC_MALLOC_ENV {
+                assert!(std::env::var_os(name).is_none(), "inherited {name}");
+            }
             harden().unwrap();
             // As the agent: existing writable mappings and every later one.
             crate::memory_lock::pin_writable().unwrap();
@@ -527,7 +550,12 @@ mod tests {
             }
             return;
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        // The probe rejects exactly the variables removed here.
+        for name in GLIBC_MALLOC_ENV {
+            command.env_remove(name);
+        }
+        let output = command
             .args([
                 "--exact",
                 "secure::tests::freed_large_buffers_leave_the_locked_budget",
@@ -541,10 +569,6 @@ mod tests {
             // An inherited large thread stack alone would exceed the 8 MiB
             // default limit once pinned.
             .env("RUST_MIN_STACK", "262144")
-            .env_remove("MALLOC_MMAP_THRESHOLD_")
-            .env_remove("MALLOC_TRIM_THRESHOLD_")
-            .env_remove("MALLOC_TOP_PAD_")
-            .env_remove("MALLOC_MMAP_MAX_")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
