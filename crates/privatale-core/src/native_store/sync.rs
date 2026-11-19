@@ -2408,15 +2408,18 @@ fn merge(
         .map_err(|_| Error::InvalidDocument)?;
         e.apply(packet).map(|()| e)
     } else {
-        let pending = loro::LoroDoc::new();
-        pending
-            .import(&packet.bytes)
-            .map_err(|_| Error::InvalidDocument)?;
-        if pending
-            .export_pending_updates()
-            .map_err(|_| Error::InvalidDocument)?
-            .is_some()
-        {
+        // The dependency check decodes into its own document, dropped before
+        // the entry is decoded: two decoded copies of a large record at once
+        // cost the agent's locked memory (Н7).
+        let pending = {
+            let doc = loro::LoroDoc::new();
+            doc.import(&packet.bytes)
+                .map_err(|_| Error::InvalidDocument)?;
+            doc.export_pending_updates()
+                .map_err(|_| Error::InvalidDocument)?
+                .is_some()
+        };
+        if pending {
             Err(crate::documents::Error::PendingDependencies)
         } else {
             Entry::from_snapshot(packet, replica, budget)

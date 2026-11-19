@@ -205,6 +205,29 @@ abort in the middle of a write: at the common 8 MiB default, already for a
 300 KB record. The CLI and the agent therefore refuse to start below 64 MiB
 (`E_MEMLOCK_LIMIT`, see the README); the limit is still never raised.
 
+Freed memory must also leave the locked budget. glibc raises its mmap
+threshold to the size of a freed mmap'd block (up to 32 MiB) and its trim
+threshold to twice that, so later blocks of that size were served from the
+heap and stayed there, locked, after free. A full sync of large records then
+exhausted 64 MiB and failed with `E_STORE`: with mostly ~0.5 MB records the
+checkpoint walk, a new device and pulling compacted snapshots needed
+65–70 MiB (measured at 128 MiB). Hardening therefore fixes both thresholds at 128 KiB
+(`M_MMAP_THRESHOLD`, `M_TRIM_THRESHOLD`): a larger request is eligible for its
+own mapping, returned to the kernel on free, whenever the allocator has to
+ask the kernel for memory (subject to the mapping limit and to `mmap`
+succeeding), and freeing more than 128 KiB at the heap top triggers an attempt
+to return it. A child-process regression locks like the agent and checks that
+a freed 3 MiB buffer leaves `VmLck`. Measured with the real agent and server
+at 64 MiB (2026-11-19, `VmLck` sampled every ~25 ms, so lower bounds; only the
+measured sync commands, not every intermediate sync or compaction round):
+in two runs, 60 records of ~0.5 MB plus three of ~1.2 MB peak at
+36.4–50.6 MiB, 20 records of 1.42 MiB (about 95% of the 1.5 MiB text budget)
+at 43.0–55.8 MiB, and 303 records over two checkpoint pages at 36.5–51.8 MiB
+(one run). The headroom at the full text budget, for larger bodies, attachment
+downloads and an account with more than two checkpoint pages was not
+measured. A pulled new
+record is also no longer decoded twice at once for the dependency check.
+
 ## Verification status (implementation not yet accepted)
 
 Acceptance of the local CLI/agent phase still requires the full sequential

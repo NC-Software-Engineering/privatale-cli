@@ -54,9 +54,25 @@ pub fn harden() -> Result<()> {
         if libc::mallopt(libc::M_ARENA_MAX, 1) != 1 {
             return Err("E_HARDEN");
         }
+        // Н7: fixed thresholds instead of glibc's dynamic ones. After a large
+        // mmap'd block is freed, glibc raises the mmap threshold to its size
+        // (up to 32 MiB) and the trim threshold to twice that, so later blocks
+        // of that size come from the heap and stay there, locked, after free.
+        // A full sync of large records then ran out of RLIMIT_MEMLOCK. With
+        // fixed values a request above 128 KiB is eligible for its own
+        // mapping whenever the allocator has to ask the kernel for memory
+        // (subject to the mapping limit and to mmap succeeding), and freeing
+        // more than 128 KiB at the heap top triggers an attempt to return it.
+        if libc::mallopt(libc::M_MMAP_THRESHOLD, LARGE_BLOCK) != 1
+            || libc::mallopt(libc::M_TRIM_THRESHOLD, LARGE_BLOCK) != 1
+        {
+            return Err("E_HARDEN");
+        }
     }
     Ok(())
 }
+/// glibc's initial mmap/trim threshold, kept fixed (see [`harden`]).
+const LARGE_BLOCK: libc::c_int = 128 * 1024;
 /// The agent locks every page it maps (`MCL_FUTURE`). Below this limit a
 /// large record or an attachment chunk makes an allocation fail, which aborts
 /// the agent in the middle of an operation; it refuses to start instead.
@@ -474,6 +490,71 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+    /// Н7: with every new page locked (MCL_FUTURE), a large buffer must leave
+    /// the locked budget when it is freed. glibc's dynamic mmap threshold
+    /// would otherwise serve the next buffer of that size from the heap and
+    /// keep it locked after free, so a full sync of large records ran out of
+    /// RLIMIT_MEMLOCK. 3 MiB stays below the 8 MiB default limit.
+    #[test]
+    fn freed_large_buffers_leave_the_locked_budget() {
+        if std::env::var_os("P3_MALLOC_PROBE").is_some() {
+            harden().unwrap();
+            // As the agent: existing writable mappings and every later one.
+            crate::memory_lock::pin_writable().unwrap();
+            let locked = || -> usize {
+                std::fs::read_to_string("/proc/self/status")
+                    .unwrap()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("VmLck:"))
+                    .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+                    .unwrap()
+            };
+            let base = locked();
+            for round in 0..4 {
+                let buffer = std::hint::black_box(vec![1u8; 3 << 20]);
+                assert!(
+                    locked() >= base + 2 * 1024,
+                    "round {round}: not locked ({} KiB over base)",
+                    locked() - base
+                );
+                drop(buffer);
+                assert!(
+                    locked() < base + 1024,
+                    "round {round}: {} KiB still locked after free",
+                    locked() - base
+                );
+            }
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "secure::tests::freed_large_buffers_leave_the_locked_budget",
+                "--test-threads=1",
+            ])
+            .env("P3_MALLOC_PROBE", "1")
+            // The agent hardens before it starts threads, so it has one malloc
+            // arena; libtest threads exist already here. Only the arena count
+            // comes from the environment: the thresholds under test do not.
+            .env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1")
+            // An inherited large thread stack alone would exceed the 8 MiB
+            // default limit once pinned.
+            .env("RUST_MIN_STACK", "262144")
+            .env_remove("MALLOC_MMAP_THRESHOLD_")
+            .env_remove("MALLOC_TRIM_THRESHOLD_")
+            .env_remove("MALLOC_TOP_PAD_")
+            .env_remove("MALLOC_MMAP_MAX_")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // A renamed test would run nothing and still exit 0.
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
     #[test]
     fn onfault_locks_guard_vma_data_without_populating_the_guard() {
