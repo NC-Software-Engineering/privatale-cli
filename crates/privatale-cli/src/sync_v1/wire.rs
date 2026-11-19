@@ -435,6 +435,15 @@ pub struct AckRequest {
     pub seq: u64,
 }
 
+/// `POST /keys/v1/held` (§6.2): the caller device durably holds every AMK
+/// version up to `keyVersion`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HeldRequest {
+    pub device_id: String,
+    pub key_version: u32,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceRequest {

@@ -36,8 +36,9 @@ const AMK: [u8; 32] = [0x5a; 32];
 /// Out-of-band control a test environment provides (never part of the wire).
 pub trait Harness {
     type Ex: Exchange + Send + 'static;
-    /// A fresh native session for synthetic owner slot `owner` (0..=3). Slots
-    /// 2 and 3 are used by one scenario each, so their logs start empty.
+    /// A fresh native session for synthetic owner slot `owner` (0..=15).
+    /// Slots 2 and 3 are used by one scenario each, so their logs start empty;
+    /// slots 11..=14 belong only to the envelope-limit scenarios.
     fn session(&mut self, owner: u8) -> (Self::Ex, Zeroizing<String>);
     fn advance_days(&mut self, days: u64);
     fn set_quota(&mut self, owner: u8, bytes: u64);
@@ -62,6 +63,11 @@ macro_rules! ensure {
         }
     };
 }
+
+/// Requests a long scenario makes on one session before it starts a fresh one
+/// (a server may expire an access token after minutes; a slow store must not
+/// turn a long scenario into a `401`).
+const SESSION_REQUESTS: usize = 32;
 
 fn device<H: Harness>(h: &mut H, owner: u8) -> Client<H::Ex> {
     let (ex, token) = h.session(owner);
@@ -219,9 +225,20 @@ fn opens(item: &EncryptedItem) -> bool {
 /// Runs every scenario; returns `(name, outcome)` in order.
 pub fn run_all<H: Harness>(h: &mut H) -> Vec<(&'static str, Outcome)> {
     let mut out: Vec<(&'static str, Outcome)> = Vec::new();
+    run_each(h, |name, outcome| out.push((name, outcome.clone())));
+    out
+}
+
+/// Runs every scenario in order and hands each outcome to `report` as soon as
+/// it is known, so a remote run keeps the results it already has. A scenario
+/// that panics (for example a harness call or an `expect` on an unexpected
+/// server answer) is reported as failed and the next scenario still runs.
+pub fn run_each<H: Harness>(h: &mut H, mut report: impl FnMut(&'static str, &Outcome)) {
     macro_rules! run {
         ($($name:ident),*) => {$(
-            out.push((stringify!($name), $name(h)));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $name(h)))
+                .unwrap_or_else(|_| Err("scenario panicked".to_string()));
+            report(stringify!($name), &outcome);
         )*};
     }
     run!(
@@ -260,9 +277,11 @@ pub fn run_all<H: Harness>(h: &mut H) -> Vec<(&'static str, Outcome)> {
         blob_purpose_is_part_of_the_upload,
         media_deletes_stay_with_their_owner,
         an_epoch_needs_every_item_seen,
-        a_purge_applies_in_any_epoch
+        a_purge_applies_in_any_epoch,
+        envelope_set_is_bounded,
+        revoked_devices_envelopes_are_retired,
+        declared_key_versions_retire_device_envelopes
     );
-    out
 }
 
 fn roundtrip_preserves_aad_fields<H: Harness>(h: &mut H) -> Outcome {
@@ -888,6 +907,12 @@ fn concurrent_pushes_never_skip<H: Harness>(h: &mut H) -> Outcome {
     let mut since = start;
     let mut rounds = 0;
     while handles.iter().any(|t| !t.is_finished()) || rounds == 0 {
+        // The reader polls as fast as the server answers; a fresh session
+        // (a new device of the same owner) now and then keeps every token's
+        // use short. The cursor alone decides what a pull returns.
+        if rounds % SESSION_REQUESTS == SESSION_REQUESTS - 1 {
+            reader = device(h, 0);
+        }
         let p = reader.pull(since, 37).map_err(|e| format!("{e:?}"))?;
         seen.extend(p.deliveries.iter().map(|d| d.seq));
         since = p.next_since;
@@ -1252,18 +1277,26 @@ fn checkpoint_pages_hold_every_document<H: Harness>(h: &mut H) -> Outcome {
         );
         seqs.extend(r.iter().map(|x| x.seq.expect("stored")));
     }
-    for (d, s) in docs.iter().zip(&seqs) {
-        let snap = sealed(
-            owner_bytes(4),
-            a.device(),
-            *d,
-            Kind::Snapshot,
-            1,
-            Some(*s),
-            1,
-            b"snap",
-        );
-        a.snapshot(&snap).map_err(|e| format!("snapshot: {e:?}"))?;
+    // Hundreds of sequential requests can outlive one access token (a server
+    // may expire it after minutes), so every batch of snapshots starts a fresh
+    // session, which is a new device of the same owner. What is checked below
+    // does not depend on which device wrote a snapshot.
+    let pairs: Vec<_> = docs.iter().zip(&seqs).collect();
+    for batch in pairs.chunks(SESSION_REQUESTS) {
+        a = device(h, 4);
+        for (d, s) in batch {
+            let snap = sealed(
+                owner_bytes(4),
+                a.device(),
+                **d,
+                Kind::Snapshot,
+                1,
+                Some(**s),
+                1,
+                b"snap",
+            );
+            a.snapshot(&snap).map_err(|e| format!("snapshot: {e:?}"))?;
+        }
     }
     let gone = docs[7];
     let purge = sealed(
@@ -2044,5 +2077,182 @@ fn a_purge_applies_in_any_epoch<H: Harness>(h: &mut H) -> Outcome {
         push_one(&mut a, &ahead)?.0 == PushStatus::Stored,
         "a purge marker ahead of the document's epoch"
     );
+    Ok(())
+}
+
+fn limit_envelope(version: u32, kind: &str, recipient: &str, len: usize) -> super::wire::Envelope {
+    super::wire::Envelope {
+        envelope_id: uuid_string(&crate::uuid().expect("entropy")),
+        key_version: version,
+        recipient_type: kind.into(),
+        recipient_id: recipient.into(),
+        ciphertext: super::wire::b64_encode(&vec![7u8; len]),
+    }
+}
+
+/// Store `all` in requests of at most 64 envelopes (§6).
+fn put_all<E: Exchange>(c: &mut Client<E>, all: &[super::wire::Envelope]) -> Outcome {
+    for chunk in all.chunks(64) {
+        c.put_envelopes(chunk.to_vec())
+            .map_err(|e| format!("filling: {e:?}"))?;
+    }
+    Ok(())
+}
+
+/// §6, §8: an owner stores at most 2000 envelopes and 1,250,000 decoded
+/// ciphertext bytes. Over a limit nothing in the request is stored
+/// (`413 envelope_limit`); replaying stored envelopes still succeeds.
+fn envelope_set_is_bounded<H: Harness>(h: &mut H) -> Outcome {
+    // The byte limit binds first for large ciphertexts: 305 × 4096 fit.
+    let mut a = device(h, 11);
+    let recipient = uuid_string(&crate::uuid().expect("entropy"));
+    let heavy: Vec<_> = (0..305)
+        .map(|_| limit_envelope(1, "recovery", &recipient, 4096))
+        .collect();
+    put_all(&mut a, &heavy)?;
+    ensure!(
+        a.put_envelopes(vec![limit_envelope(1, "recovery", &recipient, 4096)])
+            == Err(SyncError::EnvelopeLimit),
+        "byte limit not enforced"
+    );
+    ensure!(
+        a.put_envelopes(vec![
+            heavy[0].clone(),
+            limit_envelope(1, "recovery", &recipient, 900)
+        ]) == Err(SyncError::EnvelopeLimit),
+        "a request over the limit partially stored"
+    );
+    a.put_envelopes(heavy[..64].to_vec())
+        .map_err(|e| format!("replay at the limit: {e:?}"))?;
+    let stored = a.envelopes(1).map_err(|e| format!("{e:?}"))?.len();
+    ensure!(stored == 305, "{stored} stored at the byte limit");
+    ensure!(
+        a.put_envelopes(vec![limit_envelope(1, "recovery", &recipient, 4097)])
+            == Err(SyncError::InvalidRequest),
+        "a ciphertext above 4096 bytes accepted"
+    );
+    // The count limit: 2000 small envelopes fit, the next does not.
+    let mut b = device(h, 12);
+    let small: Vec<_> = (0..2000)
+        .map(|_| limit_envelope(1, "recovery", &recipient, 1))
+        .collect();
+    put_all(&mut b, &small)?;
+    ensure!(
+        b.put_envelopes(vec![limit_envelope(1, "recovery", &recipient, 1)])
+            == Err(SyncError::EnvelopeLimit),
+        "count limit not enforced"
+    );
+    b.put_envelopes(small[1936..].to_vec())
+        .map_err(|e| format!("replay at the count limit: {e:?}"))?;
+    Ok(())
+}
+
+/// §6.2 / KEY-07: envelopes for a revoked device are retired, and a device
+/// envelope for a recipient that is not an active device is not stored, so
+/// rotations after removing devices do not run into the limit.
+fn revoked_devices_envelopes_are_retired<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 13);
+    let mut x = device(h, 13);
+    a.account().map_err(|e| format!("{e:?}"))?;
+    x.account().map_err(|e| format!("{e:?}"))?;
+    let to_x = uuid_string(&x.device());
+    let full: Vec<_> = (1..=2000)
+        .map(|v| limit_envelope(v, "device", &to_x, 1))
+        .collect();
+    put_all(&mut a, &full)?;
+    let recovery = uuid_string(&crate::uuid().expect("entropy"));
+    ensure!(
+        a.put_envelopes(vec![limit_envelope(1, "recovery", &recovery, 1)])
+            == Err(SyncError::EnvelopeLimit),
+        "the limit was not reached"
+    );
+    let nobody = uuid_string(&crate::uuid().expect("entropy"));
+    a.put_envelopes(vec![limit_envelope(1, "device", &nobody, 1)])
+        .map_err(|e| format!("an envelope for no active device is counted: {e:?}"))?;
+    a.revoke(x.device()).map_err(|e| format!("{e:?}"))?;
+    // A fresh session (another device of the same owner) for the second fill,
+    // so no token serves the whole scenario.
+    a = device(h, 13);
+    a.account().map_err(|e| format!("{e:?}"))?;
+    a.put_envelopes(vec![limit_envelope(1, "recovery", &recovery, 1)])
+        .map_err(|e| format!("a revoked device's envelopes still count: {e:?}"))?;
+    let more: Vec<_> = (0..1998)
+        .map(|_| limit_envelope(1, "recovery", &recovery, 1))
+        .collect();
+    put_all(&mut a, &more)?;
+    Ok(())
+}
+
+/// §6.2: `POST /keys/v1/held` with `keyVersion = k` declares that the device
+/// durably holds every version up to `k`; its device envelopes up to `k` are
+/// retired then (their ids forgotten). Fetching declares nothing, and one
+/// device's declaration retires nothing of another device.
+fn declared_key_versions_retire_device_envelopes<H: Harness>(h: &mut H) -> Outcome {
+    let mut a = device(h, 14);
+    let mut b = device(h, 14);
+    let mut c = device(h, 14);
+    b.account().map_err(|e| format!("{e:?}"))?;
+    c.account().map_err(|e| format!("{e:?}"))?;
+    let to_b = uuid_string(&b.device());
+    let to_c = uuid_string(&c.device());
+    let for_b: Vec<_> = (1..=1000)
+        .map(|v| limit_envelope(v, "device", &to_b, 1))
+        .collect();
+    let for_c: Vec<_> = (1..=1000)
+        .map(|v| limit_envelope(v, "device", &to_c, 1))
+        .collect();
+    put_all(&mut a, &for_b)?;
+    put_all(&mut a, &for_c)?;
+    let recovery = uuid_string(&crate::uuid().expect("entropy"));
+    let more = || limit_envelope(1, "recovery", &recovery, 1);
+    ensure!(
+        a.put_envelopes(vec![more()]) == Err(SyncError::EnvelopeLimit),
+        "the limit was not reached"
+    );
+    let page = b.envelopes(601).map_err(|e| format!("{e:?}"))?;
+    ensure!(page.len() == 400, "fetched {}", page.len());
+    ensure!(
+        a.put_envelopes(vec![more()]) == Err(SyncError::EnvelopeLimit),
+        "a fetch retired envelopes"
+    );
+    b.declare_held(600).map_err(|e| format!("{e:?}"))?;
+    b.declare_held(5)
+        .map_err(|e| format!("lower declaration: {e:?}"))?;
+    ensure!(
+        b.declare_held(0) == Err(SyncError::InvalidRequest),
+        "keyVersion 0 declared"
+    );
+    let room: Vec<_> = (0..600).map(|_| more()).collect();
+    put_all(&mut a, &room)?;
+    ensure!(
+        a.put_envelopes(vec![more()]) == Err(SyncError::EnvelopeLimit),
+        "more than b's declared envelopes were retired"
+    );
+    // Above version 1 only device envelopes are listed (the recovery ones are v1).
+    let left: Vec<u32> = b
+        .envelopes(2)
+        .map_err(|e| format!("{e:?}"))?
+        .into_iter()
+        .filter(|e| e.recipient_type == "device")
+        .map(|e| e.key_version)
+        .collect();
+    ensure!(
+        left.len() == 400 && left.first() == Some(&601),
+        "b keeps {} from {:?}",
+        left.len(),
+        left.first()
+    );
+    let c_left = c
+        .envelopes(2)
+        .map_err(|e| format!("{e:?}"))?
+        .into_iter()
+        .filter(|e| e.recipient_type == "device")
+        .count();
+    ensure!(c_left == 999, "c's envelopes retired: {c_left} left");
+    // A retired id is forgotten: storing it again with other content is no conflict.
+    let mut reused = for_b[0].clone();
+    reused.ciphertext = super::wire::b64_encode(b"other");
+    a.put_envelopes(vec![reused])
+        .map_err(|e| format!("a retired id still conflicts: {e:?}"))?;
     Ok(())
 }

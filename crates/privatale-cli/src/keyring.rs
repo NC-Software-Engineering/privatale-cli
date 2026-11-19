@@ -173,17 +173,30 @@ pub fn fetch<E: Exchange>(
     let Some(secret) = ring.device_secret.clone() else {
         return Err(KeyError::Missing);
     };
-    let envelopes = client.envelopes(ring.max() + 1)?;
-    open_chain(
-        ring,
-        root,
-        owner,
-        &envelopes,
-        DEVICE,
-        client.device(),
-        &secret,
-    )
+    // A full page (§6: at most 1000) may hold more: ask again above the
+    // highest version adopted so far. Fetching declares nothing (§6.2).
+    let mut added = 0;
+    loop {
+        let envelopes = client.envelopes(ring.max() + 1)?;
+        let full = envelopes.len() >= MAX_LISTED_ENVELOPES;
+        let n = open_chain(
+            ring,
+            root,
+            owner,
+            &envelopes,
+            DEVICE,
+            client.device(),
+            &secret,
+        )?;
+        added += n;
+        if !full || n == 0 {
+            return Ok(added);
+        }
+    }
 }
+
+/// Envelopes returned by one `GET /keys/v1/envelopes` at most (§6, §8).
+pub const MAX_LISTED_ENVELOPES: usize = 1000;
 
 /// Adopt versions above `ring.max()` one at a time from the `kind` envelopes of
 /// `recipient` (§6.1). The envelope of version `w` has the deterministic id and

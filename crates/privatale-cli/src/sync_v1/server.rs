@@ -31,6 +31,11 @@ const STALE: u64 = 180 * DAY;
 pub const DEFAULT_QUOTA: u64 = 2_000_000_000;
 const MAX_LISTED: usize = 1000;
 const MAX_ENVELOPES: usize = 64;
+/// Envelope limits per owner (§6, §8): stored count and the sum of the decoded
+/// ciphertexts, after retiring envelopes no device can still use (§6.2).
+pub const MAX_STORED_ENVELOPES: usize = 2000;
+pub const MAX_STORED_ENVELOPE_BYTES: usize = 1_250_000;
+pub const MAX_ENVELOPE_CIPHERTEXT: usize = 4096;
 pub const MAX_CHECKPOINT_DOCS: usize = 256;
 pub const MAX_QUOTA: u64 = 10_000_000_000;
 
@@ -90,6 +95,9 @@ struct Device {
     pushed: u64,
     /// Inactive for 90 days: the next pull is `cursor_expired` (SYNC-08).
     expired: bool,
+    /// Highest AMK version this device declared it durably holds
+    /// (`POST /keys/v1/held`, never lowered, §6.2).
+    held: u32,
 }
 
 struct Owner {
@@ -767,27 +775,78 @@ impl MemoryServer {
                 if r.envelopes.len() > MAX_ENVELOPES {
                     return Err(fail(413, "batch_too_large"));
                 }
+                let mut ids = std::collections::HashSet::new();
                 for e in &r.envelopes {
                     id(&e.envelope_id)?;
                     id(&e.recipient_id)?;
-                    b64_decode(&e.ciphertext).map_err(|_| fail(400, "invalid_request"))?;
+                    let bytes =
+                        b64_decode(&e.ciphertext).map_err(|_| fail(400, "invalid_request"))?;
                     if e.key_version == 0
                         || !matches!(e.recipient_type.as_str(), "device" | "recovery")
+                        || bytes.len() > MAX_ENVELOPE_CIPHERTEXT
+                        || !ids.insert(e.envelope_id.clone())
                     {
                         return Err(fail(400, "invalid_request"));
                     }
                 }
                 let o = self.owners.get_mut(&owner).expect("owner");
-                if r.envelopes.iter().any(|e| {
-                    o.envelopes
-                        .get(&e.envelope_id)
-                        .is_some_and(|x| *x != Envelope::from(e.clone()))
-                }) {
-                    return Err(fail(409, "envelope_conflict"));
-                }
+                // §6.2: an envelope no device can still use is retired; it is
+                // as if absent (its id is forgotten) from here on. A device
+                // envelope is kept only for an active device of the owner.
+                let retired = |e: &Envelope| {
+                    e.recipient_type == "device"
+                        && id(&e.recipient_id)
+                            .ok()
+                            .and_then(|d| o.devices.get(&d))
+                            .is_none_or(|d| d.revoked || e.key_version <= d.held)
+                };
+                let live: BTreeMap<String, Envelope> = o
+                    .envelopes
+                    .iter()
+                    .filter(|(_, e)| !retired(e))
+                    .map(|(k, e)| (k.clone(), e.clone()))
+                    .collect();
+                let mut missing = Vec::new();
                 for e in r.envelopes {
-                    o.envelopes.insert(e.envelope_id.clone(), Envelope::from(e));
+                    let e = Envelope::from(e);
+                    match live.get(&e.envelope_id) {
+                        Some(x) if *x == e => {}
+                        Some(_) => return Err(fail(409, "envelope_conflict")),
+                        None => missing.push(e),
+                    }
                 }
+                if missing.is_empty() {
+                    return Ok(Response {
+                        status: 204,
+                        body: vec![],
+                    });
+                }
+                let mut next = live;
+                for e in missing.into_iter().filter(|e| !retired(e)) {
+                    next.insert(e.envelope_id.clone(), e);
+                }
+                let bytes: usize = next
+                    .values()
+                    .map(|e| b64_decode(&e.ciphertext).map_or(0, |b| b.len()))
+                    .sum();
+                if next.len() > MAX_STORED_ENVELOPES || bytes > MAX_STORED_ENVELOPE_BYTES {
+                    return Err(fail(413, "envelope_limit"));
+                }
+                o.envelopes = next;
+                Ok(Response {
+                    status: 204,
+                    body: vec![],
+                })
+            }
+            ("POST", ["keys", "v1", "held"]) => {
+                let r: HeldRequest = parse(body)?;
+                let (device, _) = self.admit(token, owner, sid, &r.device_id)?;
+                if r.key_version == 0 {
+                    return Err(fail(400, "invalid_request"));
+                }
+                let o = self.owners.get_mut(&owner).expect("owner");
+                let d = o.devices.get_mut(&device).expect("admitted");
+                d.held = d.held.max(r.key_version);
                 Ok(Response {
                     status: 204,
                     body: vec![],
@@ -799,13 +858,20 @@ impl MemoryServer {
                     .get("deviceId")
                     .ok_or(fail(400, "invalid_request"))?
                     .clone();
-                self.admit(token, owner, sid, &raw)?;
+                let (device, _) = self.admit(token, owner, sid, &raw)?;
                 let min = number(&q, "minKeyVersion", Some(1))?;
-                let mut envelopes: Vec<Envelope> = self.owners[&owner]
+                let o = &self.owners[&owner];
+                // §6.2: the caller's envelopes up to its declared version are
+                // retired, cleaned up or not, and never listed.
+                let held = o.devices[&device].held;
+                let mut envelopes: Vec<Envelope> = o
                     .envelopes
                     .values()
                     .filter(|e| u64::from(e.key_version) >= min)
-                    .filter(|e| e.recipient_type == "recovery" || e.recipient_id == raw)
+                    .filter(|e| {
+                        e.recipient_type == "recovery"
+                            || (e.recipient_id == raw && e.key_version > held)
+                    })
                     .cloned()
                     .collect();
                 envelopes.sort_by(|a, b| {
@@ -853,6 +919,7 @@ impl MemoryServer {
                         key: None,
                         pushed: 0,
                         expired: false,
+                        held: 0,
                     },
                 );
                 false

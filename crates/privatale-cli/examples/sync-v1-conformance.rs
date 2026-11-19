@@ -26,7 +26,7 @@
 #[cfg(target_os = "linux")]
 fn main() {
     use privatale_cli::sync_v1::{
-        conformance::{Harness, run_all},
+        conformance::{Harness, run_each},
         http::HttpExchange,
     };
     use std::time::Duration;
@@ -148,21 +148,31 @@ fn main() {
         remote.advance_days(args[2].parse().expect("days"));
         return;
     }
-    let results = run_all(&mut remote);
-    let mut failed = 0;
-    for (name, r) in &results {
+    // One line per scenario as soon as it ends (flushed), so an interrupted
+    // remote run still shows every finished scenario. `ms` is the scenario's
+    // wall-clock duration in milliseconds.
+    let (mut total, mut failed) = (0, 0);
+    let mut started = std::time::Instant::now();
+    run_each(&mut remote, |name, r| {
+        use std::io::Write;
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        total += 1;
         let line = match r {
-            Ok(()) => serde_json::json!({ "scenario": name, "status": "PASS" }),
+            Ok(()) => serde_json::json!({ "scenario": name, "status": "PASS", "ms": ms }),
             Err(e) => {
                 failed += 1;
-                serde_json::json!({ "scenario": name, "status": "FAIL", "reason": e })
+                serde_json::json!({ "scenario": name, "status": "FAIL", "reason": e, "ms": ms })
             }
         };
-        println!("{line}");
-    }
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}")
+            .and_then(|()| out.flush())
+            .expect("stdout");
+        started = std::time::Instant::now();
+    });
     println!(
         "{}",
-        serde_json::json!({ "total": results.len(), "failed": failed })
+        serde_json::json!({ "total": total, "failed": failed })
     );
     std::process::exit(i32::from(failed > 0));
 }

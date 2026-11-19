@@ -498,6 +498,10 @@ fn dispatch(
                         account.keys = a.ring.export();
                         crate::account::save(p, c, &a.keys, &account)?;
                         a.ring.changed = false;
+                        // §6.2: only now, with the versions saved, may the
+                        // server retire this device's envelopes up to them.
+                        // Best effort: without it nothing is retired.
+                        let _ = client.declare_held(a.ring.max());
                     }
                     let summary = summary.map_err(|e| match e {
                         crate::sync_engine::Failure::Sync(e) => crate::account::sync_error(e),

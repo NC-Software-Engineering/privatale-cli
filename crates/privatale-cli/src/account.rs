@@ -206,6 +206,7 @@ pub fn sync_error(e: SyncError) -> &'static str {
         SyncError::Unauthenticated => "E_SYNC_AUTH",
         SyncError::DeviceMismatch | SyncError::DeviceRevoked => "E_SYNC_DEVICE",
         SyncError::QuotaExceeded { .. } => "E_SYNC_QUOTA",
+        SyncError::EnvelopeLimit => "E_SYNC_ENVELOPE_LIMIT",
         SyncError::Transient => "E_SYNC_UNAVAILABLE",
         SyncError::Tls => "E_SYNC_TLS",
         SyncError::CursorAhead => "E_SYNC_AHEAD",
@@ -335,14 +336,24 @@ pub fn join(
     // with the previous version.
     let recovery_key = keyring::recovery_secret_key(&secret, owner, envelope_id);
     let mut ring = Ring::default();
-    join_chain(
-        &mut ring,
-        &amk,
-        owner,
-        &envelopes,
-        envelope_id,
-        &recovery_key,
-    )?;
+    // §6: a full page may hold more versions; ask again above the highest one
+    // adopted.
+    let mut envelopes = envelopes;
+    loop {
+        let before = ring.max();
+        join_chain(
+            &mut ring,
+            &amk,
+            owner,
+            &envelopes,
+            envelope_id,
+            &recovery_key,
+        )?;
+        if envelopes.len() < keyring::MAX_LISTED_ENVELOPES || ring.max() == before {
+            break;
+        }
+        envelopes = remote.envelopes(ring.max() + 1).map_err(sync_error)?;
+    }
     let keys = crate::profile::create(p, headless, password, owner, device, Some(&amk))?;
     let c = Config::read(p)?;
     let a = Account {
@@ -359,6 +370,8 @@ pub fn join(
         recovery_public: Some(recovery_public(&secret, owner, envelope_id)?),
     };
     save(p, &c, &keys, &a)?;
+    // §6.2: the joined versions are saved; declare them (best effort).
+    let _ = remote.declare_held(ring.max());
     // Н11: the server lists this device as active from its first request on;
     // registering its envelope key now means a rotation made before its first
     // sync still seals the new version for it. The first sync retries if this
@@ -446,16 +459,20 @@ pub fn rotate<E: Exchange>(
         client,
         c.owner,
         (a.recovery_envelope, recovery),
-    )
-    .map_err(|e| match e {
+    );
+    // Keep versions adopted before a failure too (fetch, a concurrent
+    // winner); §6.2: declare them only once they are saved.
+    if ring.changed {
+        a.keys = ring.export();
+        save(p, c, k, a)?;
+        ring.changed = false;
+        let _ = client.declare_held(ring.max());
+    }
+    r.map_err(|e| match e {
         keyring::KeyError::Sync(e) => sync_error(e),
         keyring::KeyError::Missing => "E_KEY_MISSING",
         keyring::KeyError::Crypto => "E_KEY_WRAP",
-    })?;
-    a.keys = ring.export();
-    save(p, c, k, a)?;
-    ring.changed = false;
-    Ok(r)
+    })
 }
 
 #[cfg(test)]

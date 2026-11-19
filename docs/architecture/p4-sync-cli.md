@@ -238,7 +238,14 @@ device approval with signed device keys (KEY-06), not in v1. A device that
 missed a version (no envelope for it) cannot verify later ones and joins again
 with the recovery code. Rotation does not re-encrypt stored items; the next
 compaction snapshot uses the new version. An account with more than 63 active
-keyed devices cannot rotate (64 envelopes per request).
+keyed devices cannot rotate (64 envelopes per request). The server keeps at most
+2000 envelopes per owner and retires device envelopes of devices that are not
+active and those up to the version a device declared it holds (sync-v1 §6.2).
+The CLI declares its versions (`POST /keys/v1/held`) only after saving them:
+after a sync round, a rotation (also a failed one) and a join. Recovery
+envelopes stay, so an account can rotate about 2000 times; at the limit a
+rotation stops with `E_SYNC_ENVELOPE_LIMIT`. Fetching follows full pages of
+1000 envelopes.
 
 Not yet implemented: device approval (KEY-06 device path), background or
 periodic sync, acknowledging notices or resolving a `NeedsReview` stop from
@@ -248,8 +255,13 @@ its media quota, until the record is purged.
 
 ## Checks
 
-`bash scripts/check-p4.sh` runs the contract (36 scenarios) against the
-in-memory reference server, the core lifecycle and AMK tests and the CLI sync
+`bash scripts/check-p4.sh` runs the contract (39 scenarios) against the
+in-memory reference server (once more with every access token refused after
+64 requests: a real server expires tokens after minutes and a slow store must
+not turn a long scenario into a `401`, so a long scenario renews its session;
+the test counts requests per token, not time since a token was minted, so a
+scenario also uses a token soon after it starts the session),
+the core lifecycle and AMK tests and the CLI sync
 engine tests (1000 edits compacted, a pull page larger than the inbox, a
 planted AMK version, an unverified item, a push whose answer was lost, a
 restored database, 30-day purge, CONF-06/08/09, SYNC-08, and CONF-12: a file

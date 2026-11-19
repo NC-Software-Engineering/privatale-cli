@@ -344,13 +344,24 @@ the way:
   A device cannot revoke itself (`400 invalid_request`).
 - `PUT /keys/v1/envelopes` with
   `{"deviceId", "envelopes": [{"envelopeId", "keyVersion", "recipientType": "device|recovery", "recipientId", "ciphertext"}]}`
-  and 1..=64 envelopes stores opaque AMK envelopes, idempotently by
-  `envelopeId`. Response `204`. The same id with different content is `409
-  envelope_conflict`; nothing in the request is stored.
+  and 1..=64 envelopes with distinct ids and a decoded `ciphertext` of at most
+  4096 bytes stores opaque AMK envelopes, idempotently by `envelopeId`.
+  Response `204`. The same id with different content is `409
+  envelope_conflict`; nothing in the request is stored. A request that would
+  leave the owner with more than 2000 stored envelopes, or more than 1,250,000
+  decoded ciphertext bytes in them, is `413 envelope_limit` and stores nothing;
+  the limits count only envelopes that are not retired (§6.2), and a request
+  that only repeats stored envelopes is `204` even at a limit.
 - `GET /keys/v1/envelopes?deviceId=&minKeyVersion=` returns the caller device's
   envelopes and the recovery envelopes with `keyVersion >= minKeyVersion`, in
   ascending `keyVersion`, at most 1000. A client that receives 1000 asks again
-  above the highest version it could use.
+  above the highest version it could use. Fetching changes nothing on the
+  server.
+- `POST /keys/v1/held` with `{"deviceId", "keyVersion": n}` (n ≥ 1) declares
+  that the **caller** device durably holds every AMK version up to `n`.
+  Response `204`; a lower value than one declared before is accepted and
+  changes nothing. A client sends it only after it has saved those versions
+  (§6.2).
 - `PUT` stores the whole request or nothing, also under concurrency: two
   requests that overlap in an `envelopeId` with different content never both
   partially succeed.
@@ -425,6 +436,41 @@ account interoperate:
   by this rotation, for instance) can still race the rotation with its own
   envelopes; closing that needs device approval with signed device keys
   (KEY-06), which v1 does not have.
+
+### 6.2 Envelope retirement and limits (KEY-07)
+
+An owner's envelopes are bounded (§6, §8), so the server keeps only envelopes
+a device can still use. A retired envelope is as if it had never been stored:
+it is not listed, does not count against the limits, and its id is forgotten
+(the same id may be stored again, so a forged replacement is caught only by the
+chained-envelope check of §6.1). At the latest when the next
+`PUT /keys/v1/envelopes` of the owner stores something, the server retires:
+
+- every `device` envelope whose `recipientId` is not an active device of the
+  owner: revoked (a revoked device is refused everywhere, §6) or unknown. Such
+  an envelope in a request is not stored either; honest clients seal only for
+  the active devices that `GET /devices/v1` lists;
+- every `device` envelope with `keyVersion` at or below the highest version
+  that its recipient device has declared with `POST /keys/v1/held`.
+
+Recovery envelopes are never retired: a device joining with the recovery code
+opens every version from version 1 (§6.1). A client declares a version only
+after it has durably saved it (and every lower one), never on fetching: a
+device that declared a version it then lost cannot fetch its envelopes again
+and joins with the recovery code. A client that never declares keeps all of
+its device envelopes.
+
+Each rotation adds one envelope per active keyed device and one recovery
+envelope. The device envelopes are retired as devices declare their versions
+or are revoked, but recovery envelopes stay. The limit therefore ends rotation
+for good after about 2000 rotations in the life of an account, and sooner while
+devices stay offline across many rotations without declaring. At a limit a
+rotation fails with `413 envelope_limit` and stores nothing. A session of the
+account can also fill the limit on purpose (recovery envelopes, or envelopes
+for active devices at versions they will never declare), like it can fill the
+item quota; that is a denial of service, never a key a client adopts, and
+undoing it needs the operator. Device approval with signed device keys (KEY-06)
+is the fix, which v1 does not have.
 
 ## 7. Blobs (STO-06, STO-09, STO-12, CONF-12)
 
@@ -520,7 +566,8 @@ valid: a device either finds the file or knows that the record is gone.
 | Inline item payload | 1,048,576 bytes |
 | Pull page | 256 items or 8 MiB |
 | Checkpoint page | 256 documents or 8 MiB |
-| Envelopes per `PUT` | 64 |
+| Envelopes per `PUT` | 64; decoded `ciphertext` at most 4096 bytes |
+| Stored envelopes per owner (§6.2) | 2000 and 1,250,000 decoded ciphertext bytes |
 | Devices listed, envelopes returned | 1000 |
 | Blob chunk | exactly 4 MiB, the last one shorter |
 | Blob size | 5,036,236,845 bytes; media quota 20 GB (STO-12) |

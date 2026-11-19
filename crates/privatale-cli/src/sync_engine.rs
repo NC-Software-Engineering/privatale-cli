@@ -1184,6 +1184,28 @@ mod tests {
     }
 
     #[test]
+    fn an_offline_device_fetches_more_than_one_page_of_versions() {
+        // §6: a page holds at most 1000 envelopes (here 500 versions: the
+        // device's and the recovery one); fetch asks again above the highest
+        // version it adopted. 520 rotations: 1560 envelopes stay below the
+        // 2000-envelope limit even without any retirement (§6.2).
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let recovery_sk = keyring::recovery_secret_key(&[9u8; 32], owner(), crate::uuid().unwrap());
+        let recovery_id = crate::uuid().unwrap();
+        let recovery = (
+            recovery_id,
+            privatale_core::amk_v1::device_public_key(&recovery_sk).unwrap(),
+        );
+        for v in 2..=521 {
+            let rot = keyring::rotate(&mut a.ring, &AMK, &mut a.client, owner(), recovery).unwrap();
+            assert_eq!((rot.key_version, rot.devices), (v, 2));
+        }
+        let added = keyring::fetch(&mut b.ring, &AMK, &mut b.client, owner()).unwrap();
+        assert_eq!((added, b.version()), (520, 521));
+    }
+
+    #[test]
     fn rotation_reaches_an_offline_device_and_excludes_the_revoked_one_conf13_key07() {
         let server = Shared::new();
         let (mut a, mut b, mut r) = (dev(&server), dev(&server), dev(&server));

@@ -36,6 +36,9 @@ pub enum SyncError {
         quota: u64,
     },
     BatchTooLarge,
+    /// `413 envelope_limit`: storing the envelopes would exceed the owner's
+    /// envelope limits (§6); retrying does not help.
+    EnvelopeLimit,
     InvalidRequest,
     NotFound,
     DocPurged,
@@ -200,6 +203,7 @@ fn status_error(status: u16, body: &[u8]) -> SyncError {
             Some(min_seq) if min_seq <= MAX_SEQ => SyncError::CursorExpired { min_seq },
             _ => SyncError::Protocol,
         },
+        (413, "envelope_limit") => SyncError::EnvelopeLimit,
         (413, _) => SyncError::BatchTooLarge,
         (507, "quota_exceeded") => {
             let e = e.expect("code implies body");
@@ -537,6 +541,18 @@ impl<E: Exchange> Client<E> {
             envelopes: envelopes.into_iter().map(EnvelopeEntry::from).collect(),
         };
         self.call::<()>("PUT", "/keys/v1/envelopes", Some(&req), 204)
+            .map(|_| ())
+    }
+
+    /// §6.2: declare that this device durably holds every AMK version up to
+    /// `key_version`. Send it only after the versions are saved; its device
+    /// envelopes up to that version are then retired.
+    pub fn declare_held(&mut self, key_version: u32) -> Result<(), SyncError> {
+        let req = HeldRequest {
+            device_id: uuid_string(&self.device),
+            key_version,
+        };
+        self.call::<()>("POST", "/keys/v1/held", Some(&req), 204)
             .map(|_| ())
     }
 

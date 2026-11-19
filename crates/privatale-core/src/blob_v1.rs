@@ -195,7 +195,7 @@ impl Encoder {
         state.body = Some(body);
         Ok(Self { state })
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn new(context: Context, base: &[u8; 32], body: u64) -> Result<Self, Error> {
         context.bytes()?;
         sizes(body)?;
@@ -240,13 +240,13 @@ impl Encoder {
         self.state.index += 1;
         Ok(record)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn next(&mut self, body: &[u8]) -> Result<Vec<u8>, Error> {
         self.next_with_entropy(body, &mut |n| {
             getrandom::fill(n).map_err(|_| Error::EntropyUnavailable)
         })
     }
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
     fn next_with_entropy(
         &mut self,
         body: &[u8],
