@@ -21,18 +21,12 @@ use crate::{
 };
 use privatale_core::{
     amk_v1,
-    documents::Budget,
     native_store::{Store, SyncStore},
 };
+pub use privatale_sync::profile::BUDGET;
 use serde::{Deserialize, Serialize};
 use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 use zeroize::Zeroizing;
-/// Per-record limits. A record may exceed the 1 MiB inline item limit: its
-/// items then travel as blobs (STO-06). Text always fits one IPC frame.
-pub const BUDGET: Budget = Budget {
-    encoded_bytes: 8 * 1024 * 1024,
-    text_bytes: 1536 * 1024,
-};
 // A document of the full text budget fits one IPC frame in the worst case.
 const _: () = assert!(crate::secure::MAX_FRAME >= 6 * BUDGET.text_bytes + (1 << 20));
 #[derive(Clone)]

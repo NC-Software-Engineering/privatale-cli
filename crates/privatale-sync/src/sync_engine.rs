@@ -2280,7 +2280,7 @@ mod tests {
             .unwrap();
         let envelopes = a.client.envelopes(1).unwrap();
         let mut joined = Ring::default();
-        crate::account::join_chain(
+        keyring::join_chain(
             &mut joined,
             &AMK,
             owner(),

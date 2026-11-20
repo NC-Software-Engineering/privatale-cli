@@ -16,23 +16,18 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Linux file/IPC ownership and mandatory locked long-lived key storage.
 use crate::{Result, Safe};
+pub use privatale_sync::secure::{
+    MAX_FRAME, create, directory, open, read, replace, uid, validate,
+};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    fs::{File, OpenOptions},
     os::{
         fd::AsRawFd,
-        unix::{
-            fs::{MetadataExt, OpenOptionsExt},
-            net::UnixStream,
-        },
+        unix::{fs::OpenOptionsExt, net::UnixStream},
     },
-    path::{Path, PathBuf},
+    path::Path,
     ptr::NonNull,
 };
-use zeroize::Zeroizing;
-/// One IPC frame: room for a full document (1.5 MiB of text) even when JSON
-/// escapes every character (`\u00XX`, 6 bytes), plus the envelope.
-pub const MAX_FRAME: usize = 10 * 1024 * 1024;
 pub fn harden() -> Result<()> {
     // SAFETY: process-local settings, no pointers retained or privilege escalation.
     unsafe {
@@ -92,105 +87,6 @@ pub fn memlock_budget() -> Result<()> {
         return Err("E_MEMLOCK_LIMIT");
     }
     Ok(())
-}
-pub fn uid() -> u32 {
-    unsafe { libc::getuid() }
-}
-pub fn directory(path: &Path) -> Result<PathBuf> {
-    if !path.is_absolute() {
-        return Err("E_PATH");
-    }
-    let mut current = PathBuf::new();
-    for c in path.components() {
-        if !matches!(
-            c,
-            std::path::Component::RootDir | std::path::Component::Normal(_)
-        ) {
-            return Err("E_PATH");
-        }
-        current.push(c);
-        match fs::symlink_metadata(&current) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&current)
-                    .safe("E_PATH")?;
-            }
-            Err(_) => return Err("E_PATH"),
-            Ok(_) => {}
-        }
-        let m = fs::symlink_metadata(&current).safe("E_PATH")?;
-        if !m.is_dir()
-            || (m.uid() != uid() && m.uid() != 0)
-            || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
-        {
-            return Err("E_PATH");
-        }
-    }
-    let m = fs::symlink_metadata(path).safe("E_PATH")?;
-    if m.uid() != uid() || m.mode() & 0o777 != 0o700 {
-        return Err("E_PERMISSIONS");
-    }
-    fs::canonicalize(path).safe("E_PATH")
-}
-use std::os::unix::fs::DirBuilderExt;
-pub fn open(path: &Path) -> Result<File> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .safe("E_FILE")?;
-    validate(&f)?;
-    Ok(f)
-}
-fn validate(f: &File) -> Result<()> {
-    let m = f.metadata().safe("E_FILE")?;
-    if !m.is_file() || m.uid() != uid() || m.mode() & 0o777 != 0o600 || m.nlink() != 1 {
-        return Err("E_PERMISSIONS");
-    }
-    Ok(())
-}
-pub fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let mut f = open(path)?;
-    if f.metadata().safe("E_FILE")?.len() > MAX_FRAME as u64 {
-        return Err("E_LIMIT");
-    }
-    let mut bytes = Zeroizing::new(Vec::new());
-    std::io::Read::by_ref(&mut f)
-        .take((MAX_FRAME + 1) as u64)
-        .read_to_end(&mut bytes)
-        .safe("E_FILE")?;
-    if bytes.len() > MAX_FRAME {
-        return Err("E_LIMIT");
-    }
-    Ok(bytes)
-}
-pub fn create(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .safe("E_EXISTS")?;
-    f.write_all(bytes).safe("E_FILE")?;
-    f.sync_all().safe("E_FILE")?;
-    File::open(path.parent().ok_or("E_PATH")?)
-        .safe("E_FILE")?
-        .sync_all()
-        .safe("E_FILE")
-}
-pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
-    if fs::symlink_metadata(path).is_ok() {
-        open(path)?;
-    }
-    let tmp = path.with_extension(format!("{}.new", crate::hex(&crate::random::<16>()?)));
-    create(&tmp, bytes)?;
-    fs::rename(&tmp, path).safe("E_FILE")?;
-    File::open(path.parent().ok_or("E_PATH")?)
-        .safe("E_FILE")?
-        .sync_all()
-        .safe("E_FILE")
 }
 pub struct Lease {
     _file: File,

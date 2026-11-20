@@ -15,7 +15,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 [workspace]
-members = ["crates/privatale-core", "crates/privatale-cli"]
+members = ["crates/privatale-core", "crates/privatale-cli", "crates/privatale-sync"]
 exclude = ["vendor/loro-internal", "vendor/serde_columnar"]
 resolver = "3"
 

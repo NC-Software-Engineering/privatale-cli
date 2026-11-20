@@ -18,7 +18,7 @@
 #![cfg(target_os = "linux")]
 mod account;
 mod agent;
-pub mod keyring;
+pub use privatale_sync::keyring;
 // Key material must not pass through glibc's userspace getrandom cache, which
 // lives in a kernel-droppable mapping the agent cannot mlock (memory_lock.rs).
 // rustdoc --test does not receive target rustflags; doctests link the getrandom
@@ -31,56 +31,12 @@ pub mod keyring;
 compile_error!("build with --cfg getrandom_backend=\"linux_raw\" (see .cargo/config.toml)");
 
 pub mod cli;
-pub mod media;
+pub use privatale_sync::media;
 mod memory_lock;
 mod profile;
 mod secret_service;
 mod secure;
-pub mod sync_engine;
-pub mod sync_v1;
+pub use privatale_sync::sync_engine;
+pub use privatale_sync::sync_v1;
 mod wire;
-pub type Result<T> = std::result::Result<T, &'static str>;
-pub trait Safe<T> {
-    fn safe(self, code: &'static str) -> Result<T>;
-}
-impl<T, E> Safe<T> for std::result::Result<T, E> {
-    fn safe(self, code: &'static str) -> Result<T> {
-        self.map_err(|_| code)
-    }
-}
-pub fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut b = [0; N];
-    getrandom::fill(&mut b).safe("E_ENTROPY")?;
-    if b == [0; N] {
-        return Err("E_ENTROPY");
-    }
-    Ok(b)
-}
-pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|v| format!("{v:02x}")).collect()
-}
-pub fn id(s: &str) -> Result<[u8; 16]> {
-    if s.len() != 32
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err("E_ID");
-    }
-    let mut out = [0; 16];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).safe("E_ID")?;
-    }
-    if out == [0; 16] {
-        return Err("E_ID");
-    }
-    Ok(out)
-}
-
-/// Network-order RFC9562 UUIDv4, from OS CSPRNG only.
-pub fn uuid() -> Result<[u8; 16]> {
-    let mut id = random::<16>()?;
-    id[6] = (id[6] & 0x0f) | 0x40;
-    id[8] = (id[8] & 0x3f) | 0x80;
-    Ok(id)
-}
+pub use privatale_sync::{Result, Safe, hex, id, random, uuid};

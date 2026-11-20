@@ -18,7 +18,7 @@
 //! Runs every public `/sync/v1` conformance scenario against the in-memory
 //! reference server. A real server runs the same scenarios through the
 //! `sync-v1-conformance` example.
-use privatale_cli::sync_v1::{
+use privatale_sync::sync_v1::{
     MemoryHarness,
     client::{Exchange, Shared, SyncError},
     conformance::{Harness, run_all},

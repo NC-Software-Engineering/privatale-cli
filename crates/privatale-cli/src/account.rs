@@ -341,7 +341,7 @@ pub fn join(
     let mut envelopes = envelopes;
     loop {
         let before = ring.max();
-        join_chain(
+        keyring::join_chain(
             &mut ring,
             &amk,
             owner,
@@ -380,33 +380,6 @@ pub fn join(
     let _ = ensure_device_key(p, &c, &keys, &mut a, &mut remote);
     clear_pending_device(p);
     Ok(())
-}
-
-/// Open the later AMK versions a joining device gets through the recovery
-/// key, each with the previous one (§6.1). KEY-03: a recovery envelope that
-/// does not open with the previous version (planted without that AMK) ends
-/// the chain; the device joins with the versions it verified, and items of a
-/// later version are put aside like any it cannot verify.
-pub(crate) fn join_chain(
-    ring: &mut Ring,
-    amk: &[u8; 32],
-    owner: [u8; 16],
-    envelopes: &[crate::sync_v1::wire::Envelope],
-    recovery: [u8; 16],
-    recovery_key: &[u8; 32],
-) -> Result<()> {
-    match keyring::open_chain(
-        ring,
-        amk,
-        owner,
-        envelopes,
-        keyring::RECOVERY,
-        recovery,
-        recovery_key,
-    ) {
-        Ok(_) | Err(keyring::KeyError::Crypto) => Ok(()),
-        Err(_) => Err("E_SYNC_PROTOCOL"),
-    }
 }
 
 /// Generate (once) and register (idempotently) this device's envelope key

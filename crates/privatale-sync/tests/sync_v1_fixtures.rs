@@ -17,7 +17,7 @@
 #![cfg(target_os = "linux")]
 //! The public synthetic wire examples parse into the typed contract, survive a
 //! round trip unchanged, and the invalid ones are refused by the reference server.
-use privatale_cli::sync_v1::{server::MemoryServer, wire::*};
+use privatale_sync::sync_v1::{server::MemoryServer, wire::*};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 

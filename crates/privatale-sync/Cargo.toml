@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 NC Software Engineering
+#
+# This file is part of privatale-cli.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, version 3.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+[package]
+name = "privatale-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+privatale-core = { path = "../privatale-core", version = "=0.1.0" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+privatale-core = { path = "../privatale-core", version = "=0.1.0", features = ["native-store"] }
+getrandom = "=0.4.3"
+libc = "=0.2.191"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+# HTTPS /sync/v1 transport: rustls + ring only, trusting an explicitly supplied CA
+# (no bundled webpki-roots). Approved together with the ISC license.
+ureq = { version = "=3.5.0", default-features = false, features = ["rustls-no-provider", "_ring"] }
+zeroize = "=1.9.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(getrandom_backend, values("linux_raw"))'] }

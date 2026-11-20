@@ -8,7 +8,7 @@ carries; the server stores and orders those envelopes without opening them.
 Public parts: the contract, synthetic wire examples
 ([sync-v1-wire.json](../../test-vectors/sync-v1-wire.json)), the typed client,
 the in-memory reference server and the conformance scenarios
-(`crates/privatale-cli/src/sync_v1/`). The server implementation stays private
+(`crates/privatale-sync/src/sync_v1/`). The server implementation stays private
 and must pass the same scenarios; no server code or operational configuration
 is exported.
 

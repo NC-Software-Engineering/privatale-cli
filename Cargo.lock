@@ -1737,6 +1737,7 @@ dependencies = [
  "libc",
  "oo7",
  "privatale-core",
+ "privatale-sync",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1760,6 +1761,19 @@ dependencies = [
  "rand_core 0.10.1",
  "rusqlite",
  "sha2",
+ "zeroize",
+]
+
+[[package]]
+name = "privatale-sync"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+ "privatale-core",
+ "serde",
+ "serde_json",
+ "ureq",
  "zeroize",
 ]
 

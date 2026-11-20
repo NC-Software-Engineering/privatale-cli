@@ -363,6 +363,33 @@ pub fn rotate_to<E: Exchange>(
     })
 }
 
+/// Open the later AMK versions a joining device gets through the recovery
+/// key, each with the previous one (§6.1). KEY-03: a recovery envelope that
+/// does not open with the previous version (planted without that AMK) ends
+/// the chain; the device joins with the versions it verified, and items of a
+/// later version are put aside like any it cannot verify.
+pub fn join_chain(
+    ring: &mut Ring,
+    amk: &[u8; 32],
+    owner: [u8; 16],
+    envelopes: &[Envelope],
+    recovery: [u8; 16],
+    recovery_key: &[u8; 32],
+) -> crate::Result<()> {
+    match open_chain(
+        ring,
+        amk,
+        owner,
+        envelopes,
+        RECOVERY,
+        recovery,
+        recovery_key,
+    ) {
+        Ok(_) | Err(KeyError::Crypto) => Ok(()),
+        Err(_) => Err("E_SYNC_PROTOCOL"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

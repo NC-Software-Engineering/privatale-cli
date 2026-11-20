@@ -56,7 +56,7 @@ for raw in sorted(set(files)):
     for category, pattern in {
         "private-workstation-path": r"/(?:home|Users)/[A-Za-z][A-Za-z0-9_.-]+",
         "operational-endpoint": r"https?://[a-z0-9.-]+\.(?:azurewebsites\.net|mongo\.cosmos\.azure\.com|blob\.core\.windows\.net|internal)\b",
-        "private-plan-reference": r"\b(?:PLAN[1-5]|PRD[1-5])\b",
+        "private-plan-reference": r"\b(?:PLAN[1-5][A-Z]?|PRD[1-5])\b",
     }.items():
         if re.search(pattern, data, re.I):
             failures.append((str(rel), category))

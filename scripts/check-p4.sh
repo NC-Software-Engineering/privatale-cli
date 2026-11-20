@@ -31,8 +31,8 @@ cargo clippy --locked --offline --workspace --all-features --all-targets -- -D w
 python3 scripts/check-public-source.py
 # Public /sync/v1 contract: wire examples and every conformance scenario against
 # the in-memory reference server. The private server runs the same scenarios.
-tests --locked --offline -p privatale-cli --lib sync_v1
-tests --locked --offline -p privatale-cli --test sync_v1_fixtures --test sync_v1_conformance
+tests --locked --offline -p privatale-sync --lib sync_v1
+tests --locked --offline -p privatale-sync --test sync_v1_fixtures --test sync_v1_conformance
 # Core lifecycle (pulled epoch/purge, compaction snapshot, checkpoint omission,
 # AMK versions, blob-backed large items, KEY-03/CONF-08 quarantine) and the CLI
 # sync engine against the reference server: STO-05 (1000 edits), STO-06,
@@ -41,5 +41,7 @@ tests --locked --offline -p privatale-cli --test sync_v1_fixtures --test sync_v1
 # mode: the large runs are minutes unoptimized.
 tests --locked --offline -p privatale-core --all-features --lib native_store::sync
 tests --locked --offline -p privatale-core --all-features --lib amk_v1
+tests --release --locked --offline -p privatale-sync --lib -- sync_engine keyring media wire
+# The same filter in the command package: its agent IPC framing test.
 tests --release --locked --offline -p privatale-cli --lib -- sync_engine keyring media wire
 echo 'PASS P4 public sync-v1 contract, core lifecycle and CLI sync engine against the reference server; private server/CLI e2e checked separately'

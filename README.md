@@ -56,7 +56,9 @@ there is no vulnerability suppression list. Pre-commit users can run
 ## Layout and design
 
 - `crates/privatale-core`: shared byte profiles, unit/integration tests and
-  temporary WASM test bridges; `crates/privatale-cli`: the current command.
+  temporary WASM test bridges; `crates/privatale-sync`: the Linux sync runtime
+  (protocol client, reference server, keys, media and the sync cycle);
+  `crates/privatale-cli`: the current command.
 - `test-vectors`: immutable synthetic/official vectors shared across runtimes.
 - `vendor`: two narrowly maintained dependency backports; see the exact source
   [provenance, integrity checks and removal policy](vendor/README.md).

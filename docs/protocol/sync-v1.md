@@ -4,7 +4,7 @@ Status: experimental prototype contract for local, synthetic testing. It is not 
 production API, a hosted-service promise or a compatibility guarantee. The
 server implementation is private; this document, the synthetic fixtures under
 [`test-vectors/sync-v1-wire.json`](../../test-vectors/sync-v1-wire.json) and the conformance scenarios in
-`crates/privatale-cli/tests/sync_v1_conformance.rs` are public. Any server claiming
+`crates/privatale-sync/tests/sync_v1_conformance.rs` are public. Any server claiming
 this contract runs the same scenarios.
 
 The server is an ordering and storage service for **opaque encrypted items**. It
