@@ -416,7 +416,8 @@ fn dispatch(
                     return Err("E_NOT_DELETED");
                 }
                 // CONF-12: its files are deleted once the purge marker is stored.
-                crate::media::Media::open(&p.root())?.note_purge(id, &e.entry)?;
+                crate::media::Media::open(&p.root())?
+                    .note_purge(id, &e.entry.attachment_blobs().safe("E_DOCUMENT")?)?;
                 let (amk, v) = a.ring.current(a.keys.amk());
                 match a.store.purge(id, e.revision, amk, v, now_ms()? / 1000) {
                     // Н17: the record holds an item this device has not seen

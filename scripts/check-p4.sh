@@ -29,6 +29,8 @@ tests() {
 cargo fmt --all -- --check
 cargo clippy --locked --offline --workspace --all-features --all-targets -- -D warnings
 python3 scripts/check-public-source.py
+# The sync runtime stays independent of the record model it carries.
+python3 scripts/check-sync-boundary.py
 # Public /sync/v1 contract: wire examples and every conformance scenario against
 # the in-memory reference server. The private server runs the same scenarios.
 tests --locked --offline -p privatale-sync --lib sync_v1

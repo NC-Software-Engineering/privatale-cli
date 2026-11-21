@@ -27,9 +27,8 @@ mod attachments;
 mod epochs;
 mod hlc;
 mod lifecycle;
-pub use attachments::{
-    AttachmentId, AttachmentMetadata, AttachmentSpec, FileKey, Privacy, PrivacyFlag,
-};
+pub use crate::record::{AttachmentId, AttachmentMetadata, Budget, DocumentId, FileKey};
+pub use attachments::{AttachmentSpec, Privacy, PrivacyFlag};
 pub use epochs::{
     CopyIdentity, EpochRecovery, RecoveryBase, RecoveryNotice, RecoveryReason, TextEdit,
 };
@@ -39,23 +38,12 @@ pub use lifecycle::{
     ReviewTarget, ReviewToken, TRASH_RETENTION_SECONDS,
 };
 
-pub type DocumentId = [u8; 16];
-
 /// Supplied by the installation/database identity layer. Never derive peer IDs
 /// by truncating a device UUID. Persistence/clone detection belongs to that layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Replica {
     pub device_id: [u8; 16],
     pub peer_id: u64,
-}
-
-/// Explicit resource budgets supplied by the embedding application. These are
-/// not new product size limits. Encoded-size limits do not bound decoder CPU/RSS.
-#[derive(Clone, Copy, Debug)]
-pub struct Budget {
-    pub encoded_bytes: usize,
-    /// Current Markdown plus current attachment captions (including tombstones).
-    pub text_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

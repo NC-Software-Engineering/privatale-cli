@@ -18,33 +18,6 @@
 use super::lifecycle::ActivityKind;
 use super::*;
 use loro::{Container, ContainerTrait, ValueOrContainer};
-use std::fmt;
-use zeroize::Zeroize;
-
-pub type AttachmentId = [u8; 16];
-
-/// Caller supplies a CSPRNG-generated file key. Debug is deliberately redacted;
-/// this wrapper does not claim to wipe copies retained in CRDT history/snapshots.
-#[derive(Clone)]
-pub struct FileKey([u8; 32]);
-impl FileKey {
-    pub fn new(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-impl Drop for FileKey {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-impl fmt::Debug for FileKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("FileKey([REDACTED])")
-    }
-}
 
 /// Allocate the random attachment ID once; never reuse it for a new blob/key.
 /// Concurrent independent creation of the same ID is a collision, not an update.
@@ -56,25 +29,6 @@ pub struct AttachmentSpec {
     pub created_at: u64,
     pub caption: String,
     pub file_key: FileKey,
-}
-
-pub struct AttachmentMetadata {
-    pub id: AttachmentId,
-    pub blob_id: [u8; 16],
-    pub mime: String,
-    pub size: u64,
-    pub created_at: u64,
-    pub caption: String,
-    pub file_key: FileKey,
-    pub deleted: bool,
-}
-impl fmt::Debug for AttachmentMetadata {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AttachmentMetadata")
-            .field("id", &self.id)
-            .field("deleted", &self.deleted)
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +173,11 @@ impl Entry {
                 Ok((id, self.attachment(id)?.ok_or(Error::InvalidAttachment)?))
             })
             .collect()
+    }
+    /// The blob of every attachment, removed ones included, in attachment-id
+    /// order: what a purge of this record leaves to delete.
+    pub fn attachment_blobs(&self) -> Result<Vec<[u8; 16]>, Error> {
+        Ok(self.attachments()?.values().map(|m| m.blob_id).collect())
     }
     pub(super) fn attachment_node(&self, id: AttachmentId) -> Result<Option<LoroMap>, Error> {
         match self.doc.get_map("attachments").get(&hex(&id)) {

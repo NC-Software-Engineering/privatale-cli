@@ -43,7 +43,6 @@ use crate::sync_v1::client::{
 };
 use privatale_core::{
     blob_v1,
-    documents::PurgeEligibility,
     native_store::{
         ApplyResult, Delivery, DocumentReset, EncryptedItem, Error as StoreError, LockedMailbox,
         MAX_LARGE_ITEM_BODY, MailboxTransport, Refusal, SyncStore, large_join, large_parts,
@@ -580,15 +579,8 @@ impl<E: Exchange> Engine<'_, E> {
         for crate::media::Pending { doc, blob, sha } in
             media.pending().map_err(|_| Failure::Media)?
         {
-            let referenced = match store_err(self.store.load(doc))? {
-                Some(d) => d
-                    .entry
-                    .attachments()
-                    .map_err(|_| Failure::Store)?
-                    .values()
-                    .any(|a| a.blob_id == blob),
-                None => false,
-            };
+            let referenced = store_err(self.store.attached_blobs(doc))?
+                .is_some_and(|blobs| blobs.contains(&blob));
             if !referenced {
                 media.discard(doc, blob);
                 continue;
@@ -633,17 +625,12 @@ impl<E: Exchange> Engine<'_, E> {
     /// Its purge marker then syncs like any other item.
     fn purge_expired(&mut self, s: &mut Summary) -> Result<(), Failure> {
         for id in store_err(self.store.document_ids(MAX_DOCUMENTS))? {
-            let Some(d) = store_err(self.store.load(id))? else {
+            let Some(d) = store_err(self.store.purge_due(id, self.now))? else {
                 continue;
             };
-            if !matches!(
-                d.entry.purge_eligibility(self.now, false),
-                Ok(PurgeEligibility::Ready(_))
-            ) {
-                continue;
-            }
             if let Some(media) = self.media {
-                media.note_purge(id, &d.entry).map_err(|_| Failure::Media)?;
+                let blobs = d.blobs.as_deref().ok_or(Failure::Media)?;
+                media.note_purge(id, blobs).map_err(|_| Failure::Media)?;
             }
             let (amk, v) = self.current();
             match self.store.purge(id, d.revision, &amk, v, self.now) {
@@ -954,7 +941,9 @@ mod tests {
             let now = self.now;
             self.edit(id, |e| e.mark_deleted(now));
             let d = self.store.load(id).unwrap().unwrap();
-            self.media.note_purge(id, &d.entry).unwrap();
+            self.media
+                .note_purge(id, &d.entry.attachment_blobs().unwrap())
+                .unwrap();
             let (amk, v) = self.ring.current(&AMK);
             self.store.purge(id, d.revision, amk, v, now).unwrap();
         }

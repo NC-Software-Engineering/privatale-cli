@@ -1,0 +1,1182 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 NC Software Engineering
+//
+// This file is part of privatale-cli.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//! The diary entry's rules inside the sync store: what is built from, or
+//! decided by, a decoded entry. The queues, the inbox, the cursor and the
+//! checkpoint walk are in the parent module.
+use super::*;
+use crate::documents::{
+    CopyIdentity, EpochRecovery, PurgeRecovery, RecoveryNotice, RecoveryReason, TextEdit,
+};
+
+#[derive(Debug)]
+pub struct DurableNotice {
+    pub token: NoticeToken,
+    pub source: DocumentId,
+    pub copy: Option<DocumentId>,
+    pub old_epoch: u64,
+    pub new_epoch: u64,
+    pub reason: Option<RecoveryReason>,
+    pub edits: Vec<TextEdit>,
+}
+// Epoch recovery has a required conflict reason; successful purge has none.
+// Preserve that distinction while planning the shared atomic publication.
+pub(super) struct PlannedNotice {
+    pub(super) old_epoch: u64,
+    pub(super) new_epoch: u64,
+    pub(super) reason: Option<RecoveryReason>,
+    pub(super) edits: Vec<TextEdit>,
+}
+impl From<RecoveryNotice> for PlannedNotice {
+    fn from(n: RecoveryNotice) -> Self {
+        Self {
+            old_epoch: n.old_epoch,
+            new_epoch: n.new_epoch,
+            reason: Some(n.reason),
+            edits: n.edits,
+        }
+    }
+}
+/// A record ready for [`SyncStore::purge`].
+pub struct PurgeDue {
+    pub revision: u64,
+    /// Its attached blobs ([`SyncStore::attached_blobs`]); None when they
+    /// cannot be listed.
+    pub blobs: Option<Vec<[u8; 16]>>,
+}
+pub(super) fn base(
+    db: &Connection,
+    id: DocumentId,
+    replica: Replica,
+    budget: Budget,
+) -> Result<Option<crate::documents::RecoveryBase>, Error> {
+    let raw: Option<(Vec<u8>, Vec<u8>)> = db
+        .query_row(
+            "SELECT epoch,snapshot FROM sync_bases WHERE doc=?1",
+            [id.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| Error::Database)?;
+    raw.map(|(epoch, bytes)| {
+        Entry::from_snapshot(
+            &Packet {
+                doc_id: id,
+                epoch: number(epoch)?,
+                bytes,
+            },
+            replica,
+            budget,
+        )
+        .map(|e| e.recovery_base())
+        .map_err(|_| Error::InvalidDocument)
+    })
+    .transpose()
+}
+pub(super) fn save(db: &Connection, e: &Entry, revision: u64) -> Result<(), Error> {
+    let p = e.snapshot().map_err(|_| Error::InvalidDocument)?;
+    db.execute("INSERT INTO documents VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch,snapshot=excluded.snapshot,revision=excluded.revision",params![e.id().as_slice(),e.epoch().to_be_bytes().as_slice(),p.bytes,revision.to_be_bytes().as_slice()]).map_err(|_|Error::Database)?;
+    Ok(())
+}
+pub(super) fn enqueue(
+    db: &Connection,
+    e: &Entry,
+    owner: [u8; 16],
+    keys: &Ring,
+    revision: u64,
+    kind: sync_item_v1::Kind,
+) -> Result<(), Error> {
+    enqueue_based(db, e, owner, keys, revision, kind, None)
+}
+pub(super) fn enqueue_based(
+    db: &Connection,
+    e: &Entry,
+    owner: [u8; 16],
+    keys: &Ring,
+    revision: u64,
+    kind: sync_item_v1::Kind,
+    base: Option<u64>,
+) -> Result<(), Error> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| Error::EntropyUnavailable)?;
+    if id == [0; 16] {
+        return Err(Error::EntropyUnavailable);
+    }
+    let p = e.snapshot().map_err(|_| Error::InvalidDocument)?;
+    let c = sync_item_v1::Context {
+        owner_id: owner,
+        doc_id: e.id(),
+        item_id: id,
+        device_id: e.replica().device_id,
+        key_version: keys.version,
+        kind,
+        epoch: e.epoch(),
+        covers_up_to_seq: None,
+    };
+    let cipher = keys.seal(&c, &p.bytes)?;
+    db.execute(
+        "INSERT INTO mailbox.outbox VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            id.as_slice(),
+            e.id().as_slice(),
+            e.replica().device_id.as_slice(),
+            keys.version,
+            e.epoch().to_be_bytes().as_slice(),
+            cipher
+        ],
+    )
+    .map_err(|_| Error::Database)?;
+    db.execute(
+        "INSERT INTO mailbox.outbox_kind VALUES(?1,?2)",
+        params![id.as_slice(), kind as u8],
+    )
+    .map_err(|_| Error::Database)?;
+    order(db, id, base)?;
+    check_outbox(db)?;
+    db.execute(
+        "INSERT INTO sync_pending VALUES(?1,?2,?3,?4,?5,0)",
+        params![
+            id.as_slice(),
+            e.id().as_slice(),
+            revision.to_be_bytes().as_slice(),
+            e.epoch().to_be_bytes().as_slice(),
+            p.bytes
+        ],
+    )
+    .map_err(|_| Error::Database)?;
+    Ok(())
+}
+pub(super) fn reason_code(reason: Option<RecoveryReason>) -> i64 {
+    match reason {
+        None => 0,
+        Some(RecoveryReason::MissingBase) => 1,
+        Some(RecoveryReason::UnavailableBase) => 2,
+        Some(RecoveryReason::MetadataNeedsReview) => 3,
+        Some(RecoveryReason::ConflictingText) => 4,
+        Some(RecoveryReason::DeletedTarget) => 5,
+        Some(RecoveryReason::ResourceLimit) => 6,
+        Some(RecoveryReason::Unverified) => 7,
+    }
+}
+pub(super) fn reason(code: i64) -> Result<Option<RecoveryReason>, Error> {
+    Ok(match code {
+        0 => None,
+        1 => Some(RecoveryReason::MissingBase),
+        2 => Some(RecoveryReason::UnavailableBase),
+        3 => Some(RecoveryReason::MetadataNeedsReview),
+        4 => Some(RecoveryReason::ConflictingText),
+        5 => Some(RecoveryReason::DeletedTarget),
+        6 => Some(RecoveryReason::ResourceLimit),
+        7 => Some(RecoveryReason::Unverified),
+        _ => return Err(Error::InvalidSchema),
+    })
+}
+pub(super) fn notice(
+    db: &Connection,
+    source: DocumentId,
+    copy: Option<DocumentId>,
+    old: u64,
+    new: u64,
+    why: Option<RecoveryReason>,
+    edits: &[TextEdit],
+) -> Result<(), Error> {
+    let mut bytes = Vec::new();
+    for e in edits {
+        bytes.extend_from_slice(&(e.position as u64).to_be_bytes());
+        bytes.extend_from_slice(&(e.delete as u64).to_be_bytes());
+        bytes.extend_from_slice(&(e.insert.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(e.insert.as_bytes());
+    }
+    let duplicate:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sync_notices WHERE source=?1 AND copy IS ?2 AND old_epoch=?3 AND new_epoch=?4 AND reason=?5 AND edits=?6)",params![source.as_slice(),copy.map(|x|x.to_vec()),old.to_be_bytes().as_slice(),new.to_be_bytes().as_slice(),reason_code(why),&bytes],|r|r.get(0)).map_err(|_|Error::Database)?;
+    if duplicate {
+        return Ok(());
+    }
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM sync_notices", [], |r| r.get(0))
+        .map_err(|_| Error::Database)?;
+    if count >= QUEUE_LIMIT {
+        return Err(Error::QueueFull);
+    }
+    db.execute("INSERT INTO sync_notices(source,copy,old_epoch,new_epoch,reason,edits) VALUES(?1,?2,?3,?4,?5,?6)",params![source.as_slice(),copy.map(|x|x.to_vec()),old.to_be_bytes().as_slice(),new.to_be_bytes().as_slice(),reason_code(why),bytes]).map_err(|_|Error::Database)?;
+    Ok(())
+}
+/// The planned reset of one document (`install_checkpoint`).
+pub(super) struct ResetPlan {
+    pub(super) id: DocumentId,
+    pub(super) entry: Option<Entry>,
+    pub(super) copy: Option<Box<Entry>>,
+    pub(super) notice: Option<PlannedNotice>,
+    pub(super) revision: u64,
+    pub(super) replace: bool,
+    pub(super) send: bool,
+    pub(super) baseline: Option<Packet>,
+    pub(super) blocked: bool,
+}
+/// Plan one document of a checkpoint without writing anything: install the
+/// snapshot (merge, or replace by a newer epoch with its local work rebased or
+/// copied), or retire a purged document.
+pub(super) fn plan_reset(
+    tx: &Connection,
+    id: DocumentId,
+    packet: Option<&Packet>,
+    (replica, budget, _): Parts,
+    created_at: u64,
+    seen: &BTreeSet<DocumentId>,
+    generated: &mut BTreeSet<DocumentId>,
+) -> Result<ResetPlan, Error> {
+    let existing = row(tx, id)?;
+    let revision = existing
+        .as_ref()
+        .map_or(0, |x| x.2)
+        .checked_add(1)
+        .ok_or(Error::CounterExhausted)?;
+    let mut copyid = [0; 16];
+    getrandom::fill(&mut copyid).map_err(|_| Error::EntropyUnavailable)?;
+    if copyid == [0; 16]
+        || seen.contains(&copyid)
+        || !generated.insert(copyid)
+        || row(tx, copyid)?.is_some()
+        || is_retired(tx, copyid)?
+    {
+        return Err(Error::InvalidIdentity);
+    }
+    let copy_identity = CopyIdentity {
+        id: copyid,
+        created_at,
+    };
+    let mut p = ResetPlan {
+        id,
+        entry: None,
+        copy: None,
+        notice: None,
+        revision,
+        replace: false,
+        send: false,
+        baseline: None,
+        blocked: false,
+    };
+    match (existing, packet) {
+        (None, Some(packet)) => {
+            p.entry = Some(
+                Entry::from_snapshot(packet, replica, budget)
+                    .map_err(|_| Error::InvalidDocument)?,
+            );
+            p.baseline = Some(Packet {
+                doc_id: packet.doc_id,
+                epoch: packet.epoch,
+                bytes: packet.bytes.clone(),
+            });
+        }
+        (Some((epoch, bytes, _)), Some(packet)) => {
+            let mut e = Entry::from_snapshot(
+                &Packet {
+                    doc_id: id,
+                    epoch,
+                    bytes,
+                },
+                replica,
+                budget,
+            )
+            .map_err(|_| Error::InvalidDocument)?;
+            if packet.epoch < epoch {
+                return Err(Error::WrongEpoch);
+            }
+            if packet.epoch == epoch {
+                e.apply(packet).map_err(|_| Error::InvalidDocument)?;
+            } else {
+                let b = base(tx, id, replica, budget)?;
+                match e
+                    .recover_epoch(packet, b.as_ref(), copy_identity)
+                    .map_err(|_| Error::InvalidDocument)?
+                {
+                    EpochRecovery::Installed => {}
+                    EpochRecovery::Rebased => {
+                        p.send = true;
+                    }
+                    EpochRecovery::ConflictCopy { copy, notice } => {
+                        p.copy = Some(copy);
+                        p.notice = Some(notice.into())
+                    }
+                    EpochRecovery::NeedsReview(n) => {
+                        p.blocked = true;
+                        p.notice = Some(n.into())
+                    }
+                }
+                p.replace = true;
+            }
+            p.entry = Some(e);
+            p.baseline = Some(Packet {
+                doc_id: packet.doc_id,
+                epoch: packet.epoch,
+                bytes: packet.bytes.clone(),
+            });
+        }
+        (Some((epoch, bytes, _)), None) => {
+            let mut e = Entry::from_snapshot(
+                &Packet {
+                    doc_id: id,
+                    epoch,
+                    bytes,
+                },
+                replica,
+                budget,
+            )
+            .map_err(|_| Error::InvalidDocument)?;
+            let b = base(tx, id, replica, budget)?;
+            match e
+                .recover_purged(id, b.as_ref(), copy_identity)
+                .map_err(|_| Error::InvalidDocument)?
+            {
+                PurgeRecovery::Retired { notice: n } => {
+                    p.notice = Some(PlannedNotice {
+                        old_epoch: epoch,
+                        new_epoch: epoch,
+                        reason: n.reason,
+                        edits: n.edits,
+                    })
+                }
+                PurgeRecovery::ConflictCopy { copy, notice: n } => {
+                    p.copy = Some(copy);
+                    p.notice = Some(PlannedNotice {
+                        old_epoch: epoch,
+                        new_epoch: epoch,
+                        reason: n.reason,
+                        edits: n.edits,
+                    })
+                }
+                PurgeRecovery::NeedsReview(n) => {
+                    p.blocked = true;
+                    p.notice = Some(PlannedNotice {
+                        old_epoch: epoch,
+                        new_epoch: epoch,
+                        reason: n.reason,
+                        edits: n.edits,
+                    })
+                }
+                PurgeRecovery::AlreadyPurged => {}
+            }
+            p.replace = true;
+        }
+        (None, None) => {
+            p.replace = true;
+        }
+    }
+    Ok(p)
+}
+/// Write one planned document reset (`install_checkpoint`).
+pub(super) fn apply_reset(
+    tx: &Connection,
+    p: ResetPlan,
+    keys: &Ring,
+    owner: [u8; 16],
+) -> Result<(), Error> {
+    if p.replace {
+        quarantine(tx, p.id)?;
+    }
+    if let Some(e) = p.entry {
+        save(tx, &e, p.revision)?;
+        if p.send {
+            enqueue(tx, &e, owner, keys, p.revision, sync_item_v1::Kind::Change)?;
+        }
+    } else {
+        tx.execute("DELETE FROM documents WHERE id=?1", [p.id.as_slice()])
+            .map_err(|_| Error::Database)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO sync_retired VALUES(?1)",
+            [p.id.as_slice()],
+        )
+        .map_err(|_| Error::Database)?;
+    }
+    tx.execute(
+        "DELETE FROM sync_compaction WHERE doc=?1",
+        [p.id.as_slice()],
+    )
+    .map_err(|_| Error::Database)?;
+    // A same-epoch snapshot is an observed causal checkpoint, not the merged
+    // local head. Old pending rows must not regress it when later acknowledged.
+    if let Some(ref b) = p.baseline {
+        set_base(tx, b)?;
+    }
+    let copy_id = p.copy.as_ref().map(|e| e.id());
+    if let Some(copy) = p.copy {
+        save(tx, &copy, 1)?;
+        enqueue(tx, &copy, owner, keys, 1, sync_item_v1::Kind::Change)?;
+    }
+    if let Some(n) = p.notice {
+        notice(
+            tx,
+            p.id,
+            copy_id,
+            n.old_epoch,
+            n.new_epoch,
+            n.reason,
+            &n.edits,
+        )?;
+    }
+    Ok(())
+}
+/// Same-epoch CRDT merge of one pulled item. False: causal dependencies are
+/// still missing (nothing was written).
+pub(super) fn merge(
+    tx: &Connection,
+    packet: &Packet,
+    (replica, budget, owner): Parts,
+    keys: &Ring,
+    seq: u64,
+) -> Result<bool, Error> {
+    let old = row(tx, packet.doc_id)?;
+    let revision = old
+        .as_ref()
+        .map_or(0, |x| x.2)
+        .checked_add(1)
+        .ok_or(Error::CounterExhausted)?;
+    let decoded = if let Some((epoch, bytes, _)) = old {
+        let mut e = Entry::from_snapshot(
+            &Packet {
+                doc_id: packet.doc_id,
+                epoch,
+                bytes,
+            },
+            replica,
+            budget,
+        )
+        .map_err(|_| Error::InvalidDocument)?;
+        e.apply(packet).map(|()| e)
+    } else {
+        // The dependency check decodes into its own document, dropped before
+        // the entry is decoded: two decoded copies of a large record at once
+        // cost the agent's locked memory.
+        let pending = {
+            let doc = loro::LoroDoc::new();
+            doc.import(&packet.bytes)
+                .map_err(|_| Error::InvalidDocument)?;
+            doc.export_pending_updates()
+                .map_err(|_| Error::InvalidDocument)?
+                .is_some()
+        };
+        if pending {
+            Err(crate::documents::Error::PendingDependencies)
+        } else {
+            Entry::from_snapshot(packet, replica, budget)
+        }
+    };
+    let e = match decoded {
+        Ok(e) => e,
+        Err(crate::documents::Error::PendingDependencies) => {
+            match resolve_pending(tx, packet, (replica, budget, owner), keys, seq)? {
+                Some(e) => e,
+                None => return Ok(false),
+            }
+        }
+        Err(_) => return Err(Error::InvalidDocument),
+    };
+    save(tx, &e, revision)?;
+    let pending: i64 = tx
+        .query_row(
+            "SELECT count(*) FROM sync_pending WHERE doc=?1",
+            [e.id().as_slice()],
+            |r| r.get(0),
+        )
+        .map_err(|_| Error::Database)?;
+    if forget_pending(tx, e.id())? {
+        // The document holds local work that is not queued (sync-v1 §5.7):
+        // the base takes in only the pulled item, so a later epoch of another
+        // device rebases exactly that work.
+        advance_base(tx, packet)?;
+    } else if pending == 0 {
+        set_base(tx, &e.snapshot().map_err(|_| Error::InvalidDocument)?)?;
+    }
+    Ok(true)
+}
+pub(super) fn fresh_copy(tx: &Connection, created_at: u64) -> Result<CopyIdentity, Error> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| Error::EntropyUnavailable)?;
+    if id == [0; 16] || row(tx, id)?.is_some() || is_retired(tx, id)? {
+        return Err(Error::InvalidIdentity);
+    }
+    Ok(CopyIdentity { id, created_at })
+}
+pub(super) fn complete_forget(
+    tx: &Connection,
+    item: [u8; 16],
+    seq: u64,
+    (replica, budget, owner): Parts,
+    keys: Option<&Ring>,
+) -> Result<OwnEpoch, Error> {
+    type ForgetRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+    let f: Option<ForgetRow> = tx
+        .query_row(
+            "SELECT doc,epoch,revision,frontiers,snapshot FROM sync_forget WHERE item=?1",
+            [item.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|_| Error::Database)?;
+    let Some((doc, new_epoch, built, frontiers, snapshot)) = f else {
+        return Ok(OwnEpoch::NotOwn);
+    };
+    let id: DocumentId = array(doc)?;
+    unqueue(tx, &item)?;
+    tx.execute(
+        "UPDATE sync_control SET ack_seq=max(ack_seq,?1) WHERE id=1",
+        [seq.to_be_bytes().as_slice()],
+    )
+    .map_err(|_| Error::Database)?;
+    let Some((epoch, bytes, revision)) = row(tx, id)? else {
+        tx.execute("DELETE FROM sync_forget WHERE doc=?1", [id.as_slice()])
+            .map_err(|_| Error::Database)?;
+        return Ok(OwnEpoch::Completed);
+    };
+    let start = Packet {
+        doc_id: id,
+        epoch: number(new_epoch)?,
+        bytes: snapshot,
+    };
+    let mut entry =
+        Entry::from_snapshot(&start, replica, budget).map_err(|_| Error::InvalidDocument)?;
+    let send = revision != number(built)?;
+    if send {
+        let current = Entry::from_snapshot(
+            &Packet {
+                doc_id: id,
+                epoch,
+                bytes,
+            },
+            replica,
+            budget,
+        )
+        .map_err(|_| Error::InvalidDocument)?;
+        let base = crate::documents::RecoveryBase::from_frontiers(id, epoch, &frontiers)
+            .map_err(|_| Error::InvalidDocument)?;
+        if current.carry_onto(&base, &mut entry).is_err() {
+            // A change it cannot replay: as for any epoch, the user decides.
+            // The document stays in its epoch; the pulled item asks again.
+            notice(
+                tx,
+                id,
+                None,
+                epoch,
+                start.epoch,
+                Some(RecoveryReason::MetadataNeedsReview),
+                &[],
+            )?;
+            tx.execute("DELETE FROM sync_forget WHERE doc=?1", [id.as_slice()])
+                .map_err(|_| Error::Database)?;
+            return Ok(OwnEpoch::Review);
+        }
+    }
+    let revision = revision.checked_add(1).ok_or(Error::CounterExhausted)?;
+    quarantine(tx, id)?;
+    save(tx, &entry, revision)?;
+    if send {
+        let keys = keys.ok_or(Error::WrongEpoch)?;
+        enqueue(
+            tx,
+            &entry,
+            owner,
+            keys,
+            revision,
+            sync_item_v1::Kind::Change,
+        )?;
+    }
+    set_base(tx, &start)?;
+    tx.execute("DELETE FROM sync_compaction WHERE doc=?1", [id.as_slice()])
+        .map_err(|_| Error::Database)?;
+    Ok(OwnEpoch::Completed)
+}
+/// Replace a document by a newer epoch's shallow state, as `install_checkpoint`
+/// does: old-epoch queued work is quarantined, a clean local edit is rebased and
+/// re-sent, anything else becomes a notified conflict copy. False: review is
+/// needed; only the notice was written.
+pub(super) fn install_epoch(
+    tx: &Connection,
+    start: &Packet,
+    (epoch, bytes, revision): DocumentRow,
+    (replica, budget, owner): Parts,
+    keys: &Ring,
+    created_at: u64,
+) -> Result<bool, Error> {
+    let id = start.doc_id;
+    let mut e = Entry::from_snapshot(
+        &Packet {
+            doc_id: id,
+            epoch,
+            bytes,
+        },
+        replica,
+        budget,
+    )
+    .map_err(|_| Error::InvalidDocument)?;
+    let b = base(tx, id, replica, budget)?;
+    let (send, copy, planned) = match e
+        .recover_epoch(start, b.as_ref(), fresh_copy(tx, created_at)?)
+        .map_err(|_| Error::InvalidDocument)?
+    {
+        EpochRecovery::Installed => (false, None, None),
+        EpochRecovery::Rebased => (true, None, None),
+        EpochRecovery::ConflictCopy { copy, notice } => (false, Some(copy), Some(notice)),
+        EpochRecovery::NeedsReview(n) => {
+            notice(
+                tx,
+                id,
+                None,
+                n.old_epoch,
+                n.new_epoch,
+                Some(n.reason),
+                &n.edits,
+            )?;
+            return Ok(false);
+        }
+    };
+    let revision = revision.checked_add(1).ok_or(Error::CounterExhausted)?;
+    quarantine(tx, id)?;
+    save(tx, &e, revision)?;
+    if send {
+        enqueue(tx, &e, owner, keys, revision, sync_item_v1::Kind::Change)?;
+    }
+    set_base(tx, start)?;
+    let copy_id = copy.as_ref().map(|c| c.id());
+    if let Some(copy) = copy {
+        save(tx, &copy, 1)?;
+        enqueue(tx, &copy, owner, keys, 1, sync_item_v1::Kind::Change)?;
+    }
+    if let Some(n) = planned {
+        notice(
+            tx,
+            id,
+            copy_id,
+            n.old_epoch,
+            n.new_epoch,
+            Some(n.reason),
+            &n.edits,
+        )?;
+    }
+    Ok(true)
+}
+/// A pulled purge marker retires the document. Unsent local edits become a
+/// notified conflict copy (CONF-06). False: review is needed; only the notice
+/// was written.
+pub(super) fn purge_received(
+    tx: &Connection,
+    id: DocumentId,
+    old: Option<DocumentRow>,
+    (replica, budget, owner): Parts,
+    keys: &Ring,
+    created_at: u64,
+) -> Result<bool, Error> {
+    let mut copy = None;
+    let mut planned = None;
+    if let Some((epoch, bytes, _)) = old {
+        let mut e = Entry::from_snapshot(
+            &Packet {
+                doc_id: id,
+                epoch,
+                bytes,
+            },
+            replica,
+            budget,
+        )
+        .map_err(|_| Error::InvalidDocument)?;
+        let b = base(tx, id, replica, budget)?;
+        match e
+            .recover_purged(id, b.as_ref(), fresh_copy(tx, created_at)?)
+            .map_err(|_| Error::InvalidDocument)?
+        {
+            PurgeRecovery::Retired { notice: n } => planned = Some((epoch, n)),
+            PurgeRecovery::ConflictCopy { copy: c, notice: n } => {
+                copy = Some(c);
+                planned = Some((epoch, n));
+            }
+            PurgeRecovery::NeedsReview(n) => {
+                notice(tx, id, None, epoch, epoch, n.reason, &n.edits)?;
+                return Ok(false);
+            }
+            PurgeRecovery::AlreadyPurged => {}
+        }
+    }
+    quarantine(tx, id)?;
+    retire(tx, id)?;
+    let copy_id = copy.as_ref().map(|c| c.id());
+    if let Some(copy) = copy {
+        save(tx, &copy, 1)?;
+        enqueue(tx, &copy, owner, keys, 1, sync_item_v1::Kind::Change)?;
+    }
+    if let Some((epoch, n)) = planned {
+        notice(tx, id, copy_id, epoch, epoch, n.reason, &n.edits)?;
+    }
+    Ok(true)
+}
+pub(super) fn resolve_pending(
+    db: &Connection,
+    p: &Packet,
+    (replica, budget, owner): (Replica, Budget, [u8; 16]),
+    keys: &Ring,
+    seq: u64,
+) -> Result<Option<Entry>, Error> {
+    let doc = loro::LoroDoc::new();
+    let old = row(db, p.doc_id)?;
+    if let Some((_, ref bytes, _)) = old {
+        doc.import(bytes).map_err(|_| Error::InvalidDocument)?;
+    }
+    doc.import(&p.bytes).map_err(|_| Error::InvalidDocument)?;
+    let seqs:Vec<Vec<u8>>=db.prepare("SELECT seq FROM mailbox.inbox WHERE doc=?1 AND epoch=?2 AND seq>?3 AND kind IN (1,2) ORDER BY seq LIMIT 64").map_err(|_|Error::Database)?.query_map(params![p.doc_id.as_slice(),p.epoch.to_be_bytes().as_slice(),seq.to_be_bytes().as_slice()],|r|r.get(0)).map_err(|_|Error::Database)?.collect::<Result<_,_>>().map_err(|_|Error::Database)?;
+    for s in seqs {
+        let item = inbox_row(db, number(s)?, owner)?.ok_or(Error::InvalidSchema)?;
+        if !keys.holds(item.context.key_version) {
+            continue;
+        }
+        // An item that does not open is quarantined when its turn comes.
+        let Ok(bytes) = keys.open(&item.context, &item.ciphertext) else {
+            continue;
+        };
+        if doc.import(&bytes).is_err() {
+            continue;
+        }
+        if doc
+            .export_pending_updates()
+            .map_err(|_| Error::InvalidDocument)?
+            .is_none()
+        {
+            let aggregate = Packet {
+                doc_id: p.doc_id,
+                epoch: p.epoch,
+                bytes: doc
+                    .export(loro::ExportMode::Snapshot)
+                    .map_err(|_| Error::InvalidDocument)?,
+            };
+            let e = if let Some((epoch, bytes, _)) = old {
+                let mut e = Entry::from_snapshot(
+                    &Packet {
+                        doc_id: p.doc_id,
+                        epoch,
+                        bytes,
+                    },
+                    replica,
+                    budget,
+                )
+                .map_err(|_| Error::InvalidDocument)?;
+                e.apply(&aggregate).map_err(|_| Error::InvalidDocument)?;
+                e
+            } else {
+                Entry::from_snapshot(&aggregate, replica, budget)
+                    .map_err(|_| Error::InvalidDocument)?
+            };
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
+}
+impl SyncStore {
+    pub fn load(&self, id: DocumentId) -> Result<Option<StoredEntry>, Error> {
+        self.store.load(id)
+    }
+    /// The blob of every file attached to the record, removed attachments
+    /// included. None: no such record here.
+    pub fn attached_blobs(&self, id: DocumentId) -> Result<Option<Vec<[u8; 16]>>, Error> {
+        self.load(id)?
+            .map(|d| d.entry.attachment_blobs())
+            .transpose()
+            .map_err(|_| Error::InvalidDocument)
+    }
+    /// The record when its time in the trash is over at `now_unix_seconds`
+    /// and nothing in it waits for a review. None: not there, or not yet.
+    pub fn purge_due(
+        &self,
+        id: DocumentId,
+        now_unix_seconds: u64,
+    ) -> Result<Option<PurgeDue>, Error> {
+        let Some(d) = self.load(id)? else {
+            return Ok(None);
+        };
+        if !matches!(
+            d.entry.purge_eligibility(now_unix_seconds, false),
+            Ok(crate::documents::PurgeEligibility::Ready(_))
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(PurgeDue {
+            revision: d.revision,
+            blobs: d.entry.attachment_blobs().ok(),
+        }))
+    }
+    pub fn local_commit(
+        &mut self,
+        e: &Entry,
+        expected: Option<u64>,
+        amk: &[u8; 32],
+        version: u32,
+    ) -> Result<Commit, Error> {
+        self.store
+            .commit(e, expected, amk, version, self.store.cursor()?)
+    }
+    /// Atomically publish the user's own forget-history operation at once, for
+    /// a store that has no server (yet). Unlike a recovered server checkpoint,
+    /// this creates an Epoch item. Visible work is preserved in the shallow
+    /// replacement; old-epoch queued items are fenced.
+    ///
+    /// **Never on a store that syncs:** the document is replaced before the
+    /// server decides, so a refused epoch (`stale_base`) can never be made
+    /// again and an edit another device stored meanwhile would be lost there.
+    /// A synced store uses [`Self::request_forget`] (sync-v1 §5.7).
+    pub fn forget_history(
+        &mut self,
+        id: DocumentId,
+        expected: u64,
+        amk: &[u8; 32],
+        version: u32,
+    ) -> Result<Packet, Error> {
+        self.forget_hook(id, expected, amk, version, |_| {})
+    }
+    pub(super) fn forget_hook(
+        &mut self,
+        id: DocumentId,
+        expected: u64,
+        amk: &[u8; 32],
+        version: u32,
+        mut hook: impl FnMut(u8),
+    ) -> Result<Packet, Error> {
+        let keys = &Ring::new(amk, version, &self.keys);
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        if is_retired(&tx, id)? {
+            return Err(Error::WrongEpoch);
+        }
+        let (epoch, bytes, revision) = row(&tx, id)?.ok_or(Error::StaleRevision)?;
+        if revision != expected {
+            return Err(Error::StaleRevision);
+        }
+        let next = revision.checked_add(1).ok_or(Error::CounterExhausted)?;
+        let mut entry = Entry::from_snapshot(
+            &Packet {
+                doc_id: id,
+                epoch,
+                bytes,
+            },
+            self.store.replica,
+            self.store.budget,
+        )
+        .map_err(|_| Error::InvalidDocument)?;
+        let packet = entry.forget_history().map_err(|_| Error::InvalidDocument)?;
+        let base = cursor(&tx)?;
+        quarantine(&tx, id)?;
+        save(&tx, &entry, next)?;
+        hook(1);
+        enqueue_based(
+            &tx,
+            &entry,
+            self.store.owner,
+            keys,
+            next,
+            sync_item_v1::Kind::Epoch,
+            Some(base),
+        )?;
+        hook(2);
+        hook(3);
+        tx.commit().map_err(|_| Error::Database)?;
+        hook(4);
+        Ok(packet)
+    }
+    /// Permanently delete a trashed document (CONF-06, explicit empty-trash):
+    /// its local data, queued work and quarantined copies are erased, the
+    /// document is retired so it cannot return, and a `purge` marker carrying
+    /// only the document id is queued.
+    pub fn purge(
+        &mut self,
+        id: DocumentId,
+        expected: u64,
+        amk: &[u8; 32],
+        version: u32,
+        now_unix_seconds: u64,
+    ) -> Result<(), Error> {
+        let keys = &Ring::new(amk, version, &self.keys);
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        if is_retired(&tx, id)? {
+            return Err(Error::WrongEpoch);
+        }
+        let (epoch, bytes, revision) = row(&tx, id)?.ok_or(Error::StaleRevision)?;
+        if revision != expected {
+            return Err(Error::StaleRevision);
+        }
+        let entry = Entry::from_snapshot(
+            &Packet {
+                doc_id: id,
+                epoch,
+                bytes,
+            },
+            self.store.replica,
+            self.store.budget,
+        )
+        .map_err(|_| Error::InvalidDocument)?;
+        if !matches!(
+            entry
+                .purge_eligibility(now_unix_seconds, true)
+                .map_err(|_| Error::InvalidDocument)?,
+            crate::documents::PurgeEligibility::Ready(_)
+        ) {
+            return Err(Error::InvalidDocument);
+        }
+        // Н17: a purge deletes the record for every device. An item this
+        // device put aside without its key, or one still in its inbox, may be
+        // another device's restore or edit that it has never seen.
+        let waiting: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mailbox.inbox WHERE doc=?1)",
+                [id.as_slice()],
+                |r| r.get(0),
+            )
+            .map_err(|_| Error::Database)?;
+        if waiting || unseen_here(&tx, id, keys)? {
+            return Err(Error::Unseen);
+        }
+        note_dropped(&tx, id)?;
+        for sql in [
+            "DELETE FROM mailbox.outbox_kind WHERE item IN (SELECT item FROM mailbox.outbox WHERE doc=?1)",
+            "DELETE FROM mailbox.outbox_order WHERE item IN (SELECT item FROM mailbox.outbox WHERE doc=?1)",
+            "DELETE FROM mailbox.outbox WHERE doc=?1",
+            "DELETE FROM mailbox.quarantine WHERE doc=?1",
+            "DELETE FROM mailbox.unverified WHERE doc=?1",
+            "DELETE FROM sync_pending WHERE doc=?1",
+            "DELETE FROM sync_bases WHERE doc=?1",
+            "DELETE FROM sync_forget WHERE doc=?1",
+        ] {
+            tx.execute(sql, [id.as_slice()])
+                .map_err(|_| Error::Database)?;
+        }
+        retire(&tx, id)?;
+        let mut item = [0; 16];
+        getrandom::fill(&mut item).map_err(|_| Error::EntropyUnavailable)?;
+        if item == [0; 16] {
+            return Err(Error::EntropyUnavailable);
+        }
+        let c = sync_item_v1::Context {
+            owner_id: self.store.owner,
+            doc_id: id,
+            item_id: item,
+            device_id: self.store.replica.device_id,
+            key_version: version,
+            kind: sync_item_v1::Kind::Purge,
+            epoch,
+            covers_up_to_seq: None,
+        };
+        let cipher = keys.seal(&c, &[])?;
+        tx.execute(
+            "INSERT INTO mailbox.outbox VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                item.as_slice(),
+                id.as_slice(),
+                c.device_id.as_slice(),
+                version,
+                epoch.to_be_bytes().as_slice(),
+                cipher
+            ],
+        )
+        .map_err(|_| Error::Database)?;
+        tx.execute(
+            "INSERT INTO mailbox.outbox_kind VALUES(?1,?2)",
+            params![item.as_slice(), sync_item_v1::Kind::Purge as u8],
+        )
+        .map_err(|_| Error::Database)?;
+        order(&tx, item, None)?;
+        check_outbox(&tx)?;
+        tx.commit().map_err(|_| Error::Database)
+    }
+    /// sync-v1 §5.7: make the `epoch` item of every waiting forget request,
+    /// with `baseSeq` = the cursor. Call after pulling, so the epoch covers
+    /// what this device has seen; the document itself changes only once the
+    /// item is stored ([`Self::acknowledge_at`]). Returns how many were made.
+    pub fn prepare_forgets(&mut self, amk: &[u8; 32], version: u32) -> Result<u64, Error> {
+        let keys = &Ring::new(amk, version, &self.keys);
+        let docs: Vec<Vec<u8>> = self
+            .store
+            .db
+            .prepare("SELECT doc FROM sync_forget WHERE item IS NULL ORDER BY doc")
+            .map_err(|_| Error::Database)?
+            .query_map([], |r| r.get(0))
+            .map_err(|_| Error::Database)?
+            .collect::<Result<_, _>>()
+            .map_err(|_| Error::Database)?;
+        let mut made = 0;
+        // One transaction per document: a full queue (Н15) stops here, and the
+        // remaining requests wait for a later round instead of failing this one.
+        for raw in docs {
+            let id: DocumentId = array(raw)?;
+            let tx = self
+                .store
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| Error::Database)?;
+            fence(&tx, self.store.owner, self.store.replica)?;
+            let waiting: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sync_forget WHERE doc=?1 AND item IS NULL)",
+                    [id.as_slice()],
+                    |r| r.get(0),
+                )
+                .map_err(|_| Error::Database)?;
+            if !waiting {
+                continue;
+            }
+            let retired = is_retired(&tx, id)?;
+            let Some((epoch, bytes, revision)) = row(&tx, id)?.filter(|_| !retired) else {
+                tx.execute("DELETE FROM sync_forget WHERE doc=?1", [id.as_slice()])
+                    .map_err(|_| Error::Database)?;
+                tx.commit().map_err(|_| Error::Database)?;
+                continue;
+            };
+            // Н11: an item put aside without its key is not seen: the epoch
+            // would delete it for every device. The request waits.
+            if unseen_here(&tx, id, keys)? {
+                continue;
+            }
+            let base = cursor(&tx)?;
+            let mut entry = Entry::from_snapshot(
+                &Packet {
+                    doc_id: id,
+                    epoch,
+                    bytes,
+                },
+                self.store.replica,
+                self.store.budget,
+            )
+            .map_err(|_| Error::InvalidDocument)?;
+            let frontiers = entry.recovery_base().frontiers_bytes();
+            entry.forget_history().map_err(|_| Error::InvalidDocument)?;
+            let snapshot = entry.snapshot().map_err(|_| Error::InvalidDocument)?;
+            let mut item = [0; 16];
+            getrandom::fill(&mut item).map_err(|_| Error::EntropyUnavailable)?;
+            if item == [0; 16] {
+                return Err(Error::EntropyUnavailable);
+            }
+            let c = sync_item_v1::Context {
+                owner_id: self.store.owner,
+                doc_id: id,
+                item_id: item,
+                device_id: self.store.replica.device_id,
+                key_version: keys.version,
+                kind: sync_item_v1::Kind::Epoch,
+                epoch: entry.epoch(),
+                covers_up_to_seq: None,
+            };
+            let cipher = keys.seal(&c, &snapshot.bytes)?;
+            tx.execute(
+                "INSERT INTO mailbox.outbox VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    item.as_slice(),
+                    id.as_slice(),
+                    c.device_id.as_slice(),
+                    keys.version,
+                    c.epoch.to_be_bytes().as_slice(),
+                    cipher
+                ],
+            )
+            .map_err(|_| Error::Database)?;
+            tx.execute(
+                "INSERT INTO mailbox.outbox_kind VALUES(?1,?2)",
+                params![item.as_slice(), sync_item_v1::Kind::Epoch as u8],
+            )
+            .map_err(|_| Error::Database)?;
+            order(&tx, item, Some(base))?;
+            tx.execute(
+                "UPDATE sync_forget SET item=?2,epoch=?3,revision=?4,frontiers=?5,snapshot=?6 WHERE doc=?1",
+                params![
+                    id.as_slice(),
+                    item.as_slice(),
+                    c.epoch.to_be_bytes().as_slice(),
+                    revision.to_be_bytes().as_slice(),
+                    frontiers,
+                    snapshot.bytes
+                ],
+            )
+            .map_err(|_| Error::Database)?;
+            match check_outbox(&tx) {
+                Err(Error::QueueFull) => break,
+                other => other?,
+            }
+            tx.commit().map_err(|_| Error::Database)?;
+            made += 1;
+        }
+        Ok(made)
+    }
+    pub fn notices(&self) -> Result<Vec<DurableNotice>, Error> {
+        let mut s=self.store.db.prepare("SELECT token,source,copy,old_epoch,new_epoch,reason,edits FROM sync_notices ORDER BY token").map_err(|_|Error::Database)?;
+        let rows = s
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Vec<u8>>(6)?,
+                ))
+            })
+            .map_err(|_| Error::Database)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (token, source, copy, old, new, why, bytes) = row.map_err(|_| Error::Database)?;
+            let mut input = bytes.as_slice();
+            let mut edits = Vec::new();
+            while !input.is_empty() {
+                if input.len() < 24 {
+                    return Err(Error::InvalidSchema);
+                }
+                let p =
+                    u64::from_be_bytes(input[..8].try_into().map_err(|_| Error::InvalidSchema)?);
+                let d =
+                    u64::from_be_bytes(input[8..16].try_into().map_err(|_| Error::InvalidSchema)?);
+                let n =
+                    u64::from_be_bytes(input[16..24].try_into().map_err(|_| Error::InvalidSchema)?);
+                input = &input[24..];
+                let n = usize::try_from(n).map_err(|_| Error::InvalidSchema)?;
+                if n > input.len() {
+                    return Err(Error::InvalidSchema);
+                }
+                let text = std::str::from_utf8(&input[..n])
+                    .map_err(|_| Error::InvalidSchema)?
+                    .to_owned();
+                input = &input[n..];
+                edits.push(TextEdit {
+                    position: usize::try_from(p).map_err(|_| Error::InvalidSchema)?,
+                    delete: usize::try_from(d).map_err(|_| Error::InvalidSchema)?,
+                    insert: text,
+                });
+            }
+            out.push(DurableNotice {
+                token: NoticeToken {
+                    id: token,
+                    peer: self.store.replica.peer_id,
+                },
+                source: array(source)?,
+                copy: copy.map(array).transpose()?,
+                old_epoch: number(old)?,
+                new_epoch: number(new)?,
+                reason: reason(why)?,
+                edits,
+            });
+        }
+        Ok(out)
+    }
+}

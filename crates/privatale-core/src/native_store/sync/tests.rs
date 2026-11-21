@@ -1711,3 +1711,55 @@ fn a_purge_waits_for_a_received_item_not_yet_applied() {
     assert_eq!(s.purge(ID, rev, &A, 1, 9), Err(Error::Unseen));
     assert!(!s.is_retired(ID).unwrap());
 }
+
+/// The on-disk layout of both databases, as SQLite records it. A refactor
+/// that is meant to leave the disk format alone must leave this text alone.
+fn schema(s: &SyncStore) -> String {
+    let mut out = String::new();
+    for name in ["main", "mailbox"] {
+        let version: i64 = s
+            .store
+            .db
+            .query_row(&format!("PRAGMA {name}.user_version"), [], |r| r.get(0))
+            .unwrap();
+        out.push_str(&format!("{name} user_version={version}\n"));
+        let mut q = s
+            .store
+            .db
+            .prepare(&format!(
+                "SELECT type,name,tbl_name,coalesce(sql,'') FROM {name}.sqlite_master ORDER BY type,name"
+            ))
+            .unwrap();
+        let rows = q
+            .query_map([], |r| {
+                Ok(format!(
+                    "{}|{}|{}|{}\n",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?
+                ))
+            })
+            .unwrap();
+        for row in rows {
+            out.push_str(&row.unwrap());
+        }
+    }
+    out
+}
+#[test]
+fn the_disk_schema_is_the_recorded_one() {
+    const RECORDED: &str = "44955e3d3e4fbbd51d94878014f41876f353146d3043bc5c66f4a9d7031ecd27";
+    let f = Fixture::new();
+    let mut s = f.create();
+    let fresh = schema(&s);
+    bootstrap(&f, &mut s);
+    assert_eq!(schema(&s), fresh, "use added to the schema");
+    drop(s);
+    assert_eq!(schema(&f.open()), fresh, "reopening changed the schema");
+    let digest: String = Sha256::digest(fresh.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(digest, RECORDED, "schema text:\n{fresh}");
+}

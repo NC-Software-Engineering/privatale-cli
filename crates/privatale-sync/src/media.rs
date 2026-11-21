@@ -32,7 +32,7 @@ use crate::{
 use privatale_core::{
     Sha256Stream,
     blob_v1::{self, Context, Encoder, Reader},
-    documents::{AttachmentMetadata, DocumentId, Entry, FileKey},
+    record::{AttachmentMetadata, DocumentId, FileKey},
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -378,16 +378,15 @@ impl Media {
         }
     }
 
-    /// Before a local purge: every attachment of the record gets its blob
-    /// deleted once the purge marker is on the server (§7.1).
-    pub fn note_purge(&self, doc: DocumentId, entry: &Entry) -> Result<()> {
-        let attachments = entry.attachments().safe("E_DOCUMENT")?;
-        if attachments.is_empty() {
+    /// Before a local purge: every attachment of the record (`blobs`) gets
+    /// its blob deleted once the purge marker is on the server (§7.1).
+    pub fn note_purge(&self, doc: DocumentId, blobs: &[[u8; 16]]) -> Result<()> {
+        if blobs.is_empty() {
             return Ok(());
         }
         secure::directory(&self.doc_dir(doc))?;
-        for m in attachments.values() {
-            let marker = self.path(doc, m.blob_id, "del");
+        for &blob in blobs {
+            let marker = self.path(doc, blob, "del");
             if fs::symlink_metadata(&marker).is_err() {
                 secure::create(&marker, &[])?;
             }

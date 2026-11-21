@@ -15,7 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Limits every profile applies to one record.
-use privatale_core::documents::Budget;
+use privatale_core::record::Budget;
 /// Per-record limits. A record may exceed the 1 MiB inline item limit: its
 /// items then travel as blobs (STO-06). Text always fits one IPC frame.
 pub const BUDGET: Budget = Budget {

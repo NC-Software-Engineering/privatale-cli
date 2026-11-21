@@ -30,6 +30,8 @@ pub mod linux_crypto;
 pub mod markdown;
 #[cfg(all(feature = "native-store", target_os = "linux"))]
 pub mod native_store;
+#[cfg(feature = "documents")]
+pub mod record;
 pub mod sync_item_v1;
 
 /// Padmé: E = floor(log2(L)), S = floor(log2(E)) + 1;
