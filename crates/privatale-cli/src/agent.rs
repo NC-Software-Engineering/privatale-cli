@@ -305,7 +305,13 @@ fn dispatch(
         let mut store = SyncStore::new(store).safe("E_STORE")?;
         let ring = match crate::account::load(p, c, &keys)? {
             Some(account) => account.ring(),
-            None => crate::keyring::Ring::default(),
+            None => {
+                // No account: nothing waits for a server, so the queue limit
+                // must not stop local work. A store that has ever synced
+                // declines and keeps queuing.
+                store.keep_local().safe("E_STORE")?;
+                crate::keyring::Ring::default()
+            }
         };
         ring.install(&mut store, keys.amk())?;
         *active = Some(Active {
@@ -400,6 +406,9 @@ fn dispatch(
                     None => false,
                 };
                 a.last = Instant::now();
+                if synced && a.store.is_local() {
+                    return Err("E_RELOCK");
+                }
                 if synced {
                     a.store.request_forget(id, e.revision).safe("E_STORE")?;
                     return Ok(Reply::success("forget-pending".into()));
@@ -462,6 +471,11 @@ fn dispatch(
         "sync" | "devices" | "revoke" | "rotate" => {
             let c = config.as_ref().ok_or("E_PROFILE")?;
             let mut account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
+            if a.store.is_local() {
+                // Unlocked without the account, which has appeared since: this
+                // handle queues nothing. Lock and unlock to pick it up.
+                return Err("E_RELOCK");
+            }
             if account.pending_recovery.is_some() {
                 return Err("E_NOT_CONFIRMED");
             }

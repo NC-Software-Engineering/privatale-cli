@@ -1763,3 +1763,124 @@ fn the_disk_schema_is_the_recorded_one() {
         .collect();
     assert_eq!(digest, RECORDED, "schema text:\n{fresh}");
 }
+fn queued(s: &SyncStore) -> (i64, i64) {
+    let n = |sql: &str| -> i64 { s.store.db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    (
+        n("SELECT count(*) FROM mailbox.outbox")
+            + n("SELECT count(*) FROM mailbox.outbox_kind")
+            + n("SELECT count(*) FROM mailbox.outbox_order"),
+        n("SELECT count(*) FROM sync_pending"),
+    )
+}
+fn numbered(n: u32) -> DocumentId {
+    let mut id = [7; 16];
+    id[..4].copy_from_slice(&n.to_be_bytes());
+    id
+}
+#[test]
+fn a_store_without_an_account_queues_nothing_and_has_no_record_limit() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    assert!(s.keep_local().unwrap());
+    for n in 0..=QUEUE_LIMIT as u32 {
+        let e = Entry::create(numbered(n), 1, s.replica(), budget(), 1, "2026-11-12", "x").unwrap();
+        s.local_commit(&e, None, &A, 1).unwrap();
+    }
+    assert_eq!(queued(&s), (0, 0));
+    let mut first = s.load(numbered(0)).unwrap().unwrap();
+    first.entry.splice(0, 0, "y").unwrap();
+    let c = s
+        .local_commit(&first.entry, Some(first.revision), &A, 1)
+        .unwrap();
+    assert_eq!(c.revision, 2);
+    assert!(s.is_local());
+    assert_eq!(
+        s.request_forget(numbered(0), c.revision),
+        Err(Error::InvalidSequence),
+        "nothing would ever make its epoch item"
+    );
+    drop(s);
+    let mut s = f.open();
+    assert!(!s.is_local(), "the mode is not stored");
+    assert!(s.keep_local().unwrap());
+    assert_eq!(s.load(numbered(0)).unwrap().unwrap().entry.markdown(), "yx");
+    assert_eq!(
+        s.load(numbered(QUEUE_LIMIT as u32))
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
+    assert_eq!(queued(&s), (0, 0));
+}
+#[test]
+fn keeping_local_drops_what_an_older_version_queued_and_keeps_the_records() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = doc(&s);
+    let first = s.local_commit(&e, None, &A, 1).unwrap();
+    e.splice(0, 0, "more ").unwrap();
+    let second = s.local_commit(&e, Some(first.revision), &A, 1).unwrap();
+    assert_eq!(queued(&s), (4, 2));
+    drop(s);
+    let mut s = f.open();
+    assert!(s.keep_local().unwrap());
+    assert_eq!(queued(&s), (0, 0));
+    let kept = s.load(ID).unwrap().unwrap();
+    assert_eq!(
+        (kept.revision, kept.entry.markdown()),
+        (second.revision, "more SECRET".into())
+    );
+    // History and deletion work at once and queue nothing either.
+    s.forget_history(ID, kept.revision, &A, 1).unwrap();
+    let mut e = s.load(ID).unwrap().unwrap();
+    assert_eq!(
+        (e.entry.epoch(), e.entry.markdown()),
+        (2, "more SECRET".into())
+    );
+    e.entry.splice(0, 5, "").unwrap();
+    s.local_commit(&e.entry, Some(e.revision), &A, 1).unwrap();
+    assert_eq!(queued(&s), (0, 0));
+    let mut e = s.load(ID).unwrap().unwrap();
+    e.entry.edit_at(5_000, |x| x.mark_deleted(5)).unwrap();
+    let c = s.local_commit(&e.entry, Some(e.revision), &A, 1).unwrap();
+    s.purge(ID, c.revision, &A, 1, 5).unwrap();
+    assert!(s.load(ID).unwrap().is_none() && s.is_retired(ID).unwrap());
+    assert_eq!(queued(&s), (0, 0));
+}
+#[test]
+fn a_store_that_has_synced_is_never_kept_local() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = bootstrap(&f, &mut s);
+    e.splice(0, 0, "unsent ").unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.local_commit(&e, Some(rev), &A, 1).unwrap();
+    let before = queued(&s);
+    assert_eq!(before, (2, 1));
+    assert!(!s.keep_local().unwrap());
+    assert_eq!(queued(&s), before);
+    e.splice(0, 0, "again ").unwrap();
+    s.local_commit(&e, Some(rev + 1), &A, 1).unwrap();
+    assert_eq!(queued(&s), (4, 2));
+    // So is one queued item that was handed to a transport, ...
+    let h = Fixture::new();
+    let mut u = h.create();
+    let c = u.local_commit(&doc(&u), None, &A, 1).unwrap();
+    u.mark_sent(&[c.item_id]).unwrap();
+    assert!(!u.keep_local().unwrap());
+    assert_eq!(queued(&u), (2, 1));
+    // ... and a forget request that waits for a server.
+    let i = Fixture::new();
+    let mut v = i.create();
+    let c = v.local_commit(&doc(&v), None, &A, 1).unwrap();
+    v.request_forget(ID, c.revision).unwrap();
+    assert!(!v.keep_local().unwrap());
+    // A received item that is not applied yet is evidence too.
+    let g = Fixture::new();
+    let mut t = g.create();
+    g.transport()
+        .receive(&delivery(&remote(&doc(&t)).snapshot().unwrap(), 1))
+        .unwrap();
+    assert!(!t.keep_local().unwrap());
+}

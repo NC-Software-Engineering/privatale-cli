@@ -824,7 +824,7 @@ impl SyncStore {
     }
     /// Atomically publish the user's own forget-history operation at once, for
     /// a store that has no server (yet). Unlike a recovered server checkpoint,
-    /// this creates an Epoch item. Visible work is preserved in the shallow
+    /// this creates an Epoch item (none after [`Self::keep_local`]). Visible work is preserved in the shallow
     /// replacement; old-epoch queued items are fenced.
     ///
     /// **Never on a store that syncs:** the document is replaced before the
@@ -878,15 +878,17 @@ impl SyncStore {
         quarantine(&tx, id)?;
         save(&tx, &entry, next)?;
         hook(1);
-        enqueue_based(
-            &tx,
-            &entry,
-            self.store.owner,
-            keys,
-            next,
-            sync_item_v1::Kind::Epoch,
-            Some(base),
-        )?;
+        if !self.store.local {
+            enqueue_based(
+                &tx,
+                &entry,
+                self.store.owner,
+                keys,
+                next,
+                sync_item_v1::Kind::Epoch,
+                Some(base),
+            )?;
+        }
         hook(2);
         hook(3);
         tx.commit().map_err(|_| Error::Database)?;
@@ -965,6 +967,9 @@ impl SyncStore {
                 .map_err(|_| Error::Database)?;
         }
         retire(&tx, id)?;
+        if self.store.local {
+            return tx.commit().map_err(|_| Error::Database);
+        }
         let mut item = [0; 16];
         getrandom::fill(&mut item).map_err(|_| Error::EntropyUnavailable)?;
         if item == [0; 16] {

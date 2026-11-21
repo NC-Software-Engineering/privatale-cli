@@ -267,7 +267,13 @@ refuses. Checkpoint installation retains fingerprints for covered inbox items in
 the same transaction as queue removal/cursor advance. A checkpoint-covered seq
 never observed here has no equivalence proof and is refused with InvalidSequence,
 not reported as a verified duplicate; resume pages after the installed cursor.
-Inbox and outbox have 4096-row/64-MiB ciphertext caps. `apply_next` authenticates
+Inbox and outbox have 4096-row/64-MiB ciphertext caps. A profile without an
+account calls `SyncStore::keep_local` after each open: it then queues no outgoing
+item and keeps no recovery base, so the caps do not bound local work, and rows an
+earlier version queued are dropped. The mode is refused, and queuing continues,
+once the store shows any sign of a server. In that mode `forget_history` and
+`purge` queue no Epoch or Purge item either, and `request_forget` is refused. A
+later first upload must be built from the stored documents. `apply_next` authenticates
 and validates before writing state, receipt, inbox removal and contiguous cursor
 in the existing attached DELETE/FULL transaction. Gaps, wrong keys/versions,
 malformed payloads and unresolved dependencies do not advance it. Up to 64 later

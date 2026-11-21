@@ -87,6 +87,8 @@ pub struct Store {
     owner: [u8; 16],
     replica: Replica,
     budget: Budget,
+    /// No account: a commit queues nothing ([`SyncStore::keep_local`]).
+    local: bool,
 }
 
 /// No main database key/AMK is accepted by this read-only transport view.
@@ -205,6 +207,7 @@ impl Store {
                 peer_id: peer,
             },
             budget,
+            local: false,
         })
     }
 
@@ -236,6 +239,7 @@ impl Store {
                 peer_id: identity.peer,
             },
             budget,
+            local: false,
         })
     }
 
@@ -295,6 +299,7 @@ impl Store {
                 peer_id: peer,
             },
             budget,
+            local: false,
         })
     }
 
@@ -475,7 +480,7 @@ impl Store {
         stage(Stage::State);
         // sync-v1 §5.7: while a forget request waits, the change stays local;
         // the epoch made after the next pull carries its result.
-        if !sync::forget_pending(&tx, entry.id())? {
+        if !self.local && !sync::forget_pending(&tx, entry.id())? {
             tx.execute(
                 "INSERT INTO mailbox.outbox VALUES(?1,?2,?3,?4,?5,?6)",
                 params![

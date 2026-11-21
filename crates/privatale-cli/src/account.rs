@@ -133,8 +133,12 @@ pub fn save(p: &Paths, c: &Config, k: &Keys, a: &Account) -> Result<()> {
 }
 
 pub fn load(p: &Paths, c: &Config, k: &Keys) -> Result<Option<Account>> {
-    if !file(p).exists() {
-        return Ok(None);
+    // Only a file that is certainly absent means "no account": the caller
+    // then stops queuing for a server. Any other failure must not look so.
+    match std::fs::symlink_metadata(file(p)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("E_ACCOUNT"),
+        Ok(_) => {}
     }
     let sealed = secure::read(&file(p))?;
     let plain = Zeroizing::new(envelope::open(&key(c, k), &context(c), &sealed).safe("E_ACCOUNT")?);

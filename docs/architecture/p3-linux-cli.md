@@ -109,10 +109,12 @@ while locked. JSON v1 frames are big-endian-u32 length prefixed, deny unknown
 fields, cap encoded requests/replies at2MiB and apply connection deadlines.
 Request/response buffers containing passwords/content are zeroized when owned
 by this layer; arbitrary compiler/upstream copies are not certified erased.
-There is no key-export operation. SyncStore is opted in before the first write,
-so actual local commits create durable P2 ordered-pending/outbox state, not an
-unmigratable legacy acknowledgement history. No HTTP sync command is stubbed as
-success; all pending work remains local.
+There is no key-export operation. SyncStore is opted in before the first write.
+A profile with an account queues each local commit as durable P2
+ordered-pending/outbox state. A profile without one queues nothing
+(`SyncStore::keep_local`), so the queue caps never stop local work; rows an
+earlier version queued are dropped at unlock. No HTTP sync command is stubbed as
+success.
 
 `$VISUAL` takes precedence over `$EDITOR`, parsed with shlex without invoking an
 implicit shell. The editor is trusted user code and receives **only an inherited

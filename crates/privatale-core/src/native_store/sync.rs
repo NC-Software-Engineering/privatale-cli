@@ -492,6 +492,56 @@ impl SyncStore {
     pub fn replica(&self) -> Replica {
         self.store.replica()
     }
+    /// For a profile without an account: from now on this handle queues no
+    /// outgoing item and keeps no recovery base, so local work is not bounded
+    /// by the queue limit. What an earlier version queued is dropped. A later
+    /// first upload has to be built from the stored documents.
+    ///
+    /// Returns `false`, and changes nothing, when the store shows any sign of
+    /// a server (a cursor, an acknowledgement, a received or sent item, a
+    /// waiting forget request): its queue is then owed to that server, even
+    /// if the caller no longer finds the account. A profile whose account has
+    /// never exchanged anything shows no such sign, so the caller must be
+    /// sure the account is absent. The mode is not stored; call this after
+    /// every open.
+    pub fn keep_local(&mut self) -> Result<bool, Error> {
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        let synced: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_control WHERE ack_seq<>?1 OR suspect=?1)
+                    OR EXISTS(SELECT 1 FROM mailbox.inbox)
+                    OR EXISTS(SELECT 1 FROM mailbox.handled)
+                    OR EXISTS(SELECT 1 FROM mailbox.unverified)
+                    OR EXISTS(SELECT 1 FROM mailbox.snapshot_inflight)
+                    OR EXISTS(SELECT 1 FROM mailbox.outbox o LEFT JOIN mailbox.outbox_order q
+                        ON o.item=q.item WHERE coalesce(q.sent,1)<>0)
+                    OR EXISTS(SELECT 1 FROM sync_bases)
+                    OR EXISTS(SELECT 1 FROM sync_forget)",
+                [0u64.to_be_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .map_err(|_| Error::Database)?;
+        if synced || cursor(&tx)? != 0 {
+            return Ok(false);
+        }
+        tx.execute_batch(
+            "DELETE FROM mailbox.outbox_kind; DELETE FROM mailbox.outbox_order;
+            DELETE FROM mailbox.outbox; DELETE FROM sync_pending;",
+        )
+        .map_err(|_| Error::Database)?;
+        tx.commit().map_err(|_| Error::Database)?;
+        self.store.local = true;
+        Ok(true)
+    }
+    /// True after [`Self::keep_local`] took effect on this handle.
+    pub fn is_local(&self) -> bool {
+        self.store.local
+    }
     /// Local UI discovery, not an account-completeness/sync assertion.
     pub fn document_ids(&self, limit: usize) -> Result<Vec<DocumentId>, Error> {
         self.store.document_ids(limit)
@@ -526,6 +576,10 @@ impl SyncStore {
         let (_, _, revision) = row(&tx, id)?.ok_or(Error::StaleRevision)?;
         if revision != expected {
             return Err(Error::StaleRevision);
+        }
+        if self.store.local {
+            // Nothing would ever make the epoch item: use `forget_history`.
+            return Err(Error::InvalidSequence);
         }
         if !forget_pending(&tx, id)? {
             fence_queued(&tx, id)?;
