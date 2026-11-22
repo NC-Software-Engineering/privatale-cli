@@ -73,6 +73,10 @@ pub enum RecoveryReason {
     /// KEY-03: a received item did not decrypt or verify (or depends on one
     /// that did not). It is kept in the unverified quarantine, never applied.
     Unverified,
+    /// A received item opened but its content cannot be applied to the
+    /// document. It is kept, never applied, until a later snapshot, epoch or
+    /// purge of the document replaces it.
+    Unapplied,
 }
 
 /// Typed notification for the embedding client. This is not a UI delivery claim.

@@ -668,6 +668,7 @@ fn check(r: &Reply) -> Result<()> {
         "E_REVIEW" => "E_REVIEW",
         "E_REVIEW_REQUIRED" => "E_REVIEW_REQUIRED",
         "E_PURGE_UNSEEN" => "E_PURGE_UNSEEN",
+        "E_FORGET_UNSEEN" => "E_FORGET_UNSEEN",
         "E_FILE" => "E_FILE",
         "E_INPUT_CHANGED" => "E_INPUT_CHANGED",
         "E_LIMIT" => "E_LIMIT",

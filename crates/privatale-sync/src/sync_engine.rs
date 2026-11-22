@@ -439,14 +439,14 @@ impl<E: Exchange> Engine<'_, E> {
             match next {
                 ApplyResult::Applied(_) => s.applied += 1,
                 ApplyResult::Quarantined(_) => s.quarantined += 1,
+                // Kept apart; its document waits, the rest go on.
+                ApplyResult::Waiting(_) => {}
                 ApplyResult::PendingDependencies => {
                     s.pending_dependencies = true;
                     return Ok(false);
                 }
-                ApplyResult::NeedsReview(_) => {
-                    s.needs_review = true;
-                    return Ok(false);
-                }
+                // Kept apart for the user; its document waits, the rest go on.
+                ApplyResult::NeedsReview(_) => s.needs_review = true,
                 ApplyResult::Gap => {
                     let before = store_err(self.store.cursor())?;
                     if store_err(self.store.skip_empty(through))? == before {
@@ -502,8 +502,8 @@ impl<E: Exchange> Engine<'_, E> {
             if cursor > 0 && cursor < page.head_seq {
                 self.client.ack(cursor)?;
             }
-            if !page.more || s.needs_review {
-                return Ok(!page.more && !s.needs_review);
+            if !page.more {
+                return Ok(true);
             }
             if drained && cursor < page.next_since {
                 return Err(Failure::Sync(SyncError::Protocol));
@@ -689,17 +689,29 @@ impl<E: Exchange> Engine<'_, E> {
         let held = self.upload_media(&mut s)?;
         self.push(&mut s, &held)?;
         let verified = self.verify_progress(None)?;
+        // What waited for a review or for its turn is tried again first.
+        let (amk, v) = self.current();
+        store_err(self.store.retry_waiting(&amk, v, self.now))?;
         let complete = self.pull(&mut s)?;
         // Н17: after the pull, so a record another device restored meanwhile
         // is no longer in the trash here; its marker goes with the next push.
         // Н20: only after a complete pull — a restore may be on a page this
-        // device has not received yet (a review stopped the pull).
+        // device has not received yet (a full sync stopped for a review).
         if self.purge_trash && complete {
             self.purge_expired(&mut s)?;
         }
         self.retry_snapshots(&mut s)?;
-        if !s.needs_review {
+        // A review of one record holds only that record (the store refuses
+        // its snapshot); a full sync that stopped for one holds them all.
+        if complete || !s.needs_review {
             self.compact(&mut s)?;
+        }
+        // Whatever way the pull ended: a record that still waits is reported.
+        if store_err(self.store.waiting_items())? > 0 {
+            s.pending_dependencies = true;
+        }
+        if store_err(self.store.waiting_reviews())? > 0 {
+            s.needs_review = true;
         }
         let (amk, v) = self.current();
         s.forgets = store_err(self.store.prepare_forgets(&amk, v))?;

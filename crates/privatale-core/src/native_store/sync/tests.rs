@@ -168,24 +168,27 @@ fn causal_dependency_arriving_at_later_seq_does_not_deadlock_or_skip_other_docs(
     e.splice(0, 0, "later").unwrap();
     let delta = e.changes_since(&v).unwrap();
     f.transport().receive(&delivery(&delta, 1)).unwrap();
-    assert_eq!(
-        s.apply_next(&A, 1).unwrap(),
-        ApplyResult::PendingDependencies
-    );
-    assert_eq!(s.cursor().unwrap(), 0);
-    f.transport().receive(&delivery(&first, 3)).unwrap();
-    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
-    assert_eq!(s.cursor().unwrap(), 1);
+    // The change is kept apart and the cursor passes it.
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(1));
+    assert_eq!((s.cursor().unwrap(), s.waiting_items().unwrap()), (1, 1));
+    assert!(s.load(ID).unwrap().is_none());
     assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
+    // Another document is applied while it waits.
     let other =
         Entry::create([42; 16], 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
     f.transport()
         .receive(&delivery(&other.snapshot().unwrap(), 2))
         .unwrap();
     assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
-    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
-    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), e.markdown());
     assert!(s.load([42; 16]).unwrap().is_some());
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    // What it depends on arrives later: both are in.
+    f.transport().receive(&delivery(&first, 3)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+    assert_eq!((s.cursor().unwrap(), s.waiting_items().unwrap()), (3, 0));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), e.markdown());
+    drop(s);
+    assert_eq!(f.open().waiting_items().unwrap(), 0);
 }
 #[test]
 fn ack_order_never_manufactures_a_checkpoint_or_loses_local_edits() {
@@ -1010,7 +1013,7 @@ fn checkpoint_coverage_and_owner_are_aead_bound_not_unverified_cursor_hints() {
 }
 
 #[test]
-fn review_snapshot_lookahead_resolves_pending_without_consuming_future_seq() {
+fn a_waiting_change_applies_when_the_snapshot_it_needs_arrives() {
     let f = Fixture::new();
     let mut s = f.create();
     let mut e = doc(&s);
@@ -1019,20 +1022,17 @@ fn review_snapshot_lookahead_resolves_pending_without_consuming_future_seq() {
     e.splice(0, 0, "later").unwrap();
     let delta = e.changes_since(&v).unwrap();
     f.transport().receive(&delivery(&delta, 1)).unwrap();
-    assert_eq!(
-        s.apply_next(&A, 1).unwrap(),
-        ApplyResult::PendingDependencies
-    );
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(1));
     let mut snapshot = delivery(&initial, 3);
     snapshot.item.context.kind = sync_item_v1::Kind::Snapshot;
     snapshot.item.context.covers_up_to_seq = Some(0);
     snapshot.item.ciphertext =
         sync_item_v1::seal(&A, &snapshot.item.context, &initial.bytes).unwrap();
     f.transport().receive(&snapshot).unwrap();
-    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    // The snapshot is not applied out of turn; the cursor is where it was.
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
     assert_eq!(s.cursor().unwrap(), 1);
     assert_eq!(f.transport().pending().unwrap(), 1);
-    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
     let other =
         Entry::create([42; 16], 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
     f.transport()
@@ -1041,6 +1041,7 @@ fn review_snapshot_lookahead_resolves_pending_without_consuming_future_seq() {
     assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
     assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
     assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), e.markdown());
+    assert_eq!(s.waiting_items().unwrap(), 0);
 }
 #[test]
 fn review_checkpoint_keeps_observed_replay_fingerprints() {
@@ -1321,9 +1322,11 @@ fn newer_epoch_change_waits_for_the_snapshot_that_compacted_its_epoch_item() {
     let change: Vec<_> = log.iter().filter(|d| d.seq == 3).cloned().collect();
     assert_eq!(
         pull_from(&fb, &mut b, &change, 3),
-        [ApplyResult::PendingDependencies]
+        [ApplyResult::Waiting(3)]
     );
-    assert_eq!(b.cursor().unwrap(), 2);
+    assert_eq!(b.cursor().unwrap(), 3);
+    assert_eq!(waiting_reasons(&b), [4]);
+    assert_eq!(b.load(ID).unwrap().unwrap().entry.epoch(), 1);
     let both = [
         change[0].clone(),
         Delivery {
@@ -1331,10 +1334,8 @@ fn newer_epoch_change_waits_for_the_snapshot_that_compacted_its_epoch_item() {
             item: snapshot,
         },
     ];
-    assert_eq!(
-        pull_from(&fb, &mut b, &both, 4),
-        [ApplyResult::Applied(3), ApplyResult::Applied(4)]
-    );
+    assert_eq!(pull_from(&fb, &mut b, &both, 4), [ApplyResult::Applied(4)]);
+    assert_eq!(b.waiting_items().unwrap(), 0);
     let got = b.load(ID).unwrap().unwrap().entry;
     assert_eq!(got.epoch(), 2);
     assert_eq!(
@@ -1637,7 +1638,7 @@ fn key03_unverified_item_is_quarantined_and_later_items_still_apply() {
 /// is unusable), only a notice is written and the cursor does not pass the
 /// epoch; the next attempt installs it the usual way.
 #[test]
-fn a_pulled_own_epoch_that_cannot_carry_keeps_the_cursor() {
+fn a_pulled_own_epoch_that_cannot_carry_waits_apart_for_its_review() {
     let f = Fixture::new();
     let mut s = f.create();
     bootstrap(&f, &mut s);
@@ -1670,7 +1671,10 @@ fn a_pulled_own_epoch_that_cannot_carry_keeps_the_cursor() {
         s.apply_next_at(&A, 1, 9).unwrap(),
         ApplyResult::NeedsReview(2)
     );
-    assert_eq!(s.cursor().unwrap(), 1);
+    // It is kept apart and the cursor passes it: only this record waits.
+    assert_eq!(s.cursor().unwrap(), 2);
+    assert_eq!(waiting_reasons(&s), [2]);
+    assert_eq!(s.waiting_reviews().unwrap(), 1);
     assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 1);
     assert!(
         s.notices()
@@ -1680,7 +1684,8 @@ fn a_pulled_own_epoch_that_cannot_carry_keeps_the_cursor() {
     );
     assert!(!s.forget_requested(ID).unwrap());
     // Asked again, the epoch installs with the later edit rebased (CONF-08).
-    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Applied(2));
+    s.retry_waiting(&A, 1, 9).unwrap();
+    assert_eq!(s.waiting_items().unwrap(), 0);
     let e = s.load(ID).unwrap().unwrap().entry;
     assert_eq!((e.epoch(), e.markdown().as_str()), (2, "later SECRET"));
 }
@@ -1692,7 +1697,7 @@ fn a_purge_waits_for_a_received_item_not_yet_applied() {
     let f = Fixture::new();
     let mut s = f.create();
     let e = bootstrap(&f, &mut s);
-    // A remote change whose dependency has not arrived: it waits in the inbox.
+    // A remote change whose dependency has not arrived: it is kept apart.
     let mut r = remote(&e);
     r.splice(0, 0, "first ").unwrap();
     let first = r.version();
@@ -1700,10 +1705,7 @@ fn a_purge_waits_for_a_received_item_not_yet_applied() {
     f.transport()
         .receive(&delivery(&r.changes_since(&first).unwrap(), 2))
         .unwrap();
-    assert_eq!(
-        s.apply_next(&A, 1).unwrap(),
-        ApplyResult::PendingDependencies
-    );
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
     let mut d = s.load(ID).unwrap().unwrap();
     d.entry.mark_deleted(5).unwrap();
     s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
@@ -1749,7 +1751,7 @@ fn schema(s: &SyncStore) -> String {
 }
 #[test]
 fn the_disk_schema_is_the_recorded_one() {
-    const RECORDED: &str = "44955e3d3e4fbbd51d94878014f41876f353146d3043bc5c66f4a9d7031ecd27";
+    const RECORDED: &str = "565c358479a91813e8d2a1339f04c64e41416fc1cbdafa40654cd7a261d8c2b2";
     let f = Fixture::new();
     let mut s = f.create();
     let fresh = schema(&s);
@@ -1762,6 +1764,845 @@ fn the_disk_schema_is_the_recorded_one() {
         .map(|b| format!("{b:02x}"))
         .collect();
     assert_eq!(digest, RECORDED, "schema text:\n{fresh}");
+}
+/// What storing the first waiting item does to the files: one row, and both
+/// layout versions moved to 2 in the same transaction.
+fn store_waiting_row(s: &SyncStore) {
+    s.store
+        .db
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+            INSERT INTO mailbox.waiting(doc,seq,reason,kind,epoch,ciphertext) VALUES(X'06060606060606060606060606060606',X'0000000000000009',1,1,X'0000000000000001',X'00');
+            PRAGMA main.user_version=2; PRAGMA mailbox.user_version=2;
+            COMMIT;",
+        )
+        .unwrap();
+}
+#[test]
+fn a_store_without_waiting_items_keeps_the_first_layout_version() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    assert!(schema(&s).starts_with("main user_version=1\n"));
+    assert!(schema(&s).contains("mailbox user_version=1\n"));
+}
+#[test]
+fn a_store_with_a_waiting_item_opens_at_the_second_layout_version() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    // A handle that was open before the row was stored keeps working.
+    let mut open_before = f.open();
+    store_waiting_row(&s);
+    drop(s);
+    edit(&mut open_before, ID, 0, "x");
+    assert_eq!(open_before.waiting_items().unwrap(), 1);
+    drop(open_before);
+    let mut s = f.open();
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    assert!(schema(&s).starts_with("main user_version=2\n"));
+    assert!(schema(&s).contains("mailbox user_version=2\n"));
+    edit(&mut s, ID, 0, "y");
+    assert_eq!(
+        LockedMailbox::open(&f.path(), O)
+            .unwrap()
+            .outbox()
+            .unwrap()
+            .len(),
+        2
+    );
+    f.transport();
+}
+fn delivery_as(p: &Packet, seq: u64, kind: sync_item_v1::Kind, covers: Option<u64>) -> Delivery {
+    let mut d = delivery(p, seq);
+    d.item.context.kind = kind;
+    d.item.context.covers_up_to_seq = covers;
+    d.item.ciphertext = sync_item_v1::seal(&A, &d.item.context, &p.bytes).unwrap();
+    d
+}
+/// Three changes of another device, each depending on the one before, and
+/// that device's document after each.
+fn chain(e: &Entry) -> (Vec<Packet>, Vec<Entry>) {
+    let mut r = remote(e);
+    let (mut changes, mut states) = (Vec::new(), Vec::new());
+    for word in ["first ", "second ", "third "] {
+        let v = r.version();
+        r.splice(0, 0, word).unwrap();
+        changes.push(r.changes_since(&v).unwrap());
+        states.push(remote(&r));
+    }
+    (changes, states)
+}
+fn waiting_reasons(s: &SyncStore) -> Vec<u8> {
+    let mut q = s
+        .store
+        .db
+        .prepare("SELECT reason FROM mailbox.waiting ORDER BY n")
+        .unwrap();
+    q.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+fn versions(s: &SyncStore) -> (i64, i64) {
+    let v = |name: &str| -> i64 {
+        s.store
+            .db
+            .query_row(&format!("PRAGMA {name}.user_version"), [], |r| r.get(0))
+            .unwrap()
+    };
+    (v("main"), v("mailbox"))
+}
+#[test]
+fn an_independent_change_and_an_own_item_apply_while_another_waits() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (c, states) = chain(&e);
+    assert_eq!(versions(&s), (1, 1));
+    f.transport().receive(&delivery(&c[1], 2)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    assert_eq!(versions(&s), (2, 2), "the first kept item moves both");
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET");
+    // A third device's change does not depend on the waiting one.
+    let mut other = Entry::from_snapshot(
+        &e.snapshot().unwrap(),
+        Replica {
+            device_id: [9; 16],
+            peer_id: 888,
+        },
+        budget(),
+    )
+    .unwrap();
+    let v = other.version();
+    other.splice(6, 0, " tail").unwrap();
+    f.transport()
+        .receive(&delivery(&other.changes_since(&v).unwrap(), 3))
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET tail");
+    // Neither does this device's own edit, pulled back.
+    edit(&mut s, ID, 0, "own ");
+    let own = outbox(&f).remove(0);
+    f.transport()
+        .receive(&Delivery { seq: 4, item: own })
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(4));
+    assert_eq!(waiting_reasons(&s), [1]);
+    // What the waiting change needs arrives: it is applied with it.
+    f.transport().receive(&delivery(&c[0], 5)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(5));
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    let text = s.load(ID).unwrap().unwrap().entry.markdown();
+    for part in ["own ", "first ", "second ", "SECRET tail"] {
+        assert!(text.contains(part), "{text}");
+    }
+    let mut all = remote(&s.load(ID).unwrap().unwrap().entry);
+    all.apply(&states[1].snapshot().unwrap()).unwrap();
+    assert_eq!(
+        all.markdown(),
+        text,
+        "nothing of the other device is missing"
+    );
+    assert_eq!(versions(&s), (2, 2), "never lowered");
+}
+#[test]
+fn waiting_changes_that_depend_on_each_other_apply_in_one_go() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (c, states) = chain(&e);
+    f.transport().receive(&delivery(&c[2], 2)).unwrap();
+    f.transport().receive(&delivery(&c[1], 3)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(3));
+    assert_eq!(s.cursor().unwrap(), 3);
+    f.transport().receive(&delivery(&c[0], 4)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(4));
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    assert_eq!(
+        s.load(ID).unwrap().unwrap().entry.markdown(),
+        states[2].markdown()
+    );
+    // The applied waiting items count toward compaction like any other.
+    assert_eq!(s.compaction_due(2, u64::MAX).unwrap(), [ID]);
+}
+#[test]
+fn an_epoch_of_another_device_replaces_what_waited_for_the_old_one() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (c, _) = chain(&e);
+    f.transport().receive(&delivery(&c[1], 2)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    let mut r = remote(&e);
+    let epoch = r.forget_history().unwrap();
+    f.transport()
+        .receive(&delivery_as(&epoch, 3, sync_item_v1::Kind::Epoch, None))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 2);
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    let kept = f.transport().quarantined().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].ciphertext.is_empty(), "routing only");
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Gap);
+}
+#[test]
+fn a_covering_snapshot_applies_or_replaces_what_waited() {
+    // The snapshot brings what the waiting change needed: it is applied.
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (c, states) = chain(&e);
+    f.transport().receive(&delivery(&c[1], 2)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    let snapshot = states[0].snapshot().unwrap();
+    f.transport()
+        .receive(&delivery_as(
+            &snapshot,
+            3,
+            sync_item_v1::Kind::Snapshot,
+            Some(2),
+        ))
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    assert_eq!(
+        s.load(ID).unwrap().unwrap().entry.markdown(),
+        states[1].markdown(),
+        "the snapshot did not hold the change; it is not lost"
+    );
+    assert_eq!(f.transport().quarantine_count().unwrap(), 0);
+    // It does not, and what the change needs is not here either: the change
+    // stays. Whether its dependency is on this page or the next must not
+    // decide what the document ends up holding.
+    for same_page in [false, true] {
+        let g = Fixture::new();
+        let mut t = g.create();
+        let e = bootstrap(&g, &mut t);
+        let (c, states) = chain(&e);
+        g.transport().receive(&delivery(&c[2], 2)).unwrap();
+        assert_eq!(t.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+        let snapshot = states[0].snapshot().unwrap();
+        g.transport()
+            .receive(&delivery_as(
+                &snapshot,
+                3,
+                sync_item_v1::Kind::Snapshot,
+                Some(2),
+            ))
+            .unwrap();
+        if same_page {
+            g.transport().receive(&delivery(&c[1], 4)).unwrap();
+        }
+        assert_eq!(t.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+        if !same_page {
+            assert_eq!(waiting_reasons(&t), [1], "kept, not replaced");
+            assert!(t.compaction_snapshot(ID, &A, 1).unwrap().is_none());
+            g.transport().receive(&delivery(&c[1], 4)).unwrap();
+        }
+        assert_eq!(t.apply_next(&A, 1).unwrap(), ApplyResult::Applied(4));
+        assert_eq!(t.waiting_items().unwrap(), 0);
+        assert_eq!(
+            t.load(ID).unwrap().unwrap().entry.markdown(),
+            states[2].markdown(),
+            "same page: {same_page}"
+        );
+        assert_eq!(g.transport().quarantine_count().unwrap(), 0);
+    }
+}
+#[test]
+fn an_item_whose_content_is_refused_is_kept_and_stops_nothing() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let bad = Packet {
+        doc_id: ID,
+        epoch: 1,
+        bytes: vec![1, 2, 3],
+    };
+    f.transport().receive(&delivery(&bad, 2)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    assert_eq!(waiting_reasons(&s), [6]);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), e.markdown());
+    let notices = s.notices().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].reason, Some(RecoveryReason::Unapplied));
+    // The document keeps syncing, and so do the others.
+    let (c, states) = chain(&e);
+    f.transport().receive(&delivery(&c[0], 3)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(waiting_reasons(&s), [6], "not tried again");
+    assert!(s.compaction_snapshot(ID, &A, 1).unwrap().is_none());
+    // A snapshot that covers it takes its place.
+    let snapshot = states[0].snapshot().unwrap();
+    f.transport()
+        .receive(&delivery_as(
+            &snapshot,
+            4,
+            sync_item_v1::Kind::Snapshot,
+            Some(3),
+        ))
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(4));
+    assert_eq!(s.waiting_items().unwrap(), 0);
+}
+#[test]
+fn a_change_that_would_wait_stays_in_the_inbox_when_there_is_no_room() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    s.store
+        .db
+        .execute_batch(
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<1024)
+            INSERT INTO mailbox.waiting(doc,seq,reason,kind,epoch,ciphertext)
+            SELECT X'2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a',CAST(printf('%08d',i) AS BLOB),1,1,X'0000000000000001',X'00' FROM c;",
+        )
+        .unwrap();
+    let (c, _) = chain(&e);
+    f.transport().receive(&delivery(&c[1], 2)).unwrap();
+    assert_eq!(
+        s.apply_next(&A, 1).unwrap(),
+        ApplyResult::PendingDependencies
+    );
+    assert_eq!((s.cursor().unwrap(), s.waiting_items().unwrap()), (1, 1024));
+    assert_eq!(f.transport().pending().unwrap(), 1, "nothing is dropped");
+    // Room again: it is kept apart as usual.
+    s.store
+        .db
+        .execute("DELETE FROM mailbox.waiting WHERE n=1", [])
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+}
+#[test]
+fn a_purge_of_another_device_removes_what_waited() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    pull_from(&fb, &mut b, &log, 1);
+    pull_from(&fa, &mut a, &log, 1);
+    let (c, _) = chain(&a.load(ID).unwrap().unwrap().entry);
+    let item = delivery(&c[1], 2).item;
+    let seq = relay.push(item.clone()).unwrap();
+    log.push(Delivery { seq, item });
+    assert_eq!(pull_from(&fb, &mut b, &log, 2), [ApplyResult::Waiting(2)]);
+    let d = a.load(ID).unwrap().unwrap();
+    let mut e = d.entry;
+    e.edit_at(5_000, |x| x.mark_deleted(5)).unwrap();
+    a.local_commit(&e, Some(d.revision), &A, 1).unwrap();
+    let revision = a.load(ID).unwrap().unwrap().revision;
+    a.purge(ID, revision, &A, 1, 5).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    assert_eq!(pull_from(&fb, &mut b, &log, 3), [ApplyResult::Applied(3)]);
+    assert!(b.is_retired(ID).unwrap());
+    assert_eq!(b.waiting_items().unwrap(), 0);
+}
+#[test]
+fn a_kill_while_an_item_is_kept_apart_leaves_it_in_one_place() {
+    for phase in 1..=4 {
+        let f = Fixture::new();
+        let mut s = f.create();
+        let e = bootstrap(&f, &mut s);
+        let (c, _) = chain(&e);
+        f.transport().receive(&delivery(&c[1], 2)).unwrap();
+        drop(s);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_store::sync::tests::crash_child_helper",
+                "--nocapture",
+            ])
+            .env("PT_SYNC_CRASH", &f.0)
+            .env("PT_SYNC_PHASE", phase.to_string())
+            .env("PT_SYNC_MODE", "apply")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !f.0.join("ready").exists() {
+            if let Some(exit) = child.try_wait().unwrap() {
+                panic!("child ended early {phase}: {exit}")
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "timed out {phase}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // The mailbox alone, before the main store, sees a whole state.
+        LockedMailbox::open(&f.path(), O).unwrap();
+        let pending = f.transport().pending().unwrap();
+        let mut s = f.open();
+        let kept = s.waiting_items().unwrap();
+        assert_eq!(pending as u64 + kept, 1, "phase {phase}");
+        if phase < 4 {
+            assert_eq!((kept, s.cursor().unwrap(), versions(&s)), (0, 1, (1, 1)));
+            assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+        } else {
+            assert_eq!((kept, s.cursor().unwrap(), versions(&s)), (1, 2, (2, 2)));
+            assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
+        }
+        f.transport().receive(&delivery(&c[0], 3)).unwrap();
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+        assert_eq!(s.waiting_items().unwrap(), 0);
+    }
+}
+/// A store with an unsent edit and no recovery base receives another
+/// device's epoch (seq 2): it cannot carry the edit and waits for review,
+/// every time it is tried. Returns what the other device holds after that
+/// epoch; [`give_base_back`] lets the next try carry the edit.
+fn under_review(f: &Fixture, s: &mut SyncStore) -> Entry {
+    let e = bootstrap(f, s);
+    edit(s, ID, 0, "later ");
+    s.store
+        .db
+        .execute_batch(
+            "CREATE TEMP TABLE kept_base AS SELECT * FROM sync_bases; DELETE FROM sync_bases;",
+        )
+        .unwrap();
+    let mut r = remote(&e);
+    let start = r.forget_history().unwrap();
+    f.transport()
+        .receive(&delivery_as(&start, 2, sync_item_v1::Kind::Epoch, None))
+        .unwrap();
+    assert_eq!(
+        s.apply_next_at(&A, 1, 9).unwrap(),
+        ApplyResult::NeedsReview(2)
+    );
+    r
+}
+fn give_base_back(s: &SyncStore) {
+    s.store
+        .db
+        .execute_batch("INSERT INTO sync_bases SELECT * FROM kept_base;")
+        .unwrap();
+}
+#[test]
+fn a_review_holds_only_its_document_and_what_follows_queues_behind_it() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = under_review(&f, &mut s);
+    assert_eq!((s.cursor().unwrap(), s.waiting_reviews().unwrap()), (2, 1));
+    // A later change of the document queues behind the epoch, in order.
+    let v = r.version();
+    r.splice(0, 0, "remote ").unwrap();
+    f.transport()
+        .receive(&delivery(&r.changes_since(&v).unwrap(), 3))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Waiting(3));
+    // Another document is applied and can be compacted.
+    let other =
+        Entry::create([42; 16], 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
+    f.transport()
+        .receive(&delivery(&other.snapshot().unwrap(), 4))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Applied(4));
+    assert_eq!(s.load([42; 16]).unwrap().unwrap().entry.markdown(), "other");
+    assert!(s.compaction_snapshot(ID, &A, 1).unwrap().is_none());
+    // Later snapshots of the new epoch are starts too: each takes the place
+    // of the start that waited, so one waits, not one per compaction.
+    for seq in [5, 6] {
+        f.transport()
+            .receive(&delivery_as(
+                &r.snapshot().unwrap(),
+                seq,
+                sync_item_v1::Kind::Snapshot,
+                Some(seq - 1),
+            ))
+            .unwrap();
+        assert_eq!(
+            s.apply_next_at(&A, 1, 9).unwrap(),
+            ApplyResult::NeedsReview(seq)
+        );
+    }
+    assert_eq!(waiting_reasons(&s), [3, 2]);
+    assert_eq!(s.waiting_reviews().unwrap(), 1);
+    assert_eq!(s.cursor().unwrap(), 6);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 1);
+    // Tried again it still needs the review, and nothing behind it moves.
+    s.retry_waiting(&A, 1, 9).unwrap();
+    assert_eq!(waiting_reasons(&s), [3, 2]);
+    assert_eq!(
+        s.load(ID).unwrap().unwrap().entry.markdown(),
+        "later SECRET"
+    );
+    // Once it can carry the edit, it installs and what queued follows.
+    give_base_back(&s);
+    s.retry_waiting(&A, 1, 9).unwrap();
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    let e = s.load(ID).unwrap().unwrap().entry;
+    assert_eq!(e.epoch(), 2);
+    assert_eq!(e.markdown(), "remote SECRET");
+    // The unsent edit is not lost: it went into a copy the notice points at.
+    let copy = s
+        .notices()
+        .unwrap()
+        .iter()
+        .find_map(|n| n.copy)
+        .expect("a copy of the unsent edit");
+    assert!(
+        s.load(copy)
+            .unwrap()
+            .unwrap()
+            .entry
+            .markdown()
+            .contains("later")
+    );
+    drop(s);
+    assert_eq!(f.open().waiting_items().unwrap(), 0);
+}
+#[test]
+fn a_newer_epoch_takes_the_place_of_one_that_waited_for_review() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = under_review(&f, &mut s);
+    let next = r.forget_history().unwrap();
+    assert_eq!(next.epoch, 3);
+    f.transport()
+        .receive(&delivery_as(&next, 3, sync_item_v1::Kind::Epoch, None))
+        .unwrap();
+    let step = s.apply_next_at(&A, 1, 9).unwrap();
+    assert_eq!(s.cursor().unwrap(), 3);
+    let epochs: Vec<Vec<u8>> = {
+        let mut q = s
+            .store
+            .db
+            .prepare("SELECT epoch FROM mailbox.waiting")
+            .unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    match step {
+        // It needs the review itself: it alone waits.
+        ApplyResult::NeedsReview(3) => assert_eq!(epochs, [3u64.to_be_bytes().to_vec()]),
+        // It carried the local work: nothing waits.
+        ApplyResult::Applied(3) => {
+            assert!(epochs.is_empty());
+            assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 3);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+#[test]
+fn a_change_that_waits_for_its_epoch_is_not_refused_by_an_older_document() {
+    // A change of epoch 2 arrives for a document this store does not have.
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = remote(&doc(&s));
+    let first = r.snapshot().unwrap();
+    let start = r.forget_history().unwrap();
+    let v = r.version();
+    r.splice(0, 0, "new ").unwrap();
+    f.transport()
+        .receive(&delivery(&r.changes_since(&v).unwrap(), 1))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Waiting(1));
+    // The document arrives in epoch 1: the change is left alone.
+    f.transport().receive(&delivery(&first, 2)).unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Applied(2));
+    assert_eq!(waiting_reasons(&s), [1]);
+    assert!(s.notices().unwrap().is_empty());
+    // Its epoch starts: now it applies.
+    f.transport()
+        .receive(&delivery_as(&start, 3, sync_item_v1::Kind::Epoch, None))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    let e = s.load(ID).unwrap().unwrap().entry;
+    assert_eq!((e.epoch(), e.markdown()), (2, r.markdown()));
+}
+#[test]
+fn a_fault_of_this_store_does_not_mark_a_sound_item_as_refused() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (c, states) = chain(&e);
+    let good: Vec<u8> = s
+        .store
+        .db
+        .query_row("SELECT snapshot FROM documents", [], |r| r.get(0))
+        .unwrap();
+    s.store
+        .db
+        .execute("UPDATE documents SET snapshot=X'010203'", [])
+        .unwrap();
+    f.transport().receive(&delivery(&c[0], 2)).unwrap();
+    assert_eq!(s.apply_next(&A, 1), Err(Error::InvalidDocument));
+    assert_eq!((s.cursor().unwrap(), s.waiting_items().unwrap()), (1, 0));
+    assert!(s.notices().unwrap().is_empty());
+    // The same fault while a row is tried again leaves the row as it was.
+    s.store
+        .db
+        .execute("UPDATE documents SET snapshot=?1", [&good])
+        .unwrap();
+    f.transport().receive(&delivery(&c[2], 3)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(3));
+    s.store
+        .db
+        .execute("UPDATE sync_bases SET snapshot=X'010203'", [])
+        .unwrap();
+    f.transport().receive(&delivery(&c[1], 4)).unwrap();
+    let _ = s.apply_next(&A, 1);
+    assert!(!waiting_reasons(&s).contains(&6));
+    assert!(s.notices().unwrap().is_empty());
+    let _ = states;
+}
+#[test]
+fn a_refused_item_stays_in_the_inbox_when_there_is_no_room() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    // One waiting item of the whole byte allowance.
+    s.store
+        .db
+        .execute_batch(
+            "INSERT INTO mailbox.waiting(doc,seq,reason,kind,epoch,ciphertext)
+            VALUES(X'2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a',X'00',1,1,X'0000000000000001',zeroblob(67108864));",
+        )
+        .unwrap();
+    let bad = Packet {
+        doc_id: ID,
+        epoch: 1,
+        bytes: vec![1, 2, 3],
+    };
+    f.transport().receive(&delivery(&bad, 2)).unwrap();
+    assert_eq!(
+        s.apply_next(&A, 1).unwrap(),
+        ApplyResult::PendingDependencies
+    );
+    assert_eq!((s.cursor().unwrap(), s.waiting_items().unwrap()), (1, 1));
+    assert!(s.notices().unwrap().is_empty());
+    s.store
+        .db
+        .execute("DELETE FROM mailbox.waiting", [])
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    assert_eq!(waiting_reasons(&s), [6]);
+}
+#[test]
+fn a_kill_while_a_waiting_item_is_applied_leaves_both_or_neither() {
+    for phase in 1..=4 {
+        let f = Fixture::new();
+        let mut s = f.create();
+        let e = bootstrap(&f, &mut s);
+        let (c, states) = chain(&e);
+        f.transport().receive(&delivery(&c[1], 2)).unwrap();
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+        f.transport().receive(&delivery(&c[0], 3)).unwrap();
+        drop(s);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_store::sync::tests::crash_child_helper",
+                "--nocapture",
+            ])
+            .env("PT_SYNC_CRASH", &f.0)
+            .env("PT_SYNC_PHASE", phase.to_string())
+            .env("PT_SYNC_MODE", "apply")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !f.0.join("ready").exists() {
+            if let Some(exit) = child.try_wait().unwrap() {
+                panic!("child ended early {phase}: {exit}")
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "timed out {phase}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let mut s = f.open();
+        let text = s.load(ID).unwrap().unwrap().entry.markdown();
+        let state = (s.cursor().unwrap(), s.waiting_items().unwrap(), text);
+        if phase < 4 {
+            assert_eq!(state, (2, 1, e.markdown()), "phase {phase}");
+            assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+        } else {
+            assert_eq!(state, (3, 0, states[1].markdown()), "phase {phase}");
+        }
+        assert_eq!(s.waiting_items().unwrap(), 0);
+        assert_eq!(
+            s.load(ID).unwrap().unwrap().entry.markdown(),
+            states[1].markdown()
+        );
+    }
+}
+/// Another connection moves the layout version of one file or both.
+fn set_versions(f: &Fixture, main: i64, mailbox: i64) {
+    let db = keyed(&f.path(), &K).unwrap();
+    attach(&db, &f.path()).unwrap();
+    db.execute_batch(&format!(
+        "BEGIN IMMEDIATE; PRAGMA main.user_version={main}; PRAGMA mailbox.user_version={mailbox}; COMMIT;"
+    ))
+    .unwrap();
+}
+#[test]
+fn an_open_store_stops_writing_when_the_layout_versions_stop_agreeing() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    let mut transport = f.transport();
+    let item = outbox_item(&f, &mut s);
+    let state = |s: &SyncStore| {
+        (
+            s.load(ID).unwrap().unwrap().revision,
+            queue_text(&f),
+            queued(s),
+        )
+    };
+    let before = state(&s);
+    for (main, mailbox) in [(1, 2), (2, 1), (3, 3)] {
+        set_versions(&f, main, mailbox);
+        let mut d = s.load(ID).unwrap().unwrap();
+        d.entry.splice(0, 0, "x").unwrap();
+        assert_eq!(
+            s.local_commit(&d.entry, Some(d.revision), &A, 1)
+                .map(|_| ()),
+            Err(Error::InvalidSchema),
+            "{main}/{mailbox}"
+        );
+        assert_eq!(
+            s.request_forget(ID, d.revision),
+            Err(Error::InvalidSchema),
+            "{main}/{mailbox}"
+        );
+        set_versions(&f, 1, 1);
+        assert_eq!(state(&s), before, "{main}/{mailbox}");
+    }
+    // The transport sees only the mailbox file; an unknown layout stops it.
+    set_versions(&f, 3, 3);
+    assert_eq!(
+        transport.receive(&Delivery {
+            seq: 2,
+            item: item.clone()
+        }),
+        Err(Error::InvalidSchema)
+    );
+    set_versions(&f, 2, 2);
+    assert_eq!(transport.receive(&Delivery { seq: 2, item }), Ok(true));
+    edit(&mut s, ID, 0, "y");
+}
+/// An item of this store, taken out of its queue to be delivered back.
+fn outbox_item(f: &Fixture, s: &mut SyncStore) -> EncryptedItem {
+    edit(s, ID, 0, "q");
+    let item = outbox(f).remove(0);
+    drop_queue(s);
+    item
+}
+fn drop_queue(s: &SyncStore) {
+    s.store
+        .db
+        .execute_batch(
+            "DELETE FROM mailbox.outbox_kind; DELETE FROM mailbox.outbox_order;
+            DELETE FROM mailbox.outbox; DELETE FROM sync_pending;",
+        )
+        .unwrap();
+}
+/// The queued items, as bytes that compare.
+fn queue_text(f: &Fixture) -> Vec<Vec<u8>> {
+    outbox(f).into_iter().map(|i| i.ciphertext).collect()
+}
+fn fenced(s: &SyncStore) -> i64 {
+    s.store
+        .db
+        .query_row("SELECT count(*) FROM mailbox.quarantine", [], |r| r.get(0))
+        .unwrap()
+}
+fn drop_waiting_rows(s: &SyncStore) {
+    s.store
+        .db
+        .execute("DELETE FROM mailbox.waiting", [])
+        .unwrap();
+}
+#[test]
+fn a_document_with_a_waiting_item_is_not_compacted_forgotten_or_purged() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    assert!(s.compaction_snapshot(ID, &A, 1).unwrap().is_some());
+    store_waiting_row(&s);
+    assert!(
+        s.compaction_snapshot(ID, &A, 1).unwrap().is_none(),
+        "its snapshot would cover the item it has not applied"
+    );
+    // A new forget request is refused and leaves the store as it was: the
+    // queued edit stays queued, nothing is fenced and no request is kept.
+    edit(&mut s, ID, 0, "x");
+    let before = (queue_text(&f), queued(&s), fenced(&s));
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    assert_eq!(s.request_forget(ID, rev), Err(Error::Unseen));
+    assert!(!s.forget_requested(ID).unwrap());
+    assert_eq!(s.forget_requests().unwrap(), 0);
+    assert_eq!((queue_text(&f), queued(&s), fenced(&s)), before);
+    assert_eq!(before.0.len(), 1);
+    // Neither is the immediate forget of a store that has synced.
+    let kept = s.load(ID).unwrap().unwrap();
+    assert_eq!(
+        s.forget_history(ID, rev, &A, 1).map(|_| ()),
+        Err(Error::Unseen)
+    );
+    let now = s.load(ID).unwrap().unwrap();
+    assert_eq!(
+        (now.revision, now.entry.snapshot().unwrap().bytes),
+        (kept.revision, kept.entry.snapshot().unwrap().bytes)
+    );
+    assert_eq!((queue_text(&f), queued(&s), fenced(&s)), before);
+    // A request made before the item arrived makes no epoch while it waits.
+    drop_waiting_rows(&s);
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.request_forget(ID, rev).unwrap();
+    store_waiting_row(&s);
+    assert_eq!(s.prepare_forgets(&A, 1).unwrap(), 0);
+    assert_eq!(s.forget_requests().unwrap(), 1);
+    assert!(outbox(&f).is_empty(), "no epoch item was queued");
+    drop_waiting_rows(&s);
+    assert_eq!(s.prepare_forgets(&A, 1).unwrap(), 1);
+}
+#[test]
+fn a_document_with_a_waiting_item_is_not_purged_and_the_store_is_not_local() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    let mut d = s.load(ID).unwrap().unwrap();
+    d.entry.mark_deleted(5).unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    store_waiting_row(&s);
+    assert_eq!(s.purge(ID, rev, &A, 1, 9), Err(Error::Unseen));
+    assert!(!s.is_retired(ID).unwrap());
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    // Thirty days in the trash: due, and still refused, so a round skips it.
+    let late = 5 + 31 * 24 * 60 * 60;
+    assert!(s.purge_due(ID, late).unwrap().is_some());
+    assert_eq!(s.purge(ID, rev, &A, 1, late), Err(Error::Unseen));
+    assert!(!s.is_retired(ID).unwrap());
+    drop_waiting_rows(&s);
+    s.purge(ID, rev, &A, 1, 9).unwrap();
+    assert!(s.is_retired(ID).unwrap());
+    // A waiting item is a sign of a server: such a store never turns local.
+    let g = Fixture::new();
+    let mut t = g.create();
+    t.local_commit(&doc(&t), None, &A, 1).unwrap();
+    store_waiting_row(&t);
+    assert!(!t.keep_local().unwrap());
+    drop_waiting_rows(&t);
+    assert!(t.keep_local().unwrap());
 }
 fn queued(s: &SyncStore) -> (i64, i64) {
     let n = |sql: &str| -> i64 { s.store.db.query_row(sql, [], |r| r.get(0)).unwrap() };

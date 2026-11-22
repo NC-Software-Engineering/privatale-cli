@@ -410,13 +410,25 @@ fn dispatch(
                     return Err("E_RELOCK");
                 }
                 if synced {
-                    a.store.request_forget(id, e.revision).safe("E_STORE")?;
+                    match a.store.request_forget(id, e.revision) {
+                        // The record holds a received item that is not
+                        // applied yet; its epoch could not be made.
+                        Err(privatale_core::native_store::Error::Unseen) => {
+                            return Err("E_FORGET_UNSEEN");
+                        }
+                        other => other.safe("E_STORE")?,
+                    }
                     return Ok(Reply::success("forget-pending".into()));
                 }
                 let (amk, v) = a.ring.current(a.keys.amk());
-                a.store
-                    .forget_history(id, e.revision, amk, v)
-                    .safe("E_STORE")?;
+                match a.store.forget_history(id, e.revision, amk, v) {
+                    // No account to ask, but this store has synced and the
+                    // record holds an item it has not seen.
+                    Err(privatale_core::native_store::Error::Unseen) => {
+                        return Err("E_FORGET_UNSEEN");
+                    }
+                    other => other.safe("E_STORE")?,
+                };
                 return Ok(Reply::success("forgotten".into()));
             }
             if r.op == "purge" {

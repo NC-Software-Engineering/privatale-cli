@@ -153,7 +153,15 @@ pub(super) fn forget_pending(db: &Connection, id: DocumentId) -> Result<bool, Er
 /// read it, so this device has not seen everything the document holds: it must
 /// not replace (epoch) or cover (snapshot) it. An item that fails to decrypt
 /// under a version this device holds is unreadable everywhere and does not count.
+///
+/// So does a received item kept in `mailbox.waiting`: the cursor has passed
+/// it, but it is not applied. A snapshot or epoch from this device would carry
+/// the cursor as "seen up to here" and the server would delete that item for
+/// every device.
 fn unseen_here(db: &Connection, id: DocumentId, keys: &Ring) -> Result<bool, Error> {
+    if has_waiting(db, id)? {
+        return Ok(true);
+    }
     let versions: Vec<u32> = db
         .prepare("SELECT DISTINCT version FROM mailbox.unverified WHERE doc=?1")
         .map_err(|_| Error::Database)?
@@ -162,6 +170,15 @@ fn unseen_here(db: &Connection, id: DocumentId, keys: &Ring) -> Result<bool, Err
         .collect::<Result<_, _>>()
         .map_err(|_| Error::Database)?;
     Ok(versions.into_iter().any(|v| !keys.holds(v)))
+}
+/// True while the document has a received item that is stored but not applied.
+fn has_waiting(db: &Connection, id: DocumentId) -> Result<bool, Error> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mailbox.waiting WHERE doc=?1)",
+        [id.as_slice()],
+        |r| r.get(0),
+    )
+    .map_err(|_| Error::Database)
 }
 /// CONF-08: move a document's queued items to the routing-only quarantine
 /// (their text and history never leave the device). The recovery base stays.
@@ -191,9 +208,16 @@ pub enum ApplyResult {
     Applied(u64),
     Quarantined(u64),
     Gap,
+    /// The item cannot be applied yet and stays in the inbox; the cursor did
+    /// not move.
     PendingDependencies,
-    /// A pulled epoch or purge needs the user's review; notices were saved and
-    /// the cursor did not move.
+    /// The item cannot be applied yet (it depends on one not received, or
+    /// its content is not valid). It is kept apart and the cursor passed it;
+    /// only its document waits.
+    Waiting(u64),
+    /// A pulled epoch or purge needs the user's review. Notices were saved,
+    /// the item is kept apart and the cursor passed it: only its document
+    /// waits, and its later items queue behind it.
     NeedsReview(u64),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,6 +354,7 @@ pub(super) fn is_retired(db: &Connection, id: DocumentId) -> Result<bool, Error>
 }
 fn fence(db: &Connection, owner: [u8; 16], replica: Replica) -> Result<(), Error> {
     let i = identity(db)?;
+    check_versions(db)?;
     if i.owner != owner || i.device != replica.device_id || i.peer != replica.peer_id {
         return Err(Error::RestoreRequired);
     }
@@ -447,6 +472,14 @@ impl SyncStore {
     CREATE TABLE IF NOT EXISTS sync_forget(doc BLOB PRIMARY KEY,item BLOB,epoch BLOB,revision BLOB,frontiers BLOB,snapshot BLOB) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS mailbox.snapshot_inflight(item BLOB PRIMARY KEY,doc BLOB NOT NULL,device BLOB NOT NULL,version INTEGER NOT NULL,epoch BLOB NOT NULL,covers BLOB NOT NULL,ciphertext BLOB NOT NULL) WITHOUT ROWID;
     DELETE FROM mailbox.outbox_order WHERE item NOT IN (SELECT item FROM mailbox.outbox);").map_err(|_| Error::Database)?;
+        // Additive: received items that cannot be applied yet, kept apart so
+        // the cursor can pass them and other documents keep syncing. `reason`
+        // says what a row waits for; `origin` is 1 for a row a checkpoint
+        // wrote. `seq` is empty only for a row that has no item of its own.
+        // The table is empty until the first such item; storing one moves
+        // both layout versions to 2 (see `known_schema`).
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS mailbox.waiting(n INTEGER PRIMARY KEY AUTOINCREMENT,doc BLOB NOT NULL,seq BLOB UNIQUE,reason INTEGER NOT NULL,origin INTEGER NOT NULL DEFAULT 0,item BLOB,device BLOB,version INTEGER,kind INTEGER NOT NULL,epoch BLOB NOT NULL,covers BLOB,ciphertext BLOB NOT NULL);
+    CREATE INDEX IF NOT EXISTS mailbox.waiting_doc ON waiting(doc,n);").map_err(|_| Error::Database)?;
         // Additive (P4.5): KEY-03 keeps received items that did not decrypt or
         // verify, whole and apart from the superseded quarantine. A store from
         // before this table also drops the text of superseded items (CONF-08).
@@ -517,6 +550,7 @@ impl SyncStore {
                     OR EXISTS(SELECT 1 FROM mailbox.inbox)
                     OR EXISTS(SELECT 1 FROM mailbox.handled)
                     OR EXISTS(SELECT 1 FROM mailbox.unverified)
+                    OR EXISTS(SELECT 1 FROM mailbox.waiting)
                     OR EXISTS(SELECT 1 FROM mailbox.snapshot_inflight)
                     OR EXISTS(SELECT 1 FROM mailbox.outbox o LEFT JOIN mailbox.outbox_order q
                         ON o.item=q.item WHERE coalesce(q.sent,1)<>0)
@@ -563,6 +597,10 @@ impl SyncStore {
     /// ones are not queued, and the epoch carries their result instead. The
     /// epoch item is made after a pull ([`Self::prepare_forgets`]). Asking
     /// again while a request waits changes nothing.
+    ///
+    /// A document with a received item that is not applied yet answers
+    /// [`Error::Unseen`]: its epoch could not be made, and the request would
+    /// keep the document's edits on this device for as long as the item waits.
     pub fn request_forget(&mut self, id: DocumentId, expected: u64) -> Result<(), Error> {
         let tx = self
             .store
@@ -582,6 +620,9 @@ impl SyncStore {
             return Err(Error::InvalidSequence);
         }
         if !forget_pending(&tx, id)? {
+            if has_waiting(&tx, id)? {
+                return Err(Error::Unseen);
+            }
             fence_queued(&tx, id)?;
             tx.execute("INSERT INTO sync_forget(doc) VALUES(?1)", [id.as_slice()])
                 .map_err(|_| Error::Database)?;
@@ -592,9 +633,70 @@ impl SyncStore {
     pub fn forget_requested(&self, id: DocumentId) -> Result<bool, Error> {
         forget_pending(&self.store.db, id)
     }
+    /// Try again what waits: a transition under review (the local work that
+    /// stood in its way may be gone) and what queued behind it. Each
+    /// document is its own transaction; one that cannot move stays as it is.
+    pub fn retry_waiting(&mut self, amk: &[u8; 32], version: u32, now: u64) -> Result<(), Error> {
+        if !has_table(&self.store.db, "mailbox", "waiting")? {
+            return Ok(());
+        }
+        let keys = &Ring::new(amk, version, &self.keys);
+        let parts = (self.store.replica, self.store.budget, self.store.owner);
+        let docs: Vec<Vec<u8>> = self
+            .store
+            .db
+            .prepare("SELECT DISTINCT doc FROM mailbox.waiting ORDER BY doc")
+            .map_err(|_| Error::Database)?
+            .query_map([], |r| r.get(0))
+            .map_err(|_| Error::Database)?
+            .collect::<Result<_, _>>()
+            .map_err(|_| Error::Database)?;
+        for doc in docs {
+            let tx = self
+                .store
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| Error::Database)?;
+            fence(&tx, self.store.owner, self.store.replica)?;
+            settle_quietly(&tx, array(doc)?, None, parts, keys, Some(now))?;
+            tx.commit().map_err(|_| Error::Database)?;
+        }
+        Ok(())
+    }
+    /// Documents with an epoch or purge that waits for the user's review.
+    pub fn waiting_reviews(&self) -> Result<u64, Error> {
+        if !has_table(&self.store.db, "mailbox", "waiting")? {
+            return Ok(0);
+        }
+        let n: i64 = self
+            .store
+            .db
+            .query_row(
+                &format!(
+                    "SELECT count(DISTINCT doc) FROM mailbox.waiting WHERE reason={WAIT_REVIEW}"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| Error::Database)?;
+        u64::try_from(n).map_err(|_| Error::Database)
+    }
+    /// Received items kept until they can be applied. Counts only.
+    pub fn waiting_items(&self) -> Result<u64, Error> {
+        if !has_table(&self.store.db, "mailbox", "waiting")? {
+            return Ok(0);
+        }
+        let n: i64 = self
+            .store
+            .db
+            .query_row("SELECT count(*) FROM mailbox.waiting", [], |r| r.get(0))
+            .map_err(|_| Error::Database)?;
+        u64::try_from(n).map_err(|_| Error::Database)
+    }
     /// Forget requests still waiting for their epoch to be stored (sync-v1
     /// §5.7): not made yet (no pull since, a document holding an item this
-    /// device cannot read, a full queue) or sent and not answered.
+    /// device cannot read or has not applied, a full queue) or sent and not
+    /// answered.
     pub fn forget_requests(&self) -> Result<u64, Error> {
         if !has_table(&self.store.db, "main", "sync_forget")? {
             return Ok(0);
@@ -1129,16 +1231,67 @@ impl SyncStore {
             bytes,
         };
         let parts = (self.store.replica, self.store.budget, self.store.owner);
-        let old = row(&tx, packet.doc_id)?;
-        let retired = is_retired(&tx, packet.doc_id)?;
-        // Waiting is pointless for a document with an unverified item: what
-        // the item would have provided never arrives (a later snapshot does).
-        let pending = |tx: rusqlite::Transaction<'_>, hook: &mut dyn FnMut(u8)| {
-            if blocked(&tx, packet.doc_id)? {
-                unverified(&tx, seq, &item)?;
-                return finish(tx, seq, &item, Step::Quarantined, hook);
+        let doc = packet.doc_id;
+        let change = kind == sync_item_v1::Kind::Change;
+        // A document that waits for a transition (an epoch or purge under
+        // review, or a newer epoch whose start has not arrived) takes its
+        // later items in order, behind it. A purge and the start of a newer
+        // epoch are transitions themselves and are handled below.
+        if kind != sync_item_v1::Kind::Purge && queues(&tx, doc)? {
+            // Rows a finished transition left behind go first.
+            settle_quietly(&tx, doc, None, parts, keys, created_at)?;
+            let newer = !change && row(&tx, doc)?.is_some_and(|x| x.0 < packet.epoch);
+            if !newer && queues(&tx, doc)? {
+                if !keep_waiting(&tx, seq, &item, WAIT_BEHIND, !change)? {
+                    return Ok(ApplyResult::PendingDependencies);
+                }
+                if let Some(covers) = item.context.covers_up_to_seq {
+                    // One snapshot waits per document, not one for every
+                    // compaction another device makes meanwhile.
+                    shelve(
+                        &tx,
+                        &format!(
+                            "doc=?1 AND reason={WAIT_BEHIND} AND kind={} AND epoch<=?2 AND seq<=?3",
+                            sync_item_v1::Kind::Snapshot as u8
+                        ),
+                        &[&doc, &packet.epoch.to_be_bytes(), &covers.to_be_bytes()],
+                    )?;
+                }
+                return finish(tx, seq, &item, Step::Waiting, &mut hook);
             }
-            Ok(ApplyResult::PendingDependencies)
+        }
+        let old = row(&tx, doc)?;
+        let retired = is_retired(&tx, doc)?;
+        // The item's own content, merged into its document: applied, kept
+        // apart, or (`None`, no room) left in the inbox. `aside`: waiting is
+        // pointless for a document with an unverified item, because what the
+        // item would have provided never arrives (a later snapshot does).
+        let absorb = |tx: &Connection, aside: bool| -> Result<Option<Step>, Error> {
+            match merge_whole(tx, &packet, parts, keys, seq) {
+                Ok(true) => Ok(Some(Step::Applied)),
+                Ok(false) if aside && blocked(tx, doc)? => {
+                    unverified(tx, seq, &item)?;
+                    Ok(Some(Step::Quarantined))
+                }
+                // Only this item waits: the cursor passes it and the other
+                // documents, and the independent items of this one, go on.
+                Ok(false) if keep_waiting(tx, seq, &item, WAIT_DEPENDENCIES, false)? => {
+                    Ok(Some(Step::Waiting))
+                }
+                Ok(false) => Ok(None),
+                // Refused, and the fault is the item's own: it is kept and
+                // marked. Any other failure (this device's document, its
+                // recovery base, a limit) says nothing about the item and
+                // stays an error, so the item is tried again.
+                Err(Error::InvalidDocument) if undecodable(&packet) => {
+                    if !keep_waiting(tx, seq, &item, WAIT_UNAPPLIED, false)? {
+                        return Ok(None);
+                    }
+                    unapplied(tx, &item)?;
+                    Ok(Some(Step::Waiting))
+                }
+                Err(e) => Err(e),
+            }
         };
         // sync-v1 §5.7: this device's own forget epoch, pulled back before its
         // answer was seen (lost, or held back with its record): it completes the
@@ -1148,27 +1301,28 @@ impl SyncStore {
         } else {
             OwnEpoch::NotOwn
         };
+        // The document's epoch moved although the item itself waits.
+        let mut moved = false;
         let step = if own_epoch == OwnEpoch::Completed {
             Step::Applied
         } else if own_epoch == OwnEpoch::Review {
-            // Н18: not installed, so the cursor must not pass it.
             Step::Review
         } else if kind == sync_item_v1::Kind::Purge {
             let at = created_at.ok_or(Error::WrongEpoch)?;
             if retired {
                 // Purged here too: a retired document queues nothing but its
                 // own purge marker, which is now redundant (sync-v1 §5.7).
-                note_dropped(&tx, packet.doc_id)?;
+                note_dropped(&tx, doc)?;
                 for sql in [
                     "DELETE FROM mailbox.outbox_kind WHERE item IN (SELECT item FROM mailbox.outbox WHERE doc=?1)",
                     "DELETE FROM mailbox.outbox_order WHERE item IN (SELECT item FROM mailbox.outbox WHERE doc=?1)",
                     "DELETE FROM mailbox.outbox WHERE doc=?1",
                 ] {
-                    tx.execute(sql, [packet.doc_id.as_slice()])
+                    tx.execute(sql, [doc.as_slice()])
                         .map_err(|_| Error::Database)?;
                 }
                 Step::Applied
-            } else if purge_received(&tx, packet.doc_id, old, parts, keys, at)? {
+            } else if purge_received(&tx, doc, old, parts, keys, at)? {
                 Step::Applied
             } else {
                 Step::Review
@@ -1178,7 +1332,7 @@ impl SyncStore {
             tx.execute(
                 "INSERT INTO mailbox.quarantine(doc,item,device,version,kind,epoch,covers,ciphertext) VALUES(?1,?2,?3,?4,?5,?6,?7,X'')",
                 params![
-                    packet.doc_id.as_slice(),
+                    doc.as_slice(),
                     item.context.item_id.as_slice(),
                     item.context.device_id.as_slice(),item.context.key_version,item.context.kind as u8,item.context.epoch.to_be_bytes().as_slice(),item.context.covers_up_to_seq.map(|v|v.to_be_bytes().to_vec()),
                 ],
@@ -1186,7 +1340,7 @@ impl SyncStore {
             .map_err(|_| Error::Database)?;
             notice(
                 &tx,
-                packet.doc_id,
+                doc,
                 None,
                 packet.epoch,
                 old.as_ref().map_or(packet.epoch, |x| x.0),
@@ -1196,35 +1350,72 @@ impl SyncStore {
             Step::Quarantined
         } else if let Some(current) = old.filter(|x| x.0 < packet.epoch) {
             let at = created_at.ok_or(Error::WrongEpoch)?;
-            let start = if kind == sync_item_v1::Kind::Change {
+            let start = if change {
                 epoch_start(&tx, &packet, seq, self.store.owner, keys)?
             } else {
                 Some(packet.clone())
             };
-            let Some(start) = start else {
-                return pending(tx, &mut hook);
-            };
-            if !install_epoch(&tx, &start, current, parts, keys, at)? {
-                Step::Review
-            } else if kind == sync_item_v1::Kind::Change && !merge(&tx, &packet, parts, keys, seq)?
-            {
-                return Ok(ApplyResult::PendingDependencies);
-            } else {
-                Step::Applied
+            match start {
+                None if blocked(&tx, doc)? => {
+                    unverified(&tx, seq, &item)?;
+                    Step::Quarantined
+                }
+                // The start of its epoch has not arrived: it waits for it.
+                None if keep_waiting(&tx, seq, &item, WAIT_START, false)? => Step::Waiting,
+                None => return Ok(ApplyResult::PendingDependencies),
+                Some(start) => {
+                    if !install_epoch(&tx, &start, current, parts, keys, at)? {
+                        if !change {
+                            Step::Review
+                        } else if keep_waiting(&tx, seq, &item, WAIT_START, false)? {
+                            // Its start is still in the inbox and asks for
+                            // the review itself when its turn comes.
+                            Step::Waiting
+                        } else {
+                            return Ok(ApplyResult::PendingDependencies);
+                        }
+                    } else if change {
+                        moved = true;
+                        match absorb(&tx, false)? {
+                            Some(step) => step,
+                            None => return Ok(ApplyResult::PendingDependencies),
+                        }
+                    } else {
+                        Step::Applied
+                    }
+                }
             }
-        } else if merge(&tx, &packet, parts, keys, seq)? {
-            Step::Applied
         } else {
-            return pending(tx, &mut hook);
+            match absorb(&tx, true)? {
+                Some(step) => step,
+                None => return Ok(ApplyResult::PendingDependencies),
+            }
         };
         if step == Step::Review {
-            // Notices only; the cursor stays so nothing is skipped (as a
-            // NeedsReview checkpoint).
-            tx.commit().map_err(|_| Error::Database)?;
-            return Ok(ApplyResult::NeedsReview(seq));
+            // The item is kept and the cursor passes it: only this document
+            // waits for the user. A transition is never refused for room.
+            keep_waiting(&tx, seq, &item, WAIT_REVIEW, true)?;
+            if kind != sync_item_v1::Kind::Purge {
+                // One start waits per document: this one, an epoch or a
+                // later snapshot of it, replaces an earlier one.
+                shelve(
+                    &tx,
+                    &format!(
+                        "doc=?1 AND reason={WAIT_REVIEW} AND kind<>{} AND epoch<=?2 AND seq<>?3",
+                        sync_item_v1::Kind::Purge as u8
+                    ),
+                    &[&doc, &packet.epoch.to_be_bytes(), &seq.to_be_bytes()],
+                )?;
+            }
         }
         if step == Step::Applied {
-            count_for_compaction(&tx, packet.doc_id, kind, item.ciphertext.len())?;
+            count_for_compaction(&tx, doc, kind, item.ciphertext.len())?;
+        }
+        if step == Step::Applied || moved {
+            let covers = (kind == sync_item_v1::Kind::Snapshot && step == Step::Applied)
+                .then_some(item.context.covers_up_to_seq)
+                .flatten();
+            settle_quietly(&tx, doc, covers, parts, keys, created_at)?;
         }
         finish(tx, seq, &item, step, &mut hook)
     }
@@ -1268,6 +1459,342 @@ impl SyncStore {
         finish(tx, seq, &item, Step::Quarantined, &mut |_| {})?;
         Ok(Some(seq))
     }
+}
+/// Why a row of `mailbox.waiting` waits.
+const WAIT_DEPENDENCIES: u8 = 1;
+/// An epoch or purge that needs the user's review.
+const WAIT_REVIEW: u8 = 2;
+/// Queued, in order, behind a transition of its document.
+const WAIT_BEHIND: u8 = 3;
+/// A change of a newer epoch whose start has not arrived.
+const WAIT_START: u8 = 4;
+const WAIT_UNAPPLIED: u8 = 6;
+/// Room for received items that wait: rows, and their ciphertext in total.
+const WAITING_ROWS: i64 = 1024;
+const WAITING_BYTES: i64 = 64 << 20;
+/// Run `f` so that it leaves nothing behind when it fails.
+fn whole<T>(tx: &Connection, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    tx.execute_batch("SAVEPOINT item")
+        .map_err(|_| Error::Database)?;
+    let done = f();
+    tx.execute_batch(if done.is_ok() {
+        "RELEASE item"
+    } else {
+        "ROLLBACK TO item; RELEASE item"
+    })
+    .map_err(|_| Error::Database)?;
+    done
+}
+/// [`merge`], leaving nothing behind when the item's content is refused.
+fn merge_whole(
+    tx: &Connection,
+    packet: &Packet,
+    parts: Parts,
+    keys: &Ring,
+    seq: u64,
+) -> Result<bool, Error> {
+    whole(tx, || merge(tx, packet, parts, keys, seq))
+}
+/// True when the item's bytes are not a document update at all. Only then
+/// is a refused merge the item's own fault.
+fn undecodable(packet: &Packet) -> bool {
+    loro::LoroDoc::new().import(&packet.bytes).is_err()
+}
+/// Keep a received item apart until it can be applied. False when there is
+/// no room (never when `must`). The first kept item moves both layout versions to 2, in the
+/// caller's transaction: a build from before this table reads the cursor as
+/// "applied up to here" and must not open such a store.
+fn keep_waiting(
+    tx: &Connection,
+    seq: u64,
+    item: &EncryptedItem,
+    reason: u8,
+    must: bool,
+) -> Result<bool, Error> {
+    let (rows, bytes): (i64, i64) = tx
+        .query_row(
+            "SELECT count(*),coalesce(sum(length(ciphertext)),0) FROM mailbox.waiting",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| Error::Database)?;
+    let size = i64::try_from(item.ciphertext.len()).map_err(|_| Error::Database)?;
+    // An epoch, snapshot or purge is the way out of waiting: never refused.
+    if !must && (rows >= WAITING_ROWS || bytes.saturating_add(size) > WAITING_BYTES) {
+        return Ok(false);
+    }
+    let c = &item.context;
+    tx.execute(
+        "INSERT INTO mailbox.waiting(doc,seq,reason,origin,item,device,version,kind,epoch,covers,ciphertext) VALUES(?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            c.doc_id.as_slice(),
+            seq.to_be_bytes().as_slice(),
+            reason,
+            c.item_id.as_slice(),
+            c.device_id.as_slice(),
+            c.key_version,
+            c.kind as u8,
+            c.epoch.to_be_bytes().as_slice(),
+            c.covers_up_to_seq.map(|v| v.to_be_bytes().to_vec()),
+            &item.ciphertext
+        ],
+    )
+    .map_err(|_| Error::Database)?;
+    tx.execute_batch("PRAGMA main.user_version=2; PRAGMA mailbox.user_version=2;")
+        .map_err(|_| Error::Database)?;
+    Ok(true)
+}
+fn unapplied(tx: &Connection, item: &EncryptedItem) -> Result<(), Error> {
+    let c = &item.context;
+    notice(
+        tx,
+        c.doc_id,
+        None,
+        c.epoch,
+        c.epoch,
+        Some(RecoveryReason::Unapplied),
+        &[],
+    )
+}
+/// Waiting rows a newer state has replaced leave without their text, as
+/// superseded items do.
+fn shelve(tx: &Connection, rule: &str, bounds: &[&[u8]]) -> Result<(), Error> {
+    tx.execute(
+        &format!("INSERT INTO mailbox.quarantine(doc,item,device,version,kind,epoch,covers,ciphertext) SELECT doc,item,device,version,kind,epoch,covers,X'' FROM mailbox.waiting WHERE item IS NOT NULL AND {rule}"),
+        rusqlite::params_from_iter(bounds),
+    )
+    .map_err(|_| Error::Database)?;
+    tx.execute(
+        &format!("DELETE FROM mailbox.waiting WHERE {rule}"),
+        rusqlite::params_from_iter(bounds),
+    )
+    .map_err(|_| Error::Database)?;
+    Ok(())
+}
+/// True while the document waits for a transition: its later items queue.
+fn queues(tx: &Connection, doc: DocumentId) -> Result<bool, Error> {
+    tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM mailbox.waiting WHERE doc=?1 AND reason IN ({WAIT_REVIEW},{WAIT_BEHIND},{WAIT_START}))"),
+        [doc.as_slice()],
+        |r| r.get(0),
+    )
+    .map_err(|_| Error::Database)
+}
+fn waiting_seqs(tx: &Connection, doc: DocumentId, rule: &str) -> Result<Vec<u64>, Error> {
+    let rows: Vec<Vec<u8>> = tx
+        .prepare(&format!(
+            "SELECT seq FROM mailbox.waiting WHERE doc=?1 AND seq IS NOT NULL AND {rule}"
+        ))
+        .map_err(|_| Error::Database)?
+        .query_map([doc.as_slice()], |r| r.get(0))
+        .map_err(|_| Error::Database)?
+        .collect::<Result<_, _>>()
+        .map_err(|_| Error::Database)?;
+    rows.into_iter().map(number).collect()
+}
+fn set_reason(tx: &Connection, seq: u64, reason: u8) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE mailbox.waiting SET reason=?2 WHERE seq=?1",
+        params![seq.to_be_bytes().as_slice(), reason],
+    )
+    .map_err(|_| Error::Database)?;
+    Ok(())
+}
+fn drop_waiting(tx: &Connection, seq: u64) -> Result<(), Error> {
+    tx.execute(
+        "DELETE FROM mailbox.waiting WHERE seq=?1",
+        [seq.to_be_bytes().as_slice()],
+    )
+    .map_err(|_| Error::Database)?;
+    Ok(())
+}
+/// [`settle`] for a caller whose own work must not fail with it: a full
+/// queue (a transition has unsent work to carry) leaves the rows as they
+/// were, to be tried again.
+fn settle_quietly(
+    tx: &Connection,
+    doc: DocumentId,
+    covers: Option<u64>,
+    parts: Parts,
+    keys: &Ring,
+    at: Option<u64>,
+) -> Result<(), Error> {
+    tx.execute_batch("SAVEPOINT settle")
+        .map_err(|_| Error::Database)?;
+    let done = settle(tx, doc, covers, parts, keys, at);
+    tx.execute_batch(if done.is_ok() {
+        "RELEASE settle"
+    } else {
+        "ROLLBACK TO settle; RELEASE settle"
+    })
+    .map_err(|_| Error::Database)?;
+    match done {
+        Err(Error::QueueFull) => Ok(()),
+        other => other,
+    }
+}
+/// After the document changed, or when asked to try again: apply the waiting
+/// items that now can be applied and drop the ones the new state replaced.
+/// `covers` is the `coversUpToSeq` of a snapshot that was just applied; `at`
+/// is the clock a transition needs (without one, transitions are left).
+///
+/// Order within the document: a purge, then an epoch under review, then the
+/// rest as they arrived. While a transition still needs the user, nothing
+/// behind it is touched. Each row is tried alone against the stored
+/// document, so memory does not grow with the number of rows. An item of
+/// another epoch never reaches `merge`, which would refuse it as invalid.
+fn settle(
+    tx: &Connection,
+    doc: DocumentId,
+    covers: Option<u64>,
+    parts: Parts,
+    keys: &Ring,
+    at: Option<u64>,
+) -> Result<(), Error> {
+    if !has_waiting(tx, doc)? {
+        return Ok(());
+    }
+    let purge = sync_item_v1::Kind::Purge as u8;
+    let open = |seq: u64| -> Result<Option<(EncryptedItem, Packet)>, Error> {
+        let Some(item) = queued_row(tx, "mailbox.waiting", seq, parts.2)? else {
+            return Ok(None);
+        };
+        let Ok(bytes) = keys.open(&item.context, &item.ciphertext) else {
+            return Ok(None);
+        };
+        let packet = Packet {
+            doc_id: doc,
+            epoch: item.context.epoch,
+            bytes,
+        };
+        Ok(Some((item, packet)))
+    };
+    // A row whose content is refused is kept, marked, and not tried again.
+    let refuse = |seq: u64, item: &EncryptedItem| -> Result<(), Error> {
+        set_reason(tx, seq, WAIT_UNAPPLIED)?;
+        unapplied(tx, item)
+    };
+    let epoch = loop {
+        if is_retired(tx, doc)? {
+            // Purged: nothing of the document is kept.
+            tx.execute("DELETE FROM mailbox.waiting WHERE doc=?1", [doc.as_slice()])
+                .map_err(|_| Error::Database)?;
+            return Ok(());
+        }
+        let Some((epoch, _, _)) = row(tx, doc)? else {
+            return Ok(());
+        };
+        let e = epoch.to_be_bytes();
+        // The server deletes the items of an older epoch (sync-v1 §5.1), and
+        // the epoch item of the installed epoch has nothing left to do.
+        shelve(tx, "doc=?1 AND epoch<?2", &[&doc, &e])?;
+        shelve(
+            tx,
+            &format!(
+                "doc=?1 AND epoch=?2 AND kind={}",
+                sync_item_v1::Kind::Epoch as u8
+            ),
+            &[&doc, &e],
+        )?;
+        let mut again = false;
+        for seq in waiting_seqs(
+            tx,
+            doc,
+            &format!("reason={WAIT_REVIEW} ORDER BY kind<>{purge},n"),
+        )? {
+            let (Some(at), Some((item, packet))) = (at, open(seq)?) else {
+                return Ok(());
+            };
+            let current = row(tx, doc)?;
+            let done = whole(tx, || {
+                if item.context.kind == sync_item_v1::Kind::Purge {
+                    purge_received(tx, doc, current, parts, keys, at)
+                } else {
+                    let current = current.ok_or(Error::InvalidDocument)?;
+                    install_epoch(tx, &packet, current, parts, keys, at)
+                }
+            });
+            match done {
+                Ok(true) => {
+                    drop_waiting(tx, seq)?;
+                    count_for_compaction(tx, doc, item.context.kind, item.ciphertext.len())?;
+                    again = true;
+                    break;
+                }
+                // Still the user's call: nothing behind it moves.
+                Ok(false) => return Ok(()),
+                Err(Error::InvalidDocument) if undecodable(&packet) => refuse(seq, &item)?,
+                // Not the item's fault: it stays as it is, to be tried again.
+                Err(Error::InvalidDocument) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        if again {
+            continue;
+        }
+        for seq in waiting_seqs(
+            tx,
+            doc,
+            &format!("reason IN ({WAIT_DEPENDENCIES},{WAIT_BEHIND},{WAIT_START}) ORDER BY n"),
+        )? {
+            let Some((item, packet)) = open(seq)? else {
+                continue;
+            };
+            let kind = item.context.kind;
+            if packet.epoch > epoch {
+                // A change waits for the start of its epoch; a start that
+                // queued behind another transition is one itself.
+                let (false, Some(at)) = (kind == sync_item_v1::Kind::Change, at) else {
+                    continue;
+                };
+                let current = row(tx, doc)?.ok_or(Error::InvalidDocument)?;
+                match whole(tx, || install_epoch(tx, &packet, current, parts, keys, at)) {
+                    Ok(true) => {
+                        drop_waiting(tx, seq)?;
+                        count_for_compaction(tx, doc, kind, item.ciphertext.len())?;
+                        again = true;
+                        break;
+                    }
+                    Ok(false) => {
+                        set_reason(tx, seq, WAIT_REVIEW)?;
+                        return Ok(());
+                    }
+                    Err(Error::InvalidDocument) if undecodable(&packet) => refuse(seq, &item)?,
+                    Err(Error::InvalidDocument) => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
+            match merge_whole(tx, &packet, parts, keys, seq) {
+                Ok(true) => {
+                    drop_waiting(tx, seq)?;
+                    count_for_compaction(tx, doc, kind, item.ciphertext.len())?;
+                    again = true;
+                }
+                // It no longer queues behind anything: it waits alone.
+                Ok(false) => set_reason(tx, seq, WAIT_DEPENDENCIES)?,
+                Err(Error::InvalidDocument) if undecodable(&packet) => refuse(seq, &item)?,
+                Err(Error::InvalidDocument) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if !again {
+            break e;
+        }
+    };
+    // A snapshot replaces the refused items it covers. It does not replace
+    // a change that still waits for another: a snapshot that holds the
+    // change made the try above succeed, and one that does not (its author
+    // put the change aside) proves nothing, so the change stays until what
+    // it needs arrives or an epoch or purge of the document replaces it.
+    if let Some(covers) = covers {
+        shelve(
+            tx,
+            &format!("doc=?1 AND epoch<=?2 AND seq<=?3 AND reason={WAIT_UNAPPLIED}"),
+            &[&doc, &epoch, &covers.to_be_bytes()],
+        )?;
+    }
+    Ok(())
 }
 fn blocked(tx: &Connection, doc: DocumentId) -> Result<bool, Error> {
     tx.query_row(
@@ -1345,10 +1872,11 @@ fn finish(
         hook(3);
         tx.commit().map_err(|_| Error::Database)?;
         hook(4);
-        Ok(if step == Step::Quarantined {
-            ApplyResult::Quarantined(seq)
-        } else {
-            ApplyResult::Applied(seq)
+        Ok(match step {
+            Step::Quarantined => ApplyResult::Quarantined(seq),
+            Step::Waiting => ApplyResult::Waiting(seq),
+            Step::Review => ApplyResult::NeedsReview(seq),
+            Step::Applied => ApplyResult::Applied(seq),
         })
     }
 }
@@ -1452,7 +1980,9 @@ impl SyncStore {
             return Ok(ResetResult::NeedsReview);
         }
         for p in plans {
+            let id = p.id;
             apply_reset(&tx, p, keys, self.store.owner)?;
+            settle_quietly(&tx, id, Some(c.covers), parts, keys, Some(created_at))?;
         }
         hook(1);
         finish_reset(&tx, c.covers, self.store.owner, &mut hook)?;
@@ -1539,6 +2069,8 @@ impl SyncStore {
             return Ok(DocumentReset::NeedsReview);
         }
         apply_reset(&tx, p, keys, self.store.owner)?;
+        let covered = snapshot.and_then(|item| item.context.covers_up_to_seq);
+        settle_quietly(&tx, id, covered, parts, keys, Some(created_at))?;
         tx.commit().map_err(|_| Error::Database)?;
         Ok(DocumentReset::Installed)
     }
@@ -1637,6 +2169,7 @@ enum Step {
     Applied,
     Quarantined,
     Review,
+    Waiting,
 }
 /// The state that starts `packet`'s newer epoch, when its `epoch` item was
 /// compacted into a later snapshot of that epoch (seq order then puts newer
@@ -1782,6 +2315,9 @@ impl MailboxTransport {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Error::Database)?;
+        // This handle sees only the mailbox file: a layout it does not know
+        // must stop it even when the file changed after it was opened.
+        schema_version(&tx, "main")?;
         let handled: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT digest FROM handled WHERE seq=?1",

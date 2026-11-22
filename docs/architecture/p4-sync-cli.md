@@ -72,12 +72,27 @@ stored).
   item of the same record that depends on it is put there too; a later
   snapshot of the record restores it. Nothing in that quarantine is applied or
   deleted by sync (a purge of the record erases it).
+- **Waiting items**: a change that depends on one not received yet (or whose
+  content is refused) is kept apart, encrypted, and the cursor passes it: the
+  other records, and the independent changes of the same record, keep
+  syncing. It is applied as soon as what it needs arrives. A snapshot that
+  covers it only if it then applies, or a newer epoch of the record
+  replaces it, and a purge removes it. A pulled epoch or purge that needs the
+  user's review waits the same way: only its record stops, its later items
+  queue behind it in order, and each round tries it again. A newer epoch, or
+  a later snapshot of it, takes the place of the one that waited. An item
+  refused because of this device's own state (its stored record, its
+  recovery base) is not kept: the round fails and the item is tried again. While a record has one, this device neither compacts, forgets nor
+  purges it. A profile that has ever kept such an item is no longer opened by
+  builds from before this behaviour. At most 1024 items and 64 MiB wait; past
+  that, such an item stays in the inbox and applying stops until there is
+  room.
 - **Compaction** (STO-05, SYNC-07): a document with more than 200 applied
   changes or 256 KiB of change ciphertext since its last snapshot or epoch gets
   a snapshot covering the cursor, uploaded through `/sync/v1/snapshot`. Only
   when the local state is exactly the applied log: no unsent or unacknowledged
   own work, every own item pulled back, no waiting forget request and no item
-  put aside for a missing key version.
+  put aside for a missing key version or kept waiting.
 - **Large items** (STO-06): an item whose envelope would exceed the 1 MiB
   inline limit is sealed as a class-2 `PTB1` stream with a random blob id
   (bound into every record's AAD) and stored locally as `PTL1 || blobId ||
@@ -204,7 +219,9 @@ stored).
   copies of it are erased; a `purge` marker with only the record id is sent.
   A sync round does the same for records 30 days in the trash. A record with
   an item this device has not seen (put aside for a missing key version, or
-  received and not yet applied) is refused with `E_PURGE_UNSEEN`.
+  received and not yet applied) is refused with `E_PURGE_UNSEEN`. `privatale forget`
+  answers `E_FORGET_UNSEEN` for a record with a received item that is stored
+  but not applied yet.
 - `privatale notices`: sync notices (conflict copies, purged records) as JSON
   ids, epochs and reason; no record text.
 

@@ -230,6 +230,7 @@ impl Store {
         }
         attach(&db, dir)?;
         check_mailbox(&db, "mailbox", owner)?;
+        check_versions(&db)?;
         check_pair(&db, identity.pair_id)?;
         Ok(Self {
             db,
@@ -266,11 +267,13 @@ impl Store {
         }
         attach(&db, dir)?;
         check_mailbox(&db, "mailbox", owner)?;
+        check_versions(&db)?;
         check_pair(&db, old.pair_id)?;
         let peer = new_peer(old.peer)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Error::Database)?;
+        check_versions(&tx)?;
         // A second recovery/open cannot overwrite a concurrent recovery marker.
         let changed = tx
             .execute(
@@ -405,6 +408,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Error::Database)?;
         let current_identity = identity(&tx)?;
+        check_versions(&tx)?;
         if current_identity.owner != self.owner
             || current_identity.device != self.replica.device_id
             || current_identity.peer != self.replica.peer_id
@@ -700,13 +704,47 @@ fn attach(db: &Connection, dir: &Path) -> Result<(), Error> {
     }
     Ok(())
 }
-fn identity(db: &Connection) -> Result<Identity, Error> {
+/// Layout versions this build reads. Both files start at 1. They move to 2
+/// together, in one transaction, when the first received item is kept in
+/// `mailbox.waiting`: a build from before that table would read its cursor as
+/// "everything up to here is applied" and could make the server delete an
+/// item this device has only stored. That build refuses 2.
+fn known_schema(version: i64) -> bool {
+    (1..=2).contains(&version)
+}
+fn schema_version(db: &Connection, schema: &str) -> Result<i64, Error> {
+    // schema is an internal constant, never a caller-controlled SQL identifier.
     let version: i64 = db
-        .query_row("PRAGMA main.user_version", [], |r| r.get(0))
+        .query_row(&format!("PRAGMA {schema}.user_version"), [], |r| r.get(0))
         .map_err(|_| Error::Database)?;
-    if version != 1 {
+    if !known_schema(version) {
         return Err(Error::InvalidSchema);
     }
+    Ok(version)
+}
+/// The two files are always written together, so their versions agree. Every
+/// writing transaction checks this, so a handle opened earlier stops as soon
+/// as either file is ahead of it or of the other. Outside a transaction the
+/// two reads share one, so a move of both versions is never seen half done.
+fn check_versions(db: &Connection) -> Result<(), Error> {
+    let read = || -> Result<bool, Error> {
+        Ok(schema_version(db, "main")? == schema_version(db, "mailbox")?)
+    };
+    let same = if db.is_autocommit() {
+        let tx = db.unchecked_transaction().map_err(|_| Error::Database)?;
+        let same = read()?;
+        tx.commit().map_err(|_| Error::Database)?;
+        same
+    } else {
+        read()?
+    };
+    if !same {
+        return Err(Error::InvalidSchema);
+    }
+    Ok(())
+}
+fn identity(db: &Connection) -> Result<Identity, Error> {
+    schema_version(db, "main")?;
     let (owner, device, marker, peer, pair_id) = db
         .query_row(
             "SELECT owner,device,marker,peer,pair_id FROM identity WHERE id=1",
@@ -737,13 +775,7 @@ fn identity(db: &Connection) -> Result<Identity, Error> {
     })
 }
 fn check_mailbox(db: &Connection, schema: &str, owner: [u8; 16]) -> Result<(), Error> {
-    // schema is an internal constant, never a caller-controlled SQL identifier.
-    let version: i64 = db
-        .query_row(&format!("PRAGMA {schema}.user_version"), [], |r| r.get(0))
-        .map_err(|_| Error::Database)?;
-    if version != 1 {
-        return Err(Error::InvalidSchema);
-    }
+    schema_version(db, schema)?;
     let stored: Vec<u8> = db
         .query_row(
             &format!("SELECT owner FROM {schema}.identity WHERE id=1"),
@@ -1123,10 +1155,34 @@ mod tests {
             Err(Error::WrongMailbox)
         ));
         let store = b.open();
+        // One file ahead of the other is not a state this store writes.
         store.db.pragma_update(None, "user_version", 2_i64).unwrap();
         drop(store);
         assert!(matches!(
             Store::open(&b.db(), &DB_KEY, OWNER, DEVICE, MARKER, budget()),
+            Err(Error::InvalidSchema)
+        ));
+        let raise = |version: i64| {
+            let db = keyed(&b.db(), &DB_KEY).unwrap();
+            attach(&db, &b.db()).unwrap();
+            db.execute_batch(&format!(
+                "BEGIN IMMEDIATE; PRAGMA main.user_version={version}; PRAGMA mailbox.user_version={version}; COMMIT;"
+            ))
+            .unwrap();
+        };
+        raise(2);
+        let mut store = b.open();
+        let doc = entry(&store);
+        store.commit(&doc, None, &AMK, 1, 1).unwrap();
+        drop(store);
+        LockedMailbox::open(&b.db(), OWNER).unwrap();
+        raise(3);
+        assert!(matches!(
+            Store::open(&b.db(), &DB_KEY, OWNER, DEVICE, MARKER, budget()),
+            Err(Error::InvalidSchema)
+        ));
+        assert!(matches!(
+            LockedMailbox::open(&b.db(), OWNER),
             Err(Error::InvalidSchema)
         ));
     }

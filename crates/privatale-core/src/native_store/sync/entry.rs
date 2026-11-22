@@ -169,6 +169,7 @@ pub(super) fn reason_code(reason: Option<RecoveryReason>) -> i64 {
         Some(RecoveryReason::DeletedTarget) => 5,
         Some(RecoveryReason::ResourceLimit) => 6,
         Some(RecoveryReason::Unverified) => 7,
+        Some(RecoveryReason::Unapplied) => 8,
     }
 }
 pub(super) fn reason(code: i64) -> Result<Option<RecoveryReason>, Error> {
@@ -181,6 +182,7 @@ pub(super) fn reason(code: i64) -> Result<Option<RecoveryReason>, Error> {
         5 => Some(RecoveryReason::DeletedTarget),
         6 => Some(RecoveryReason::ResourceLimit),
         7 => Some(RecoveryReason::Unverified),
+        8 => Some(RecoveryReason::Unapplied),
         _ => return Err(Error::InvalidSchema),
     })
 }
@@ -861,6 +863,12 @@ impl SyncStore {
         let (epoch, bytes, revision) = row(&tx, id)?.ok_or(Error::StaleRevision)?;
         if revision != expected {
             return Err(Error::StaleRevision);
+        }
+        // The epoch below carries the cursor as its base: the server would
+        // delete an item this device has stored but not applied, or put
+        // aside without its key.
+        if !self.store.local && unseen_here(&tx, id, keys)? {
+            return Err(Error::Unseen);
         }
         let next = revision.checked_add(1).ok_or(Error::CounterExhausted)?;
         let mut entry = Entry::from_snapshot(
