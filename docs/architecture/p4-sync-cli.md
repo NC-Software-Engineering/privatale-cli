@@ -87,6 +87,17 @@ stored).
   builds from before this behaviour. At most 1024 items and 64 MiB wait; past
   that, such an item stays in the inbox and applying stops until there is
   room.
+- **Outgoing transition holds**: while a record waits for review of an epoch
+  or purge, or for the start of a newer epoch, its never-sent edits stay in
+  the outbox, but a never-sent purge marker is not held. An item already
+  sent gets another attempt if no definitive refusal was recorded while
+  the transition was waiting. A stale-epoch or purged-record refusal then
+  survives restarts: an edit still in the queue stops retrying without
+  blocking the device-progress check. A refusal before the transition is
+  pulled and one after it are both possible. The attempt count does not
+  distinguish earlier refusals from lost replies, so on a repeated attempt
+  a definitive hold allows the next progress check to adopt the server's
+  value once. Waiting for dependencies alone does not hold outgoing edits.
 - **Compaction** (STO-05, SYNC-07): a document with more than 200 applied
   changes or 256 KiB of change ciphertext since its last snapshot or epoch gets
   a snapshot covering the cursor, uploaded through `/sync/v1/snapshot`. Only

@@ -400,6 +400,10 @@ fn crash_child_helper() {
     };
     if mode == "apply" {
         s.apply_hook(&A, 1, None, hook).unwrap();
+    } else if mode == "refuse" {
+        let mailbox = LockedMailbox::open(&root.join("db"), O).unwrap();
+        let item = mailbox.queued().unwrap()[0].item.context.item_id;
+        s.refused_hook(item, Refusal::StaleEpoch, hook).unwrap();
     } else if mode == "forget" {
         let revision = s.load(ID).unwrap().unwrap().revision;
         s.forget_hook(ID, revision, &A, 1, hook).unwrap();
@@ -1751,7 +1755,7 @@ fn schema(s: &SyncStore) -> String {
 }
 #[test]
 fn the_disk_schema_is_the_recorded_one() {
-    const RECORDED: &str = "565c358479a91813e8d2a1339f04c64e41416fc1cbdafa40654cd7a261d8c2b2";
+    const RECORDED: &str = "190579a8e5ea3e849c1af002af09e9ba4ae41011588bb60578cfde679f8081c4";
     let f = Fixture::new();
     let mut s = f.create();
     let fresh = schema(&s);
@@ -2179,6 +2183,124 @@ fn under_review(f: &Fixture, s: &mut SyncStore) -> Entry {
     );
     r
 }
+#[test]
+fn outgoing_holds_require_a_transition_head_and_a_definitive_outcome() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    under_review(&f, &mut s);
+    let id = outbox(&f)[0].context.item_id;
+    let other =
+        Entry::create([42; 16], 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
+    s.local_commit(&other, None, &A, 1).unwrap();
+    let change_reason = |s: &SyncStore, reason: u8| {
+        s.store
+            .db
+            .execute("UPDATE mailbox.waiting SET reason=?1", [reason])
+            .unwrap();
+    };
+    for reason in [WAIT_DEPENDENCIES, WAIT_UNAPPLIED, WAIT_BEHIND] {
+        change_reason(&s, reason);
+        assert!(s.transition_holds().unwrap().is_empty(), "reason {reason}");
+    }
+    change_reason(&s, WAIT_START);
+    assert_eq!(s.transition_holds().unwrap(), BTreeSet::from([id]));
+    s.mark_sent(&[id]).unwrap();
+    assert!(s.transition_holds().unwrap().is_empty());
+    assert!(!s.refused(id, Refusal::BlobMissing).unwrap());
+    assert!(s.transition_holds().unwrap().is_empty());
+    assert!(!s.refused(id, Refusal::DocPurged).unwrap());
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(s.transition_holds().unwrap(), BTreeSet::from([id]));
+    change_reason(&s, WAIT_BEHIND);
+    assert!(s.transition_holds().unwrap().is_empty());
+    s.mark_sent(&[id]).unwrap();
+    change_reason(&s, WAIT_REVIEW);
+    assert!(
+        s.transition_holds().unwrap().is_empty(),
+        "new attempt unanswered"
+    );
+}
+
+#[test]
+fn a_never_sent_purge_is_not_a_transition_hold() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let mut d = s.load(ID).unwrap().unwrap();
+    d.entry.edit_at(5_000, |e| e.mark_deleted(5)).unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    let revision = s.load(ID).unwrap().unwrap().revision;
+    s.purge(ID, revision, &A, 1, 5).unwrap();
+    let queue = LockedMailbox::open(&f.path(), O).unwrap().queued().unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].item.context.kind, sync_item_v1::Kind::Purge);
+    assert!(!queue[0].sent);
+
+    // Seed the overlap directly: the public purge operation itself refuses
+    // records that already have waiting items.
+    let mut newer = remote(&e);
+    newer.forget_history().unwrap();
+    let later = delivery(&newer.snapshot().unwrap(), 2);
+    let tx = s.store.db.transaction().unwrap();
+    assert!(keep_waiting(&tx, later.seq, &later.item, WAIT_START, false).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    assert!(s.transition_holds().unwrap().is_empty());
+}
+
+#[test]
+fn killing_refusal_writer_keeps_hold_and_unsettled_marker_atomic() {
+    for phase in 1..=3 {
+        let f = Fixture::new();
+        let mut s = f.create();
+        under_review(&f, &mut s);
+        let id = outbox(&f)[0].context.item_id;
+        s.mark_sent(&[id]).unwrap();
+        s.mark_sent(&[id]).unwrap();
+        drop(s);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native_store::sync::tests::crash_child_helper"])
+            .env("PT_SYNC_CRASH", &f.0)
+            .env("PT_SYNC_PHASE", phase.to_string())
+            .env("PT_SYNC_MODE", "refuse")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !f.0.join("ready").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child exited in phase {phase}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "timed out in phase {phase}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let mut s = f.open();
+        let suspect: Option<Vec<u8>> = s
+            .store
+            .db
+            .query_row("SELECT suspect FROM sync_control WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(s.transition_holds().unwrap().contains(&id), phase == 3);
+        assert_eq!(suspect.is_some(), phase == 3);
+        assert_eq!(outbox(&f)[0].context.item_id, id);
+        if phase < 3 {
+            assert!(!s.refused(id, Refusal::StaleEpoch).unwrap());
+        }
+        assert_eq!(s.verify_device_progress(10), Ok(()));
+        assert_eq!(s.verify_device_progress(11), Err(Error::RestoreRequired));
+    }
+}
+
 fn give_base_back(s: &SyncStore) {
     s.store
         .db

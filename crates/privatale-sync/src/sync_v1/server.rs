@@ -405,6 +405,14 @@ impl MemoryServer {
         true
     }
 
+    /// Exercise a refusal after an unanswered write without changing device progress.
+    #[cfg(test)]
+    pub(crate) fn drop_retired_receipt(&mut self, owner: [u8; 16], item: [u8; 16]) {
+        let o = self.owners.get_mut(&owner).unwrap();
+        let (seq, _) = o.ids.remove(&item).unwrap();
+        assert!(!o.live.contains_key(&seq));
+    }
+
     /// Store a snapshot but skip its compaction, as if the server crashed
     /// between the write and the deletion (SYNC-07).
     pub fn crash_after_next_snapshot_write(&mut self) {

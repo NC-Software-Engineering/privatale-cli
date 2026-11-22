@@ -471,6 +471,8 @@ impl SyncStore {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS mailbox.outbox_order(n INTEGER PRIMARY KEY AUTOINCREMENT,item BLOB UNIQUE NOT NULL,base BLOB,sent INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS sync_forget(doc BLOB PRIMARY KEY,item BLOB,epoch BLOB,revision BLOB,frontiers BLOB,snapshot BLOB) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS mailbox.snapshot_inflight(item BLOB PRIMARY KEY,doc BLOB NOT NULL,device BLOB NOT NULL,version INTEGER NOT NULL,epoch BLOB NOT NULL,covers BLOB NOT NULL,ciphertext BLOB NOT NULL) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS mailbox.outbox_held(item BLOB PRIMARY KEY) WITHOUT ROWID;
+    DELETE FROM mailbox.outbox_held WHERE item NOT IN (SELECT item FROM mailbox.outbox);
     DELETE FROM mailbox.outbox_order WHERE item NOT IN (SELECT item FROM mailbox.outbox);").map_err(|_| Error::Database)?;
         // Additive: received items that cannot be applied yet, kept apart so
         // the cursor can pass them and other documents keep syncing. `reason`
@@ -663,6 +665,31 @@ impl SyncStore {
         }
         Ok(())
     }
+    /// Items held from push and ignored by the progress check while their
+    /// document waits for a transition. Never-sent purge markers still go out.
+    pub fn transition_holds(&self) -> Result<BTreeSet<[u8; 16]>, Error> {
+        let mut stmt = self
+            .store
+            .db
+            .prepare(&format!(
+                "SELECT o.item FROM mailbox.outbox o
+                 LEFT JOIN mailbox.outbox_order q USING(item)
+                 LEFT JOIN mailbox.outbox_held h USING(item)
+                 LEFT JOIN mailbox.outbox_kind k USING(item)
+                 WHERE ((q.sent=0 AND k.kind IS NOT :purge) OR h.item IS NOT NULL)
+                   AND {OUTBOX_TRANSITION}"
+            ))
+            .map_err(|_| Error::Database)?;
+        stmt.query_map(
+            rusqlite::named_params! {
+                ":review": WAIT_REVIEW, ":start": WAIT_START, ":purge": sync_item_v1::Kind::Purge as u8
+            },
+            |r| r.get(0),
+        )
+        .map_err(|_| Error::Database)?
+        .collect::<Result<_, _>>()
+        .map_err(|_| Error::Database)
+    }
     /// Documents with an epoch or purge that waits for the user's review.
     pub fn waiting_reviews(&self) -> Result<u64, Error> {
         if !has_table(&self.store.db, "mailbox", "waiting")? {
@@ -719,6 +746,13 @@ impl SyncStore {
             .map_err(|_| Error::Database)?;
         fence(&tx, self.store.owner, self.store.replica)?;
         for item in items {
+            // A new attempt makes any previous refusal obsolete. If its answer
+            // is lost, this item must again defer the progress check.
+            tx.execute(
+                "DELETE FROM mailbox.outbox_held WHERE item=?1",
+                [item.as_slice()],
+            )
+            .map_err(|_| Error::Database)?;
             tx.execute(
                 "UPDATE mailbox.outbox_order SET sent=sent+1 WHERE item=?1",
                 [item.as_slice()],
@@ -733,14 +767,24 @@ impl SyncStore {
     /// purge marker refused by an already purged document is done. False: it
     /// stays; the next pull converts it (rebase, conflict copy) or it waits.
     pub fn refused(&mut self, item: [u8; 16], why: Refusal) -> Result<bool, Error> {
+        self.refused_hook(item, why, |_| {})
+    }
+    fn refused_hook(
+        &mut self,
+        item: [u8; 16],
+        why: Refusal,
+        hook: impl Fn(u8),
+    ) -> Result<bool, Error> {
         let tx = self
             .store
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Error::Database)?;
         fence(&tx, self.store.owner, self.store.replica)?;
-        // Sent before this push too: that time it may have been stored (and
-        // deleted since by what refuses it now).
+        // More than one attempt (or a legacy row without a counter) is
+        // conservative: the count does not show whether an earlier attempt
+        // was processed or answered. It might have stored the item before
+        // the transition that now refuses it.
         let resent: bool = tx
             .query_row(
                 "SELECT coalesce((SELECT sent FROM mailbox.outbox_order WHERE item=?1),2)>1",
@@ -781,10 +825,23 @@ impl SyncStore {
                 false
             }
         };
-        if done && resent {
+        // Only a permanent epoch/purge refusal belongs to the transition
+        // hold. For example, a missing blob may become available on retry.
+        let held = !done
+            && matches!(why, Refusal::DocPurged | Refusal::StaleEpoch)
+            && tx.execute(
+                &format!("INSERT OR IGNORE INTO mailbox.outbox_held
+                          SELECT o.item FROM mailbox.outbox o
+                          WHERE o.item=:item AND {OUTBOX_TRANSITION}"),
+                rusqlite::named_params! {":item": item.as_slice(), ":review": WAIT_REVIEW, ":start": WAIT_START},
+            ).map_err(|_| Error::Database)? != 0;
+        hook(1);
+        if (done || held) && resent {
             note_unsettled(&tx)?;
         }
+        hook(2);
         tx.commit().map_err(|_| Error::Database)?;
+        hook(3);
         Ok(done)
     }
     /// Documents with more than `changes` applied changes or `bytes` of change
@@ -1472,6 +1529,11 @@ const WAIT_UNAPPLIED: u8 = 6;
 /// Room for received items that wait: rows, and their ciphertext in total.
 const WAITING_ROWS: i64 = 1024;
 const WAITING_BYTES: i64 = 64 << 20;
+
+// A row queued behind a transition can survive the head being resolved.
+// Such rows preserve inbound order but are not themselves push holds.
+const OUTBOX_TRANSITION: &str = "EXISTS(SELECT 1 FROM mailbox.waiting w
+                                       WHERE w.doc=o.doc AND w.reason IN (:review,:start))";
 /// Run `f` so that it leaves nothing behind when it fails.
 fn whole<T>(tx: &Connection, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     tx.execute_batch("SAVEPOINT item")

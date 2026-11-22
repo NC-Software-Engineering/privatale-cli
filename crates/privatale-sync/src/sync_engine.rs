@@ -253,8 +253,10 @@ impl<E: Exchange> Engine<'_, E> {
     /// one record never holds back the others. `held` records wait for their
     /// attachment files — but not what was already sent once (its files were
     /// there then, and its outcome must be learnt) nor a purge marker, which
-    /// needs no file (Н22). Returns the items refused by this push: still
-    /// queued ones are known not to be stored.
+    /// needs no file (Н22). A transition hold is separate and starts only once
+    /// the transition has been pulled, so an earlier refusal can be followed
+    /// by one more push to learn a definitive result under that hold. Returns
+    /// the items refused by this push: still queued ones are known not to be stored.
     fn push(
         &mut self,
         s: &mut Summary,
@@ -267,12 +269,14 @@ impl<E: Exchange> Engine<'_, E> {
         loop {
             // Н16: an epoch queued before `baseSeq` existed claims nothing
             // seen (0), so the server never lets it delete an unseen item.
+            let transition_holds = store_err(self.store.transition_holds())?;
             let (items, bases): (Vec<EncryptedItem>, Vec<Option<u64>>) =
                 store_err(mailbox.queued())?
                     .into_iter()
                     .filter(|q| {
                         let doc = &q.item.context.doc_id;
-                        !waiting.contains(doc)
+                        !transition_holds.contains(&q.item.context.item_id)
+                            && !waiting.contains(doc)
                             && (!held.contains(doc) || q.sent || q.item.context.kind == Kind::Purge)
                     })
                     .map(|q| {
@@ -649,18 +653,23 @@ impl<E: Exchange> Engine<'_, E> {
     /// database is an older copy (a restore or a clone): the store refuses to
     /// write until it is restored with a new peer identity.
     /// What is still queued must be known not to be stored: refused by the last
-    /// push, or never sent (Н13: a record held for its files). An item sent
-    /// earlier without a seen answer might be stored, so the check waits.
+    /// push, durably refused while waiting for a transition, or never sent
+    /// (e.g. a record held for its files). An unanswered attempt might have
+    /// been stored, so the check waits.
     /// Without `refused` (Н23: before this round's own housekeeping writes,
-    /// whose acknowledgement would hide the lag) it runs only with nothing
-    /// queued and no forget request waiting. True when the check ran.
+    /// whose acknowledgement would hide the lag), only transition-held items
+    /// may remain queued, and no forget request may wait. True when it ran.
     fn verify_progress(&mut self, refused: Option<&BTreeSet<[u8; 16]>>) -> Result<bool, Failure> {
         let queue = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.queued()))?;
+        let holds = store_err(self.store.transition_holds())?;
+        let mut remaining = queue
+            .iter()
+            .filter(|q| !holds.contains(&q.item.context.item_id));
         let unknown = match refused {
-            Some(refused) => queue
-                .iter()
-                .any(|q| q.sent && !refused.contains(&q.item.context.item_id)),
-            None => !queue.is_empty() || store_err(self.store.forget_requests())? > 0,
+            Some(refused) => {
+                remaining.any(|q| q.sent && !refused.contains(&q.item.context.item_id))
+            }
+            None => remaining.next().is_some() || store_err(self.store.forget_requests())? > 0,
         };
         if unknown || !store_err(self.store.inflight_snapshots())?.is_empty() {
             return Ok(false);
@@ -1632,6 +1641,78 @@ mod tests {
         // server's (CONF-10 does not mistake the lost answers for a restore).
         assert_eq!(b.round().applied, 0);
         a.round();
+    }
+
+    #[test]
+    fn an_unanswered_push_then_transition_hold_is_not_a_clone_but_an_older_copy_is() {
+        let server = Shared::new();
+        let mut a = dev_via(&server, |s| LoseResponses(s, 1));
+        let mut b = dev(&server);
+        // Keep an earlier live item so the epoch does not force a checkpoint.
+        // Finishing a checkpoint could advance local progress past the lost ack.
+        b.add("unrelated earlier record");
+        let id = b.add("base");
+        b.round();
+        a.round();
+        a.append(id, " stored without a reply");
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+        b.round();
+        a.edit(id, |e| e.set_tag("unsent", true));
+        b.forget(id);
+        b.round();
+        let pull = a.pull_only();
+        assert!(pull.needs_review);
+        assert_eq!(pull.resets, 0);
+        let queued = LockedMailbox::open(&a.db, owner())
+            .unwrap()
+            .queued()
+            .unwrap();
+        assert_eq!(queued.len(), 2);
+        let unsent = queued
+            .iter()
+            .find(|q| !q.sent)
+            .unwrap()
+            .item
+            .context
+            .item_id;
+        assert_eq!(
+            a.store.transition_holds().unwrap(),
+            BTreeSet::from([unsent])
+        );
+        // The fixture normally retains duplicate receipts after compaction.
+        // Simulate a server with no receipt for the now-superseded change.
+        let sent = queued.iter().find(|q| q.sent).unwrap().item.context.item_id;
+        server.0.lock().unwrap().drop_retired_receipt(owner(), sent);
+        assert_eq!(a.push_only().rejected, 1);
+        assert_eq!(a.store.transition_holds().unwrap().len(), 2);
+        let reopen = |path: &std::path::Path, device| {
+            SyncStore::new(
+                Store::open(
+                    path,
+                    &[4; 32],
+                    owner(),
+                    device,
+                    [3; 32],
+                    crate::profile::BUDGET,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let device = a.client.device();
+        a.store = reopen(&a.db, device);
+        let s = a
+            .try_round()
+            .expect("a lost reply must not look like a clone");
+        assert!(s.needs_review);
+        assert_eq!((s.rejected, s.pushed, s.held), (0, 0, 2));
+        let older = a.base.join("older");
+        copy_dir(&a.db, &older);
+        a.add("unrelated record");
+        assert_eq!(a.round().pushed, 1);
+        a.store = reopen(&older, device);
+        a.db = older;
+        assert_eq!(a.try_round(), Err(Failure::RestoreRequired));
     }
 
     /// Synthetic file contents; `seed` keeps two files apart.
