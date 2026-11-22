@@ -104,6 +104,21 @@ enum Action {
     },
     /// Известия от синхронизацията (конфликтни копия, изтрити записи).
     Notices,
+    /// Списък на преходите, които чакат решение (запис, seq и ревизия).
+    SyncReviews,
+    /// Изрично решение на един преглед. Копието синхронизира целия видим
+    /// локален текст, включително текст, забравен на друго устройство.
+    ResolveSyncReview {
+        id: String,
+        #[arg(long)]
+        sequence: u64,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long, value_enum)]
+        choice: SyncReviewChoice,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Свързване на профила с акаунт на sync сървър (код за възстановяване).
     Account {
         #[command(subcommand)]
@@ -127,6 +142,14 @@ enum Action {
         action: AttachmentAction,
     },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SyncReviewChoice {
+    AcceptRemote,
+    KeepCopy,
+    /// Запазва копие и отчита липсващите и повредените прикачени файлове, които пропуска.
+    KeepCopyWithoutUnreadable,
+}
+
 #[derive(Subcommand)]
 enum AttachmentAction {
     /// Прикачване на файл (до 5 GB) към запис; извежда id на прикачения файл.
@@ -449,6 +472,30 @@ pub fn run() -> Result<()> {
             revised(&p, "purge", id)
         }
         Action::Notices => emit(request(&p, Request::new("notices"))?, true),
+        Action::SyncReviews => emit(request(&p, Request::new("sync-reviews"))?, true),
+        Action::ResolveSyncReview {
+            id,
+            sequence,
+            revision,
+            choice,
+            yes,
+        } => {
+            if !yes {
+                return Err("E_CONFIRM_REQUIRED");
+            }
+            crate::id(&id)?;
+            let mut r = Request::new("resolve-sync-review");
+            r.id = id;
+            r.sequence = Some(sequence);
+            r.revision = Some(revision);
+            r.choice = match choice {
+                SyncReviewChoice::AcceptRemote => "accept-remote",
+                SyncReviewChoice::KeepCopy => "keep-copy",
+                SyncReviewChoice::KeepCopyWithoutUnreadable => "keep-copy-without-unreadable",
+            }
+            .into();
+            emit(request(&p, r)?, true)
+        }
         Action::Devices => emit(request(&p, Request::new("devices"))?, true),
         Action::Revoke { device, yes } => {
             if !yes {
@@ -934,6 +981,44 @@ fn terminal_text(text: &str) -> Zeroizing<String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sync_review_cli_demands_an_explicit_choice_and_bound_selection() {
+        use super::{Action, Args, Parser, SyncReviewChoice};
+        assert!(Args::try_parse_from(["privatale", "resolve-sync-review", "id"]).is_err());
+        let base = [
+            "privatale",
+            "resolve-sync-review",
+            "id",
+            "--sequence",
+            "7",
+            "--revision",
+            "4",
+            "--choice",
+        ];
+        for (value, expected) in [
+            ("accept-remote", SyncReviewChoice::AcceptRemote),
+            ("keep-copy", SyncReviewChoice::KeepCopy),
+            (
+                "keep-copy-without-unreadable",
+                SyncReviewChoice::KeepCopyWithoutUnreadable,
+            ),
+        ] {
+            let args = Args::try_parse_from(base.into_iter().chain([value, "--yes"])).unwrap();
+            let Action::ResolveSyncReview {
+                sequence: 7,
+                revision: 4,
+                choice,
+                yes: true,
+                ..
+            } = args.command
+            else {
+                panic!("unexpected command");
+            };
+            assert_eq!(choice, expected);
+        }
+        assert!(Args::try_parse_from(base.into_iter().chain(["unknown", "--yes"])).is_err());
+    }
+
     #[test]
     fn terminal_controls_are_inert_but_stored_markdown_is_not_normalized() {
         let input = "hello\u{1b}]52;c;evil\u{7}\n🦀\r";

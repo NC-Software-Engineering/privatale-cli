@@ -168,9 +168,13 @@ fn call_with(p: &Paths, request: &Request, fd: Option<std::os::fd::BorrowedFd>) 
     // Network rounds and whole-file encryption take as long as they take.
     let wait = match request.op.as_str() {
         "status" => None,
-        "sync" | "devices" | "revoke" | "rotate" | "attachment-add" | "attachment-get" => {
-            Some(3600)
-        }
+        "sync"
+        | "devices"
+        | "revoke"
+        | "rotate"
+        | "attachment-add"
+        | "attachment-get"
+        | "resolve-sync-review" => Some(3600),
         _ => Some(120),
     };
     if let Some(seconds) = wait {
@@ -369,6 +373,69 @@ fn dispatch(
                 }));
             }
             Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?)
+        }
+        "sync-reviews" => {
+            let rows: Vec<_> = a
+                .store
+                .sync_reviews()
+                .safe("E_STORE")?
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "source": crate::hex(&r.document), "revision": r.revision,
+                        "sequence": r.sequence, "purge": r.purge,
+                    })
+                })
+                .collect();
+            Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?)
+        }
+        "resolve-sync-review" => {
+            use crate::media::{Media, ReviewAction};
+            use privatale_core::native_store::AttachmentOmission;
+            let c = config.as_ref().ok_or("E_PROFILE")?;
+            let id = crate::id(&r.id)?;
+            let choice = match r.choice.as_str() {
+                "accept-remote" => ReviewAction::AcceptRemote,
+                "keep-copy" => ReviewAction::KeepCopy,
+                "keep-copy-without-unreadable" => ReviewAction::KeepCopyWithoutUnreadable,
+                _ => return Err("E_PROTOCOL"),
+            };
+            let review = a
+                .store
+                .sync_review(id)
+                .safe("E_STORE")?
+                .filter(|selected| {
+                    r.revision == Some(selected.revision) && r.sequence == Some(selected.sequence)
+                })
+                .ok_or("E_STALE_REVISION")?;
+            let now = now_ms()? / 1000;
+            let result = Media::open(&p.root())?.resolve_review(
+                &mut a.store,
+                c.owner,
+                review,
+                choice,
+                a.ring.current(a.keys.amk()),
+                now,
+            )?;
+            a.last = Instant::now();
+            let omitted: Vec<_> = result
+                .omitted_attachments
+                .iter()
+                .map(|a| {
+                    let reason = match a.reason {
+                        AttachmentOmission::Missing => "missing",
+                        AttachmentOmission::Corrupt => "corrupt",
+                    };
+                    serde_json::json!({ "id": crate::hex(&a.id), "reason": reason })
+                })
+                .collect();
+            let body = serde_json::json!({
+                "copy": result.copy.map(|id| crate::hex(&id)),
+                "missingAttachments": result.missing_attachments,
+                "omittedAttachments": omitted,
+                "followersDeferred": result.followers_deferred,
+            });
+            Reply::success(serde_json::to_string(&body).safe("E_PROTOCOL")?)
         }
         "show" | "view" | "revision" | "begin-edit" | "edit" | "rm" | "forget" | "purge" => {
             let id = crate::id(&r.id)?;
@@ -884,8 +951,134 @@ mod tests {
         dispatch(&f.paths, &mut cfg, &mut active, &restore, None).unwrap();
         dispatch(&f.paths, &mut cfg, &mut active, &unlock, None).unwrap();
         assert_ne!(old_peer, active.as_ref().unwrap().store.replica().peer_id);
+        sync_reviews_go_through_dispatch(&f.paths, &mut cfg, &mut active);
         active = None;
         assert!(active.is_none());
+    }
+    fn sync_reviews_go_through_dispatch(
+        p: &Paths,
+        config: &mut Option<Config>,
+        active: &mut Option<Active>,
+    ) {
+        use privatale_core::{
+            native_store::{ApplyResult, Delivery, EncryptedItem, MailboxTransport},
+            sync_item_v1::{self, Kind},
+        };
+        for (sequence, choice) in [
+            (1, "accept-remote"),
+            (2, "keep-copy"),
+            (3, "keep-copy-without-unreadable"),
+        ] {
+            let c = config.as_ref().unwrap();
+            let a = active.as_mut().unwrap();
+            if a.store.is_local() {
+                // Treat the reopened test profile as a sync participant; the
+                // test delivers authenticated synthetic items without a network.
+                a.store = SyncStore::new(
+                    Store::open(
+                        &p.store(),
+                        &c.dbkey(&a.keys),
+                        c.owner,
+                        c.device,
+                        *a.keys.marker(),
+                        BUDGET,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            let id = crate::uuid().unwrap();
+            let mut local =
+                Entry::create(id, 1, a.store.replica(), BUDGET, 1, "2026-11-12", "local").unwrap();
+            let mut omitted = Vec::new();
+            if choice == "keep-copy-without-unreadable" {
+                let root = p.root();
+                let media = crate::media::Media::open(&root).unwrap();
+                let blob = media.seal(c.owner, id, &mut &b"data"[..], 4).unwrap();
+                let aid = crate::uuid().unwrap();
+                local
+                    .add_attachment(&AttachmentSpec {
+                        id: aid,
+                        blob_id: blob.blob_id,
+                        mime: "application/octet-stream".into(),
+                        size: 4,
+                        created_at: 1,
+                        caption: String::new(),
+                        file_key: blob.file_key,
+                    })
+                    .unwrap();
+                // A present file with invalid framing (wrong length).
+                std::fs::write(
+                    root.join("media")
+                        .join(crate::hex(&id))
+                        .join(crate::hex(&blob.blob_id)),
+                    [],
+                )
+                .unwrap();
+                omitted.push(serde_json::json!({"id": crate::hex(&aid), "reason": "corrupt"}));
+            }
+            let (amk, v) = a.ring.current(a.keys.amk());
+            a.store.local_commit(&local, None, amk, v).unwrap();
+            local.update_markdown("remote").unwrap();
+            let packet = local.forget_history().unwrap();
+            let context = sync_item_v1::Context {
+                owner_id: c.owner,
+                doc_id: id,
+                item_id: crate::uuid().unwrap(),
+                device_id: crate::uuid().unwrap(),
+                key_version: v,
+                kind: Kind::Epoch,
+                epoch: packet.epoch,
+                covers_up_to_seq: None,
+            };
+            let ciphertext = sync_item_v1::seal(amk, &context, &packet.bytes).unwrap();
+            MailboxTransport::open(&p.store(), c.owner)
+                .unwrap()
+                .receive(&Delivery {
+                    seq: sequence,
+                    item: EncryptedItem {
+                        context,
+                        ciphertext,
+                    },
+                })
+                .unwrap();
+            assert_eq!(
+                a.store.apply_next_at(amk, v, 2).unwrap(),
+                ApplyResult::NeedsReview(sequence)
+            );
+            let response =
+                dispatch(p, config, active, &Request::new("sync-reviews"), None).unwrap();
+            let reviews: Vec<serde_json::Value> = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(reviews.len(), 1);
+            let mut r = Request::new("resolve-sync-review");
+            r.id = crate::hex(&id);
+            assert_eq!(reviews[0]["source"], r.id);
+            r.sequence = reviews[0]["sequence"].as_u64();
+            r.choice = choice.into();
+            assert!(matches!(
+                dispatch(p, config, active, &r, None),
+                Err("E_STALE_REVISION")
+            ));
+            r.revision = reviews[0]["revision"].as_u64();
+            let response = dispatch(p, config, active, &r, None).unwrap();
+            let result: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+            let a = active.as_ref().unwrap();
+            assert_eq!(
+                a.store.load(id).unwrap().unwrap().entry.markdown(),
+                "remote"
+            );
+            assert_eq!(result["missingAttachments"], 0);
+            assert_eq!(result["omittedAttachments"], serde_json::json!(omitted));
+            if choice != "accept-remote" {
+                let copy = crate::id(result["copy"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    a.store.load(copy).unwrap().unwrap().entry.markdown(),
+                    "local"
+                );
+            } else {
+                assert!(result["copy"].is_null());
+            }
+        }
     }
     /// CONF-12 through the real dispatch: a file passed as a descriptor, a
     /// removal concurrent with a caption change from another replica, the

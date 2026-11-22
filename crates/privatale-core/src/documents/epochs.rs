@@ -77,6 +77,8 @@ pub enum RecoveryReason {
     /// document. It is kept, never applied, until a later snapshot, epoch or
     /// purge of the document replaces it.
     Unapplied,
+    /// An explicit review copy omitted one or more files absent locally.
+    AttachmentsNotCopied,
 }
 
 /// Typed notification for the embedding client. This is not a UI delivery claim.
@@ -148,6 +150,27 @@ impl Entry {
         }
         *self = replacement;
         Ok(packet)
+    }
+
+    /// Accept an explicitly chosen remote epoch, discarding local work. IDs
+    /// still shared across the transition must retain their immutable anchors.
+    #[cfg(all(feature = "native-store", target_os = "linux"))]
+    pub(crate) fn accept_sync_epoch(&self, packet: &Packet) -> Result<Self, Error> {
+        let replacement = Self::from_snapshot(packet, self.replica, self.budget)?;
+        if replacement.id != self.id
+            || replacement.created_at != self.created_at
+            || replacement.created_by != self.created_by
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        if replacement.epoch <= self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        if !replacement.doc.is_shallow() {
+            return Err(Error::NotShallow);
+        }
+        self.check_shared_attachment_anchors(&replacement, true)?;
+        Ok(replacement)
     }
 
     /// Caller authenticates/authorizes the new epoch and serializes resets.

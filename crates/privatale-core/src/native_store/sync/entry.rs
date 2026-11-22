@@ -19,7 +19,8 @@
 //! checkpoint walk are in the parent module.
 use super::*;
 use crate::documents::{
-    CopyIdentity, EpochRecovery, PurgeRecovery, RecoveryNotice, RecoveryReason, TextEdit,
+    AttachmentSpec, CopyIdentity, EpochRecovery, PurgeRecovery, RecoveryNotice, RecoveryReason,
+    TextEdit,
 };
 
 #[derive(Debug)]
@@ -170,6 +171,7 @@ pub(super) fn reason_code(reason: Option<RecoveryReason>) -> i64 {
         Some(RecoveryReason::ResourceLimit) => 6,
         Some(RecoveryReason::Unverified) => 7,
         Some(RecoveryReason::Unapplied) => 8,
+        Some(RecoveryReason::AttachmentsNotCopied) => 9,
     }
 }
 pub(super) fn reason(code: i64) -> Result<Option<RecoveryReason>, Error> {
@@ -183,6 +185,7 @@ pub(super) fn reason(code: i64) -> Result<Option<RecoveryReason>, Error> {
         6 => Some(RecoveryReason::ResourceLimit),
         7 => Some(RecoveryReason::Unverified),
         8 => Some(RecoveryReason::Unapplied),
+        9 => Some(RecoveryReason::AttachmentsNotCopied),
         _ => return Err(Error::InvalidSchema),
     })
 }
@@ -781,7 +784,140 @@ pub(super) fn resolve_pending(
     }
     Ok(None)
 }
+/// A history-free diary copy prepared before the review transaction.
+pub struct PreparedReviewCopy {
+    pub(super) review: SyncReview,
+    entry: Box<Entry>,
+    owner: [u8; 16],
+    omitted: Vec<OmittedAttachment>,
+}
+
+impl PreparedReviewCopy {
+    pub(super) fn publish(
+        self,
+        tx: &Connection,
+        parts: Parts,
+        keys: &Ring,
+    ) -> Result<(DocumentId, Vec<OmittedAttachment>), Error> {
+        if self.owner != parts.2 || self.entry.replica() != parts.0 {
+            return Err(Error::StaleRevision);
+        }
+        let id = self.entry.id();
+        if row(tx, id)?.is_some() || is_retired(tx, id)? {
+            return Err(Error::InvalidIdentity);
+        }
+        save(tx, &self.entry, 1)?;
+        enqueue(
+            tx,
+            &self.entry,
+            parts.2,
+            keys,
+            1,
+            sync_item_v1::Kind::Change,
+        )?;
+        Ok((id, self.omitted))
+    }
+}
+
+pub(super) fn accept_review_epoch(
+    tx: &Connection,
+    start: &Packet,
+    revision: u64,
+    parts: Parts,
+) -> Result<(), Error> {
+    let (epoch, bytes, _) = row(tx, start.doc_id)?.ok_or(Error::StaleRevision)?;
+    let current = Entry::from_snapshot(
+        &Packet {
+            doc_id: start.doc_id,
+            epoch,
+            bytes,
+        },
+        parts.0,
+        parts.1,
+    )
+    .map_err(|_| Error::InvalidDocument)?;
+    let entry = current
+        .accept_sync_epoch(start)
+        .map_err(|_| Error::InvalidDocument)?;
+    drop(current);
+    save(
+        tx,
+        &entry,
+        revision.checked_add(1).ok_or(Error::CounterExhausted)?,
+    )?;
+    set_base(tx, start)
+}
+
 impl SyncStore {
+    /// Build a diary copy using fresh, already sealed blobs supplied by `reseal`.
+    /// This performs no database writes. The host may report an absent blob,
+    /// or an authenticated-stream failure only with explicit user opt-in.
+    /// Environmental failures must abort preparation.
+    pub fn prepare_review_copy(
+        &self,
+        review: SyncReview,
+        now: u64,
+        mut reseal: impl FnMut(
+            DocumentId,
+            &crate::record::AttachmentMetadata,
+        ) -> Result<ReviewAttachment, Error>,
+    ) -> Result<PreparedReviewCopy, Error> {
+        if self.sync_review(review.document)? != Some(review) {
+            return Err(Error::StaleRevision);
+        }
+        let current = self.load(review.document)?.ok_or(Error::StaleRevision)?;
+        if current.revision != review.revision {
+            return Err(Error::StaleRevision);
+        }
+        let id = fresh_copy(&self.store.db, now)?.id;
+        let mut failure = None;
+        let mut omitted = Vec::new();
+        let entry = current
+            .entry
+            .copy_for_sync_review(id, now, |m| {
+                let spec = (|| {
+                    let blob = match reseal(id, m)? {
+                        ReviewAttachment::Resealed(blob) => blob,
+                        ReviewAttachment::Omitted(reason) => {
+                            omitted.push(OmittedAttachment { id: m.id, reason });
+                            return Ok(None);
+                        }
+                    };
+                    if blob.id == [0; 16]
+                        || blob.id == m.blob_id
+                        || blob.key.as_bytes() == m.file_key.as_bytes()
+                    {
+                        return Err(Error::InvalidDocument);
+                    }
+                    let mut aid = [0; 16];
+                    getrandom::fill(&mut aid).map_err(|_| Error::EntropyUnavailable)?;
+                    if aid == m.id {
+                        return Err(Error::InvalidIdentity);
+                    }
+                    Ok(Some(AttachmentSpec {
+                        id: aid,
+                        blob_id: blob.id,
+                        mime: m.mime.clone(),
+                        size: m.size,
+                        created_at: m.created_at,
+                        caption: m.caption.clone(),
+                        file_key: blob.key,
+                    }))
+                })();
+                spec.map_err(|e| {
+                    failure = Some(e);
+                    crate::documents::Error::InvalidAttachment
+                })
+            })
+            .map_err(|_| failure.unwrap_or(Error::InvalidDocument))?;
+        Ok(PreparedReviewCopy {
+            review,
+            entry: Box::new(entry),
+            owner: self.store.owner,
+            omitted,
+        })
+    }
+
     pub fn load(&self, id: DocumentId) -> Result<Option<StoredEntry>, Error> {
         self.store.load(id)
     }

@@ -404,6 +404,18 @@ fn crash_child_helper() {
         let mailbox = LockedMailbox::open(&root.join("db"), O).unwrap();
         let item = mailbox.queued().unwrap()[0].item.context.item_id;
         s.refused_hook(item, Refusal::StaleEpoch, hook).unwrap();
+    } else if mode == "review-accept" || mode == "review-copy" {
+        let review = s.sync_review(ID).unwrap().unwrap();
+        let choice = if mode == "review-copy" {
+            SyncReviewChoice::KeepCopy(
+                s.prepare_review_copy(review, 10, |_, _| panic!("no media"))
+                    .unwrap(),
+            )
+        } else {
+            SyncReviewChoice::AcceptRemote
+        };
+        s.resolve_review_hook(review, choice, (&A, 1), 10, hook)
+            .unwrap();
     } else if mode == "forget" {
         let revision = s.load(ID).unwrap().unwrap().revision;
         s.forget_hook(ID, revision, &A, 1, hook).unwrap();
@@ -1637,12 +1649,17 @@ fn key03_unverified_item_is_quarantined_and_later_items_still_apply() {
     assert_eq!(s.quarantine_next().unwrap(), None);
 }
 
-/// Н18 (sync-v1 §5.7): when the later edits cannot be carried onto this
-/// device's own epoch as it comes back by pull (here the stored base position
-/// is unusable), only a notice is written and the cursor does not pass the
-/// epoch; the next attempt installs it the usual way.
+/// A pulled own forget can require review when later work cannot be carried.
+/// Make the saved frontiers unusable for carrying, then exercise both explicit
+/// choices as well as the normal automatic retry.
 #[test]
 fn a_pulled_own_epoch_that_cannot_carry_waits_apart_for_its_review() {
+    for keep in [None, Some(false), Some(true)] {
+        review_pulled_own_epoch(keep);
+    }
+}
+
+fn review_pulled_own_epoch(keep: Option<bool>) {
     let f = Fixture::new();
     let mut s = f.create();
     bootstrap(&f, &mut s);
@@ -1687,11 +1704,37 @@ fn a_pulled_own_epoch_that_cannot_carry_waits_apart_for_its_review() {
             .any(|n| n.reason == Some(RecoveryReason::MetadataNeedsReview))
     );
     assert!(!s.forget_requested(ID).unwrap());
-    // Asked again, the epoch installs with the later edit rebased (CONF-08).
-    s.retry_waiting(&A, 1, 9).unwrap();
+    let expected = if let Some(keep) = keep {
+        let review = s.sync_review(ID).unwrap().unwrap();
+        let choice = if keep {
+            SyncReviewChoice::KeepCopy(
+                s.prepare_review_copy(review, 9, |_, _| panic!("no media"))
+                    .unwrap(),
+            )
+        } else {
+            SyncReviewChoice::AcceptRemote
+        };
+        let result = s.resolve_sync_review(review, choice, &A, 1, 9).unwrap();
+        assert_eq!(result.copy.is_some(), keep);
+        if let Some(copy) = result.copy {
+            assert_eq!(
+                s.load(copy).unwrap().unwrap().entry.markdown(),
+                "later SECRET"
+            );
+        }
+        assert!(!s.forget_requested(ID).unwrap());
+        assert!(s.sync_review(ID).unwrap().is_none());
+        assert_eq!(s.cursor().unwrap(), 2);
+        assert!(outbox(&f).iter().all(|item| item.context.doc_id != ID));
+        "SECRET"
+    } else {
+        // Asked again, the epoch installs with the later edit rebased (CONF-08).
+        s.retry_waiting(&A, 1, 9).unwrap();
+        "later SECRET"
+    };
     assert_eq!(s.waiting_items().unwrap(), 0);
     let e = s.load(ID).unwrap().unwrap().entry;
-    assert_eq!((e.epoch(), e.markdown().as_str()), (2, "later SECRET"));
+    assert_eq!((e.epoch(), e.markdown().as_str()), (2, expected));
 }
 
 /// Н17 (sync-v1 §5.7): a purge deletes the record for every device, so it waits
@@ -2846,4 +2889,386 @@ fn a_store_that_has_synced_is_never_kept_local() {
         .receive(&delivery(&remote(&doc(&t)).snapshot().unwrap(), 1))
         .unwrap();
     assert!(!t.keep_local().unwrap());
+}
+
+#[test]
+fn latest_snapshot_review_installs_its_head_and_shelves_only_covered_refusals() {
+    use sync_item_v1::Kind;
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = under_review(&f, &mut s);
+    let old_review = s.sync_review(ID).unwrap().unwrap();
+    let invalid = Packet {
+        doc_id: ID,
+        epoch: r.epoch(),
+        bytes: vec![1, 2, 3],
+    };
+    for seq in [3, 4] {
+        f.transport().receive(&delivery(&invalid, seq)).unwrap();
+        assert_eq!(
+            s.apply_next_at(&A, 1, 9).unwrap(),
+            ApplyResult::Waiting(seq)
+        );
+    }
+    // While this start is waiting, incoming changes of its epoch are put
+    // behind it, not tried. Seed same-epoch refusals to exercise the coverage
+    // filter independently of the later old-epoch cleanup.
+    s.store
+        .db
+        .execute(
+            "UPDATE mailbox.waiting SET reason=?1 WHERE reason=?2",
+            params![WAIT_UNAPPLIED, WAIT_BEHIND],
+        )
+        .unwrap();
+    r.splice(0, 0, "snapshot head ").unwrap();
+    let snapshot = r.snapshot().unwrap();
+    f.transport()
+        .receive(&delivery_as(&snapshot, 5, Kind::Snapshot, Some(3)))
+        .unwrap();
+    assert_eq!(
+        s.apply_next_at(&A, 1, 9).unwrap(),
+        ApplyResult::NeedsReview(5)
+    );
+    let selected = s.sync_review(ID).unwrap().unwrap();
+    assert_eq!(selected.sequence, 5);
+    assert!(matches!(
+        s.resolve_sync_review(old_review, SyncReviewChoice::AcceptRemote, &A, 1, 10),
+        Err(Error::StaleRevision)
+    ));
+    assert_eq!(s.sync_review(ID).unwrap(), Some(selected));
+    assert_eq!(
+        waiting_reasons(&s),
+        [WAIT_UNAPPLIED, WAIT_UNAPPLIED, WAIT_REVIEW]
+    );
+    let result = s
+        .resolve_sync_review(selected, SyncReviewChoice::AcceptRemote, &A, 1, 10)
+        .unwrap();
+    assert!(!result.followers_deferred);
+    assert_eq!(s.cursor().unwrap(), 5);
+    assert!(s.sync_review(ID).unwrap().is_none());
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), r.markdown());
+    assert_eq!(waiting_seqs(&s.store.db, ID, "1").unwrap(), [4]);
+    assert!(
+        f.transport()
+            .quarantined()
+            .unwrap()
+            .iter()
+            .any(|i| { i.context.item_id == [3; 16] && i.ciphertext.is_empty() })
+    );
+}
+
+#[test]
+fn full_notice_queue_defers_followers_but_bad_content_gets_its_own_notice() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = under_review(&f, &mut s);
+    let v = r.version();
+    r.splice(0, 0, "valid follower ").unwrap();
+    let invalid = Packet {
+        doc_id: ID,
+        epoch: r.epoch(),
+        bytes: vec![1, 2, 3],
+    };
+    for (seq, packet) in [(3, r.changes_since(&v).unwrap()), (4, invalid)] {
+        f.transport().receive(&delivery(&packet, seq)).unwrap();
+        assert_eq!(
+            s.apply_next_at(&A, 1, 9).unwrap(),
+            ApplyResult::Waiting(seq)
+        );
+    }
+    // Leave just enough space for the decision's notice (which replaces its
+    // old review notice), but no space for the invalid follower's notice.
+    const FILLER: DocumentId = [42; 16];
+    s.store
+        .db
+        .execute(
+            "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i+1<?1)
+         INSERT INTO sync_notices(source, old_epoch, new_epoch, reason, edits)
+         SELECT ?2, X'0000000000000001', X'0000000000000001', 8, X'' FROM c",
+            params![QUEUE_LIMIT, FILLER.as_slice()],
+        )
+        .unwrap();
+    let review = s.sync_review(ID).unwrap().unwrap();
+    let result = s
+        .resolve_sync_review(review, SyncReviewChoice::AcceptRemote, &A, 1, 10)
+        .unwrap();
+    assert!(result.followers_deferred);
+    drop(s);
+    let mut s = f.open();
+    assert!(s.sync_review(ID).unwrap().is_none());
+    let head = s.load(ID).unwrap().unwrap().entry;
+    assert_eq!((head.epoch(), head.markdown().as_str()), (2, "SECRET"));
+    assert_eq!(waiting_reasons(&s), [WAIT_BEHIND, WAIT_BEHIND]);
+    assert_eq!(s.cursor().unwrap(), 4);
+    s.store
+        .db
+        .execute(
+            "DELETE FROM sync_notices WHERE source=?1",
+            [FILLER.as_slice()],
+        )
+        .unwrap();
+    s.retry_waiting(&A, 1, 10).unwrap();
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), r.markdown());
+    assert_eq!(waiting_reasons(&s), [WAIT_UNAPPLIED]);
+    let notices = s.notices().unwrap();
+    assert_eq!(notices.len(), 2);
+    assert!(notices.iter().any(|n| n.reason.is_none()));
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.reason == Some(RecoveryReason::Unapplied))
+    );
+    s.retry_waiting(&A, 1, 10).unwrap();
+    assert_eq!(waiting_reasons(&s), [WAIT_UNAPPLIED]);
+}
+
+#[test]
+fn hard_follower_store_error_does_not_report_the_committed_choice_as_failed() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = under_review(&f, &mut s);
+    let v = r.version();
+    r.splice(0, 0, "follower ").unwrap();
+    f.transport()
+        .receive(&delivery(&r.changes_since(&v).unwrap(), 3))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Waiting(3));
+    // Invalid persisted routing cannot be classified as bad item content.
+    s.store
+        .db
+        .execute(
+            "UPDATE mailbox.waiting SET kind=255 WHERE reason=?1",
+            [WAIT_BEHIND],
+        )
+        .unwrap();
+    let review = s.sync_review(ID).unwrap().unwrap();
+    let result = s
+        .resolve_sync_review(review, SyncReviewChoice::AcceptRemote, &A, 1, 10)
+        .unwrap();
+    assert!(result.followers_deferred);
+    drop(s);
+    let mut s = f.open();
+    assert!(s.sync_review(ID).unwrap().is_none());
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 2);
+    assert_eq!(s.retry_waiting(&A, 1, 10), Err(Error::InvalidSchema));
+    assert_eq!(waiting_reasons(&s), [WAIT_BEHIND]);
+}
+
+#[test]
+fn review_kills_leave_only_the_selected_record_atomic_and_restart_followers_in_order() {
+    use std::os::unix::process::ExitStatusExt;
+    use sync_item_v1::Kind;
+    const OTHER: DocumentId = [42; 16];
+    for keep in [false, true] {
+        for purge in [false, true] {
+            for phase in [1, 2] {
+                let f = Fixture::new();
+                let mut s = f.create();
+                let mut r = if purge {
+                    let e = bootstrap(&f, &mut s);
+                    edit(&mut s, ID, 0, "later ");
+                    s.store.db.execute("DELETE FROM sync_bases", []).unwrap();
+                    let marker = Packet {
+                        doc_id: ID,
+                        epoch: 1,
+                        bytes: Vec::new(),
+                    };
+                    f.transport()
+                        .receive(&delivery_as(&marker, 2, Kind::Purge, None))
+                        .unwrap();
+                    assert_eq!(
+                        s.apply_next_at(&A, 1, 9).unwrap(),
+                        ApplyResult::NeedsReview(2)
+                    );
+                    remote(&e)
+                } else {
+                    under_review(&f, &mut s)
+                };
+                let mut followers = Vec::new();
+                for (seq, text) in [(3, " one"), (4, " two")] {
+                    let v = r.version();
+                    r.splice(r.markdown().chars().count(), 0, text).unwrap();
+                    f.transport()
+                        .receive(&delivery(&r.changes_since(&v).unwrap(), seq))
+                        .unwrap();
+                    assert_eq!(
+                        s.apply_next_at(&A, 1, 9).unwrap(),
+                        ApplyResult::Waiting(seq)
+                    );
+                    followers.push(r.markdown());
+                }
+                let other = Entry::create(
+                    OTHER,
+                    1,
+                    s.replica(),
+                    budget(),
+                    1,
+                    "2026-11-12",
+                    "another local record",
+                )
+                .unwrap();
+                let mut remote_other = remote(&other);
+                let other_start = remote_other.forget_history().unwrap();
+                s.local_commit(&other, None, &A, 1).unwrap();
+                f.transport()
+                    .receive(&delivery_as(&other_start, 5, Kind::Epoch, None))
+                    .unwrap();
+                assert_eq!(
+                    s.apply_next_at(&A, 1, 9).unwrap(),
+                    ApplyResult::NeedsReview(5)
+                );
+                let other_review = s.sync_review(OTHER).unwrap().unwrap();
+                let old_review = s.sync_review(ID).unwrap().unwrap();
+                let before: Vec<_> = outbox(&f).iter().map(|i| i.context.item_id).collect();
+                let other_item = outbox(&f)
+                    .into_iter()
+                    .find(|i| i.context.doc_id == OTHER)
+                    .unwrap()
+                    .context
+                    .item_id;
+                assert_eq!(s.sync_reviews().unwrap().len(), 2);
+                drop(s);
+
+                let child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "native_store::sync::tests::crash_child_helper"])
+                    .env("PT_SYNC_CRASH", &f.0)
+                    .env("PT_SYNC_PHASE", phase.to_string())
+                    .env(
+                        "PT_SYNC_MODE",
+                        if keep { "review-copy" } else { "review-accept" },
+                    )
+                    .spawn()
+                    .unwrap();
+                let mut child = child;
+                let start = Instant::now();
+                while !f.0.join("ready").exists() {
+                    assert!(
+                        child.try_wait().unwrap().is_none(),
+                        "child failed for keep={keep} purge={purge} phase={phase}"
+                    );
+                    if start.elapsed() > Duration::from_secs(20) {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        panic!("review child timed out");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                child.kill().unwrap();
+                assert_eq!(child.wait().unwrap().signal(), Some(9));
+
+                let mut s = f.open();
+                assert_eq!(s.cursor().unwrap(), 5);
+                assert_eq!(s.sync_review(OTHER).unwrap(), Some(other_review));
+                assert_eq!(
+                    s.load(OTHER).unwrap().unwrap().entry.markdown(),
+                    "another local record"
+                );
+                if phase == 1 {
+                    assert_eq!(s.sync_review(ID).unwrap(), Some(old_review));
+                    assert_eq!(s.waiting_items().unwrap(), 4);
+                    assert_eq!(
+                        s.load(ID).unwrap().unwrap().entry.markdown(),
+                        "later SECRET"
+                    );
+                    assert_eq!(s.document_ids(10).unwrap().len(), 2);
+                    assert_eq!(
+                        outbox(&f)
+                            .iter()
+                            .map(|i| i.context.item_id)
+                            .collect::<Vec<_>>(),
+                        before
+                    );
+                    assert!(
+                        s.notices()
+                            .unwrap()
+                            .iter()
+                            .all(|n| n.copy.is_none() && n.reason.is_some())
+                    );
+                    // A changed local head invalidates an already prepared copy.
+                    let prepared = s
+                        .prepare_review_copy(old_review, 10, |_, _| panic!("no media"))
+                        .unwrap();
+                    edit(&mut s, ID, 0, "new ");
+                    assert!(matches!(
+                        s.resolve_sync_review(
+                            old_review,
+                            SyncReviewChoice::KeepCopy(prepared),
+                            &A,
+                            1,
+                            10
+                        ),
+                        Err(Error::StaleRevision)
+                    ));
+                    assert_eq!(
+                        s.sync_review(ID).unwrap().unwrap().sequence,
+                        old_review.sequence
+                    );
+                    assert_eq!(s.document_ids(10).unwrap().len(), 2);
+                    continue;
+                }
+
+                assert!(s.sync_review(ID).unwrap().is_none());
+                assert_eq!(s.waiting_items().unwrap(), if purge { 1 } else { 3 });
+                let notices = s.notices().unwrap();
+                let related: Vec<_> = notices.iter().filter(|n| n.source == ID).collect();
+                assert_eq!(related.len(), 1);
+                assert!(related[0].reason.is_none());
+                assert_eq!(related[0].copy.is_some(), keep);
+                let queue = outbox(&f);
+                assert_eq!(queue.len(), if keep { 2 } else { 1 });
+                assert!(queue.iter().any(|i| i.context.item_id == other_item));
+                if let Some(copy) = related[0].copy {
+                    assert_eq!(
+                        s.load(copy).unwrap().unwrap().entry.markdown(),
+                        "later SECRET"
+                    );
+                    assert!(queue.iter().any(|i| i.context.doc_id == copy));
+                }
+                if purge {
+                    assert!(s.is_retired(ID).unwrap());
+                    assert!(s.load(ID).unwrap().is_none());
+                } else {
+                    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET");
+                    // Capture each actual intermediate save, not only CRDT convergence.
+                    s.store.db.execute_batch("CREATE TEMP TABLE applied(epoch, snapshot); CREATE TEMP TRIGGER capture AFTER UPDATE ON documents BEGIN INSERT INTO applied VALUES(new.epoch,new.snapshot); END;").unwrap();
+                    let v = r.version();
+                    r.splice(r.markdown().chars().count(), 0, " three").unwrap();
+                    followers.push(r.markdown());
+                    f.transport()
+                        .receive(&delivery(&r.changes_since(&v).unwrap(), 6))
+                        .unwrap();
+                    assert_eq!(s.apply_next_at(&A, 1, 10).unwrap(), ApplyResult::Applied(6));
+                    let actual: Vec<_> = s
+                        .store
+                        .db
+                        .prepare("SELECT epoch,snapshot FROM applied ORDER BY rowid")
+                        .unwrap()
+                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .unwrap()
+                        .map(|x| {
+                            let (epoch, bytes) = x.unwrap();
+                            Entry::from_snapshot(
+                                &Packet {
+                                    doc_id: ID,
+                                    epoch: number(epoch).unwrap(),
+                                    bytes,
+                                },
+                                s.replica(),
+                                budget(),
+                            )
+                            .unwrap()
+                            .markdown()
+                        })
+                        .collect();
+                    assert_eq!(actual, followers);
+                }
+                assert_eq!(s.waiting_items().unwrap(), 1);
+                assert_eq!(s.sync_review(OTHER).unwrap(), Some(other_review));
+                assert!(matches!(
+                    s.resolve_sync_review(old_review, SyncReviewChoice::AcceptRemote, &A, 1, 10),
+                    Err(Error::StaleRevision)
+                ));
+            }
+        }
+    }
 }

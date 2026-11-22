@@ -314,6 +314,27 @@ distinct from an epoch conflict with `DeletedTarget`. Notice acknowledgments use
 immutable, peer-generation-bound tokens and never remove the recovered copy. Duplicate pending-review notices are
 deduplicated; notice storage is capped at 4096 outstanding records.
 
+For a pulled epoch or purge review, `SyncStore::sync_reviews` lists the current
+selections; `resolve_sync_review` checks the selected record, transition
+sequence and revision inside the same transaction that replaces or retires the
+original. Accept the remote state or explicitly keep a new copy of the full
+visible local state. For a copy, call `prepare_review_copy` with an adapter that
+reseals each locally available blob for the supplied new record ID before
+committing. The host must serialize review, editing and media upload/sweep;
+the store rechecks the token at commit and does not manage files. The new record
+and its outbox and notice commit with the decision. Removed attachments with
+local bytes stay removed but restorable in the copy. The adapter reports absent
+blobs as `Missing`. It must reject invalid streams unless the user explicitly
+allowed an incomplete copy, in which case it reports them as `Corrupt`.
+Environmental failures still abort preparation. The successful resolution
+reports each omission by the original attachment ID; its durable notice records
+that attachments were omitted, not the individual IDs. After an epoch decision
+the store tries that record's followers in a separate transaction. Failure
+there leaves the decision committed and the followers durable, not necessarily
+retryable without intervention. Refused
+item content is marked `Unapplied` rather than retried. Full checkpoint review
+is not yet resolved through this API. See [Linux CLI behavior](p4-sync-cli.md#resolve-a-pulled-transition).
+
 `verify_device_progress` accepts a caller-authenticated own-device server sequence.
 A sequence ahead of local knowledge durably fences that peer, including raw Store
 writers, until explicit new-marker/new-peer restore. The caller must integrate the

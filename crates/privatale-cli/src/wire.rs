@@ -37,14 +37,17 @@ pub struct Request {
     pub date: String,
     pub revision: Option<u64>,
     pub password: String,
-    /// Attachment operations only (CONF-12): attachment id, MIME type and
-    /// review choice. The file itself travels as a passed descriptor.
+    /// Attachment operations only (CONF-12): attachment id and MIME type.
+    /// The file itself travels as a passed descriptor.
     #[serde(default)]
     pub attachment: String,
     #[serde(default)]
     pub mime: String,
+    /// Explicit choice for an attachment or sync review.
     #[serde(default)]
     pub choice: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
     /// Account operations only: server URL, CA PEM, native token, recovery code.
     #[serde(default)]
     pub server: String,
@@ -69,6 +72,7 @@ impl Request {
             attachment: String::new(),
             mime: String::new(),
             choice: String::new(),
+            sequence: None,
             server: String::new(),
             ca: String::new(),
             token: String::new(),

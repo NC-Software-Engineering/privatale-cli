@@ -114,6 +114,52 @@ impl Entry {
             },
         )
     }
+    /// Build a fresh record from the visible state, not the source history.
+    /// File I/O, fresh blob keys and identities are supplied by the host.
+    #[cfg(all(feature = "native-store", target_os = "linux"))]
+    pub(crate) fn copy_for_sync_review(
+        &self,
+        id: DocumentId,
+        now: u64,
+        mut attachments: impl FnMut(&AttachmentMetadata) -> Result<Option<AttachmentSpec>, Error>,
+    ) -> Result<Self, Error> {
+        let mut copy = Self::create(
+            id,
+            1,
+            self.replica,
+            self.budget,
+            now,
+            &self.entry_date()?,
+            &self.markdown(),
+        )?;
+        copy.edit_at(
+            now.checked_mul(1000).ok_or(Error::ClockExhausted)?,
+            |copy| {
+                for (tag, present) in self.tags()? {
+                    copy.set_tag(&tag, present)?;
+                }
+                let privacy = self.privacy()?;
+                copy.set_privacy(PrivacyFlag::HiddenFromAi, privacy.hidden_from_ai)?;
+                copy.set_privacy(PrivacyFlag::EncryptedOnly, privacy.encrypted_only)?;
+                for m in self.attachments()?.into_values() {
+                    if let Some(spec) = attachments(&m)? {
+                        copy.add_attachment(&spec)?;
+                        if m.deleted {
+                            let at = self
+                                .deletion_time(ReviewTarget::Attachment(m.id))?
+                                .unwrap_or(now);
+                            copy.remove_attachment(spec.id, at)?;
+                        }
+                    }
+                }
+                if self.is_deleted()? {
+                    copy.mark_deleted(now)?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(copy)
+    }
     pub fn set_attachment_caption(&mut self, id: AttachmentId, caption: &str) -> Result<(), Error> {
         self.attachment(id)?.ok_or(Error::NotFound)?;
         self.edit_with_activity(
@@ -224,8 +270,20 @@ impl Entry {
         Ok(())
     }
     pub(super) fn check_attachment_anchors(&self, next: &Self) -> Result<(), Error> {
+        self.check_shared_attachment_anchors(next, false)
+    }
+    pub(super) fn check_shared_attachment_anchors(
+        &self,
+        next: &Self,
+        allow_missing: bool,
+    ) -> Result<(), Error> {
         for (id, current) in self.attachments()? {
-            let new = next.attachment(id)?.ok_or(Error::InvalidAttachment)?;
+            let Some(new) = next.attachment(id)? else {
+                if allow_missing {
+                    continue;
+                }
+                return Err(Error::InvalidAttachment);
+            };
             if current.blob_id != new.blob_id
                 || current.mime != new.mime
                 || current.size != new.size

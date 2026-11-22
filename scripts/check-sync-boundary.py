@@ -29,7 +29,7 @@ ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().pare
 RUNTIME = re.compile(r"\bdocuments\b|\bmarkdown\b")
 TEXT = re.compile(r'"(?:\\.|[^"\\])*"')
 STORE = re.compile(r"\bEntry\b")
-STORE_FILES = ["sync.rs", "sync/history.rs"]
+STORE_FILES = ["sync.rs", "sync/history.rs", "sync/review.rs"]
 
 
 def code(path):

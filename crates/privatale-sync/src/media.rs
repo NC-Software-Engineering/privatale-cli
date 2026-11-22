@@ -32,6 +32,10 @@ use crate::{
 use privatale_core::{
     Sha256Stream,
     blob_v1::{self, Context, Encoder, Reader},
+    native_store::{
+        AttachmentOmission, Error as StoreError, PreparedReviewCopy, ReviewAttachment, ReviewBlob,
+        SyncReview, SyncReviewChoice, SyncReviewResolution, SyncStore,
+    },
     record::{AttachmentMetadata, DocumentId, FileKey},
 };
 use std::{
@@ -83,6 +87,13 @@ impl From<SyncError> for Fetch {
             SyncError::NotFound | SyncError::BlobDeleted => Fetch::Missing,
             e => Fetch::Sync(e),
         }
+    }
+}
+
+fn review_store_error(e: StoreError) -> &'static str {
+    match e {
+        StoreError::StaleRevision => "E_STALE_REVISION",
+        _ => "E_STORE",
     }
 }
 
@@ -144,15 +155,15 @@ fn parse_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// Decrypt a complete stream from `file` into `out` and require `finish`.
-/// `out` receives authenticated prefixes; callers discard it unless this
+/// Decrypt a complete stream from `file` and require `finish`.
+/// `consume` receives authenticated prefixes; callers discard output unless this
 /// returns Ok (sync-v1 §7.1: verify before use).
 fn open_stream(
     owner: [u8; 16],
     doc: DocumentId,
     m: &AttachmentMetadata,
     file: &mut File,
-    out: &mut dyn Write,
+    mut consume: impl FnMut(&[u8]) -> std::result::Result<(), Fetch>,
 ) -> std::result::Result<(), Fetch> {
     let (total, records) = stream_size(m.size).map_err(|_| Fetch::Crypto)?;
     if file.metadata().map_err(|_| Fetch::Io("E_MEDIA"))?.len() != total {
@@ -180,9 +191,30 @@ fn open_stream(
         let body = reader
             .authenticated_prefix(&buf[..len])
             .map_err(|_| Fetch::Crypto)?;
-        out.write_all(&body).map_err(|_| Fetch::Io("E_OUTPUT"))?;
+        consume(&body)?;
     }
     reader.finish().map_err(|_| Fetch::Crypto)
+}
+
+/// Explicit user decision when resolving a pending record transition.
+#[derive(Clone, Copy)]
+pub enum ReviewAction {
+    AcceptRemote,
+    KeepCopy,
+    KeepCopyWithoutUnreadable,
+}
+
+// Only verification of the source can identify corruption. Output sealing
+// can also return E_CRYPTO (e.g. on entropy failure) and must never be skipped.
+enum ResealError {
+    Corrupt,
+    Other(&'static str),
+}
+
+impl From<&'static str> for ResealError {
+    fn from(code: &'static str) -> Self {
+        Self::Other(code)
+    }
 }
 
 pub struct Media {
@@ -226,37 +258,55 @@ impl Media {
         input: &mut impl Read,
         size: u64,
     ) -> Result<Sealed> {
-        let (total, records) = stream_size(size)?;
-        let blob_id = crate::uuid()?;
-        let file_key = FileKey::new(crate::random::<32>()?);
-        secure::directory(&self.doc_dir(doc))?;
-        let part = self.path(doc, blob_id, "new");
-        let mut out = create(&part)?;
-        let result = (|| {
-            let mut enc = Encoder::new(context(owner, doc, blob_id), file_key.as_bytes(), size)
-                .safe("E_CRYPTO")?;
-            let mut sha = Sha256Stream::default();
-            let header = enc.header();
-            sha.update(&header);
-            out.write_all(&header).safe("E_MEDIA")?;
+        self.seal_with(owner, doc, size, |enc, records, emit| {
             let mut buf = Zeroizing::new(vec![0; blob_v1::CHUNK]);
             for _ in 0..records {
                 let n = enc.next_body_len().safe("E_CRYPTO")?;
                 if !fill(input, &mut buf[..n])? {
                     return Err("E_INPUT_CHANGED");
                 }
-                let record = enc.next(&buf[..n]).safe("E_CRYPTO")?;
-                sha.update(&record);
-                out.write_all(&record).safe("E_MEDIA")?;
+                emit(&enc.next(&buf[..n]).safe("E_CRYPTO")?)?;
             }
-            enc.finish().safe("E_CRYPTO")?;
             // The file must not have grown while it was read.
             if fill(input, &mut [0])? {
                 return Err("E_INPUT_CHANGED");
             }
+            Ok(())
+        })
+    }
+
+    fn seal_with<E: From<&'static str>>(
+        &self,
+        owner: [u8; 16],
+        doc: DocumentId,
+        size: u64,
+        produce: impl FnOnce(
+            &mut Encoder,
+            u64,
+            &mut dyn FnMut(&[u8]) -> Result<()>,
+        ) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Sealed, E> {
+        let (total, records) = stream_size(size)?;
+        let blob_id = crate::uuid()?;
+        let file_key = FileKey::new(crate::random::<32>()?);
+        secure::directory(&self.doc_dir(doc))?;
+        let part = self.path(doc, blob_id, "new");
+        let mut out = create(&part)?;
+        let result: std::result::Result<_, E> = (|| {
+            let mut enc = Encoder::new(context(owner, doc, blob_id), file_key.as_bytes(), size)
+                .safe("E_CRYPTO")?;
+            let mut sha = Sha256Stream::default();
+            let header = enc.header();
+            sha.update(&header);
+            out.write_all(&header).safe("E_MEDIA")?;
+            produce(&mut enc, records, &mut |record| {
+                sha.update(record);
+                out.write_all(record).safe("E_MEDIA")
+            })?;
+            enc.finish().safe("E_CRYPTO")?;
             out.sync_all().safe("E_MEDIA")?;
             if out.metadata().safe("E_MEDIA")?.len() != total {
-                return Err("E_MEDIA");
+                return Err("E_MEDIA".into());
             }
             Ok(sha.finish())
         })();
@@ -270,11 +320,128 @@ impl Media {
         // Upload marker first: a stream without one is never uploaded.
         if let Err(e) = secure::create(&self.path(doc, blob_id, "up"), &sha) {
             let _ = fs::remove_file(&part);
-            return Err(e);
+            return Err(e.into());
         }
         fs::rename(&part, self.path(doc, blob_id, "")).safe("E_MEDIA")?;
         sync_dir(&self.doc_dir(doc))?;
+        sync_dir(&self.dir)?;
         Ok(Sealed { blob_id, file_key })
+    }
+
+    /// Authenticate and reseal each record in memory. Never fetch a missing
+    /// attachment and never publish a stream unless its source finished.
+    fn reseal_local(
+        &self,
+        owner: [u8; 16],
+        source: DocumentId,
+        copy: DocumentId,
+        m: &AttachmentMetadata,
+    ) -> std::result::Result<Option<Sealed>, ResealError> {
+        // Do not interpret a malformed media directory (such as a dangling
+        // symlink) as an absent blob.
+        match fs::symlink_metadata(self.doc_dir(source)) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            _ => return Err("E_MEDIA".into()),
+        }
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(self.path(source, m.blob_id, ""))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("E_MEDIA".into()),
+        };
+        if !file.metadata().safe("E_MEDIA")?.is_file() {
+            return Err("E_MEDIA".into());
+        }
+        let sealed = self.seal_with(owner, copy, m.size, |enc, _, emit| {
+            open_stream(owner, source, m, &mut file, |body| {
+                emit(&enc.next(body).map_err(|_| Fetch::Io("E_CRYPTO"))?).map_err(Fetch::Io)
+            })
+            .map_err(|e| match e {
+                Fetch::Crypto => ResealError::Corrupt,
+                Fetch::Io(code) => ResealError::Other(code),
+                _ => ResealError::Other("E_MEDIA"),
+            })
+        })?;
+        Ok(Some(sealed))
+    }
+
+    pub(crate) fn prepare_review_copy(
+        &self,
+        store: &SyncStore,
+        owner: [u8; 16],
+        review: SyncReview,
+        now: u64,
+        allow_corrupt: bool,
+    ) -> Result<PreparedReviewCopy> {
+        let mut failure = None;
+        store
+            .prepare_review_copy(review, now, |copy, m| {
+                failure = Some(match self.reseal_local(owner, review.document, copy, m) {
+                    Ok(Some(s)) => {
+                        return Ok(ReviewAttachment::Resealed(ReviewBlob {
+                            id: s.blob_id,
+                            key: s.file_key,
+                        }));
+                    }
+                    Ok(None) => return Ok(ReviewAttachment::Omitted(AttachmentOmission::Missing)),
+                    Err(ResealError::Corrupt) if allow_corrupt => {
+                        return Ok(ReviewAttachment::Omitted(AttachmentOmission::Corrupt));
+                    }
+                    Err(ResealError::Corrupt) => "E_CRYPTO",
+                    Err(ResealError::Other(code)) => code,
+                });
+                Err(StoreError::Io)
+            })
+            .map_err(|e| failure.unwrap_or_else(|| review_store_error(e)))
+    }
+
+    /// Resolve a selected review using only this profile's local media.
+    pub fn resolve_review(
+        &self,
+        store: &mut SyncStore,
+        owner: [u8; 16],
+        review: SyncReview,
+        action: ReviewAction,
+        (amk, version): (&[u8; 32], u32),
+        now: u64,
+    ) -> Result<SyncReviewResolution> {
+        if store
+            .sync_review(review.document)
+            .map_err(review_store_error)?
+            != Some(review)
+        {
+            return Err("E_STALE_REVISION");
+        }
+        let choice = match action {
+            ReviewAction::AcceptRemote => SyncReviewChoice::AcceptRemote,
+            ReviewAction::KeepCopy | ReviewAction::KeepCopyWithoutUnreadable => {
+                SyncReviewChoice::KeepCopy(self.prepare_review_copy(
+                    store,
+                    owner,
+                    review,
+                    now,
+                    matches!(action, ReviewAction::KeepCopyWithoutUnreadable),
+                )?)
+            }
+        };
+        if review.purge {
+            // Include locally known references for which this device has no
+            // file. The sync round releases them only after DB retirement.
+            let blobs = store
+                .attached_blobs(review.document)
+                .map_err(review_store_error)?
+                .ok_or("E_STALE_REVISION")?;
+            self.note_purge(review.document, &blobs)?;
+        }
+        // On failure (or process interruption), the upload sweep clears
+        // sealed blobs that did not acquire an owning record.
+        store
+            .resolve_sync_review(review, choice, amk, version, now)
+            .map_err(review_store_error)
     }
 
     /// Forget a sealed stream that no record references (failed attach).
@@ -391,7 +558,7 @@ impl Media {
                 secure::create(&marker, &[])?;
             }
         }
-        Ok(())
+        sync_dir(&self.dir)
     }
 
     /// Records with local media that this store has retired (purged).
@@ -445,7 +612,9 @@ impl Media {
     ) -> std::result::Result<(), Fetch> {
         let full = self.path(doc, m.blob_id, "");
         if let Ok(mut file) = File::open(&full) {
-            return open_stream(owner, doc, m, &mut file, out);
+            return open_stream(owner, doc, m, &mut file, |body| {
+                out.write_all(body).map_err(|_| Fetch::Io("E_OUTPUT"))
+            });
         }
         let client = client.ok_or(Fetch::Io("E_NO_ACCOUNT"))?;
         let (total, _) = stream_size(m.size).map_err(|_| Fetch::Crypto)?;
@@ -464,7 +633,9 @@ impl Media {
                 file.write_all(&chunk).map_err(|_| Fetch::Io("E_MEDIA"))?;
             }
             file.sync_all().map_err(|_| Fetch::Io("E_MEDIA"))?;
-            open_stream(owner, doc, m, &mut file, out)
+            open_stream(owner, doc, m, &mut file, |body| {
+                out.write_all(body).map_err(|_| Fetch::Io("E_OUTPUT"))
+            })
         })();
         match result {
             Ok(()) => {

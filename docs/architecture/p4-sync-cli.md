@@ -236,6 +236,59 @@ stored).
 - `privatale notices`: sync notices (conflict copies, purged records) as JSON
   ids, epochs and reason; no record text.
 
+### Resolve a pulled transition
+
+- `privatale sync-reviews` lists records waiting for an epoch or purge decision.
+  Its JSON rows contain `source`, `sequence`, `revision`, and `purge` (the
+  alternative is a newer epoch). This is separate from the notice history and
+  from attachment-removal review.
+- `privatale resolve-sync-review <id> --sequence <seq> --revision <revision>
+  --choice accept-remote --yes` discards this record's unsent work and installs
+  the selected remote epoch or retires the original on purge. Use the exact
+  sequence and revision from `sync-reviews`; if either changed, the command
+  returns `E_STALE_REVISION` without making the decision.
+- `--choice keep-copy --yes` does the same to the original and creates a new
+  record with **all visible local text** and no old edit history. The copy
+  syncs normally: it can put text back on the server that another device just
+  forgot. It keeps the local date, tags, privacy flags and trash state. Its
+  30-day trash timer starts at the decision. Local attachments are decrypted
+  and resealed in memory with fresh IDs and keys, with no plaintext file and
+  no download of missing blobs. The copies count against storage and sync
+  quota. Locally available removed attachments are also copied, still marked
+  removed and restorable; the copy does not inherit their edit or conflict
+  history. An absent file (active or removed) is omitted and reported.
+  A present file that fails stream validation instead fails strict `keep-copy`
+  with no decision, copy record or change to the original.
+- `--choice keep-copy-without-unreadable --yes` explicitly allows a partial
+  copy: it also omits files that fail source stream format, length or
+  authentication checks. Read errors (such as permission or device errors),
+  invalid file paths, and failures to seal, write or commit still abort;
+  this choice does not turn environmental errors into omitted files.
+
+The result is JSON: `copy` (new record ID or `null`), `missingAttachments`
+(count of absent files only), `omittedAttachments` (an array of objects with
+`id` and `reason`, ordered by original attachment ID), and `followersDeferred`.
+The `id` is the original attachment's lowercase hex ID, not its blob ID or a
+new copy ID; `reason` is `missing` or `corrupt`. The decision, copy, copy's outbox
+work and notice commit together. Any omission produces an `AttachmentsNotCopied`
+notice. The individual IDs and reasons are in the command result, not the notice.
+
+If the command times out or the reply is lost, don't assume it rolled back or
+blindly retry it. Run `sync-reviews` again after the agent is reachable. If the
+review is gone, check `notices` for the decision and copy. Otherwise inspect the
+current review and use its current sequence and revision before confirming again.
+
+`followersDeferred: true` means that decision stands
+but the immediate, separate follower transaction failed; do not repeat the
+choice. A later sync retries durable followers in order, including after an
+interruption between transactions. Temporary failures such as a full notice
+queue can clear; persistent store errors can still be reported by sync.
+Independently, a follower with invalid content can remain marked `Unapplied`
+with a notice even when `followersDeferred` is false: false does not promise
+that every follower applied. On purge the retired original's followers are
+removed, and its files are released on sync. The upload sweep discards any
+unreferenced ciphertext left by pre-commit sealing.
+
 ## Devices and keys
 
 - Every profile generates an X25519 device key on its first sync and registers
@@ -276,9 +329,8 @@ rotation stops with `E_SYNC_ENVELOPE_LIMIT`. Fetching follows full pages of
 1000 envelopes.
 
 Not yet implemented: device approval (KEY-06 device path), background or
-periodic sync, acknowledging notices or resolving a `NeedsReview` stop from
-the CLI (that device's sync stays stopped), thumbnails or a media cache
-limit (D13/LOC-09 are web rules). A removed attachment keeps its file, and
+periodic sync, acknowledging notices from the CLI, resolving a review during
+full checkpoint installation, thumbnails or a media cache limit (D13/LOC-09 are web rules). A removed attachment keeps its file, and
 its media quota, until the record is purged.
 
 ## Checks

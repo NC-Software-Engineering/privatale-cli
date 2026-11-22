@@ -969,6 +969,369 @@ mod tests {
             self.store.purge(id, d.revision, amk, v, now).unwrap();
         }
     }
+    #[test]
+    fn corrupt_local_attachment_aborts_keep_without_resolving_the_review() {
+        use crate::media::ReviewAction;
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("local record");
+        let aid = a.attach(id, &file(150_000, 9));
+        a.round();
+        b.round();
+        a.edit(id, |e| e.set_tag("unsent", true));
+        b.purge_record(id);
+        b.round();
+        a.pull_only();
+        let review = a.store.sync_review(id).unwrap().unwrap();
+        assert!(review.purge);
+        let blob = a.meta(id, aid).blob_id;
+        let path = a
+            .base
+            .join("media")
+            .join(crate::hex(&id))
+            .join(crate::hex(&blob));
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Keep the expected length and header: authentication must fail on a
+        // later record, even after some prefixes were successfully resealed.
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(a.media.has(id, blob));
+        let cursor = a.store.cursor().unwrap();
+        let pending = a.store.waiting_items().unwrap();
+        let queued = || {
+            LockedMailbox::open(&a.db, owner())
+                .unwrap()
+                .outbox()
+                .unwrap()
+                .into_iter()
+                .map(|i| i.context.item_id)
+                .collect::<Vec<_>>()
+        };
+        let before = queued();
+        let notice_tokens = |s: &SyncStore| {
+            s.notices()
+                .unwrap()
+                .into_iter()
+                .map(|n| n.token)
+                .collect::<Vec<_>>()
+        };
+        let notices = notice_tokens(&a.store);
+
+        assert!(matches!(
+            a.media.resolve_review(
+                &mut a.store,
+                owner(),
+                review,
+                ReviewAction::KeepCopy,
+                (&AMK, 1),
+                a.now
+            ),
+            Err("E_CRYPTO")
+        ));
+        assert_eq!(a.store.sync_review(id).unwrap(), Some(review));
+        assert_eq!(a.docs(), [id]);
+        assert!(a.store.load(id).unwrap().unwrap().entry.tags().unwrap()["unsent"]);
+        assert!(!a.store.is_retired(id).unwrap());
+        assert_eq!(a.store.cursor().unwrap(), cursor);
+        assert_eq!(a.store.waiting_items().unwrap(), pending);
+        assert_eq!(queued(), before);
+        assert_eq!(notice_tokens(&a.store), notices);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // A storage problem, not missing or corrupt attachment content. Even
+        // explicit omission must not publish a copy or resolve the review.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            a.media.resolve_review(
+                &mut a.store,
+                owner(),
+                review,
+                ReviewAction::KeepCopyWithoutUnreadable,
+                (&AMK, 1),
+                a.now
+            ),
+            Err("E_MEDIA")
+        ));
+        assert_eq!(a.store.sync_review(id).unwrap(), Some(review));
+        assert_eq!(a.docs(), [id]);
+        assert!(!a.store.is_retired(id).unwrap());
+        assert_eq!(a.store.cursor().unwrap(), cursor);
+        assert_eq!(a.store.waiting_items().unwrap(), pending);
+        assert_eq!(queued(), before);
+        assert_eq!(notice_tokens(&a.store), notices);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let accepted = a
+            .media
+            .resolve_review(
+                &mut a.store,
+                owner(),
+                review,
+                ReviewAction::AcceptRemote,
+                (&AMK, 1),
+                a.now,
+            )
+            .unwrap();
+        assert!(accepted.copy.is_none());
+        assert_eq!(accepted.missing_attachments, 0);
+        assert!(accepted.omitted_attachments.is_empty());
+        assert!(a.store.is_retired(id).unwrap());
+    }
+
+    #[test]
+    fn review_seal_child() {
+        let Some(base) = std::env::var_os("PT_REVIEW_SEAL") else {
+            return;
+        };
+        let base = PathBuf::from(base);
+        let device = std::fs::read(base.join("device"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let store = SyncStore::new(
+            Store::open(
+                &base.join("db"),
+                &[4; 32],
+                owner(),
+                device,
+                [3; 32],
+                crate::profile::BUDGET,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let review = store.sync_reviews().unwrap()[0];
+        let media = Media::open(&base).unwrap();
+        let _uncommitted = media
+            .prepare_review_copy(
+                &store,
+                owner(),
+                review,
+                40 * DAY,
+                std::env::var_os("PT_REVIEW_SKIP_CORRUPT").is_some_and(|v| v == "1"),
+            )
+            .unwrap();
+        std::fs::write(base.join("sealed"), []).unwrap();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn review_copy_preserves_metadata_files_and_trash_after_a_kill_between_seal_and_commit() {
+        use crate::media::ReviewAction;
+        use privatale_core::{
+            documents::{PrivacyFlag, RecoveryReason},
+            native_store::{AttachmentOmission, OmittedAttachment},
+        };
+        use std::{
+            os::unix::process::ExitStatusExt,
+            process::Command,
+            time::{Duration, Instant},
+        };
+        for (purge, allow_corrupt) in [(false, false), (true, false), (false, true), (true, true)] {
+            let server = Shared::new();
+            let (mut a, mut b) = (dev(&server), dev(&server));
+            let id = a.add("visible on the offline device");
+            let bytes = file(150_000, 9);
+            let local = a.attach(id, &bytes);
+            let missing = a.attach(id, b"not on this device");
+            let removed_bytes = b"removed but restorable";
+            let removed = a.attach(id, removed_bytes);
+            let corrupt = allow_corrupt.then(|| a.attach(id, &file(150_000, 11)));
+            a.round();
+            b.round();
+            let missing_blob = a.meta(id, missing).blob_id;
+            a.media.discard(id, missing_blob);
+            if let Some(corrupt) = corrupt {
+                let path = a
+                    .base
+                    .join("media")
+                    .join(crate::hex(&id))
+                    .join(crate::hex(&a.meta(id, corrupt).blob_id));
+                let mut ciphertext = std::fs::read(&path).unwrap();
+                *ciphertext.last_mut().unwrap() ^= 1;
+                std::fs::write(path, ciphertext).unwrap();
+            }
+            // No unsent text edits: only metadata differs from the base.
+            a.edit(id, |e| {
+                e.set_entry_date("2026-11-30")?;
+                e.set_tag("present", true)?;
+                e.set_tag("removed", false)?;
+                e.set_privacy(PrivacyFlag::HiddenFromAi, true)?;
+                e.set_privacy(PrivacyFlag::EncryptedOnly, true)?;
+                e.set_attachment_caption(local, "retained caption")?;
+                e.set_attachment_caption(removed, "removed caption")?;
+                e.remove_attachment(removed, 999)?;
+                e.mark_deleted(1000)
+            });
+            let metadata = a.meta(id, local);
+            let removed_before = a.meta(id, removed);
+            if purge {
+                b.purge_record(id);
+            } else {
+                b.edit(id, |e| {
+                    e.update_markdown("remote keeps none of the old text")
+                });
+                b.round();
+                b.forget(id);
+            }
+            b.round();
+            a.pull_only();
+            let review = a.store.sync_review(id).unwrap().unwrap();
+            assert_eq!(review.purge, purge);
+            let notices = a.store.notices().unwrap();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].reason, Some(RecoveryReason::MetadataNeedsReview));
+            assert!(notices[0].edits.is_empty());
+
+            std::fs::write(a.base.join("device"), a.store.replica().device_id).unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sync_engine::tests::review_seal_child"])
+                .env("PT_REVIEW_SEAL", &a.base)
+                .env(
+                    "PT_REVIEW_SKIP_CORRUPT",
+                    if allow_corrupt { "1" } else { "0" },
+                )
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while !a.base.join("sealed").exists() {
+                assert!(child.try_wait().unwrap().is_none(), "sealing child failed");
+                if start.elapsed() > Duration::from_secs(20) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("sealing child timed out");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            assert_eq!(child.wait().unwrap().signal(), Some(9));
+            a.store = SyncStore::new(
+                Store::open(
+                    &a.db,
+                    &[4; 32],
+                    owner(),
+                    a.store.replica().device_id,
+                    [3; 32],
+                    crate::profile::BUDGET,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(a.store.sync_review(id).unwrap(), Some(review));
+            assert_eq!(a.docs(), [id]);
+            assert!(a.media.has(id, metadata.blob_id));
+            let orphan = a.media.pending().unwrap().pop().unwrap();
+            assert_ne!(orphan.doc, id);
+            assert!(a.media.has(orphan.doc, orphan.blob));
+
+            // An interrupted seal did not publish a copy; a fresh decision can.
+            a.now = 40 * DAY;
+            let result = a
+                .media
+                .resolve_review(
+                    &mut a.store,
+                    owner(),
+                    review,
+                    if allow_corrupt {
+                        ReviewAction::KeepCopyWithoutUnreadable
+                    } else {
+                        ReviewAction::KeepCopy
+                    },
+                    (&AMK, 1),
+                    a.now,
+                )
+                .unwrap();
+            assert_eq!(result.missing_attachments, 1);
+            let mut omitted = vec![OmittedAttachment {
+                id: missing,
+                reason: AttachmentOmission::Missing,
+            }];
+            if let Some(corrupt) = corrupt {
+                omitted.push(OmittedAttachment {
+                    id: corrupt,
+                    reason: AttachmentOmission::Corrupt,
+                });
+            }
+            omitted.sort_by_key(|a| a.id);
+            assert_eq!(result.omitted_attachments, omitted);
+            assert!(!result.followers_deferred);
+            let copy = result.copy.unwrap();
+            assert_ne!(copy, id);
+            assert_ne!(copy, orphan.doc);
+            assert_eq!(
+                a.text(copy).as_deref(),
+                Some("visible on the offline device")
+            );
+            let e = a.store.load(copy).unwrap().unwrap().entry;
+            assert_eq!(e.epoch(), 1);
+            assert_eq!(e.entry_date().unwrap(), "2026-11-30");
+            assert!(e.tags().unwrap()["present"]);
+            assert!(!e.tags().unwrap()["removed"]);
+            assert!(e.privacy().unwrap().hidden_from_ai);
+            assert!(e.privacy().unwrap().encrypted_only);
+            assert!(e.is_deleted().unwrap());
+            assert!(
+                a.store
+                    .purge_due(copy, a.now + 30 * DAY - 1)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(a.store.purge_due(copy, a.now + 30 * DAY).unwrap().is_some());
+            let attachments = e.attachments().unwrap();
+            assert_eq!(attachments.len(), 2);
+            let (&aid, m) = attachments.iter().find(|(_, m)| !m.deleted).unwrap();
+            let (&removed_id, removed_meta) = attachments.iter().find(|(_, m)| m.deleted).unwrap();
+            assert_ne!(removed_id, removed);
+            assert_eq!(removed_meta.caption, "removed caption");
+            assert_ne!(removed_meta.blob_id, removed_before.blob_id);
+            assert_ne!(
+                removed_meta.file_key.as_bytes(),
+                removed_before.file_key.as_bytes()
+            );
+            assert_ne!(aid, local);
+            assert_ne!(m.blob_id, metadata.blob_id);
+            assert_ne!(m.file_key.as_bytes(), metadata.file_key.as_bytes());
+            assert_eq!(
+                (m.caption.as_str(), m.mime.as_str(), m.size, m.created_at),
+                (
+                    metadata.caption.as_str(),
+                    metadata.mime.as_str(),
+                    metadata.size,
+                    metadata.created_at
+                )
+            );
+            assert_eq!(a.fetch(copy, aid).unwrap(), bytes);
+            assert!(a.store.notices().unwrap().iter().any(|n| {
+                n.source == id
+                    && n.copy == Some(copy)
+                    && n.reason == Some(RecoveryReason::AttachmentsNotCopied)
+            }));
+            if purge {
+                assert!(a.store.is_retired(id).unwrap());
+                assert!(a.text(id).is_none());
+            } else {
+                assert_eq!(
+                    a.text(id).as_deref(),
+                    Some("remote keeps none of the old text")
+                );
+            }
+            let round = a.round();
+            assert_eq!((round.media_uploaded, round.purged), (2, 0));
+            assert!(a.media.pending().unwrap().is_empty());
+            assert!(!a.media.has(orphan.doc, orphan.blob));
+            assert_eq!(a.media.has(id, metadata.blob_id), !purge);
+            b.round();
+            assert_eq!(b.text(copy), a.text(copy));
+            assert_eq!(b.fetch(copy, aid).unwrap(), bytes);
+            assert!(b.meta(copy, removed_id).deleted);
+            b.edit(copy, |e| e.restore_attachment(removed_id));
+            assert_eq!(b.fetch(copy, removed_id).unwrap(), removed_bytes);
+        }
+    }
+
     /// Records every request's method and path (no bodies) on its way through.
     struct Recorder(Shared, std::sync::Arc<std::sync::Mutex<Vec<String>>>);
     impl Exchange for Recorder {

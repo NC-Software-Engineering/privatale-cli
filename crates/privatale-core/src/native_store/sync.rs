@@ -22,13 +22,15 @@ use std::collections::{BTreeMap, BTreeSet};
 mod entry;
 mod history;
 mod keys;
+mod review;
 use entry::*;
-pub use entry::{DurableNotice, PurgeDue};
+pub use entry::{DurableNotice, PreparedReviewCopy, PurgeDue};
 use history::*;
 pub(super) use keys::seal_item;
 pub(super) use keys::well_formed;
 pub use keys::{LARGE_MAGIC, MAX_LARGE_BODY as MAX_LARGE_ITEM_BODY, large_join, large_parts};
 use keys::{MAX_LARGE_BODY, Ring};
+pub use review::*;
 use zeroize::Zeroizing;
 
 const QUEUE_LIMIT: i64 = 4096;
