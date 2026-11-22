@@ -14,7 +14,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-//! Explicit, revision-bound review of a pulled epoch, snapshot or purge.
+//! Explicit, revision-bound review of a pulled or checkpoint transition.
 use super::*;
 use crate::record::{AttachmentId, FileKey};
 
@@ -23,6 +23,8 @@ use crate::record::{AttachmentId, FileKey};
 pub struct SyncReview {
     pub document: DocumentId,
     pub revision: u64,
+    /// The server sequence, or an opaque selector above the server sequence
+    /// range for a checkpoint purge without a delivered marker.
     pub sequence: u64,
     pub purge: bool,
 }
@@ -71,30 +73,37 @@ pub struct SyncReviewResolution {
     pub followers_deferred: bool,
 }
 
+const ITEMLESS_SELECTOR: u64 = 1 << 63;
+
 fn review_at(db: &Connection, document: DocumentId) -> Result<Option<SyncReview>, Error> {
     let purge = sync_item_v1::Kind::Purge as u8;
     db.query_row(
         &format!(
-            "SELECT d.revision,w.seq,w.kind FROM mailbox.waiting w JOIN documents d ON d.id=w.doc
-                  WHERE w.doc=?1 AND w.reason={WAIT_REVIEW} AND w.seq IS NOT NULL
+            "SELECT d.revision,w.seq,w.kind,w.n FROM mailbox.waiting w JOIN documents d ON d.id=w.doc
+                  LEFT JOIN sync_checkpoint_pending p ON p.n=w.n
+                  WHERE w.doc=?1 AND w.reason={WAIT_REVIEW} AND p.n IS NULL
                   ORDER BY w.kind<>{purge},w.n LIMIT 1"
         ),
         [document.as_slice()],
         |r| {
             Ok((
                 r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Option<Vec<u8>>>(1)?,
                 r.get::<_, u8>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         },
     )
     .optional()
     .map_err(|_| Error::Database)?
-    .map(|(revision, sequence, kind)| {
+    .map(|(revision, sequence, kind, n)| {
+        if sequence.is_none() && kind != purge {
+            return Err(Error::InvalidSchema);
+        }
         Ok(SyncReview {
             document,
             revision: number(revision)?,
-            sequence: number(sequence)?,
+            sequence: sequence.map(number).transpose()?.unwrap_or(ITEMLESS_SELECTOR | u64::try_from(n).map_err(|_| Error::InvalidSchema)?),
             purge: kind == purge,
         })
     })
@@ -151,12 +160,15 @@ impl SyncStore {
         now: u64,
         mut hook: impl FnMut(u8),
     ) -> Result<SyncReviewResolution, Error> {
-        let keys = Ring::new(amk, version, &self.keys);
-        let parts = (self.store.replica, self.store.budget, self.store.owner);
-        let doc = review.document;
         if self.is_local() {
             return Err(Error::StaleRevision);
         }
+        // Review is serialized with sync. If the last attempt failed,
+        // abandon its provisional heads before resolving a published one.
+        self.begin_checkpoint()?;
+        let keys = Ring::new(amk, version, &self.keys);
+        let parts = (self.store.replica, self.store.budget, self.store.owner);
+        let doc = review.document;
         hook(0); // All files have been sealed, but nothing is committed.
         let tx = self
             .store
@@ -167,8 +179,14 @@ impl SyncStore {
         if review_at(&tx, doc)? != Some(review) {
             return Err(Error::StaleRevision);
         }
-        let item = queued_row(&tx, "mailbox.waiting", review.sequence, parts.2)?
-            .ok_or(Error::InvalidSchema)?;
+        let item = if review.sequence & ITEMLESS_SELECTOR == 0 {
+            Some(
+                queued_row(&tx, "mailbox.waiting", review.sequence, parts.2)?
+                    .ok_or(Error::InvalidSchema)?,
+            )
+        } else {
+            None
+        };
         let old = tx
             .query_row(
                 "SELECT epoch FROM documents WHERE id=?1",
@@ -177,50 +195,51 @@ impl SyncStore {
             )
             .map_err(|_| Error::Database)
             .and_then(number)?;
-        let kind = item.context.kind;
-        let bytes = keys.open(&item.context, &item.ciphertext)?;
+        let opened = item
+            .as_ref()
+            .map(|item| keys.open(&item.context, &item.ciphertext))
+            .transpose()?;
         let epoch = if review.purge {
+            if let Some(item) = &item
+                && (item.context.doc_id != doc
+                    || item.context.kind != sync_item_v1::Kind::Purge
+                    || opened.is_none())
+            {
+                return Err(Error::InvalidDocument);
+            }
             old
         } else {
-            item.context.epoch
-        };
-        if item.context.doc_id != doc
-            || if review.purge {
-                kind != sync_item_v1::Kind::Purge || !bytes.is_empty()
-            } else {
-                !matches!(
-                    kind,
+            let item = item.as_ref().ok_or(Error::InvalidSchema)?;
+            if item.context.doc_id != doc
+                || !matches!(
+                    item.context.kind,
                     sync_item_v1::Kind::Snapshot | sync_item_v1::Kind::Epoch
                 )
+            {
+                return Err(Error::InvalidDocument);
             }
-        {
-            return Err(Error::InvalidDocument);
-        }
+            item.context.epoch
+        };
 
         tx.execute("DELETE FROM mailbox.outbox_held WHERE item IN (SELECT item FROM mailbox.outbox WHERE doc=?1)", [doc.as_slice()]).map_err(|_| Error::Database)?;
         quarantine(&tx, doc)?;
         if review.purge {
             retire(&tx, doc)?;
-            tx.execute("DELETE FROM mailbox.waiting WHERE doc=?1", [doc.as_slice()])
-                .map_err(|_| Error::Database)?;
-            tx.execute(
-                "DELETE FROM mailbox.unverified WHERE doc=?1",
-                [doc.as_slice()],
-            )
-            .map_err(|_| Error::Database)?;
+            clear_retired_waiting(&tx, doc)?;
         } else {
+            let item = item.ok_or(Error::InvalidSchema)?;
             accept_review_epoch(
                 &tx,
                 &Packet {
                     doc_id: doc,
                     epoch,
-                    bytes,
+                    bytes: opened.ok_or(Error::InvalidSchema)?,
                 },
                 review.revision,
                 parts,
             )?;
             drop_waiting(&tx, review.sequence)?;
-            count_for_compaction(&tx, doc, kind, item.ciphertext.len())?;
+            count_for_compaction(&tx, doc, item.context.kind, item.ciphertext.len())?;
             // Refused rows are never retried, so snapshot coverage for them
             // must persist here, even if no follower retry runs before a crash.
             if let Some(covers) = item.context.covers_up_to_seq {

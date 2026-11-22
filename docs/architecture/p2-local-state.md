@@ -297,6 +297,17 @@ If any document needs review, only notices are persisted: original heads, queues
 and cursor remain unchanged. Original same-epoch unacknowledged new local records
 absent from the server checkpoint are retained, not inferred purged.
 
+The Linux sync engine uses the paged path instead: `begin_checkpoint`, one
+`checkpoint_document` transaction per snapshot delivery or purged ID, then
+`finish_checkpoint` after the last consistent page. A review gets a durable
+waiting row and, for a snapshot, a replay fingerprint. Those reviews become
+selectable when the final cursor transaction commits. An interrupted attempt
+rolls back only the provisional waiting rows and their receipts on retry;
+already installed snapshots and reviews from a completed checkpoint survive.
+A checkpoint does not settle waiting work for a record it omits. Installation
+uses the snapshot's own coverage; retirement drops that record's waiting and
+unverified items. None of this changes the server wire format.
+
 The user's own `SyncStore::forget_history` publishes an Epoch item atomically with
 its shallow replacement and old-queue quarantine; that is the path for a store
 without a server. A synced store uses `request_forget` instead (sync-v1 §5.7):
@@ -314,10 +325,13 @@ distinct from an epoch conflict with `DeletedTarget`. Notice acknowledgments use
 immutable, peer-generation-bound tokens and never remove the recovered copy. Duplicate pending-review notices are
 deduplicated; notice storage is capped at 4096 outstanding records.
 
-For a pulled epoch or purge review, `SyncStore::sync_reviews` lists the current
-selections; `resolve_sync_review` checks the selected record, transition
-sequence and revision inside the same transaction that replaces or retires the
-original. Accept the remote state or explicitly keep a new copy of the full
+For an epoch or purge review from a pull or completed paged checkpoint,
+`SyncStore::sync_reviews` lists the current selections; `resolve_sync_review`
+checks the selected record, transition selector and revision in the same
+transaction that replaces or retires the original. A checkpoint purge can be
+resolved before the marker arrives; if it arrives first, the marker replaces
+the itemless review, so the old selector is stale. Accept the remote state or
+explicitly keep a new copy of the full
 visible local state. For a copy, call `prepare_review_copy` with an adapter that
 reseals each locally available blob for the supplied new record ID before
 committing. The host must serialize review, editing and media upload/sweep;
@@ -331,9 +345,8 @@ reports each omission by the original attachment ID; its durable notice records
 that attachments were omitted, not the individual IDs. After an epoch decision
 the store tries that record's followers in a separate transaction. Failure
 there leaves the decision committed and the followers durable, not necessarily
-retryable without intervention. Refused
-item content is marked `Unapplied` rather than retried. Full checkpoint review
-is not yet resolved through this API. See [Linux CLI behavior](p4-sync-cli.md#resolve-a-pulled-transition).
+retryable without intervention. Refused item content is marked `Unapplied`
+rather than retried. See [Linux CLI behavior](p4-sync-cli.md#resolve-a-pulled-transition).
 
 `verify_device_progress` accepts a caller-authenticated own-device server sequence.
 A sequence ahead of local knowledge durably fences that peer, including raw Store

@@ -198,6 +198,19 @@ pub(super) fn notice(
     why: Option<RecoveryReason>,
     edits: &[TextEdit],
 ) -> Result<(), Error> {
+    write_notice(db, source, copy, old, new, why, edits).map(|_| ())
+}
+
+/// Return the token and whether this call owns the newly written notice.
+pub(super) fn write_notice(
+    db: &Connection,
+    source: DocumentId,
+    copy: Option<DocumentId>,
+    old: u64,
+    new: u64,
+    why: Option<RecoveryReason>,
+    edits: &[TextEdit],
+) -> Result<(i64, bool), Error> {
     let mut bytes = Vec::new();
     for e in edits {
         bytes.extend_from_slice(&(e.position as u64).to_be_bytes());
@@ -205,9 +218,9 @@ pub(super) fn notice(
         bytes.extend_from_slice(&(e.insert.len() as u64).to_be_bytes());
         bytes.extend_from_slice(e.insert.as_bytes());
     }
-    let duplicate:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sync_notices WHERE source=?1 AND copy IS ?2 AND old_epoch=?3 AND new_epoch=?4 AND reason=?5 AND edits=?6)",params![source.as_slice(),copy.map(|x|x.to_vec()),old.to_be_bytes().as_slice(),new.to_be_bytes().as_slice(),reason_code(why),&bytes],|r|r.get(0)).map_err(|_|Error::Database)?;
-    if duplicate {
-        return Ok(());
+    let duplicate = db.query_row("SELECT token FROM sync_notices WHERE source=?1 AND copy IS ?2 AND old_epoch=?3 AND new_epoch=?4 AND reason=?5 AND edits=?6",params![source.as_slice(),copy.map(|x|x.to_vec()),old.to_be_bytes().as_slice(),new.to_be_bytes().as_slice(),reason_code(why),&bytes],|r|r.get(0)).optional().map_err(|_|Error::Database)?;
+    if let Some(token) = duplicate {
+        return Ok((token, false));
     }
     let count: i64 = db
         .query_row("SELECT count(*) FROM sync_notices", [], |r| r.get(0))
@@ -216,7 +229,7 @@ pub(super) fn notice(
         return Err(Error::QueueFull);
     }
     db.execute("INSERT INTO sync_notices(source,copy,old_epoch,new_epoch,reason,edits) VALUES(?1,?2,?3,?4,?5,?6)",params![source.as_slice(),copy.map(|x|x.to_vec()),old.to_be_bytes().as_slice(),new.to_be_bytes().as_slice(),reason_code(why),bytes]).map_err(|_|Error::Database)?;
-    Ok(())
+    Ok((db.last_insert_rowid(), true))
 }
 /// The planned reset of one document (`install_checkpoint`).
 pub(super) struct ResetPlan {
@@ -1269,7 +1282,11 @@ impl SyncStore {
         Ok(made)
     }
     pub fn notices(&self) -> Result<Vec<DurableNotice>, Error> {
-        let mut s=self.store.db.prepare("SELECT token,source,copy,old_epoch,new_epoch,reason,edits FROM sync_notices ORDER BY token").map_err(|_|Error::Database)?;
+        let mut s = self.store.db.prepare(
+            "SELECT token,source,copy,old_epoch,new_epoch,reason,edits FROM sync_notices
+             WHERE NOT EXISTS (SELECT 1 FROM sync_checkpoint_pending p WHERE p.notice=token AND p.owned)
+             ORDER BY token",
+        ).map_err(|_| Error::Database)?;
         let rows = s
             .query_map([], |r| {
                 Ok((

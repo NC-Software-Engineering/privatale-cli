@@ -37,9 +37,10 @@ with nothing queued compare this device's progress with the server's (CONF-10,
 before the round's own purge markers or snapshots could hide a lag),
 pull pages, durably receive them, apply in sequence (skipping only numbers the
 pages attested empty), acknowledge, purge records due after 30 days in the
-trash (at most hourly; only after a pull that received everything, so a
-restore made elsewhere arrives first — a pull stopped by a review purges
-nothing), send again compaction snapshots whose answer was lost, compact, make the epochs of waiting forget requests, push again, and with
+trash (at most hourly; only after a complete pull, so a restore made elsewhere
+arrives first; records with unresolved work are skipped), retry compaction
+snapshots whose answer was lost, compact, make the epochs of waiting forget
+requests, push again, and with
 nothing left that might be stored compare this device's progress with the
 server's (CONF-10, unless already done) and delete the files of purged records. The reply is a JSON
 summary of counts only (`held`: items still queued; `mediaHeld`: files not
@@ -133,7 +134,12 @@ stored).
   `covers`, else it starts over) and installs each document in its own
   transaction as it arrives, downloading a blob-backed snapshot only for its
   document, so memory holds one page and one document however large the
-  account is; the cursor moves to `covers` only after the last page. A snapshot
+  account is; the cursor moves to `covers` only after the last page. A record
+  that needs an epoch or purge decision is kept for review without stopping
+  the checkpoint or the subsequent pull. Replayed checkpoint snapshots do not
+  apply twice. If the attempt is interrupted or its coverage changes, the next
+  attempt discards only provisional reviews and their replay receipts, not
+  installed records or work from an earlier completed round. A snapshot
   that does not decrypt, or whose version no envelope delivers, is left out;
   the pull brings it again and puts it aside (KEY-03). Documents the
   checkpoint omits keep their local state (all their retained items follow
@@ -238,15 +244,18 @@ stored).
 
 ### Resolve a pulled transition
 
-- `privatale sync-reviews` lists records waiting for an epoch or purge decision.
+- `privatale sync-reviews` lists records waiting for an epoch or purge decision,
+  from incremental pull or a completed full-sync checkpoint.
   Its JSON rows contain `source`, `sequence`, `revision`, and `purge` (the
   alternative is a newer epoch). This is separate from the notice history and
   from attachment-removal review.
 - `privatale resolve-sync-review <id> --sequence <seq> --revision <revision>
   --choice accept-remote --yes` discards this record's unsent work and installs
   the selected remote epoch or retires the original on purge. Use the exact
-  sequence and revision from `sync-reviews`; if either changed, the command
-  returns `E_STALE_REVISION` without making the decision.
+  sequence and revision from `sync-reviews`. For a checkpoint purge with no
+  delivered marker, the sequence is an opaque selection value, not a server
+  sequence. Values above the JSON safe-integer range are decimal strings. Copy it exactly; the marker may replace it. If either value
+  changed, the command returns `E_STALE_REVISION` without making the decision.
 - `--choice keep-copy --yes` does the same to the original and creates a new
   record with **all visible local text** and no old edit history. The copy
   syncs normally: it can put text back on the server that another device just
@@ -329,8 +338,8 @@ rotation stops with `E_SYNC_ENVELOPE_LIMIT`. Fetching follows full pages of
 1000 envelopes.
 
 Not yet implemented: device approval (KEY-06 device path), background or
-periodic sync, acknowledging notices from the CLI, resolving a review during
-full checkpoint installation, thumbnails or a media cache limit (D13/LOC-09 are web rules). A removed attachment keeps its file, and
+periodic sync, acknowledging notices from the CLI, thumbnails or a media cache
+limit (D13/LOC-09 are web rules). A removed attachment keeps its file, and
 its media quota, until the record is purged.
 
 ## Checks

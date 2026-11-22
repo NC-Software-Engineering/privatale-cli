@@ -346,7 +346,7 @@ impl<E: Exchange> Engine<'_, E> {
     fn install_document(
         &mut self,
         covers: u64,
-        snapshot: Option<&EncryptedItem>,
+        snapshot: Option<&Delivery>,
         doc: [u8; 16],
     ) -> Result<DocumentReset, Failure> {
         let mut fetched = false;
@@ -373,14 +373,14 @@ impl<E: Exchange> Engine<'_, E> {
     /// document at a time, so memory holds one page and one document however
     /// large the account is (STO-06). The cursor moves to `covers` only after
     /// the last page; a `covers` that changes between pages (a compaction ran)
-    /// starts it over. False: review is needed first.
-    fn reset(&mut self, s: &mut Summary) -> Result<bool, Failure> {
+    /// starts it over. Review holds only the affected record.
+    fn reset(&mut self, s: &mut Summary) -> Result<(), Failure> {
         s.resets += 1;
         let cursor = store_err(self.store.cursor())?;
         'attempt: for _ in 0..CHECKPOINT_ATTEMPTS {
+            store_err(self.store.begin_checkpoint())?;
             let mut after = None;
             let mut covers = None;
-            let mut review = false;
             for _ in 0..MAX_CHECKPOINT_PAGES {
                 let page = self.client.checkpoint_page_checked(after)?;
                 let c = page.covers;
@@ -388,7 +388,7 @@ impl<E: Exchange> Engine<'_, E> {
                     // Inactivity expiry (SYNC-08) with a cursor already past
                     // `covers`: nothing after the cursor was removed, so the
                     // local state is the full sync result.
-                    None if c < cursor => return Ok(true),
+                    None if c < cursor => return Ok(()),
                     None => covers = Some(c),
                     Some(first) if first != c => continue 'attempt,
                     Some(_) => {}
@@ -396,19 +396,13 @@ impl<E: Exchange> Engine<'_, E> {
                 for mut d in page.snapshots {
                     self.materialize(&mut d)?;
                     let doc = d.item.context.doc_id;
-                    review |=
-                        self.install_document(c, Some(&d.item), doc)? == DocumentReset::NeedsReview;
+                    self.install_document(c, Some(&d), doc)?;
                 }
                 for doc in page.purged {
-                    review |= self.install_document(c, None, doc)? == DocumentReset::NeedsReview;
+                    self.install_document(c, None, doc)?;
                 }
                 let Some(next) = page.next_doc else {
-                    if review {
-                        s.needs_review = true;
-                        return Ok(false);
-                    }
-                    store_err(self.store.finish_checkpoint(c))?;
-                    return Ok(true);
+                    return store_err(self.store.finish_checkpoint(c));
                 };
                 after = Some(next);
             }
@@ -461,9 +455,8 @@ impl<E: Exchange> Engine<'_, E> {
         }
     }
 
-    /// True when everything the server held was received: no page was left
-    /// (a review or a failed reset stops early).
-    fn pull(&mut self, s: &mut Summary) -> Result<bool, Failure> {
+    /// Receive all pages, including after any completed checkpoint.
+    fn pull(&mut self, s: &mut Summary) -> Result<(), Failure> {
         let mut transport = store_err(MailboxTransport::open(self.dir, self.owner))?;
         let mut resets = 0;
         // Pages are contiguous from the cursor, so everything through `since`
@@ -474,9 +467,7 @@ impl<E: Exchange> Engine<'_, E> {
             let page = match self.client.pull(since, PULL_LIMIT) {
                 Err(SyncError::CursorExpired { .. }) if resets < 2 => {
                     resets += 1;
-                    if !self.reset(s)? {
-                        return Ok(false);
-                    }
+                    self.reset(s)?;
                     since = store_err(self.store.cursor())?;
                     continue;
                 }
@@ -507,7 +498,7 @@ impl<E: Exchange> Engine<'_, E> {
                 self.client.ack(cursor)?;
             }
             if !page.more {
-                return Ok(true);
+                return Ok(());
             }
             if drained && cursor < page.next_since {
                 return Err(Failure::Sync(SyncError::Protocol));
@@ -695,26 +686,23 @@ impl<E: Exchange> Engine<'_, E> {
             .install(self.store, self.amk)
             .map_err(|_| Failure::Store)?;
         let mut s = Summary::default();
+        // An interrupted checkpoint may be followed by ordinary pull rather
+        // than another reset. Discard only its provisional reviews first.
+        store_err(self.store.begin_checkpoint())?;
         let held = self.upload_media(&mut s)?;
         self.push(&mut s, &held)?;
         let verified = self.verify_progress(None)?;
         // What waited for a review or for its turn is tried again first.
         let (amk, v) = self.current();
         store_err(self.store.retry_waiting(&amk, v, self.now))?;
-        let complete = self.pull(&mut s)?;
-        // Н17: after the pull, so a record another device restored meanwhile
-        // is no longer in the trash here; its marker goes with the next push.
-        // Н20: only after a complete pull — a restore may be on a page this
-        // device has not received yet (a full sync stopped for a review).
-        if self.purge_trash && complete {
+        self.pull(&mut s)?;
+        // After fetching the available pages. A full waiting queue can still defer local application.
+        // The store fences purge and compaction for each waiting record.
+        if self.purge_trash {
             self.purge_expired(&mut s)?;
         }
         self.retry_snapshots(&mut s)?;
-        // A review of one record holds only that record (the store refuses
-        // its snapshot); a full sync that stopped for one holds them all.
-        if complete || !s.needs_review {
-            self.compact(&mut s)?;
-        }
+        self.compact(&mut s)?;
         // Whatever way the pull ended: a record that still waits is reported.
         if store_err(self.store.waiting_items())? > 0 {
             s.pending_dependencies = true;
@@ -1514,6 +1502,110 @@ mod tests {
         let s = b.round();
         assert_eq!(s.resets, 1);
         assert_eq!(a.text(id), b.text(id));
+    }
+
+    #[test]
+    fn full_sync_publishes_reviews_and_consumes_snapshot_replay_and_purge_marker_once() {
+        use crate::media::ReviewAction;
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let epoch = a.add("old epoch");
+        let purge = a.add("to be purged");
+        let live = a.add("old live state");
+        a.round();
+        b.round();
+        let before = b.store.cursor().unwrap();
+        for id in [epoch, purge] {
+            b.edit(id, |e| e.set_entry_date("2026-11-30"));
+        }
+        a.append(live, " plus remote edit");
+        a.edit(epoch, |e| e.update_markdown("new epoch only"));
+        a.round();
+        a.forget(epoch);
+        a.round();
+        a.pull_only();
+        // The server actually compacts the epoch and the independent record.
+        // One later record has no checkpoint snapshot and only arrives by pull.
+        for id in [epoch, live] {
+            let item = a.store.compaction_snapshot(id, &AMK, 1).unwrap().unwrap();
+            let (seq, _) = a.client.snapshot(&item).unwrap();
+            a.store
+                .snapshot_settled(item.context.item_id, Some(seq))
+                .unwrap();
+            a.pull_only();
+        }
+        a.purge_record(purge);
+        let later = a.add("only in the pull");
+        a.push_only();
+        let mut probe = dev(&server);
+        let ck = probe.client.checkpoint().unwrap();
+        assert!(ck.covers > before);
+        assert_eq!(ck.purged, [purge]);
+        assert_eq!(ck.snapshots.len(), 2);
+        let snapshot_seq = ck
+            .snapshots
+            .iter()
+            .find(|d| d.item.context.doc_id == epoch)
+            .unwrap()
+            .seq;
+        let tail = probe.client.pull(ck.covers, 256).unwrap();
+        let purge_seq = tail
+            .deliveries
+            .iter()
+            .find(|d| d.item.context.kind == Kind::Purge)
+            .unwrap()
+            .seq;
+        let round = b.round();
+        assert_eq!(
+            (round.resets, round.cursor, round.received, round.applied),
+            (1, tail.next_since, 2, 1)
+        );
+        assert!(round.needs_review && round.pending_dependencies);
+        assert_eq!(b.text(live), a.text(live));
+        assert_eq!(b.text(later), a.text(later));
+        assert_eq!(b.text(epoch).as_deref(), Some("old epoch"));
+        assert_eq!(b.store.waiting_items().unwrap(), 2);
+        assert_eq!(b.store.notices().unwrap().len(), 2);
+
+        b.store = SyncStore::new(
+            Store::open(
+                &b.db,
+                &[4; 32],
+                owner(),
+                b.store.replica().device_id,
+                [3; 32],
+                crate::profile::BUDGET,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let round = b.round();
+        assert_eq!(
+            (round.resets, round.cursor, round.received),
+            (0, tail.next_since, 0)
+        );
+        for (id, seq) in [(epoch, snapshot_seq), (purge, purge_seq)] {
+            let review = b.store.sync_review(id).unwrap().unwrap();
+            assert_eq!((review.sequence, review.purge), (seq, id == purge));
+            let result = b
+                .media
+                .resolve_review(
+                    &mut b.store,
+                    owner(),
+                    review,
+                    ReviewAction::AcceptRemote,
+                    (&AMK, 1),
+                    b.now,
+                )
+                .unwrap();
+            assert!(result.copy.is_none());
+        }
+        assert_eq!(b.text(epoch), a.text(epoch));
+        assert!(b.store.is_retired(purge).unwrap());
+        assert_eq!(b.store.waiting_items().unwrap(), 0);
+        assert_eq!(b.store.cursor().unwrap(), tail.next_since);
+        assert_eq!(b.store.notices().unwrap().len(), 2);
+        assert!(!b.round().needs_review);
     }
 
     fn letters(len: usize, seed: u32) -> String {

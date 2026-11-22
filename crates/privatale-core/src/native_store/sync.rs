@@ -483,7 +483,8 @@ impl SyncStore {
         // The table is empty until the first such item; storing one moves
         // both layout versions to 2 (see `known_schema`).
         tx.execute_batch("CREATE TABLE IF NOT EXISTS mailbox.waiting(n INTEGER PRIMARY KEY AUTOINCREMENT,doc BLOB NOT NULL,seq BLOB UNIQUE,reason INTEGER NOT NULL,origin INTEGER NOT NULL DEFAULT 0,item BLOB,device BLOB,version INTEGER,kind INTEGER NOT NULL,epoch BLOB NOT NULL,covers BLOB,ciphertext BLOB NOT NULL);
-    CREATE INDEX IF NOT EXISTS mailbox.waiting_doc ON waiting(doc,n);").map_err(|_| Error::Database)?;
+    CREATE INDEX IF NOT EXISTS mailbox.waiting_doc ON waiting(doc,n);
+    CREATE TABLE IF NOT EXISTS sync_checkpoint_pending(n INTEGER PRIMARY KEY,notice INTEGER NOT NULL,owned INTEGER NOT NULL);").map_err(|_| Error::Database)?;
         // Additive (P4.5): KEY-03 keeps received items that did not decrypt or
         // verify, whole and apart from the superseded quarantine. A store from
         // before this table also drops the text of superseded items (CONF-08).
@@ -1321,6 +1322,21 @@ impl SyncStore {
         }
         let old = row(&tx, doc)?;
         let retired = is_retired(&tx, doc)?;
+        if kind == sync_item_v1::Kind::Purge
+            && created_at.is_some()
+            && !retired
+            && let Some((n, true)) = purge_review_row(&tx, doc)?
+        {
+            // The checkpoint already asked for this decision. Keep its
+            // position and notice, and replace the itemless row in place.
+            // As on ordinary purge delivery, the authenticated kind is the marker.
+            let c = &item.context;
+            tx.execute(
+                "UPDATE mailbox.waiting SET seq=?2,origin=0,item=?3,device=?4,version=?5,epoch=?6,ciphertext=?7 WHERE n=?1",
+                params![n, seq.to_be_bytes().as_slice(), c.item_id.as_slice(), c.device_id.as_slice(), c.key_version, c.epoch.to_be_bytes().as_slice(), &item.ciphertext],
+            ).map_err(|_| Error::Database)?;
+            return finish(tx, seq, &item, Step::Review, &mut hook);
+        }
         // The item's own content, merged into its document: applied, kept
         // apart, or (`None`, no room) left in the inbox. `aside`: waiting is
         // pointless for a document with an unverified item, because what the
@@ -1470,7 +1486,9 @@ impl SyncStore {
         if step == Step::Applied {
             count_for_compaction(&tx, doc, kind, item.ciphertext.len())?;
         }
-        if step == Step::Applied || moved {
+        if step == Step::Applied && kind == sync_item_v1::Kind::Purge {
+            clear_retired_waiting(&tx, doc)?;
+        } else if step == Step::Applied || moved {
             let covers = (kind == sync_item_v1::Kind::Snapshot && step == Step::Applied)
                 .then_some(item.context.covers_up_to_seq)
                 .flatten();
@@ -1587,26 +1605,34 @@ fn keep_waiting(
     if !must && (rows >= WAITING_ROWS || bytes.saturating_add(size) > WAITING_BYTES) {
         return Ok(false);
     }
+    insert_waiting(tx, seq, item, reason, 0)?;
+    Ok(true)
+}
+fn insert_waiting(
+    tx: &Connection,
+    seq: u64,
+    item: &EncryptedItem,
+    reason: u8,
+    origin: u8,
+) -> Result<i64, Error> {
     let c = &item.context;
     tx.execute(
-        "INSERT INTO mailbox.waiting(doc,seq,reason,origin,item,device,version,kind,epoch,covers,ciphertext) VALUES(?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?10)",
+        "INSERT INTO mailbox.waiting(doc,seq,reason,origin,item,device,version,kind,epoch,covers,ciphertext) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         params![
-            c.doc_id.as_slice(),
-            seq.to_be_bytes().as_slice(),
-            reason,
-            c.item_id.as_slice(),
-            c.device_id.as_slice(),
-            c.key_version,
-            c.kind as u8,
+            c.doc_id.as_slice(), seq.to_be_bytes().as_slice(), reason, origin,
+            c.item_id.as_slice(), c.device_id.as_slice(), c.key_version, c.kind as u8,
             c.epoch.to_be_bytes().as_slice(),
             c.covers_up_to_seq.map(|v| v.to_be_bytes().to_vec()),
             &item.ciphertext
         ],
     )
     .map_err(|_| Error::Database)?;
+    waiting_version(tx)?;
+    Ok(tx.last_insert_rowid())
+}
+fn waiting_version(tx: &Connection) -> Result<(), Error> {
     tx.execute_batch("PRAGMA main.user_version=2; PRAGMA mailbox.user_version=2;")
-        .map_err(|_| Error::Database)?;
-    Ok(true)
+        .map_err(|_| Error::Database)
 }
 fn unapplied(tx: &Connection, item: &EncryptedItem) -> Result<(), Error> {
     let c = &item.context;
@@ -1670,6 +1696,28 @@ fn drop_waiting(tx: &Connection, seq: u64) -> Result<(), Error> {
         [seq.to_be_bytes().as_slice()],
     )
     .map_err(|_| Error::Database)?;
+    Ok(())
+}
+/// The published purge review, if any. Its sequence is absent for a purge
+/// known only from the authenticated checkpoint's list of retired records.
+fn purge_review_row(tx: &Connection, doc: DocumentId) -> Result<Option<(i64, bool)>, Error> {
+    tx.query_row(
+        "SELECT w.n,w.seq IS NULL FROM mailbox.waiting w LEFT JOIN sync_checkpoint_pending p USING(n)
+         WHERE w.doc=?1 AND w.reason=?2 AND w.kind=?3 AND p.n IS NULL ORDER BY w.n LIMIT 1",
+        params![doc.as_slice(), WAIT_REVIEW, sync_item_v1::Kind::Purge as u8],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(|_| Error::Database)
+}
+fn clear_retired_waiting(tx: &Connection, doc: DocumentId) -> Result<(), Error> {
+    for sql in [
+        "DELETE FROM mailbox.waiting WHERE doc=?1",
+        "DELETE FROM mailbox.unverified WHERE doc=?1",
+    ] {
+        tx.execute(sql, [doc.as_slice()])
+            .map_err(|_| Error::Database)?;
+    }
     Ok(())
 }
 /// [`settle`] for a caller whose own work must not fail with it: a full
@@ -1740,9 +1788,19 @@ fn settle(
     };
     let epoch = loop {
         if is_retired(tx, doc)? {
-            // Purged: nothing of the document is kept.
-            tx.execute("DELETE FROM mailbox.waiting WHERE doc=?1", [doc.as_slice()])
-                .map_err(|_| Error::Database)?;
+            return clear_retired_waiting(tx, doc);
+        }
+        if let Some((_, true)) = purge_review_row(tx, doc)? {
+            if let Some(at) = at {
+                match whole(tx, || {
+                    purge_received(tx, doc, row(tx, doc)?, parts, keys, at)
+                }) {
+                    Ok(true) => return clear_retired_waiting(tx, doc),
+                    Ok(false) | Err(Error::InvalidDocument) => (),
+                    Err(e) => return Err(e),
+                }
+            }
+            // A pending purge is first, even without its own delivery.
             return Ok(());
         }
         let Some((epoch, _, _)) = row(tx, doc)? else {
@@ -1751,7 +1809,11 @@ fn settle(
         let e = epoch.to_be_bytes();
         // The server deletes the items of an older epoch (sync-v1 §5.1), and
         // the epoch item of the installed epoch has nothing left to do.
-        shelve(tx, "doc=?1 AND epoch<?2", &[&doc, &e])?;
+        shelve(
+            tx,
+            &format!("doc=?1 AND epoch<?2 AND kind<>{purge}"),
+            &[&doc, &e],
+        )?;
         shelve(
             tx,
             &format!(
@@ -2055,23 +2117,63 @@ impl SyncStore {
         hook(4);
         Ok(ResetResult::Installed)
     }
-    /// One document of a full sync (sync-v1 §5.3), in its own transaction, so
-    /// a device holds one document at a time however large the account is.
-    /// Installs `snapshot`'s document (`Some`) or retires the purged `id`
-    /// (`None`) the way [`Self::install_checkpoint`] does. The cursor does not
-    /// move: once every page is in, [`Self::finish_checkpoint`] sets it to
-    /// `covers`; installing a document again (a restarted full sync) is
-    /// harmless. KEY-03: a snapshot that does not decrypt is left alone
-    /// (`Unverified`): it is after `covers`, so the next pull brings it again
-    /// and puts it aside. A version this store lacks is `MissingKey`.
+    /// Discard provisional reviews left by an incomplete paged checkpoint.
+    /// Installed snapshots and reviews published by a completed checkpoint
+    /// keep their replay receipts, even above the current cursor.
+    pub fn begin_checkpoint(&mut self) -> Result<(), Error> {
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        let current = cursor(&tx)?.to_be_bytes();
+        for sql in [
+            "DELETE FROM mailbox.handled WHERE seq IN (
+                SELECT w.seq FROM mailbox.waiting w JOIN sync_checkpoint_pending p USING(n)
+                WHERE w.origin=1 AND w.seq>?1)",
+            "DELETE FROM sync_notices WHERE token IN (
+                SELECT p.notice FROM sync_checkpoint_pending p JOIN mailbox.waiting w USING(n)
+                WHERE p.owned AND w.origin=1 AND (w.seq IS NULL OR w.seq>?1))",
+            "DELETE FROM mailbox.waiting WHERE origin=1 AND (seq IS NULL OR seq>?1)
+                AND n IN (SELECT n FROM sync_checkpoint_pending)",
+        ] {
+            tx.execute(sql, [current.as_slice()])
+                .map_err(|_| Error::Database)?;
+        }
+        tx.execute(
+            "DELETE FROM sync_checkpoint_pending WHERE n NOT IN (
+            SELECT n FROM mailbox.waiting WHERE origin=1 AND (seq IS NULL OR seq>?1))",
+            [current.as_slice()],
+        )
+        .map_err(|_| Error::Database)?;
+        tx.commit().map_err(|_| Error::Database)
+    }
+
+    /// One document of an authenticated paged full sync, in its own transaction.
+    /// `snapshot` includes its server sequence; `None` is an itemless purge.
+    /// Call `begin_checkpoint` before the first page and `finish_checkpoint`
+    /// after the last consistent page. KEY-03: an unreadable snapshot is left
+    /// for the next pull; a missing AMK version returns `MissingKey`.
     pub fn checkpoint_document(
         &mut self,
         covers: u64,
-        snapshot: Option<&EncryptedItem>,
+        snapshot: Option<&Delivery>,
         id: DocumentId,
         amk: &[u8; 32],
         version: u32,
         created_at: u64,
+    ) -> Result<DocumentReset, Error> {
+        self.checkpoint_document_hook(covers, snapshot, id, (amk, version), created_at, |_| {})
+    }
+    fn checkpoint_document_hook(
+        &mut self,
+        covers: u64,
+        snapshot: Option<&Delivery>,
+        id: DocumentId,
+        (amk, version): (&[u8; 32], u32),
+        created_at: u64,
+        mut hook: impl FnMut(u8),
     ) -> Result<DocumentReset, Error> {
         let keys = &Ring::new(amk, version, &self.keys);
         if covers > i64::MAX as u64 {
@@ -2079,14 +2181,16 @@ impl SyncStore {
         }
         let packet = match snapshot {
             None => None,
-            Some(item) => {
+            Some(d) => {
+                valid_seq(d.seq)?;
+                let item = &d.item;
                 let c = &item.context;
                 if c.owner_id != self.store.owner {
                     return Err(Error::WrongOwner);
                 }
                 if c.doc_id != id
                     || c.kind != sync_item_v1::Kind::Snapshot
-                    || c.covers_up_to_seq.is_none_or(|v| v < covers)
+                    || c.covers_up_to_seq.is_none_or(|v| v < covers || v >= d.seq)
                 {
                     return Err(Error::InvalidSequence);
                 }
@@ -2110,9 +2214,47 @@ impl SyncStore {
         if covers < cursor(&tx)? {
             return Err(Error::CursorRewind);
         }
+        let digest = if let Some(d) = snapshot {
+            let digest = fingerprint(&d.item)?;
+            let seq = d.seq.to_be_bytes();
+            let handled: Option<(Vec<u8>, bool)> = tx
+                .query_row(
+                    "SELECT digest,EXISTS(SELECT 1 FROM mailbox.waiting WHERE seq=?1 AND reason=?2)
+                     FROM mailbox.handled WHERE seq=?1",
+                    params![seq.as_slice(), WAIT_REVIEW],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| Error::Database)?;
+            if let Some((old, review)) = handled {
+                return if old != digest {
+                    Err(Error::InvalidSequence)
+                } else if review {
+                    Ok(DocumentReset::NeedsReview)
+                } else {
+                    Ok(DocumentReset::Installed)
+                };
+            }
+            if let Some(pending) = inbox_row(&tx, d.seq, self.store.owner)?
+                && fingerprint(&pending)? != digest
+            {
+                return Err(Error::InvalidSequence);
+            }
+            Some((seq, digest))
+        } else {
+            None
+        };
         if is_retired(&tx, id)? {
-            // Purged here: this device's queued marker purges it on the server.
+            if snapshot.is_none() {
+                // The server also retired it; our queued purge is redundant.
+                quarantine(&tx, id)?;
+                clear_retired_waiting(&tx, id)?;
+                tx.commit().map_err(|_| Error::Database)?;
+            }
             return Ok(DocumentReset::Installed);
+        }
+        if snapshot.is_none() && purge_review_row(&tx, id)?.is_some() {
+            return Ok(DocumentReset::NeedsReview);
         }
         let parts = (self.store.replica, self.store.budget, self.store.owner);
         let seen = BTreeSet::from([id]);
@@ -2125,18 +2267,69 @@ impl SyncStore {
             &seen,
             &mut BTreeSet::new(),
         )?;
-        if p.blocked {
-            if let Some(n) = p.notice {
-                notice(&tx, id, None, n.old_epoch, n.new_epoch, n.reason, &n.edits)?;
+        let result = if p.blocked {
+            let n = p.notice.ok_or(Error::InvalidDocument)?;
+            let (token, owned) =
+                write_notice(&tx, id, None, n.old_epoch, n.new_epoch, n.reason, &n.edits)?;
+            let waiting = if let Some(d) = snapshot {
+                insert_waiting(&tx, d.seq, &d.item, WAIT_REVIEW, 1)?
+            } else {
+                tx.execute(
+                    "INSERT INTO mailbox.waiting(doc,reason,origin,kind,epoch,ciphertext)
+                     VALUES(?1,?2,1,?3,?4,X'')",
+                    params![
+                        id.as_slice(),
+                        WAIT_REVIEW,
+                        sync_item_v1::Kind::Purge as u8,
+                        n.old_epoch.to_be_bytes().as_slice()
+                    ],
+                )
+                .map_err(|_| Error::Database)?;
+                waiting_version(&tx)?;
+                tx.last_insert_rowid()
+            };
+            // Keep an earlier durable review until this attempt completes:
+            // a restarted attempt may omit this document entirely.
+            tx.execute(
+                "INSERT INTO sync_checkpoint_pending VALUES(?1,?2,?3)",
+                params![waiting, token, owned],
+            )
+            .map_err(|_| Error::Database)?;
+            DocumentReset::NeedsReview
+        } else {
+            apply_reset(&tx, p, keys, self.store.owner)?;
+            if let Some(d) = snapshot {
+                let c = &d.item.context;
+                shelve(
+                    &tx,
+                    &format!(
+                        "doc=?1 AND reason={WAIT_REVIEW} AND kind<>{} AND epoch<=?2 AND seq<=?3",
+                        sync_item_v1::Kind::Purge as u8
+                    ),
+                    &[&id, &c.epoch.to_be_bytes(), &d.seq.to_be_bytes()],
+                )?;
+                settle_quietly(&tx, id, c.covers_up_to_seq, parts, keys, Some(created_at))?;
+            } else {
+                clear_retired_waiting(&tx, id)?;
             }
-            tx.commit().map_err(|_| Error::Database)?;
-            return Ok(DocumentReset::NeedsReview);
+            DocumentReset::Installed
+        };
+        hook(1);
+        if let Some((seq, digest)) = digest {
+            tx.execute(
+                "INSERT INTO mailbox.handled VALUES(?1,?2)",
+                params![seq.as_slice(), digest],
+            )
+            .map_err(|_| Error::Database)?;
+            if result == DocumentReset::Installed {
+                tx.execute("DELETE FROM mailbox.inbox WHERE seq=?1", [seq.as_slice()])
+                    .map_err(|_| Error::Database)?;
+            }
         }
-        apply_reset(&tx, p, keys, self.store.owner)?;
-        let covered = snapshot.and_then(|item| item.context.covers_up_to_seq);
-        settle_quietly(&tx, id, covered, parts, keys, Some(created_at))?;
+        hook(2);
         tx.commit().map_err(|_| Error::Database)?;
-        Ok(DocumentReset::Installed)
+        hook(3);
+        Ok(result)
     }
     /// After every document of a full sync is in (sync-v1 §5.3): received
     /// items at or below `covers` are superseded, and the cursor moves there.
@@ -2153,6 +2346,24 @@ impl SyncStore {
         if covers < cursor(&tx)? {
             return Err(Error::CursorRewind);
         }
+        // Publish only this attempt's heads; keep work for omitted records.
+        // A notice reused by the new head must not be removed with the old.
+        tx.execute_batch(&format!(
+            "DELETE FROM sync_notices WHERE copy IS NULL AND reason BETWEEN 1 AND 6 AND EXISTS (
+                 SELECT 1 FROM mailbox.waiting w JOIN mailbox.waiting newer ON newer.doc=w.doc
+                 JOIN sync_checkpoint_pending p ON p.n=newer.n JOIN documents d ON d.id=w.doc
+                 WHERE w.reason={WAIT_REVIEW} AND w.n<newer.n AND source=w.doc AND old_epoch=d.epoch
+                   AND new_epoch=CASE WHEN w.kind={} THEN d.epoch ELSE w.epoch END AND token<>p.notice);",
+            sync_item_v1::Kind::Purge as u8,
+        )).map_err(|_| Error::Database)?;
+        shelve(&tx, &format!(
+            "reason={WAIT_REVIEW} AND EXISTS (SELECT 1 FROM mailbox.waiting newer
+              JOIN sync_checkpoint_pending p USING(n) WHERE newer.doc=waiting.doc AND newer.n>waiting.n)"
+        ), &[])?;
+        tx.execute_batch(
+            "DELETE FROM mailbox.inbox WHERE seq IN (SELECT w.seq FROM mailbox.waiting w JOIN sync_checkpoint_pending p USING(n));
+             DELETE FROM sync_checkpoint_pending WHERE n IN (SELECT n FROM mailbox.waiting WHERE origin=1);"
+        ).map_err(|_| Error::Database)?;
         finish_reset(&tx, covers, self.store.owner, &mut |_| {})?;
         tx.commit().map_err(|_| Error::Database)
     }
@@ -2161,8 +2372,7 @@ impl SyncStore {
 #[derive(Debug, PartialEq, Eq)]
 pub enum DocumentReset {
     Installed,
-    /// Notices only; the document is unchanged and the full sync must not
-    /// finish (as a `NeedsReview` checkpoint).
+    /// The document is unchanged; its review does not block the checkpoint.
     NeedsReview,
     /// The snapshot did not decrypt (KEY-03); nothing changed.
     Unverified,

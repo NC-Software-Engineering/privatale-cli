@@ -416,6 +416,11 @@ fn crash_child_helper() {
         };
         s.resolve_review_hook(review, choice, (&A, 1), 10, hook)
             .unwrap();
+    } else if matches!(mode.as_str(), "checkpoint-snapshot" | "checkpoint-purge") {
+        let d = (mode == "checkpoint-snapshot").then(|| checkpoint_review_snapshot(&s));
+        s.begin_checkpoint().unwrap();
+        s.checkpoint_document_hook(3, d.as_ref(), ID, (&A, 1), 9, hook)
+            .unwrap();
     } else if mode == "forget" {
         let revision = s.load(ID).unwrap().unwrap().revision;
         s.forget_hook(ID, revision, &A, 1, hook).unwrap();
@@ -1798,7 +1803,7 @@ fn schema(s: &SyncStore) -> String {
 }
 #[test]
 fn the_disk_schema_is_the_recorded_one() {
-    const RECORDED: &str = "190579a8e5ea3e849c1af002af09e9ba4ae41011588bb60578cfde679f8081c4";
+    const RECORDED: &str = "20fdd8d6bd4093a88d93901bb745b0ce50a909f5f4a0bb8245db8f1e49d06a0d";
     let f = Fixture::new();
     let mut s = f.create();
     let fresh = schema(&s);
@@ -2202,6 +2207,303 @@ fn a_kill_while_an_item_is_kept_apart_leaves_it_in_one_place() {
         assert_eq!(s.waiting_items().unwrap(), 0);
     }
 }
+fn checkpoint_review_snapshot(s: &SyncStore) -> Delivery {
+    let mut r = remote(&s.load(ID).unwrap().unwrap().entry);
+    r.forget_history().unwrap();
+    let start = r.forget_history().unwrap();
+    delivery_as(&start, 6, sync_item_v1::Kind::Snapshot, Some(4))
+}
+
+#[test]
+fn checkpoint_kill_and_changed_coverage_discard_only_provisional_review_and_receipt() {
+    use std::os::unix::process::ExitStatusExt;
+    for mode in ["checkpoint-snapshot", "checkpoint-purge"] {
+        for phase in [1, 2, 3] {
+            let f = Fixture::new();
+            let mut s = f.create();
+            under_review(&f, &mut s);
+            let old = s.sync_review(ID).unwrap().unwrap();
+            let notice_token = s.notices().unwrap()[0].token;
+            // A separate, successfully installed snapshot already has a receipt
+            // above the cursor. The failed attempt must not remove it.
+            const OTHER: DocumentId = [42; 16];
+            let e =
+                Entry::create(OTHER, 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
+            let live = delivery_as(
+                &e.snapshot().unwrap(),
+                8,
+                sync_item_v1::Kind::Snapshot,
+                Some(4),
+            );
+            s.begin_checkpoint().unwrap();
+            assert_eq!(
+                s.checkpoint_document(2, Some(&live), OTHER, &A, 1, 9)
+                    .unwrap(),
+                DocumentReset::Installed
+            );
+            let revision = s.load(OTHER).unwrap().unwrap().revision;
+            s.finish_checkpoint(2).unwrap();
+            drop(s);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "native_store::sync::tests::crash_child_helper"])
+                .env("PT_SYNC_CRASH", &f.0)
+                .env("PT_SYNC_PHASE", phase.to_string())
+                .env("PT_SYNC_MODE", mode)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while !f.0.join("ready").exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "checkpoint child failed"
+                );
+                if start.elapsed() > Duration::from_secs(15) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("checkpoint child timed out");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            assert_eq!(child.wait().unwrap().signal(), Some(9));
+            // Recover the attached transaction even when opening the mailbox first.
+            assert!(!f.transport().receive(&live).unwrap());
+            let mut s = f.open();
+            assert_eq!(s.cursor().unwrap(), 2);
+            assert_eq!(s.waiting_items().unwrap(), if phase == 3 { 2 } else { 1 });
+            assert_eq!(s.sync_review(ID).unwrap(), Some(old));
+            let rejected = queued_row(&s.store.db, "mailbox.waiting", 6, O).unwrap();
+            let staged: Option<Vec<u8>> = s
+                .store
+                .db
+                .query_row(
+                    "SELECT digest FROM mailbox.handled WHERE seq=?1",
+                    [6u64.to_be_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(
+                staged.is_some(),
+                mode == "checkpoint-snapshot" && phase == 3
+            );
+            // The new cut omits the record. The old pull review and its
+            // receipt survive, but the abandoned heads and notices do not.
+            s.begin_checkpoint().unwrap();
+            s.finish_checkpoint(4).unwrap();
+            assert_eq!(s.cursor().unwrap(), 4);
+            assert_eq!(s.sync_review(ID).unwrap(), Some(old));
+            assert_eq!(s.waiting_items().unwrap(), 1);
+            assert_eq!(s.notices().unwrap()[0].token, notice_token);
+            assert_eq!(s.notices().unwrap().len(), 1);
+            assert_eq!(s.load(OTHER).unwrap().unwrap().revision, revision);
+            let d = rejected.map_or_else(
+                || checkpoint_review_snapshot(&s),
+                |item| Delivery { seq: 6, item },
+            );
+            assert!(!f.transport().receive(&live).unwrap());
+            assert!(f.transport().receive(&d).unwrap());
+        }
+    }
+}
+
+#[test]
+fn nonempty_authenticated_marker_replaces_itemless_review_and_resolves() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    under_review(&f, &mut s);
+    s.begin_checkpoint().unwrap();
+    s.checkpoint_document(3, None, ID, &A, 1, 9).unwrap();
+    s.finish_checkpoint(3).unwrap();
+    let marker = delivery_as(
+        &Packet {
+            doc_id: ID,
+            epoch: 2,
+            bytes: vec![42],
+        },
+        4,
+        sync_item_v1::Kind::Purge,
+        None,
+    );
+    assert!(f.transport().receive(&marker).unwrap());
+    s.apply_next_at(&A, 1, 10).unwrap();
+    let review = s.sync_review(ID).unwrap().unwrap();
+    assert_eq!(review.sequence, 4);
+    s.resolve_sync_review(review, SyncReviewChoice::AcceptRemote, &A, 1, 10)
+        .unwrap();
+    assert!(s.is_retired(ID).unwrap());
+    assert_eq!(s.waiting_items().unwrap(), 0);
+}
+
+#[test]
+fn itemless_checkpoint_purge_can_be_resolved_before_its_marker() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    under_review(&f, &mut s);
+    s.begin_checkpoint().unwrap();
+    assert_eq!(
+        s.checkpoint_document(3, None, ID, &A, 1, 9).unwrap(),
+        DocumentReset::NeedsReview
+    );
+    s.finish_checkpoint(3).unwrap();
+    drop(s);
+    let mut s = f.open();
+    s.begin_checkpoint().unwrap();
+    let review = s.sync_review(ID).unwrap().unwrap();
+    assert!(review.purge && review.sequence > i64::MAX as u64);
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    assert_eq!(s.notices().unwrap().len(), 1);
+    let prepared = s
+        .prepare_review_copy(review, 10, |_, _| panic!("no attachments"))
+        .unwrap();
+    let copy = s
+        .resolve_sync_review(review, SyncReviewChoice::KeepCopy(prepared), &A, 1, 10)
+        .unwrap()
+        .copy
+        .unwrap();
+    let purge = delivery_as(
+        &Packet {
+            doc_id: ID,
+            epoch: 2,
+            bytes: vec![],
+        },
+        4,
+        sync_item_v1::Kind::Purge,
+        None,
+    );
+    assert!(f.transport().receive(&purge).unwrap());
+    assert_eq!(s.apply_next_at(&A, 1, 10).unwrap(), ApplyResult::Applied(4));
+    assert!(!f.transport().receive(&purge).unwrap());
+    assert!(s.is_retired(ID).unwrap());
+    assert_eq!(s.document_ids(10).unwrap(), [copy]);
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    assert_eq!(s.notices().unwrap().len(), 1);
+}
+
+#[test]
+fn a_completed_checkpoint_replaces_the_review_but_keeps_the_old_replay_receipt() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    under_review(&f, &mut s);
+    let old = s.sync_review(ID).unwrap().unwrap();
+    let n = s.notices().unwrap()[0].token;
+    let d = checkpoint_review_snapshot(&s);
+    // This snapshot was already received but pull has not yet reached it.
+    assert!(f.transport().receive(&d).unwrap());
+    s.begin_checkpoint().unwrap();
+    assert_eq!(
+        s.checkpoint_document(3, Some(&d), ID, &A, 1, 9).unwrap(),
+        DocumentReset::NeedsReview
+    );
+    assert_eq!(s.sync_review(ID).unwrap(), Some(old));
+    s.finish_checkpoint(3).unwrap();
+    drop(s);
+    let mut s = f.open();
+    s.begin_checkpoint().unwrap();
+    s.finish_checkpoint(4).unwrap(); // This later attempt omitted ID.
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    assert_eq!(f.transport().pending().unwrap(), 0);
+    let review = s.sync_review(ID).unwrap().unwrap();
+    assert_eq!(review.sequence, d.seq);
+    assert_eq!(s.notices().unwrap().len(), 1);
+    assert_ne!(s.notices().unwrap()[0].token, n);
+    assert!(!f.transport().receive(&d).unwrap());
+    assert!(matches!(
+        s.resolve_sync_review(old, SyncReviewChoice::AcceptRemote, &A, 1, 9),
+        Err(Error::StaleRevision)
+    ));
+    s.resolve_sync_review(review, SyncReviewChoice::AcceptRemote, &A, 1, 9)
+        .unwrap();
+    assert!(!f.transport().receive(&d).unwrap());
+    assert_eq!(s.skip_empty(6).unwrap(), 6);
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 3);
+}
+
+#[test]
+fn checkpoint_install_settles_only_its_snapshot_and_retired_records() {
+    use sync_item_v1::Kind;
+    const RETIRED: DocumentId = [41; 16];
+    const OMITTED: DocumentId = [42; 16];
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (changes, states) = chain(&e);
+    let late = delivery(&changes[1], 2);
+    f.transport().receive(&late).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    for (id, seq) in [(ID, 3), (RETIRED, 4), (OMITTED, 5)] {
+        let bad = delivery(
+            &Packet {
+                doc_id: id,
+                epoch: 1,
+                bytes: vec![1, 2, 3],
+            },
+            seq,
+        );
+        f.transport().receive(&bad).unwrap();
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(seq));
+    }
+    let mut damaged = delivery(
+        &Packet {
+            doc_id: RETIRED,
+            epoch: 1,
+            bytes: vec![1, 2, 3],
+        },
+        6,
+    );
+    *damaged.item.ciphertext.last_mut().unwrap() ^= 1;
+    f.transport().receive(&damaged).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Quarantined(6));
+    assert_eq!(s.unverified().unwrap().len(), 1);
+    // Seed two unapplied rows above the transport cursor to distinguish
+    // the snapshot's own watermark from the checkpoint's owner-wide cut.
+    for seq in [7, 8] {
+        let item = delivery(
+            &Packet {
+                doc_id: ID,
+                epoch: 1,
+                bytes: vec![1, 2, 3],
+            },
+            seq,
+        )
+        .item;
+        let tx = s.store.db.transaction().unwrap();
+        insert_waiting(&tx, seq, &item, WAIT_UNAPPLIED, 0).unwrap();
+        tx.execute(
+            "INSERT INTO mailbox.handled VALUES(?1,?2)",
+            params![seq.to_be_bytes().as_slice(), fingerprint(&item).unwrap()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let snap = delivery_as(&states[0].snapshot().unwrap(), 9, Kind::Snapshot, Some(7));
+    s.begin_checkpoint().unwrap();
+    assert_eq!(
+        s.checkpoint_document(6, Some(&snap), ID, &A, 1, 9).unwrap(),
+        DocumentReset::Installed
+    );
+    assert_eq!(
+        s.load(ID).unwrap().unwrap().entry.markdown(),
+        states[1].markdown()
+    );
+    assert_eq!(
+        s.checkpoint_document(6, None, RETIRED, &A, 1, 9).unwrap(),
+        DocumentReset::Installed
+    );
+    assert!(s.is_retired(RETIRED).unwrap());
+    assert!(s.unverified().unwrap().is_empty());
+    assert_eq!(waiting_seqs(&s.store.db, OMITTED, "1").unwrap(), [5]);
+    assert_eq!(waiting_seqs(&s.store.db, ID, "1").unwrap(), [8]);
+    assert_eq!(s.waiting_items().unwrap(), 2);
+    s.finish_checkpoint(6).unwrap();
+    assert!(!f.transport().receive(&late).unwrap());
+    assert!(!f.transport().receive(&damaged).unwrap());
+    assert!(!f.transport().receive(&snap).unwrap());
+    assert_eq!(s.waiting_items().unwrap(), 2);
+}
+
 /// A store with an unsent edit and no recovery base receives another
 /// device's epoch (seq 2): it cannot carry the edit and waits for review,
 /// every time it is tried. Returns what the other device holds after that

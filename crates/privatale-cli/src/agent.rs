@@ -383,7 +383,9 @@ fn dispatch(
                 .map(|r| {
                     serde_json::json!({
                         "source": crate::hex(&r.document), "revision": r.revision,
-                        "sequence": r.sequence, "purge": r.purge,
+                        "sequence": if r.sequence > (1_u64 << 53) - 1 {
+                            serde_json::json!(r.sequence.to_string())
+                        } else { serde_json::json!(r.sequence) }, "purge": r.purge,
                     })
                 })
                 .collect();
