@@ -2122,12 +2122,15 @@ fn a_change_that_would_wait_stays_in_the_inbox_when_there_is_no_room() {
     );
     assert_eq!((s.cursor().unwrap(), s.waiting_items().unwrap()), (1, 1024));
     assert_eq!(f.transport().pending().unwrap(), 1, "nothing is dropped");
-    // Room again: it is kept apart as usual.
-    s.store
-        .db
-        .execute("DELETE FROM mailbox.waiting WHERE n=1", [])
-        .unwrap();
-    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    let missing = delivery(&c[0], 3);
+    f.transport().receive(&missing).unwrap();
+    assert!(s.relieve_waiting(&A, 1, 10, 3).unwrap());
+    assert_eq!(s.cursor().unwrap(), 1);
+    drop(s);
+    let mut s = f.open();
+    assert!(!f.transport().receive(&missing).unwrap());
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
+    assert_eq!(s.skip_empty(3).unwrap(), 3);
 }
 #[test]
 fn a_purge_of_another_device_removes_what_waited() {
@@ -3573,4 +3576,63 @@ fn review_kills_leave_only_the_selected_record_atomic_and_restart_followers_in_o
             }
         }
     }
+}
+
+#[test]
+fn abandon_and_confirmed_purge_preserve_transition_and_rollback_on_veto() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    let mut d = s.load(ID).unwrap().unwrap();
+    d.entry.mark_deleted(5).unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    for (seq, reason, kind, epoch) in [
+        (10u64, 1, 1, 1u64),
+        (11, 6, 1, 1),
+        (12, 2, 3, 2),
+        (13, 3, 1, 1),
+        (14, 4, 1, 2),
+    ] {
+        s.store.db.execute("INSERT INTO mailbox.waiting(doc,seq,reason,kind,epoch,ciphertext) VALUES(?1,?2,?3,?4,?5,X'FF')",params![ID.as_slice(),seq.to_be_bytes().as_slice(),reason,kind,epoch.to_be_bytes().as_slice()]).unwrap();
+    }
+    s.abandon_waiting(ID).unwrap();
+    s.abandon_waiting(ID).unwrap();
+    let (docs, counts) = s.waiting_counts().unwrap();
+    assert_eq!(docs, 1);
+    assert_eq!(counts.into_iter().collect::<Vec<_>>(), [(2, 1), (7, 1)]);
+    let marker: (Vec<u8>, Vec<u8>) = s
+        .store
+        .db
+        .query_row(
+            "SELECT seq,epoch FROM mailbox.waiting WHERE reason=7",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        marker,
+        (14u64.to_be_bytes().to_vec(), 2u64.to_be_bytes().to_vec())
+    );
+    assert_eq!(
+        s.purge_confirmed(ID, rev, &A, 1, 9, true),
+        Err(Error::Unseen)
+    );
+    assert_eq!(s.waiting_items().unwrap(), 2);
+    s.store
+        .db
+        .execute("DELETE FROM mailbox.waiting WHERE reason=2", [])
+        .unwrap();
+    assert!(!s.transition_holds().unwrap().is_empty());
+    s.store
+        .db
+        .execute(
+            "UPDATE mailbox.waiting SET epoch=?1",
+            [1u64.to_be_bytes().as_slice()],
+        )
+        .unwrap();
+    assert!(s.transition_holds().unwrap().is_empty());
+    assert_eq!(s.purge(ID, rev, &A, 1, 9), Err(Error::Unseen));
+    s.purge_confirmed(ID, rev, &A, 1, 9, true).unwrap();
+    assert!(s.is_retired(ID).unwrap());
 }

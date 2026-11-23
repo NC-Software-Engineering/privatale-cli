@@ -139,6 +139,8 @@ pub struct Summary {
 pub enum Failure {
     Sync(SyncError),
     Store,
+    /// Durable receipt continued, but the waiting limit prevented application.
+    WaitingLimit,
     Crypto,
     /// An item needs an AMK version with no envelope for this device.
     MissingKey,
@@ -440,6 +442,13 @@ impl<E: Exchange> Engine<'_, E> {
                 // Kept apart; its document waits, the rest go on.
                 ApplyResult::Waiting(_) => {}
                 ApplyResult::PendingDependencies => {
+                    match self.store.relieve_waiting(&amk, v, self.now, through) {
+                        Ok(true) => continue,
+                        Err(StoreError::MissingKey) if self.fetch_keys()? => continue,
+                        other => {
+                            store_err(other)?;
+                        }
+                    }
                     s.pending_dependencies = true;
                     return Ok(false);
                 }
@@ -498,7 +507,13 @@ impl<E: Exchange> Engine<'_, E> {
                 self.client.ack(cursor)?;
             }
             if !page.more {
-                return Ok(());
+                // Fetching the last page does not prove that its restore was applied.
+                // Stop before maintenance, leaving both inbox and cursor intact.
+                return if drained {
+                    Ok(())
+                } else {
+                    Err(Failure::WaitingLimit)
+                };
             }
             if drained && cursor < page.next_since {
                 return Err(Failure::Sync(SyncError::Protocol));
@@ -696,7 +711,7 @@ impl<E: Exchange> Engine<'_, E> {
         let (amk, v) = self.current();
         store_err(self.store.retry_waiting(&amk, v, self.now))?;
         self.pull(&mut s)?;
-        // After fetching the available pages. A full waiting queue can still defer local application.
+        // Reached only after the last page drained without hitting the waiting limit.
         // The store fences purge and compaction for each waiting record.
         if self.purge_trash {
             self.purge_expired(&mut s)?;
@@ -1606,6 +1621,147 @@ mod tests {
         assert_eq!(b.store.cursor().unwrap(), tail.next_since);
         assert_eq!(b.store.notices().unwrap().len(), 2);
         assert!(!b.round().needs_review);
+    }
+
+    #[test]
+    fn full_waiting_queue_retains_last_page_until_review_releases_it() {
+        let server = Shared::new();
+        let (mut a, mut b) = (dev(&server), dev(&server));
+        let id = a.add("old epoch");
+        a.round();
+        b.round();
+        b.edit(id, |e| e.set_entry_date("2026-11-30"));
+        a.edit(id, |e| e.update_markdown("replacement"));
+        a.round();
+        a.forget(id);
+        a.round();
+        assert!(b.round().needs_review);
+        for _ in 0..16 {
+            for _ in 0..64 {
+                a.append(id, "x");
+            }
+            a.push_only();
+        }
+        assert_eq!(b.try_round(), Err(Failure::WaitingLimit));
+        let blocked = b.store.cursor().unwrap();
+        assert_eq!(b.store.waiting_items().unwrap(), 1024);
+        assert_eq!(b.try_round(), Err(Failure::WaitingLimit));
+        assert_eq!(b.store.cursor().unwrap(), blocked);
+        let review = b.store.sync_review(id).unwrap().unwrap();
+        b.media
+            .resolve_review(
+                &mut b.store,
+                owner(),
+                review,
+                crate::media::ReviewAction::AcceptRemote,
+                (&AMK, 1),
+                b.now,
+            )
+            .unwrap();
+        assert!(b.round().cursor > blocked);
+        assert_eq!(b.text(id), a.text(id));
+    }
+
+    #[test]
+    fn two_device_interrupted_paginated_catchup() {
+        use std::sync::{Arc, Mutex};
+        // Real relay responses, limited to two items; cut the second pull before delivery.
+        struct Cut(Shared, Arc<Mutex<Option<usize>>>);
+        impl Exchange for Cut {
+            fn send(
+                &mut self,
+                m: &str,
+                t: &str,
+                b: &str,
+                body: Option<&[u8]>,
+            ) -> Result<(u16, Vec<u8>), SyncError> {
+                if t.starts_with("/sync/v1/pull?") {
+                    let mut calls = self.1.lock().unwrap();
+                    if let Some(n) = calls.as_mut() {
+                        *n += 1;
+                        if *n == 2 {
+                            return Err(SyncError::InvalidRequest);
+                        }
+                    }
+                    let (base, _) = t.rsplit_once("&limit=").unwrap();
+                    return self.0.send(m, &format!("{base}&limit=2"), b, body);
+                }
+                self.0.send(m, t, b, body)
+            }
+        }
+        let relay = Shared::new();
+        let calls = Arc::new(Mutex::new(None));
+        let mut a = dev(&relay);
+        let mut b = dev_via(&relay, |r| Cut(r, calls.clone()));
+        let id = a.add("base");
+        let other = a.add("other");
+        a.round();
+        b.round();
+        a.append(id, "-parent");
+        a.append(id, "-child");
+        a.append(other, "-independent");
+        let queue = LockedMailbox::open(&a.db, owner())
+            .unwrap()
+            .queued()
+            .unwrap();
+        assert_eq!(queue.len(), 3);
+        // Relay order: child, independent edit | parent. Never forge encrypted items.
+        for i in [1, 2, 0] {
+            assert_eq!(
+                a.client
+                    .push(std::slice::from_ref(&queue[i].item))
+                    .unwrap()
+                    .0[0]
+                    .status,
+                PushStatus::Stored
+            );
+        }
+        *calls.lock().unwrap() = Some(0);
+        assert!(matches!(
+            b.try_round(),
+            Err(Failure::Sync(SyncError::InvalidRequest))
+        ));
+        assert_eq!(*calls.lock().unwrap(), Some(2));
+        assert_eq!(b.store.waiting_items().unwrap(), 1);
+        assert_eq!(b.text(id).as_deref(), Some("base"));
+        assert_eq!(b.text(other).as_deref(), Some("other-independent"));
+        let floor = b.store.cursor().unwrap();
+        let device = b.store.replica().device_id;
+        b.store = SyncStore::new(
+            Store::open(
+                &b.db,
+                &[4; 32],
+                owner(),
+                device,
+                [3; 32],
+                crate::profile::BUDGET,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b.store.cursor().unwrap(), floor);
+        assert_eq!(b.store.waiting_items().unwrap(), 1);
+        assert_eq!(b.store.waiting_counts().unwrap().1.get(&1), Some(&1));
+        *calls.lock().unwrap() = None;
+        let catchup = b.round();
+        assert_eq!(catchup.received, 1);
+        assert_eq!(b.text(id).as_deref(), Some("base-parent-child"));
+        assert_eq!(b.store.waiting_items().unwrap(), 0);
+        a.round();
+        b.round();
+        assert!(b.store.cursor().unwrap() > floor);
+        assert_eq!(b.store.cursor().unwrap(), a.store.cursor().unwrap());
+        for d in [&id, &other] {
+            assert_eq!(b.text(*d), a.text(*d));
+        }
+        assert_eq!(b.text(id).as_deref(), Some("base-parent-child"));
+        assert_eq!(
+            (
+                a.store.waiting_items().unwrap(),
+                b.store.waiting_items().unwrap()
+            ),
+            (0, 0)
+        );
     }
 
     fn letters(len: usize, seed: u32) -> String {

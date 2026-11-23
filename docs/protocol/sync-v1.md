@@ -101,7 +101,7 @@ The server assigns a strictly increasing `seq` per owner. An item becomes
 visible to pull only when every lower `seq` of that owner is written
 (“write, then move the head”). Concurrent pushes never let a puller skip an item.
 Sequences may have gaps after compaction or purge; a client's cursor is simply the
-last `seq` it has processed.
+last position durably received and accounted for, including changes parked for later application. A blocked inbox head is not skipped.
 
 `headSeq` in responses is the exclusive visibility bound: all visible items have
 `seq < headSeq`.
@@ -287,7 +287,7 @@ the way:
   epoch's state. A device with no server forgets at once.
 - **Only what the device has seen.** An item the device put aside because it
   lacks the item's AMK version (KEY-03, §6.1) is not seen, although its cursor
-  passed it: another device may read it. While a document holds such an item,
+  passed it: another device may read it. Changes held for dependencies or behind a transition, even readable ones, also leave the record unseen. While a document holds such an item,
   the device makes no epoch for it (the request waits), no compaction snapshot
   of it (§5.4) and no purge of it (an explicit purge is refused, the 30-day
   purge skips it), so none of them deletes that item for everyone: it may be
@@ -297,7 +297,7 @@ the way:
   unreadable everywhere and does not count.
 - **The 30-day purge follows a complete pull.** A device purges a record
   that spent 30 days in its trash only after a pull that received everything
-  the server held (`more: false`, and no item left unapplied for review or a
+  the server held (`more: false`, without a waiting-limit stop or a
   failed full sync), so a restore made elsewhere meanwhile reaches it first.
   The 30 days count from the last deletion: a record restored and deleted
   again starts over, also across the device's own epoch (below).
@@ -315,7 +315,7 @@ the way:
   restore with its own time, and a review decided meanwhile as the decision
   itself): the epoch was made from exactly the state they
   follow. A change it cannot replay asks for review, and a pulled epoch then
-  stays unapplied (the cursor does not pass it).
+  stays durably parked for its record; the cursor passes it. Local changes waiting for a transition are held back, and a new forget request is refused. Review can accept the remote state or upload a separate copy of the visible local text and available attachments under new identifiers; it does not upload the old edit history.
 - **A refused purge is done.** A `purge` item refused with `doc_purged` means
   another device purged the document first; the purge is complete and the
   device removes its marker. Likewise when it pulls another device's marker for

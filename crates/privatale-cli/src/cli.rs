@@ -96,8 +96,18 @@ enum Action {
     Forget {
         id: String,
     },
+    /// Обобщени локални броячи на чакащите записи и причини.
+    SyncWaiting,
+    /// Изрично пропусни чакащите промени на един запис, без да махаш преходите.
+    AbandonWaiting {
+        id: String,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Окончателно изтриване на вече изтрит запис (CONF-06); необратимо, изисква --yes.
     Purge {
+        #[arg(long)]
+        discard_unapplied: bool,
         id: String,
         #[arg(long)]
         yes: bool,
@@ -465,11 +475,32 @@ pub fn run() -> Result<()> {
         }
         Action::Rm { id } => revised(&p, "rm", id),
         Action::Forget { id } => revised(&p, "forget", id),
-        Action::Purge { id, yes } => {
+        Action::SyncWaiting => emit(request(&p, Request::new("sync-waiting"))?, true),
+        Action::AbandonWaiting { id, yes } => {
             if !yes {
                 return Err("E_CONFIRM_REQUIRED");
             }
-            revised(&p, "purge", id)
+            let mut r = Request::new("abandon-waiting");
+            r.id = id;
+            emit(request(&p, r)?, true)
+        }
+        Action::Purge {
+            id,
+            yes,
+            discard_unapplied,
+        } => {
+            if !yes {
+                return Err("E_CONFIRM_REQUIRED");
+            }
+            revised(
+                &p,
+                if discard_unapplied {
+                    "purge-discard-unapplied"
+                } else {
+                    "purge"
+                },
+                id,
+            )
         }
         Action::Notices => emit(request(&p, Request::new("notices"))?, true),
         Action::SyncReviews => emit(request(&p, Request::new("sync-reviews"))?, true),
@@ -676,6 +707,7 @@ fn check(r: &Reply) -> Result<()> {
         "E_BUSY" => "E_BUSY",
         "E_LOCKED" => "E_LOCKED",
         "E_UNLOCK" => "E_UNLOCK",
+        "E_WAITING_LIMIT" => "E_WAITING_LIMIT",
         "E_RESTORE_REQUIRED" => "E_RESTORE_REQUIRED",
         "E_SECRET_SERVICE" => "E_SECRET_SERVICE",
         "E_ALREADY_UNLOCKED" => "E_ALREADY_UNLOCKED",
@@ -981,6 +1013,13 @@ fn terminal_text(text: &str) -> Zeroizing<String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn waiting_limit_is_reported_to_the_caller() {
+        assert_eq!(
+            super::check(&super::Reply::failure("E_WAITING_LIMIT")),
+            Err("E_WAITING_LIMIT")
+        );
+    }
     #[test]
     fn sync_review_cli_demands_an_explicit_choice_and_bound_selection() {
         use super::{Action, Args, Parser, SyncReviewChoice};

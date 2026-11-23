@@ -1064,6 +1064,18 @@ impl SyncStore {
         version: u32,
         now_unix_seconds: u64,
     ) -> Result<(), Error> {
+        self.purge_confirmed(id, expected, amk, version, now_unix_seconds, false)
+    }
+    /// Separate explicit consent applies only to unapplied or abandoned changes.
+    pub fn purge_confirmed(
+        &mut self,
+        id: DocumentId,
+        expected: u64,
+        amk: &[u8; 32],
+        version: u32,
+        now_unix_seconds: u64,
+        discard_unapplied: bool,
+    ) -> Result<(), Error> {
         let keys = &Ring::new(amk, version, &self.keys);
         let tx = self
             .store
@@ -1106,6 +1118,14 @@ impl SyncStore {
                 |r| r.get(0),
             )
             .map_err(|_| Error::Database)?;
+        if discard_unapplied && has_table(&tx, "mailbox", "waiting")? {
+            // Other unseen inputs still veto the purge. A veto rolls back this deletion.
+            tx.execute(
+                "DELETE FROM mailbox.waiting WHERE doc=?1 AND reason IN (6,7)",
+                [id.as_slice()],
+            )
+            .map_err(|_| Error::Database)?;
+        }
         if waiting || unseen_here(&tx, id, keys)? {
             return Err(Error::Unseen);
         }

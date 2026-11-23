@@ -374,6 +374,14 @@ fn dispatch(
             }
             Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?)
         }
+        "sync-waiting" => {
+            let (records, reasons) = a.store.waiting_counts().safe("E_STORE")?;
+            Reply::success(serde_json::json!({"records":records,"byReason":reasons}).to_string())
+        }
+        "abandon-waiting" => {
+            a.store.abandon_waiting(crate::id(&r.id)?).safe("E_STORE")?;
+            Reply::success(String::new())
+        }
         "sync-reviews" => {
             let rows: Vec<_> = a
                 .store
@@ -439,7 +447,15 @@ fn dispatch(
             });
             Reply::success(serde_json::to_string(&body).safe("E_PROTOCOL")?)
         }
-        "show" | "view" | "revision" | "begin-edit" | "edit" | "rm" | "forget" | "purge" => {
+        "show"
+        | "view"
+        | "revision"
+        | "begin-edit"
+        | "edit"
+        | "rm"
+        | "forget"
+        | "purge"
+        | "purge-discard-unapplied" => {
             let id = crate::id(&r.id)?;
             let mut e = a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?;
             if r.op == "revision" {
@@ -500,7 +516,7 @@ fn dispatch(
                 };
                 return Ok(Reply::success("forgotten".into()));
             }
-            if r.op == "purge" {
+            if r.op == "purge" || r.op == "purge-discard-unapplied" {
                 // CONF-06: explicit empty-trash; only an already deleted record.
                 if !e.entry.is_deleted().safe("E_DOCUMENT")? {
                     return Err("E_NOT_DELETED");
@@ -509,7 +525,14 @@ fn dispatch(
                 crate::media::Media::open(&p.root())?
                     .note_purge(id, &e.entry.attachment_blobs().safe("E_DOCUMENT")?)?;
                 let (amk, v) = a.ring.current(a.keys.amk());
-                match a.store.purge(id, e.revision, amk, v, now_ms()? / 1000) {
+                match a.store.purge_confirmed(
+                    id,
+                    e.revision,
+                    amk,
+                    v,
+                    now_ms()? / 1000,
+                    r.op == "purge-discard-unapplied",
+                ) {
                     // Н17: the record holds an item this device has not seen
                     // (left out of a key rotation, or not yet applied).
                     Err(privatale_core::native_store::Error::Unseen) => {
@@ -603,6 +626,7 @@ fn dispatch(
                         crate::sync_engine::Failure::Sync(e) => crate::account::sync_error(e),
                         crate::sync_engine::Failure::Crypto => "E_CRYPTO",
                         crate::sync_engine::Failure::Store => "E_STORE",
+                        crate::sync_engine::Failure::WaitingLimit => "E_WAITING_LIMIT",
                         crate::sync_engine::Failure::MissingKey => "E_KEY_MISSING",
                         crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
                         crate::sync_engine::Failure::Media => "E_MEDIA",

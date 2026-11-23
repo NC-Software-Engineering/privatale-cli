@@ -245,7 +245,7 @@ impl SyncStore {
             if let Some(covers) = item.context.covers_up_to_seq {
                 shelve(
                     &tx,
-                    &format!("doc=?1 AND epoch<=?2 AND seq<=?3 AND reason={WAIT_UNAPPLIED}"),
+                    &format!("doc=?1 AND epoch<=?2 AND seq<=?3 AND reason IN ({WAIT_UNAPPLIED},7)"),
                     &[&doc, &epoch.to_be_bytes(), &covers.to_be_bytes()],
                 )?;
             }

@@ -669,6 +669,51 @@ impl SyncStore {
         Ok(())
     }
     /// Items held from push and ignored by the progress check while their
+    /// Aggregate only this local stream; never disclose record ids or content.
+    pub fn waiting_counts(&self) -> Result<(i64, std::collections::BTreeMap<u8, i64>), Error> {
+        let db = &self.store.db;
+        if !has_table(db, "mailbox", "waiting")? {
+            return Ok(Default::default());
+        }
+        let docs = db
+            .query_row("SELECT count(DISTINCT doc) FROM mailbox.waiting", [], |r| {
+                r.get(0)
+            })
+            .map_err(|_| Error::Database)?;
+        let mut st = db
+            .prepare("SELECT reason,count(*) FROM mailbox.waiting GROUP BY reason")
+            .map_err(|_| Error::Database)?;
+        let counts = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|_| Error::Database)?
+            .collect::<Result<_, _>>()
+            .map_err(|_| Error::Database)?;
+        Ok((docs, counts))
+    }
+    /// Explicit local abandon: keep every transition and one coverage marker.
+    pub fn abandon_waiting(&mut self, doc: DocumentId) -> Result<(), Error> {
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        let filter = "doc=?1 AND (reason=7 OR (reason IN (1,3,4,6) AND kind=?2))";
+        let args = params![doc.as_slice(), sync_item_v1::Kind::Change as u8];
+        let (seq, epoch): (Option<Vec<u8>>, Option<Vec<u8>>) = tx
+            .query_row(
+                &format!("SELECT max(seq),max(epoch) FROM mailbox.waiting WHERE {filter}"),
+                args,
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| Error::Database)?;
+        if let (Some(seq), Some(epoch)) = (seq, epoch) {
+            tx.execute(&format!("DELETE FROM mailbox.waiting WHERE {filter}"), args)
+                .map_err(|_| Error::Database)?;
+            tx.execute("INSERT INTO mailbox.waiting(doc,seq,epoch,kind,reason,ciphertext) VALUES(?1,?2,?3,?4,7,X'')",params![doc.as_slice(),seq,epoch,sync_item_v1::Kind::Change as u8]).map_err(|_|Error::Database)?;
+        }
+        tx.commit().map_err(|_| Error::Database)
+    }
     /// document waits for a transition. Never-sent purge markers still go out.
     pub fn transition_holds(&self) -> Result<BTreeSet<[u8; 16]>, Error> {
         let mut stmt = self
@@ -1260,6 +1305,43 @@ impl SyncStore {
         created_at: Option<u64>,
         mut hook: impl FnMut(u8),
     ) -> Result<ApplyResult, Error> {
+        self.apply_at_hook(amk, version, created_at, None, &mut hook)
+    }
+
+    /// Apply one authenticated transition ahead of the blocked inbox head.
+    /// Its receipt and effects commit together without advancing the floor.
+    pub fn relieve_waiting(
+        &mut self,
+        amk: &[u8; 32],
+        version: u32,
+        at: u64,
+        through: u64,
+    ) -> Result<bool, Error> {
+        let head = self
+            .cursor()?
+            .checked_add(1)
+            .ok_or(Error::CounterExhausted)?;
+        let mut after = head;
+        loop {
+            let seq: Option<Vec<u8>> = self.store.db.query_row(
+                "SELECT MIN(i.seq) FROM mailbox.inbox i WHERE i.seq>?1 AND i.seq<=?2 AND (i.doc=(SELECT doc FROM mailbox.inbox WHERE seq=?3) OR EXISTS(SELECT 1 FROM mailbox.waiting w WHERE w.doc=i.doc))",
+                params![after.to_be_bytes().as_slice(), through.to_be_bytes().as_slice(),head.to_be_bytes().as_slice()], |r| r.get(0)).map_err(|_| Error::Database)?;
+            let Some(seq) = seq else { return Ok(false) };
+            after = number(seq)?;
+            match self.apply_at_hook(amk, version, Some(at), Some(after), &mut |_| {})? {
+                ApplyResult::PendingDependencies | ApplyResult::Gap => continue,
+                _ => return Ok(true),
+            }
+        }
+    }
+    fn apply_at_hook(
+        &mut self,
+        amk: &[u8; 32],
+        version: u32,
+        created_at: Option<u64>,
+        ahead: Option<u64>,
+        mut hook: impl FnMut(u8),
+    ) -> Result<ApplyResult, Error> {
         let keys = &Ring::new(amk, version, &self.keys);
         let tx = self
             .store
@@ -1267,7 +1349,7 @@ impl SyncStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Error::Database)?;
         fence(&tx, self.store.owner, self.store.replica)?;
-        let seq = cursor(&tx)?.checked_add(1).ok_or(Error::CounterExhausted)?;
+        let seq = ahead.unwrap_or(cursor(&tx)?.checked_add(1).ok_or(Error::CounterExhausted)?);
         let Some(item) = inbox_row(&tx, seq, self.store.owner)? else {
             return Ok(ApplyResult::Gap);
         };
@@ -1553,7 +1635,7 @@ const WAITING_BYTES: i64 = 64 << 20;
 // A row queued behind a transition can survive the head being resolved.
 // Such rows preserve inbound order but are not themselves push holds.
 const OUTBOX_TRANSITION: &str = "EXISTS(SELECT 1 FROM mailbox.waiting w
-                                       WHERE w.doc=o.doc AND w.reason IN (:review,:start))";
+                                       WHERE w.doc=o.doc AND (w.reason IN (:review,:start) OR (w.reason=7 AND w.epoch>coalesce((SELECT epoch FROM documents WHERE id=w.doc),X'0000000000000000'))))";
 /// Run `f` so that it leaves nothing behind when it fails.
 fn whole<T>(tx: &Connection, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     tx.execute_batch("SAVEPOINT item")
@@ -1595,7 +1677,7 @@ fn keep_waiting(
 ) -> Result<bool, Error> {
     let (rows, bytes): (i64, i64) = tx
         .query_row(
-            "SELECT count(*),coalesce(sum(length(ciphertext)),0) FROM mailbox.waiting",
+            "SELECT count(*),coalesce(sum(length(ciphertext)),0) FROM mailbox.waiting WHERE reason<>7",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -1916,7 +1998,7 @@ fn settle(
     if let Some(covers) = covers {
         shelve(
             tx,
-            &format!("doc=?1 AND epoch<=?2 AND seq<=?3 AND reason={WAIT_UNAPPLIED}"),
+            &format!("doc=?1 AND epoch<=?2 AND seq<=?3 AND reason IN ({WAIT_UNAPPLIED},7)"),
             &[&doc, &epoch, &covers.to_be_bytes()],
         )?;
     }
@@ -1985,16 +2067,18 @@ fn finish(
         )
         .map_err(|_| Error::Database)?;
         hook(2);
-        tx.execute(
-            "UPDATE identity SET cursor=?1 WHERE id=1",
-            [seq.to_be_bytes().as_slice()],
-        )
-        .map_err(|_| Error::Database)?;
-        tx.execute(
-            "UPDATE mailbox.transport SET floor=?1 WHERE id=1",
-            [seq.to_be_bytes().as_slice()],
-        )
-        .map_err(|_| Error::Database)?;
+        if cursor(&tx)?.checked_add(1) == Some(seq) {
+            tx.execute(
+                "UPDATE identity SET cursor=?1 WHERE id=1",
+                [seq.to_be_bytes().as_slice()],
+            )
+            .map_err(|_| Error::Database)?;
+            tx.execute(
+                "UPDATE mailbox.transport SET floor=?1 WHERE id=1",
+                [seq.to_be_bytes().as_slice()],
+            )
+            .map_err(|_| Error::Database)?;
+        }
         hook(3);
         tx.commit().map_err(|_| Error::Database)?;
         hook(4);

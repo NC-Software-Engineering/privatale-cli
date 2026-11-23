@@ -244,6 +244,7 @@ stored).
 
 ### Resolve a pulled transition
 
+- `E_WAITING_LIMIT` means a received change could not be applied or parked. The round stops before maintenance; the queued item is retained. Check `privatale sync-reviews` for decisions that can free room. `sync-waiting` reports record and reason counts only: dependency (1), review (2), behind a transition (3), missing epoch start (4), unapplied (6), abandoned (7). `abandon-waiting ID --yes` drops waiting changes only and leaves a coverage marker. For a trashed record with only unapplied or abandoned waits, `purge ID --yes --discard-unapplied` is an irreversible, separately confirmed exception; it never bypasses an unseen inbox delivery.
 - `privatale sync-reviews` lists records waiting for an epoch or purge decision,
   from incremental pull or a completed full-sync checkpoint.
   Its JSON rows contain `source`, `sequence`, `revision`, and `purge` (the
