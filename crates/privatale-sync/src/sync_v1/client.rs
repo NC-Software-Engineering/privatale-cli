@@ -39,6 +39,7 @@ pub enum SyncError {
     /// `413 envelope_limit`: storing the envelopes would exceed the owner's
     /// envelope limits (§6); retrying does not help.
     EnvelopeLimit,
+    StreamLimit,
     InvalidRequest,
     NotFound,
     DocPurged,
@@ -175,6 +176,7 @@ pub struct CheckpointPage {
 }
 
 pub struct Client<E: Exchange> {
+    stream: Option<[u8; 16]>,
     ex: E,
     token: Zeroizing<String>,
     device: [u8; 16],
@@ -192,6 +194,7 @@ fn status_error(status: u16, body: &[u8]) -> SyncError {
         (403, "device_revoked") => SyncError::DeviceRevoked,
         (403, _) => SyncError::DeviceMismatch,
         (404, _) => SyncError::NotFound,
+        (409, "stream_limit") => SyncError::StreamLimit,
         (409, "doc_purged") => SyncError::DocPurged,
         (409, "stale_epoch") => SyncError::StaleEpoch,
         (409, "cursor_ahead") => SyncError::CursorAhead,
@@ -222,12 +225,69 @@ impl<E: Exchange> Client<E> {
     pub fn new(ex: E, token: Zeroizing<String>, device: [u8; 16], owner: [u8; 16]) -> Self {
         Self {
             ex,
+            stream: None,
             token,
             device,
             owner,
         }
     }
 
+    /// Select a v2 data namespace; account, device and key requests remain global.
+    pub fn select_stream(&mut self, id: Option<[u8; 16]>) {
+        self.stream = id;
+    }
+    pub fn stream_id(&self) -> [u8; 16] {
+        self.stream.unwrap_or(self.owner)
+    }
+    fn route(&self, path: &str) -> String {
+        if let Some(id) = self.stream {
+            for root in ["sync", "blobs"] {
+                let v1 = format!("/{root}/v1");
+                if let Some(rest) = path.strip_prefix(&v1)
+                    && !rest.starts_with("/account?")
+                {
+                    return format!("/{root}/v2/{}{rest}", uuid_string(&id));
+                }
+            }
+        }
+        path.to_owned()
+    }
+    pub fn stream_progress(
+        &mut self,
+    ) -> Result<Option<std::collections::BTreeMap<[u8; 16], u64>>, SyncError> {
+        #[derive(serde::Deserialize)]
+        struct List {
+            streams: Vec<Row>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Row {
+            stream_id: String,
+            pushed_seq: u64,
+            head_seq: u64,
+        }
+        let target = format!("/sync/v2/streams?{}", self.device_query());
+        let list = match self.call::<List>("GET", &target, None::<&()>, 200) {
+            Ok(Some(list)) => list,
+            Err(SyncError::NotFound) => return Ok(None),
+            Err(e) => return Err(e),
+            _ => return Err(SyncError::Protocol),
+        };
+        let mut out = std::collections::BTreeMap::new();
+        for r in list.streams {
+            let id = parse_uuid(&r.stream_id).map_err(|_| SyncError::Protocol)?;
+            if r.pushed_seq >= r.head_seq
+                || r.head_seq > MAX_SEQ + 1
+                || out.insert(id, r.pushed_seq).is_some()
+            {
+                return Err(SyncError::Protocol);
+            }
+        }
+        if !out.contains_key(&self.owner) || out.len() > 32 {
+            return Err(SyncError::Protocol);
+        }
+        Ok(Some(out))
+    }
     pub fn device(&self) -> [u8; 16] {
         self.device
     }
@@ -243,10 +303,11 @@ impl<E: Exchange> Client<E> {
         body: Option<&impl Serialize>,
         expect: u16,
     ) -> Result<Option<T>, SyncError> {
+        let target = self.route(target);
         let bytes = body.map(|b| serde_json::to_vec(b).expect("serializable"));
         let (status, out) = self
             .ex
-            .send(method, target, &self.token, bytes.as_deref())?;
+            .send(method, &target, &self.token, bytes.as_deref())?;
         if status != expect {
             return Err(status_error(status, &out));
         }
@@ -506,6 +567,7 @@ impl<E: Exchange> Client<E> {
 
     /// Replace the AAD owner after learning it from [`Client::account`].
     pub fn set_owner(&mut self, owner: [u8; 16]) {
+        self.stream = None;
         self.owner = owner;
     }
 
@@ -610,6 +672,7 @@ impl<E: Exchange> Client<E> {
             uuid_string(&blob_id),
             self.device_query()
         );
+        let target = self.route(&target);
         let (status, out) = self.ex.send_octets("PUT", &target, &self.token, bytes)?;
         if status != 204 {
             return Err(status_error(status, &out));
@@ -632,6 +695,7 @@ impl<E: Exchange> Client<E> {
             uuid_string(&blob_id),
             self.device_query()
         );
+        let target = self.route(&target);
         let (status, out) = self.ex.send("GET", &target, &self.token, None)?;
         if status != 200 {
             return Err(status_error(status, &out));

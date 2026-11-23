@@ -680,6 +680,17 @@ impl<E: Exchange> Engine<'_, E> {
         if unknown || !store_err(self.store.inflight_snapshots())?.is_empty() {
             return Ok(false);
         }
+        if self.store.stream_id() != self.owner {
+            let progress = self
+                .client
+                .stream_progress()?
+                .ok_or(Failure::Sync(SyncError::Protocol))?;
+            store_err(
+                self.store
+                    .verify_device_progress(*progress.get(&self.store.stream_id()).unwrap_or(&0)),
+            )?;
+            return Ok(true);
+        }
         let me = crate::sync_v1::wire::uuid_string(&self.client.device());
         let d = self
             .client
@@ -697,6 +708,9 @@ impl<E: Exchange> Engine<'_, E> {
     /// push again so work produced by the pull (rebased edits, conflict
     /// copies) is not left behind.
     pub fn round(&mut self) -> Result<Summary, Failure> {
+        if self.client.stream_id() != self.store.stream_id() {
+            return Err(Failure::Store);
+        }
         self.ring
             .install(self.store, self.amk)
             .map_err(|_| Failure::Store)?;
@@ -1762,6 +1776,68 @@ mod tests {
             ),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn module_round_keeps_main_separate_and_rejects_substituted_ciphertext() {
+        let relay = Shared::new();
+        let mut a = dev(&relay);
+        let mut b = dev(&relay);
+        let main = a.add("main only");
+        a.round();
+        b.round();
+        let id = privatale_core::stream_v1::module_id(&AMK, &owner(), "test-record");
+        for d in [&mut a, &mut b] {
+            let modules = crate::secure::directory(&d.base.join("modules")).unwrap();
+            let dir = modules.join("test-record");
+            let device = d.store.replica().device_id;
+            let raw = Store::create(
+                &dir,
+                &[8; 32],
+                owner(),
+                device,
+                [3; 32],
+                crate::profile::BUDGET,
+            )
+            .unwrap();
+            d.store = SyncStore::for_stream(raw, id).unwrap();
+            d.client.select_stream(Some(id));
+            d.db = dir;
+            d.media = Media::open(&d.db).unwrap();
+        }
+        let record = a.add("module only");
+        let item = LockedMailbox::open(&a.db, owner())
+            .unwrap()
+            .queued()
+            .unwrap()
+            .remove(0)
+            .item;
+        assert!(privatale_core::sync_item_v1::open(&AMK, &item.context, &item.ciphertext).is_err());
+        a.round();
+        b.round();
+        assert_eq!(b.text(main), None);
+        assert_eq!(b.text(record).as_deref(), Some("module only"));
+        a.client.select_stream(None);
+        assert_eq!(a.try_round(), Err(Failure::Store));
+        let page = a.client.pull(0, 10).unwrap();
+        assert!(
+            page.deliveries
+                .iter()
+                .all(|d| d.item.context.doc_id != record)
+        );
+        // Present the actual encrypted module delivery on main; a fresh device must not import it.
+        assert_eq!(
+            a.client.push(&[item]).unwrap().0[0].status,
+            PushStatus::Stored
+        );
+        let mut fresh = dev(&relay);
+        let outcome = fresh.try_round().unwrap();
+        assert_eq!(
+            (outcome.received, outcome.applied, outcome.quarantined),
+            (2, 1, 1)
+        );
+        assert_eq!(fresh.text(record), None);
+        assert_eq!(fresh.text(main), Some("main only".into()));
     }
 
     fn letters(len: usize, seed: u32) -> String {

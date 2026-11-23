@@ -313,6 +313,7 @@ pub enum Refusal {
     BlobMissing,
 }
 pub struct SyncStore {
+    stream: [u8; 16],
     store: Store,
     /// AMK versions other than the caller's current one (CONF-13).
     keys: BTreeMap<u32, Zeroizing<[u8; 32]>>,
@@ -421,12 +422,49 @@ fn quarantine(db: &Connection, id: DocumentId) -> Result<(), Error> {
 }
 impl SyncStore {
     /// Opt-in additive schema. Never invent ack bases for legacy pending work.
-    pub fn new(mut store: Store) -> Result<Self, Error> {
+    pub fn new(store: Store) -> Result<Self, Error> {
+        let stream = store.owner;
+        Self::for_stream(store, stream)
+    }
+    pub fn stream_id(&self) -> [u8; 16] {
+        self.stream
+    }
+    pub fn for_stream(mut store: Store, stream: [u8; 16]) -> Result<Self, Error> {
         let tx = store
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Error::Database)?;
         fence(&tx, store.owner, store.replica)?;
+        if stream != store.owner
+            && !has_table(&tx, "main", "module_binding")?
+            && (enabled(&tx)?
+                || tx
+                    .query_row("SELECT EXISTS(SELECT 1 FROM documents)", [], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .map_err(|_| Error::Database)?)
+        {
+            return Err(Error::WrongOwner);
+        }
+        if stream != store.owner || has_table(&tx, "main", "module_binding")? {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS module_binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1),stream BLOB NOT NULL)").map_err(|_|Error::Database)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO module_binding VALUES(1,?1)",
+                [stream.as_slice()],
+            )
+            .map_err(|_| Error::Database)?;
+            let bound: [u8; 16] = tx
+                .query_row(
+                    "SELECT stream FROM module_binding WHERE singleton=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|_| Error::Database)?;
+            if bound != stream {
+                return Err(Error::WrongOwner);
+            }
+        }
+
         if !enabled(&tx)? {
             let n: i64 = tx
                 .query_row("SELECT count(*) FROM mailbox.outbox", [], |r| r.get(0))
@@ -502,6 +540,7 @@ impl SyncStore {
         tx.commit().map_err(|_| Error::Database)?;
         Ok(Self {
             store,
+            stream,
             keys: BTreeMap::new(),
         })
     }
@@ -515,7 +554,7 @@ impl SyncStore {
         version: u32,
         purged: Vec<DocumentId>,
     ) -> Result<Checkpoint, Error> {
-        let keys = Ring::new(amk, version, &self.keys);
+        let keys = Ring::new(amk, version, &self.keys).in_stream(self.stream);
         Checkpoint::open_with(self.store.owner, covers, items, &keys, purged)
     }
     /// Make an AMK version available for opening items (CONF-13). Items are
@@ -645,7 +684,7 @@ impl SyncStore {
         if !has_table(&self.store.db, "mailbox", "waiting")? {
             return Ok(());
         }
-        let keys = &Ring::new(amk, version, &self.keys);
+        let keys = &Ring::new(amk, version, &self.keys).in_stream(self.stream);
         let parts = (self.store.replica, self.store.budget, self.store.owner);
         let docs: Vec<Vec<u8>> = self
             .store
@@ -926,7 +965,7 @@ impl SyncStore {
         amk: &[u8; 32],
         version: u32,
     ) -> Result<Option<EncryptedItem>, Error> {
-        let keys = &Ring::new(amk, version, &self.keys);
+        let keys = &Ring::new(amk, version, &self.keys).in_stream(self.stream);
         let tx = self
             .store
             .db
@@ -1158,7 +1197,8 @@ impl SyncStore {
         keys: Option<(&[u8; 32], u32)>,
     ) -> Result<(), Error> {
         valid_seq(seq)?;
-        let ring = keys.map(|(amk, version)| Ring::new(amk, version, &self.keys));
+        let ring =
+            keys.map(|(amk, version)| Ring::new(amk, version, &self.keys).in_stream(self.stream));
         let keys = ring.as_ref();
         let tx = self
             .store
@@ -1342,7 +1382,7 @@ impl SyncStore {
         ahead: Option<u64>,
         mut hook: impl FnMut(u8),
     ) -> Result<ApplyResult, Error> {
-        let keys = &Ring::new(amk, version, &self.keys);
+        let keys = &Ring::new(amk, version, &self.keys).in_stream(self.stream);
         let tx = self
             .store
             .db
@@ -2124,7 +2164,7 @@ impl SyncStore {
         created_at: u64,
         mut hook: impl FnMut(u8),
     ) -> Result<ResetResult, Error> {
-        let keys = &Ring::new(amk, version, &self.keys);
+        let keys = &Ring::new(amk, version, &self.keys).in_stream(self.stream);
         if c.owner != self.store.owner {
             return Err(Error::WrongOwner);
         }
@@ -2259,7 +2299,7 @@ impl SyncStore {
         created_at: u64,
         mut hook: impl FnMut(u8),
     ) -> Result<DocumentReset, Error> {
-        let keys = &Ring::new(amk, version, &self.keys);
+        let keys = &Ring::new(amk, version, &self.keys).in_stream(self.stream);
         if covers > i64::MAX as u64 {
             return Err(Error::InvalidSequence);
         }

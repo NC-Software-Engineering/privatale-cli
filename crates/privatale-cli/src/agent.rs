@@ -344,6 +344,42 @@ fn dispatch(
             }
             Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?)
         }
+        "test-record-add" => {
+            let c = config.as_ref().ok_or("E_PROFILE")?;
+            if a.store.is_local() {
+                return Err("E_NO_ACCOUNT");
+            }
+            let label = "test-record";
+            let modules = privatale_sync::secure::directory(&p.root().join("modules"))?;
+            let path = modules.join(label);
+            let key = c.module_dbkey(&a.keys, label);
+            let raw = if path.try_exists().safe("E_PATH")? {
+                Store::open(&path, &key, c.owner, c.device, *a.keys.marker(), BUDGET)
+            } else {
+                Store::create(&path, &key, c.owner, c.device, *a.keys.marker(), BUDGET)
+            }
+            .safe("E_STORE")?;
+            raw.protect_memory().safe("E_MEMORY")?;
+            let mut module = SyncStore::for_stream(
+                raw,
+                privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label),
+            )
+            .safe("E_STORE")?;
+            let id = crate::uuid()?;
+            let entry = Entry::create(
+                id,
+                1,
+                module.replica(),
+                BUDGET,
+                now_ms()? / 1000,
+                &r.date,
+                "test-record",
+            )
+            .safe("E_DOCUMENT")?;
+            let (amk, v) = a.ring.current(a.keys.amk());
+            module.local_commit(&entry, None, amk, v).safe("E_STORE")?;
+            Reply::success(crate::hex(&id))
+        }
         "add" => {
             let id = crate::uuid()?;
             let mut e = Entry::create(
@@ -595,6 +631,12 @@ fn dispatch(
             match r.op.as_str() {
                 "sync" => {
                     let media = crate::media::Media::open(&p.root())?;
+                    // Module selection management is separate; absent databases stay absent.
+                    // This one built-in fixture exercises the profile round without trusting remote labels.
+                    let label = "test-record";
+                    let module_dir = p.root().join("modules").join(label);
+                    let module_exists = module_dir.try_exists().safe("E_PATH")?;
+                    // Main always uses its backwards-compatible v1 alias.
                     let summary = crate::sync_engine::Engine {
                         dir: &p.store(),
                         owner: c.owner,
@@ -612,6 +654,64 @@ fn dispatch(
                     if summary.is_ok() {
                         a.last_trash_check = Some(Instant::now());
                     }
+                    let module_result = if module_exists
+                        && !matches!(
+                            &summary,
+                            Err(crate::sync_engine::Failure::RestoreRequired
+                                | crate::sync_engine::Failure::Sync(
+                                    crate::sync_v1::client::SyncError::Unauthenticated
+                                        | crate::sync_v1::client::SyncError::DeviceRevoked
+                                        | crate::sync_v1::client::SyncError::DeviceMismatch
+                                ))
+                        ) {
+                        Some((|| {
+                            if client
+                                .stream_progress()
+                                .map_err(crate::account::sync_error)?
+                                .is_none()
+                            {
+                                return Err("E_MODULES_UNSUPPORTED");
+                            }
+                            let dir = privatale_sync::secure::directory(&module_dir)?;
+                            let id =
+                                privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label);
+                            let raw = Store::open(
+                                &dir,
+                                &c.module_dbkey(&a.keys, label),
+                                c.owner,
+                                c.device,
+                                *a.keys.marker(),
+                                BUDGET,
+                            )
+                            .safe("E_RESTORE_REQUIRED")?;
+                            raw.protect_memory().safe("E_MEMORY")?;
+                            let mut store = SyncStore::for_stream(raw, id).safe("E_STORE")?;
+                            let media = crate::media::Media::open(&dir)?;
+                            client.select_stream(Some(id));
+                            let result = crate::sync_engine::Engine {
+                                dir: &dir,
+                                owner: c.owner,
+                                store: &mut store,
+                                amk: a.keys.amk(),
+                                ring: &mut a.ring,
+                                client: &mut client,
+                                now: now_ms()? / 1000,
+                                purge_trash: true,
+                                media: Some(&media),
+                            }
+                            .round()
+                            .map_err(|e| match e {
+                                crate::sync_engine::Failure::Sync(e) => {
+                                    crate::account::sync_error(e)
+                                }
+                                _ => "E_MODULE_SYNC",
+                            });
+                            client.select_stream(None);
+                            result
+                        })())
+                    } else {
+                        None
+                    };
                     // Keep versions fetched by this round even when it failed later.
                     if a.ring.changed {
                         account.keys = a.ring.export();
@@ -630,8 +730,15 @@ fn dispatch(
                         crate::sync_engine::Failure::MissingKey => "E_KEY_MISSING",
                         crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
                         crate::sync_engine::Failure::Media => "E_MEDIA",
-                    })?;
-                    Reply::success(serde_json::to_string(&summary).safe("E_PROTOCOL")?)
+                    });
+                    if let Some(module) = module_result {
+                        Reply::success(
+                            serde_json::json!({"main":summary?,"modules":{label:module?}})
+                                .to_string(),
+                        )
+                    } else {
+                        Reply::success(serde_json::to_string(&summary?).safe("E_PROTOCOL")?)
+                    }
                 }
                 "devices" => {
                     // SYNC-12: stale devices are shown, never removed automatically.

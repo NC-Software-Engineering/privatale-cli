@@ -154,6 +154,7 @@ pub(crate) fn open_item(
 
 /// The AMK versions a store can open; new items use `version`.
 pub(crate) struct Ring<'a> {
+    stream: Option<[u8; 16]>,
     pub amk: &'a [u8; 32],
     pub version: u32,
     older: &'a BTreeMap<u32, Zeroizing<[u8; 32]>>,
@@ -169,7 +170,12 @@ impl<'a> Ring<'a> {
             amk,
             version,
             older,
+            stream: None,
         }
+    }
+    pub(super) fn in_stream(mut self, id: [u8; 16]) -> Self {
+        self.stream = Some(id);
+        self
     }
     fn get(&self, version: u32) -> Result<&[u8; 32], Error> {
         if version == self.version {
@@ -184,13 +190,20 @@ impl<'a> Ring<'a> {
         self.get(version).is_ok()
     }
     pub fn open(&self, c: &sync_item_v1::Context, ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
-        open_item(self.get(c.key_version)?, c, ciphertext)
+        let base = crate::stream_v1::item_base(
+            self.get(c.key_version)?,
+            &c.owner_id,
+            &self.stream.unwrap_or(c.owner_id),
+        );
+        open_item(&base, c, ciphertext)
     }
     pub fn seal(&self, c: &sync_item_v1::Context, body: &[u8]) -> Result<Vec<u8>, Error> {
         if c.key_version != self.version {
             return Err(Error::Crypto);
         }
-        seal_item(self.amk, c, body)
+        let base =
+            crate::stream_v1::item_base(self.amk, &c.owner_id, &self.stream.unwrap_or(c.owner_id));
+        seal_item(&base, c, body)
     }
 }
 

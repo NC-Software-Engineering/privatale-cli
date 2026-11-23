@@ -107,6 +107,14 @@ impl Config {
             amk_version: 1,
         }
     }
+    /// Only built-in module labels are passed here, never server strings or paths.
+    pub fn module_dbkey(&self, k: &Keys, label: &str) -> Zeroizing<[u8; 32]> {
+        let mut info = b"privatale/linux/sqlcipher/module/v1\0".to_vec();
+        info.extend(self.owner);
+        info.extend(self.store_id);
+        info.extend(label.as_bytes());
+        amk_v1::hkdf_key(k.amk(), None, &info)
+    }
     pub fn dbkey(&self, k: &Keys) -> Zeroizing<[u8; 32]> {
         let mut info = b"privatale/linux/sqlcipher/key/v1\0".to_vec();
         info.extend(self.owner);

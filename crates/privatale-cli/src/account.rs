@@ -210,6 +210,7 @@ pub fn sync_error(e: SyncError) -> &'static str {
         SyncError::Unauthenticated => "E_SYNC_AUTH",
         SyncError::DeviceMismatch | SyncError::DeviceRevoked => "E_SYNC_DEVICE",
         SyncError::QuotaExceeded { .. } => "E_SYNC_QUOTA",
+        SyncError::StreamLimit => "E_SYNC_STREAM_LIMIT",
         SyncError::EnvelopeLimit => "E_SYNC_ENVELOPE_LIMIT",
         SyncError::Transient => "E_SYNC_UNAVAILABLE",
         SyncError::Tls => "E_SYNC_TLS",

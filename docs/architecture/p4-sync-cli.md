@@ -390,3 +390,5 @@ than it; no secrets or record text, also base64 or hex encoded, in logs, error
 output or at rest) against a real server with a test harness. Compressed
 plaintext cannot be found by such a search; the stores are encrypted, so no
 form of the text belongs there.
+
+`privatale test-record-add YYYY-MM-DD` creates a synthetic test record in the optional `modules/test-record` SQLCipher database and its separate mailbox. `sync` attempts the journal first and then this locally present fixture. No remote name creates a directory. A v1-only server leaves module work queued. This is a compatibility fixture, not general module management.

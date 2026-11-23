@@ -970,8 +970,13 @@ impl SyncStore {
         amk: &[u8; 32],
         version: u32,
     ) -> Result<Commit, Error> {
-        self.store
-            .commit(e, expected, amk, version, self.store.cursor()?)
+        self.store.commit(
+            e,
+            expected,
+            &crate::stream_v1::item_base(amk, &self.store.owner, &self.stream),
+            version,
+            self.store.cursor()?,
+        )
     }
     /// Atomically publish the user's own forget-history operation at once, for
     /// a store that has no server (yet). Unlike a recovered server checkpoint,
@@ -999,7 +1004,7 @@ impl SyncStore {
         version: u32,
         mut hook: impl FnMut(u8),
     ) -> Result<Packet, Error> {
-        let keys = &Ring::new(amk, version, &self.keys);
+        let keys = &Ring::new(amk, version, &self.keys).in_stream(self.stream);
         let tx = self
             .store
             .db
@@ -1076,7 +1081,7 @@ impl SyncStore {
         now_unix_seconds: u64,
         discard_unapplied: bool,
     ) -> Result<(), Error> {
-        let keys = &Ring::new(amk, version, &self.keys);
+        let keys = &Ring::new(amk, version, &self.keys).in_stream(self.stream);
         let tx = self
             .store
             .db
@@ -1189,7 +1194,7 @@ impl SyncStore {
     /// what this device has seen; the document itself changes only once the
     /// item is stored ([`Self::acknowledge_at`]). Returns how many were made.
     pub fn prepare_forgets(&mut self, amk: &[u8; 32], version: u32) -> Result<u64, Error> {
-        let keys = &Ring::new(amk, version, &self.keys);
+        let keys = &Ring::new(amk, version, &self.keys).in_stream(self.stream);
         let docs: Vec<Vec<u8>> = self
             .store
             .db

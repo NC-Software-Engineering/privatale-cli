@@ -187,7 +187,7 @@ stores `nextSince` as its cursor only after it has durably received the page.
 `410 cursor_expired` (`{"error": "cursor_expired", "minSeq": n}`) is returned when
 `since < minSeq`, where `minSeq` is the current checkpoint `covers` (§5.3), or
 once after the device was inactive for 90 days (SYNC-08). Inactivity is
-detected on the device's first request after the pause, whatever it is, and
+tracked per device and stream, on sync or blob requests (account-wide device/key requests do not refresh a stream), and
 the device's next pull returns this `410` once. The client then performs a
 full sync (§5.3). A cursor at or after `covers` keeps pulling normally: items the
 server removed after it are represented by later retained items (a covering
@@ -582,3 +582,9 @@ latest snapshot, the deletions they cause). Clients retry `5xx` (including `503
 contention` when concurrent writers collide), `429` and connection failures with
 backoff. They never retry `4xx` other than `429` unchanged. A failed TLS
 handshake is a configuration error, not a retryable failure.
+
+### Public reference server: stream addressing
+
+`/sync/v2/{streamId}/` and `/blobs/v2/{streamId}/` select a stream within the authenticated owner's namespace; v1 addresses the main stream (`streamId = ownerId`). Device and key operations remain account-wide. `GET /sync/v2/streams?deviceId=…` lists main and durable streams, including media tombstones; staging-only uploads reserve slots until expiry. At most 32 slots including main are available. New allocations at the limit return `409 stream_limit`. Item quota and blob quota are shared across the owner's streams. `headSeq` is exclusive; `pushedSeq` is specific to the calling device and stream. `usedBytes` counts live item bytes; `mediaBytes` counts all blob bytes reserved against the blob quota, including staged uploads.
+
+The client syncs main through its v1 alias first. With a locally selected module it probes `/sync/v2/streams`: 404 leaves module changes local and reports unsupported modules. Authentication and malformed responses are not treated as absence of support. Module items retain PTI1 and owner AAD, with a version-specific stream key.

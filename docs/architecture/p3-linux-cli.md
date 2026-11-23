@@ -205,7 +205,7 @@ only, never addresses, names or contents.
 Because every later allocation is locked, a low `RLIMIT_MEMLOCK` made the agent
 abort in the middle of a write: at the common 8 MiB default, already for a
 300 KB record. The CLI and the agent therefore refuse to start below 64 MiB
-(`E_MEMLOCK_LIMIT`, see the README); the limit is still never raised.
+(`E_MEMLOCK_LIMIT`, see the README); startup raises a lower soft limit to 64 MiB only within the unchanged hard limit.
 
 Freed memory must also leave the locked budget. glibc raises its mmap
 threshold to the size of a freed mmap'd block (up to 32 MiB) and its trim

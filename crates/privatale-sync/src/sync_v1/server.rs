@@ -87,51 +87,88 @@ struct Doc {
 struct Device {
     session: u64,
     revoked: bool,
-    ack: u64,
     last_seen: u64,
     /// (publicKey, keyProof, proofKeyVersion) as registered, opaque.
     key: Option<(String, String, u32)>,
-    /// Highest seq assigned to an item from this device (CONF-10).
-    pushed: u64,
-    /// Inactive for 90 days: the next pull is `cursor_expired` (SYNC-08).
-    expired: bool,
     /// Highest AMK version this device declared it durably holds
     /// (`POST /keys/v1/held`, never lowered, §6.2).
     held: u32,
 }
 
 struct Owner {
+    main: Stream,
+    modules: BTreeMap<[u8; 16], Stream>,
+    devices: BTreeMap<[u8; 16], Device>,
+    envelopes: BTreeMap<String, Envelope>,
+    quota: u64,
+    media_quota: u64,
+}
+impl Owner {
+    fn new() -> Self {
+        Self {
+            main: Stream::new(),
+            modules: Default::default(),
+            devices: Default::default(),
+            envelopes: Default::default(),
+            quota: DEFAULT_QUOTA,
+            media_quota: DEFAULT_MEDIA_QUOTA,
+        }
+    }
+    fn expire_staging(&mut self, now: u64) {
+        self.main.expire_uploads(now);
+        for s in self.modules.values_mut() {
+            s.expire_uploads(now)
+        }
+        self.modules
+            .retain(|_, s| s.next_seq > 1 || !s.blobs.is_empty());
+    }
+    fn used_total(&self) -> u64 {
+        self.main.used + self.modules.values().map(|s| s.used).sum::<u64>()
+    }
+    fn media_total(&self) -> u64 {
+        self.main.media_used() + self.modules.values().map(Stream::media_used).sum::<u64>()
+    }
+}
+#[derive(Default)]
+struct Progress {
+    pushed: u64,
+    ack: u64,
+    last_seen: Option<u64>,
+    expired: bool,
+}
+impl Progress {
+    fn touch(&mut self, now: u64) {
+        if let Some(last) = self.last_seen.replace(now) {
+            self.expired |= now - last >= INACTIVE;
+        }
+    }
+}
+struct Stream {
+    progress: HashMap<[u8; 16], Progress>,
     next_seq: u64,
     live: BTreeMap<u64, Stored>,
     /// itemId -> (seq, content); kept after removal so a late retry stays a duplicate.
     ids: HashMap<[u8; 16], (u64, Stored)>,
     docs: HashMap<[u8; 16], Doc>,
-    devices: BTreeMap<[u8; 16], Device>,
-    envelopes: BTreeMap<String, Envelope>,
     used: u64,
-    quota: u64,
     highest_removed: u64,
     blobs: HashMap<[u8; 16], Blob>,
     /// blobId -> the itemId that references it.
     blob_refs: HashMap<[u8; 16], [u8; 16]>,
-    media_quota: u64,
 }
 
-impl Owner {
+impl Stream {
     fn new() -> Self {
         Self {
             next_seq: 1,
             live: BTreeMap::new(),
             ids: HashMap::new(),
             docs: HashMap::new(),
-            devices: BTreeMap::new(),
-            envelopes: BTreeMap::new(),
+            progress: HashMap::new(),
             used: 0,
-            quota: DEFAULT_QUOTA,
             highest_removed: 0,
             blobs: HashMap::new(),
             blob_refs: HashMap::new(),
-            media_quota: DEFAULT_MEDIA_QUOTA,
         }
     }
 
@@ -348,7 +385,8 @@ impl MemoryServer {
     /// Sizes of the owner's committed item blobs.
     pub fn committed_blobs(&self, owner: [u8; 16]) -> Vec<u64> {
         let mut v: Vec<u64> = self.owners.get(&owner).map_or(Vec::new(), |o| {
-            o.blobs
+            o.main
+                .blobs
                 .values()
                 .filter(|b| b.committed && !b.media && !b.deleted)
                 .map(|b| b.total)
@@ -361,7 +399,8 @@ impl MemoryServer {
     /// Ids of the owner's media blobs that are committed and not deleted.
     pub fn media_blobs(&self, owner: [u8; 16]) -> Vec<[u8; 16]> {
         let mut v: Vec<[u8; 16]> = self.owners.get(&owner).map_or(Vec::new(), |o| {
-            o.blobs
+            o.main
+                .blobs
                 .iter()
                 .filter(|(_, b)| b.committed && b.media && !b.deleted)
                 .map(|(id, _)| *id)
@@ -376,7 +415,7 @@ impl MemoryServer {
         let Some(b) = self
             .owners
             .get_mut(&owner)
-            .and_then(|o| o.blobs.get_mut(&blob))
+            .and_then(|o| o.main.blobs.get_mut(&blob))
         else {
             return false;
         };
@@ -409,8 +448,8 @@ impl MemoryServer {
     #[cfg(test)]
     pub(crate) fn drop_retired_receipt(&mut self, owner: [u8; 16], item: [u8; 16]) {
         let o = self.owners.get_mut(&owner).unwrap();
-        let (seq, _) = o.ids.remove(&item).unwrap();
-        assert!(!o.live.contains_key(&seq));
+        let (seq, _) = o.main.ids.remove(&item).unwrap();
+        assert!(!o.main.live.contains_key(&seq));
     }
 
     /// Store a snapshot but skip its compaction, as if the server crashed
@@ -450,18 +489,46 @@ impl MemoryServer {
             .ok_or(fail(401, "unauthenticated"))?;
         let (owner, sid) = (session.owner, session.id);
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        if let ["sync", "v2", "streams"] = segments.as_slice()
+            && method == "GET"
+        {
+            let q = query(q, &["deviceId"])?;
+            let (device, _) = self.admit(
+                token,
+                owner,
+                sid,
+                q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
+            )?;
+            let o = self.owners.get_mut(&owner).unwrap();
+            o.expire_staging(self.now);
+            let rows=std::iter::once((&owner,&o.main)).chain(o.modules.iter().filter(|(_,s)|s.next_seq>1 || s.blobs.values().any(|b|b.deleted || (b.media && b.committed)))).map(|(id,s)|serde_json::json!({"streamId":uuid_string(id),"headSeq":s.next_seq,"pushedSeq":s.progress.get(&device).map_or(0,|x|x.pushed),"usedBytes":s.used,"mediaBytes":s.media_used()})).collect::<Vec<_>>();
+            return Ok(json(200, &serde_json::json!({"streams":rows})));
+        }
+        let mut segments = segments;
+        let mut stream_id = owner;
+        if matches!(segments.as_slice(), ["sync" | "blobs", "v2", _, ..]) {
+            stream_id = id(segments[2])?;
+            segments.remove(2);
+            segments[1] = "v1";
+            if segments.as_slice() == ["sync", "v1", "account"] {
+                return Err(fail(404, "not_found"));
+            }
+        }
         match (method, segments.as_slice()) {
             ("POST", ["sync", "v1", "push"]) => {
                 let r: PushRequest = parse(body)?;
-                let (device, _) = self.admit(token, owner, sid, &r.device_id)?;
-                self.push(owner, device, r.items)
+                let (device, _) = self.admit_stream(token, owner, sid, stream_id, &r.device_id)?;
+                self.write_stream(owner, stream_id, |s, total, quota, now, _| {
+                    Self::push(s, total, quota, now, device, r.items)
+                })
             }
             ("GET", ["sync", "v1", "pull"]) => {
                 let q = query(q, &["deviceId", "since", "limit"])?;
-                let (device, _) = self.admit(
+                let (device, _) = self.admit_stream(
                     token,
                     owner,
                     sid,
+                    stream_id,
                     q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
                 )?;
                 let since = number(&q, "since", None)?;
@@ -471,35 +538,38 @@ impl MemoryServer {
                 }
                 // SYNC-08: whichever request noticed the pause, this pull is
                 // the one that reports it (once).
-                let expired = std::mem::take(
-                    &mut self
-                        .owners
-                        .get_mut(&owner)
-                        .expect("owner")
-                        .devices
-                        .get_mut(&device)
-                        .expect("admitted")
-                        .expired,
-                );
-                self.pull(owner, since, limit as usize, expired)
+                let expired = self.stream_mut(owner, stream_id).is_some_and(|s| {
+                    std::mem::take(&mut s.progress.entry(device).or_default().expired)
+                });
+                Self::pull(
+                    self.stream(owner, stream_id).unwrap_or(&Stream::new()),
+                    since,
+                    limit as usize,
+                    expired,
+                )
             }
             ("GET", ["sync", "v1", "checkpoint"]) => {
                 let q = query(q, &["deviceId", "afterDoc"])?;
-                self.admit(
+                self.admit_stream(
                     token,
                     owner,
                     sid,
+                    stream_id,
                     q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
                 )?;
                 let after = q.get("afterDoc").map(|a| id(a)).transpose()?;
-                Ok(self.checkpoint(owner, after))
+                Ok(Self::checkpoint(
+                    self.stream(owner, stream_id).unwrap_or(&Stream::new()),
+                    after,
+                ))
             }
             ("GET", ["sync", "v1", "account"]) => {
                 let q = query(q, &["deviceId"])?;
-                self.admit(
+                self.admit_stream(
                     token,
                     owner,
                     sid,
+                    stream_id,
                     q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
                 )?;
                 Ok(json(
@@ -511,18 +581,21 @@ impl MemoryServer {
             }
             ("POST", ["sync", "v1", "snapshot"]) => {
                 let r: SnapshotRequest = parse(body)?;
-                let (device, _) = self.admit(token, owner, sid, &r.device_id)?;
-                self.snapshot(owner, device, r.item)
+                let (device, _) = self.admit_stream(token, owner, sid, stream_id, &r.device_id)?;
+                self.write_stream(owner, stream_id, |s, total, quota, now, crash| {
+                    Self::snapshot(s, total, quota, now, crash, device, r.item)
+                })
             }
             ("POST", ["sync", "v1", "ack"]) => {
                 let r: AckRequest = parse(body)?;
-                let (device, _) = self.admit(token, owner, sid, &r.device_id)?;
-                let o = self.owners.get_mut(&owner).expect("owner");
-                if r.seq >= o.next_seq {
+                let (device, _) = self.admit_stream(token, owner, sid, stream_id, &r.device_id)?;
+                if r.seq >= self.stream(owner, stream_id).map_or(1, |s| s.next_seq) {
                     return Err(fail(400, "invalid_request"));
                 }
-                let d = o.devices.get_mut(&device).expect("admitted");
-                d.ack = d.ack.max(r.seq);
+                if let Some(s) = self.stream_mut(owner, stream_id) {
+                    let progress = s.progress.entry(device).or_default();
+                    progress.ack = progress.ack.max(r.seq);
+                }
                 Ok(Response {
                     status: 204,
                     body: vec![],
@@ -547,7 +620,7 @@ impl MemoryServer {
                         status: if d.revoked { "revoked" } else { "active" }.into(),
                         last_seen_at: rfc3339(d.last_seen),
                         stale: now - d.last_seen >= STALE,
-                        pushed_seq: d.pushed,
+                        pushed_seq: o.main.progress.get(id).map_or(0, |p| p.pushed),
                         public_key: d.key.as_ref().map(|k| k.0.clone()),
                         key_proof: d.key.as_ref().map(|k| k.1.clone()),
                         proof_key_version: d.key.as_ref().map(|k| k.2),
@@ -602,7 +675,7 @@ impl MemoryServer {
             }
             ("POST", ["blobs", "v1"]) => {
                 let r: BlobStartRequest = parse(body)?;
-                self.admit(token, owner, sid, &r.device_id)?;
+                self.admit_stream(token, owner, sid, stream_id, &r.device_id)?;
                 let blob = id(&r.blob_id)?;
                 let media = match r.purpose.as_str() {
                     "item" => false,
@@ -622,7 +695,37 @@ impl MemoryServer {
                     return Err(fail(400, "invalid_request"));
                 }
                 let now = self.now;
-                let o = self.owners.get_mut(&owner).expect("owner");
+                let account = self.owners.get_mut(&owner).expect("authenticated");
+                account.expire_staging(now);
+                let total = account.media_total();
+                let quota = account.media_quota;
+                if stream_id != owner
+                    && !account.modules.contains_key(&stream_id)
+                    && account.modules.len() >= 31
+                {
+                    return Err(fail(409, "stream_limit"));
+                }
+                if total + r.total_size > quota
+                    && !self
+                        .stream(owner, stream_id)
+                        .is_some_and(|s| s.blobs.contains_key(&blob))
+                {
+                    return Err((
+                        507,
+                        ErrorBody {
+                            error: "quota_exceeded".into(),
+                            min_seq: None,
+                            used_bytes: Some(total),
+                            quota_bytes: Some(quota),
+                        },
+                    ));
+                }
+                let account = self.owners.get_mut(&owner).unwrap();
+                let o = if stream_id == owner {
+                    &mut account.main
+                } else {
+                    account.modules.entry(stream_id).or_insert_with(Stream::new)
+                };
                 o.expire_uploads(now);
                 if let Some(b) = o.blobs.get(&blob) {
                     if b.deleted {
@@ -638,17 +741,6 @@ impl MemoryServer {
                     } else {
                         Err(fail(409, "blob_conflict"))
                     };
-                }
-                if o.media_used() + r.total_size > o.media_quota {
-                    return Err((
-                        507,
-                        ErrorBody {
-                            error: "quota_exceeded".into(),
-                            min_seq: None,
-                            used_bytes: Some(o.media_used()),
-                            quota_bytes: Some(o.media_quota),
-                        },
-                    ));
                 }
                 o.blobs.insert(
                     blob,
@@ -671,16 +763,19 @@ impl MemoryServer {
             }
             ("PUT", ["blobs", "v1", blob, "chunks", n]) => {
                 let q = query(q, &["deviceId"])?;
-                self.admit(
+                self.admit_stream(
                     token,
                     owner,
                     sid,
+                    stream_id,
                     q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
                 )?;
                 let blob = id(blob)?;
                 let n = number(&HashMap::from([("n".into(), n.to_string())]), "n", None)?;
                 let now = self.now;
-                let o = self.owners.get_mut(&owner).expect("owner");
+                let o = self
+                    .stream_mut(owner, stream_id)
+                    .ok_or(fail(404, "not_found"))?;
                 o.expire_uploads(now);
                 let b = o.blobs.get_mut(&blob).ok_or(fail(404, "not_found"))?;
                 if b.deleted {
@@ -700,10 +795,12 @@ impl MemoryServer {
             }
             ("POST", ["blobs", "v1", blob, "commit"]) => {
                 let r: DeviceRequest = parse(body)?;
-                self.admit(token, owner, sid, &r.device_id)?;
+                self.admit_stream(token, owner, sid, stream_id, &r.device_id)?;
                 let blob = id(blob)?;
                 let now = self.now;
-                let o = self.owners.get_mut(&owner).expect("owner");
+                let o = self
+                    .stream_mut(owner, stream_id)
+                    .ok_or(fail(404, "not_found"))?;
                 o.expire_uploads(now);
                 let b = o.blobs.get_mut(&blob).ok_or(fail(404, "not_found"))?;
                 if b.deleted {
@@ -725,16 +822,19 @@ impl MemoryServer {
             }
             ("GET", ["blobs", "v1", blob, "chunks", n]) => {
                 let q = query(q, &["deviceId"])?;
-                self.admit(
+                self.admit_stream(
                     token,
                     owner,
                     sid,
+                    stream_id,
                     q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
                 )?;
                 let blob = id(blob)?;
                 let n = number(&HashMap::from([("n".into(), n.to_string())]), "n", None)?;
                 let now = self.now;
-                let o = self.owners.get_mut(&owner).expect("owner");
+                let o = self
+                    .stream_mut(owner, stream_id)
+                    .ok_or(fail(404, "not_found"))?;
                 o.expire_uploads(now);
                 let b = o.blobs.get(&blob).ok_or(fail(404, "not_found"))?;
                 if b.deleted {
@@ -751,15 +851,18 @@ impl MemoryServer {
             }
             ("DELETE", ["blobs", "v1", blob]) => {
                 let q = query(q, &["deviceId"])?;
-                self.admit(
+                self.admit_stream(
                     token,
                     owner,
                     sid,
+                    stream_id,
                     q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
                 )?;
                 let blob = id(blob)?;
                 let now = self.now;
-                let o = self.owners.get_mut(&owner).expect("owner");
+                let o = self
+                    .stream_mut(owner, stream_id)
+                    .ok_or(fail(404, "not_found"))?;
                 o.expire_uploads(now);
                 // Item blobs go only with their item (§7).
                 let b = o
@@ -913,7 +1016,6 @@ impl MemoryServer {
             Some(d) => {
                 let idle = now - d.last_seen >= INACTIVE;
                 d.last_seen = now;
-                d.expired |= idle;
                 idle
             }
             None => {
@@ -922,11 +1024,8 @@ impl MemoryServer {
                     Device {
                         session: sid,
                         revoked: false,
-                        ack: 0,
                         last_seen: now,
                         key: None,
-                        pushed: 0,
-                        expired: false,
                         held: 0,
                     },
                 );
@@ -937,9 +1036,65 @@ impl MemoryServer {
         Ok((device, idle))
     }
 
-    fn push(
+    fn admit_stream(
+        &mut self,
+        token: &str,
+        owner: [u8; 16],
+        sid: u64,
+        stream: [u8; 16],
+        raw: &str,
+    ) -> Result<([u8; 16], bool), Fail> {
+        let result = self.admit(token, owner, sid, raw)?;
+        let now = self.now;
+        if let Some(s) = self.stream_mut(owner, stream) {
+            s.progress.entry(result.0).or_default().touch(now);
+        }
+        Ok(result)
+    }
+    fn stream(&self, owner: [u8; 16], id: [u8; 16]) -> Option<&Stream> {
+        let o = &self.owners[&owner];
+        if owner == id {
+            Some(&o.main)
+        } else {
+            o.modules.get(&id)
+        }
+    }
+    fn stream_mut(&mut self, owner: [u8; 16], id: [u8; 16]) -> Option<&mut Stream> {
+        let o = self.owners.get_mut(&owner)?;
+        if owner == id {
+            Some(&mut o.main)
+        } else {
+            o.modules.get_mut(&id)
+        }
+    }
+    fn write_stream(
         &mut self,
         owner: [u8; 16],
+        id: [u8; 16],
+        write: impl FnOnce(&mut Stream, u64, u64, u64, &mut bool) -> Result<Response, Fail>,
+    ) -> Result<Response, Fail> {
+        let o = self.owners.get_mut(&owner).expect("authenticated");
+        o.expire_staging(self.now);
+        let total = o.used_total();
+        let quota = o.quota;
+        if owner == id {
+            return write(&mut o.main, total, quota, self.now, &mut self.crash_once);
+        }
+        if o.modules.len() >= 31 && !o.modules.contains_key(&id) {
+            return Err(fail(409, "stream_limit"));
+        }
+        let s = o.modules.entry(id).or_insert_with(Stream::new);
+        let r = write(s, total, quota, self.now, &mut self.crash_once);
+        if s.next_seq == 1 && s.blobs.is_empty() {
+            o.modules.remove(&id);
+        }
+        r
+    }
+    fn push(
+        o: &mut Stream,
+        total: u64,
+        quota: u64,
+        now: u64,
         device: [u8; 16],
         items: Vec<Item>,
     ) -> Result<Response, Fail> {
@@ -964,8 +1119,6 @@ impl MemoryServer {
         {
             return Err(fail(400, "invalid_request"));
         }
-        let now = self.now;
-        let o = self.owners.get_mut(&owner).expect("owner");
         if valid
             .iter()
             .any(|v| v.base.is_some_and(|b| b >= o.next_seq))
@@ -978,14 +1131,14 @@ impl MemoryServer {
             .filter(|v| !o.ids.contains_key(&v.item_id))
             .map(|v| v.body.size() as u64)
             .sum();
-        if o.used + new_bytes > o.quota {
+        if total + new_bytes > quota {
             return Err((
                 507,
                 ErrorBody {
                     error: "quota_exceeded".into(),
                     min_seq: None,
-                    used_bytes: Some(o.used),
-                    quota_bytes: Some(o.quota),
+                    used_bytes: Some(total),
+                    quota_bytes: Some(quota),
                 },
             ));
         }
@@ -1036,7 +1189,7 @@ impl MemoryServer {
             let doc = o.docs.get(&v.doc_id).copied();
             // CONF-08: an epoch deletes the old history, so its device must
             // have seen every retained item of the document.
-            let unseen = |o: &Owner| {
+            let unseen = |o: &Stream| {
                 v.base
                     .is_some_and(|base| o.live.range(base + 1..).any(|(_, i)| i.doc == v.doc_id))
             };
@@ -1069,7 +1222,9 @@ impl MemoryServer {
             }
             o.ids.insert(v.item_id, (seq, stored.clone()));
             o.live.insert(seq, stored);
-            o.devices.get_mut(&device).expect("admitted").pushed = seq;
+            let p = o.progress.entry(device).or_default();
+            p.touch(now);
+            p.pushed = seq;
             let d = o.docs.entry(v.doc_id).or_insert(Doc {
                 epoch: v.epoch,
                 latest: None,
@@ -1101,14 +1256,7 @@ impl MemoryServer {
         ))
     }
 
-    fn pull(
-        &mut self,
-        owner: [u8; 16],
-        since: u64,
-        limit: usize,
-        idle: bool,
-    ) -> Result<Response, Fail> {
-        let o = &self.owners[&owner];
+    fn pull(o: &Stream, since: u64, limit: usize, idle: bool) -> Result<Response, Fail> {
         if since >= o.next_seq {
             return Err(fail(409, "cursor_ahead"));
         }
@@ -1155,8 +1303,7 @@ impl MemoryServer {
 
     /// One page of the checkpoint (§5.3): documents above `after` in `docId`
     /// order, at most 256 of them and 8 MiB of snapshot payload.
-    fn checkpoint(&self, owner: [u8; 16], after: Option<[u8; 16]>) -> Response {
-        let o = &self.owners[&owner];
+    fn checkpoint(o: &Stream, after: Option<[u8; 16]>) -> Response {
         let mut docs: Vec<([u8; 16], Doc)> = o
             .docs
             .iter()
@@ -1197,8 +1344,11 @@ impl MemoryServer {
     }
 
     fn snapshot(
-        &mut self,
-        owner: [u8; 16],
+        o: &mut Stream,
+        total: u64,
+        quota: u64,
+        now: u64,
+        crash_once: &mut bool,
         device: [u8; 16],
         item: Item,
     ) -> Result<Response, Fail> {
@@ -1206,9 +1356,7 @@ impl MemoryServer {
         if v.kind != Kind::Snapshot {
             return Err(fail(400, "invalid_request"));
         }
-        let crash = std::mem::take(&mut self.crash_once);
-        let now = self.now;
-        let o = self.owners.get_mut(&owner).expect("owner");
+        let crash = std::mem::take(crash_once);
         o.expire_uploads(now);
         let covers = v.covers.expect("validated snapshot");
         let blob = match v.body {
@@ -1259,14 +1407,14 @@ impl MemoryServer {
         if blob.is_some_and(|b| !o.blob_usable(b, v.item_id)) {
             return Err(fail(409, "blob_missing"));
         }
-        if o.used + stored.size > o.quota {
+        if total + stored.size > quota {
             return Err((
                 507,
                 ErrorBody {
                     error: "quota_exceeded".into(),
                     min_seq: None,
-                    used_bytes: Some(o.used),
-                    quota_bytes: Some(o.quota),
+                    used_bytes: Some(total),
+                    quota_bytes: Some(quota),
                 },
             ));
         }
@@ -1278,7 +1426,9 @@ impl MemoryServer {
         }
         o.ids.insert(v.item_id, (seq, stored.clone()));
         o.live.insert(seq, stored);
-        o.devices.get_mut(&device).expect("admitted").pushed = seq;
+        let p = o.progress.entry(device).or_default();
+        p.touch(now);
+        p.pushed = seq;
         let doc = o.docs.get_mut(&v.doc_id).expect("checked");
         if doc.latest.is_none_or(|l| covers > l.0) {
             doc.latest = Some((covers, seq));
@@ -1291,7 +1441,7 @@ impl MemoryServer {
 
     /// Idempotent: delete what the latest snapshot covers. Re-run on any later
     /// snapshot of the document, so a skipped run loses nothing (SYNC-07).
-    fn compact(o: &mut Owner, doc: [u8; 16]) {
+    fn compact(o: &mut Stream, doc: [u8; 16]) {
         let d = o.docs[&doc];
         if let Some((covers, latest)) = d.latest {
             o.remove_where(|s, i| {
@@ -1302,5 +1452,170 @@ impl MemoryServer {
                     || i.epoch > d.epoch
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use serde_json::{Value, json};
+    fn call(
+        s: &mut MemoryServer,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Value,
+    ) -> (u16, Value) {
+        let r = s.handle(
+            method,
+            path,
+            Some(token),
+            &serde_json::to_vec(&body).unwrap(),
+        );
+        (
+            r.status,
+            serde_json::from_slice(&r.body).unwrap_or(Value::Null),
+        )
+    }
+    fn name(n: u8) -> String {
+        uuid_string(&[n; 16])
+    }
+    fn push(s: &mut MemoryServer, stream: u8, token: &str, item: u8) -> (u16, Value) {
+        call(
+            s,
+            "POST",
+            &format!("/sync/v2/{}/push", name(stream)),
+            token,
+            json!({"deviceId":name(7),"items":[{"docId":name(8),"itemId":name(item),"kind":"change","epoch":1,"keyVersion":1,"formatVersion":1,"payload":"UFRJMQ=="}]}),
+        )
+    }
+    #[test]
+    fn owners_with_same_stream_never_share_log_or_listing() {
+        let mut s = MemoryServer::new();
+        s.issue_session([1; 16], "a");
+        s.issue_session([2; 16], "b");
+        assert_eq!(push(&mut s, 3, "a", 4).0, 200);
+        let list = format!("/sync/v2/streams?deviceId={}", name(7));
+        let pull = format!("/sync/v2/{}/pull?deviceId={}&since=0", name(3), name(7));
+        assert_eq!(
+            call(&mut s, "GET", &list, "a", Value::Null).1["streams"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            call(&mut s, "GET", &list, "b", Value::Null).1["streams"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            call(&mut s, "GET", &pull, "b", Value::Null).1["items"],
+            json!([])
+        );
+        assert_eq!(push(&mut s, 3, "b", 5).0, 200);
+        for (token, item) in [("a", 4), ("b", 5)] {
+            let rows = call(&mut s, "GET", &pull, token, Value::Null).1;
+            assert_eq!(rows["items"][0]["itemId"], name(item));
+            assert_eq!(rows["items"].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(push(&mut s, 1, "a", 6).0, 200);
+        assert_eq!(
+            call(
+                &mut s,
+                "GET",
+                &format!("/sync/v1/pull?deviceId={}&since=0", name(7)),
+                "a",
+                Value::Null
+            )
+            .1["items"][0]["itemId"],
+            name(6)
+        );
+    }
+    #[test]
+    fn stream_limit_and_shared_quota() {
+        let mut s = MemoryServer::new();
+        s.issue_session([1; 16], "a");
+        s.set_quota([1; 16], 4);
+        assert_eq!(push(&mut s, 2, "a", 4).0, 200);
+        assert_eq!(push(&mut s, 1, "a", 5).0, 507);
+        s.set_quota([1; 16], 1000);
+        for n in 3..=32 {
+            assert_eq!(push(&mut s, n, "a", 4).0, 200);
+        }
+        assert_eq!(push(&mut s, 33, "a", 4).1["error"], "stream_limit");
+        assert_eq!(push(&mut s, 2, "a", 5).0, 200);
+    }
+    #[test]
+    fn stream_idle_is_independent() {
+        let mut s = MemoryServer::new();
+        s.issue_session([1; 16], "a");
+        for n in 1..=3 {
+            assert_eq!(push(&mut s, n, "a", 4).0, 200);
+        }
+        let pull = |s: &mut MemoryServer, n| {
+            call(
+                s,
+                "GET",
+                &format!("/sync/v2/{}/pull?deviceId={}&since=0", name(n), name(7)),
+                "a",
+                Value::Null,
+            )
+            .0
+        };
+        s.advance(50 * DAY);
+        assert_eq!(pull(&mut s, 1), 200);
+        s.advance(41 * DAY);
+        assert_eq!(pull(&mut s, 99), 200);
+        assert_eq!(pull(&mut s, 1), 200);
+        for n in [2, 3] {
+            assert_eq!(pull(&mut s, n), 410);
+            assert_eq!(pull(&mut s, n), 200);
+        }
+    }
+    #[test]
+    fn blob_stream_isolation_quota_and_staging_slots() {
+        let mut s = MemoryServer::new();
+        s.issue_session([1; 16], "a");
+        s.issue_session([2; 16], "b");
+        let req = json!({"deviceId":name(7),"blobId":name(10),"purpose":"media","totalSize":1,"chunkCount":1,"ciphertextSha256":b64_encode(&privatale_core::sha256(b"x"))});
+        let start = |s: &mut MemoryServer, n| {
+            call(
+                s,
+                "POST",
+                &format!("/blobs/v2/{}", name(n)),
+                "a",
+                req.clone(),
+            )
+            .0
+        };
+        s.set_media_quota([1; 16], 1);
+        assert_eq!(start(&mut s, 2), 204);
+        assert_eq!(start(&mut s, 3), 507);
+        let base = format!("/blobs/v2/{}/{}", name(2), name(10));
+        let chunk = format!("{base}/chunks/0?deviceId={}", name(7));
+        assert_eq!(s.handle("PUT", &chunk, Some("a"), b"x").status, 204);
+        assert_eq!(
+            call(
+                &mut s,
+                "POST",
+                &format!("{base}/commit"),
+                "a",
+                json!({"deviceId":name(7)})
+            )
+            .0,
+            204
+        );
+        assert_eq!(s.handle("GET", &chunk, Some("a"), &[]).body, b"x");
+        assert_eq!(s.handle("GET", &chunk, Some("b"), &[]).status, 404);
+        s.set_media_quota([1; 16], 100);
+        for n in 3..=32 {
+            assert_eq!(start(&mut s, n), 204);
+        }
+        assert_eq!(push(&mut s, 33, "a", 5).1["error"], "stream_limit");
+        s.advance(2 * DAY);
+        assert_eq!(push(&mut s, 33, "a", 5).0, 200);
     }
 }

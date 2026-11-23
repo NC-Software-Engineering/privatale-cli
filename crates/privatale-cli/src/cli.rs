@@ -136,6 +136,11 @@ enum Action {
     },
     /// Един sync кръг: изпращане, изтегляне и прилагане (агентът трябва да е отключен).
     Sync,
+    /// Създай локален тестов запис за проверка на модулната синхронизация.
+    #[command(hide = true)]
+    TestRecordAdd {
+        date: String,
+    },
     /// Устройствата на акаунта; неизползваните 180 дни са отбелязани (SYNC-12).
     Devices,
     /// Премахване на друго устройство и ротация на AMK (CONF-14, KEY-07); изисква --yes.
@@ -428,6 +433,12 @@ pub fn run() -> Result<()> {
             r.password = pass.to_string();
             r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
             start(&p, 900)?;
+            emit(request(&p, r)?, true)
+        }
+        Action::TestRecordAdd { date } => {
+            let mut r = Request::new("test-record-add");
+            r.date = date;
+            r.body = String::new();
             emit(request(&p, r)?, true)
         }
         Action::Sync => emit(request(&p, Request::new("sync"))?, true),
@@ -726,6 +737,9 @@ fn check(r: &Reply) -> Result<()> {
         "E_SYNC_AUTH" => "E_SYNC_AUTH",
         "E_SYNC_DEVICE" => "E_SYNC_DEVICE",
         "E_SYNC_QUOTA" => "E_SYNC_QUOTA",
+        "E_MODULE_SYNC" => "E_MODULE_SYNC",
+        "E_MODULES_UNSUPPORTED" => "E_MODULES_UNSUPPORTED",
+        "E_SYNC_STREAM_LIMIT" => "E_SYNC_STREAM_LIMIT",
         "E_SYNC_ENVELOPE_LIMIT" => "E_SYNC_ENVELOPE_LIMIT",
         "E_SYNC_UNAVAILABLE" => "E_SYNC_UNAVAILABLE",
         "E_SYNC_TLS" => "E_SYNC_TLS",

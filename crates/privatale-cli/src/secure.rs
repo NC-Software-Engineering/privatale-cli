@@ -73,7 +73,7 @@ const LARGE_BLOCK: libc::c_int = 128 * 1024;
 /// the agent in the middle of an operation; it refuses to start instead.
 pub const MIN_MEMLOCK: u64 = 64 << 20;
 /// `E_MEMLOCK_LIMIT` unless `RLIMIT_MEMLOCK` allows [`MIN_MEMLOCK`]. The limit
-/// is never raised here (fail closed, docs/architecture/p3-linux-cli.md).
+/// is raised only for this process, within its unchanged inherited hard limit.
 pub fn memlock_budget() -> Result<()> {
     let mut l = libc::rlimit {
         rlim_cur: 0,
@@ -83,8 +83,15 @@ pub fn memlock_budget() -> Result<()> {
     if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut l) } != 0 {
         return Err("E_MEMLOCK_LIMIT");
     }
-    if l.rlim_cur != libc::RLIM_INFINITY && l.rlim_cur < MIN_MEMLOCK {
-        return Err("E_MEMLOCK_LIMIT");
+    if l.rlim_cur < MIN_MEMLOCK {
+        if l.rlim_max < MIN_MEMLOCK {
+            return Err("E_MEMLOCK_LIMIT");
+        }
+        l.rlim_cur = MIN_MEMLOCK;
+        // SAFETY: l is initialized; this does not change the hard limit.
+        if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &l) } != 0 {
+            return Err("E_MEMLOCK_LIMIT");
+        }
     }
     Ok(())
 }

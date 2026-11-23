@@ -32,6 +32,7 @@ pub mod markdown;
 pub mod native_store;
 #[cfg(feature = "documents")]
 pub mod record;
+pub mod stream_v1;
 pub mod sync_item_v1;
 
 /// Padmé: E = floor(log2(L)), S = floor(log2(E)) + 1;

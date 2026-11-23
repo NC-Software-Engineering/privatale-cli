@@ -166,7 +166,7 @@ impl SyncStore {
         // Review is serialized with sync. If the last attempt failed,
         // abandon its provisional heads before resolving a published one.
         self.begin_checkpoint()?;
-        let keys = Ring::new(amk, version, &self.keys);
+        let keys = Ring::new(amk, version, &self.keys).in_stream(self.stream);
         let parts = (self.store.replica, self.store.budget, self.store.owner);
         let doc = review.document;
         hook(0); // All files have been sealed, but nothing is committed.

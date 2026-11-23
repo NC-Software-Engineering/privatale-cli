@@ -81,7 +81,7 @@ does not configure an implemented remote service.
 ## Agent memory limit (memlock)
 
 The `privatale` agent locks every page it maps, so its `RLIMIT_MEMLOCK` must
-allow at least 64 MiB; below that it refuses to start (`E_MEMLOCK_LIMIT`)
+have a hard limit of at least 64 MiB. At startup the launcher and agent raise a lower soft limit to 64 MiB without sudo. If the hard limit is too low the agent refuses to start (`E_MEMLOCK_LIMIT`)
 instead of aborting halfway through a large record or attachment. Many
 distributions default to 8 MiB. On a systemd desktop, raise it for the user
 manager and its services, then log in again:

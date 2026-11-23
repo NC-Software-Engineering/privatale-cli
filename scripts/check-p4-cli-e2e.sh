@@ -107,7 +107,7 @@ PEM
 expect_fail E_SYNC_TLS pverr w account join --headless --password-stdin --code-stdin --server "$PRIVATALE_SYNC_URL" --ca "$W/unrelated-ca.pem" --token-file "$W/b.token" <<<"$PASS"$'\n'"$CODE"
 # The agent locks all its memory: below a 64 MiB memlock limit it refuses to
 # start instead of aborting halfway through a large write.
-low() { (ulimit -S -l 8192 && pverr "$@"); }
+low() { (ulimit -l 8192 && pverr "$@"); }
 expect_fail E_MEMLOCK_LIMIT low m profile init --headless --password-stdin <<<"$PASS"
 # Another account cannot open this account's recovery envelope.
 expect_fail E_RECOVERY_CODE pverr x account join --headless --password-stdin --code-stdin "${server[@]}" --token-file "$W/x.token" <<<"$PASS"$'\n'"$CODE"
