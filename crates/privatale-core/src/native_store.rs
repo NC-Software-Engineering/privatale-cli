@@ -54,6 +54,8 @@ pub enum Error {
     CursorRewind,
     WrongEpoch,
     InvalidDocument,
+    /// Authenticated typed body requires an unavailable module, schema or rule version.
+    UnsupportedBody,
     Crypto,
     EntropyUnavailable,
     CounterExhausted,
@@ -384,18 +386,24 @@ impl Store {
         key_version: u32,
         applied_cursor: u64,
     ) -> Result<Commit, Error> {
-        self.commit_staged(entry, expected, amk, key_version, applied_cursor, |_| {})
+        self.commit_staged(
+            entry,
+            expected,
+            &sync::Ring::new(amk, key_version, &Default::default()),
+            applied_cursor,
+            |_| {},
+        )
     }
 
     fn commit_staged(
         &mut self,
         entry: &Entry,
         expected: Option<u64>,
-        amk: &[u8; 32],
-        key_version: u32,
+        keys: &sync::Ring,
         applied_cursor: u64,
         mut stage: impl FnMut(Stage),
     ) -> Result<Commit, Error> {
+        let key_version = keys.version;
         if entry.replica() != self.replica {
             return Err(Error::InvalidIdentity);
         }
@@ -476,7 +484,7 @@ impl Store {
         let changes = entry
             .changes_since(&old_version)
             .map_err(|_| Error::InvalidDocument)?;
-        let ciphertext = sync::seal_item(amk, &context, &changes.bytes)?;
+        let ciphertext = keys.seal(&context, &changes.bytes)?;
         tx.execute("INSERT INTO documents(id,epoch,snapshot,revision) VALUES(?1,?2,?3,?4)
             ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch,snapshot=excluded.snapshot,revision=excluded.revision",
             params![entry.id().as_slice(), entry.epoch().to_be_bytes().as_slice(), snapshot.bytes,
@@ -1238,14 +1246,20 @@ mod tests {
         let mut saved = store.load(ID).unwrap().unwrap();
         saved.entry.splice(0, 0, "after crash ").unwrap();
         store
-            .commit_staged(&saved.entry, Some(saved.revision), &AMK, 1, 2, |stage| {
-                if stage == wanted {
-                    fs::write(dir.parent().unwrap().join("ready"), b"ready").unwrap();
-                    loop {
-                        std::thread::sleep(Duration::from_secs(1));
+            .commit_staged(
+                &saved.entry,
+                Some(saved.revision),
+                &sync::Ring::new(&AMK, 1, &Default::default()),
+                2,
+                |stage| {
+                    if stage == wanted {
+                        fs::write(dir.parent().unwrap().join("ready"), b"ready").unwrap();
+                        loop {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
                     }
-                }
-            })
+                },
+            )
             .unwrap();
         panic!("test pause not reached");
     }

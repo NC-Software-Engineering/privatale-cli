@@ -104,6 +104,18 @@ struct Owner {
     media_quota: u64,
 }
 impl Owner {
+    fn module_slots_full_for(&self, id: &[u8; 16]) -> bool {
+        let occupies = |s: &Stream| s.next_seq > 1 || s.blobs.values().any(|b| !b.deleted);
+        !self.modules.get(id).is_some_and(occupies)
+            && self
+                .modules
+                .values()
+                .filter(|s| occupies(s))
+                .take(31)
+                .count()
+                == 31
+    }
+
     fn new() -> Self {
         Self {
             main: Stream::new(),
@@ -501,7 +513,7 @@ impl MemoryServer {
             )?;
             let o = self.owners.get_mut(&owner).unwrap();
             o.expire_staging(self.now);
-            let rows=std::iter::once((&owner,&o.main)).chain(o.modules.iter().filter(|(_,s)|s.next_seq>1 || s.blobs.values().any(|b|b.deleted || (b.media && b.committed)))).map(|(id,s)|serde_json::json!({"streamId":uuid_string(id),"headSeq":s.next_seq,"pushedSeq":s.progress.get(&device).map_or(0,|x|x.pushed),"usedBytes":s.used,"mediaBytes":s.media_used()})).collect::<Vec<_>>();
+            let rows=std::iter::once((&owner,&o.main)).chain(o.modules.iter().filter(|(_,s)|s.next_seq>1 || s.blobs.values().any(|b|!b.deleted && b.media && b.committed))).map(|(id,s)|serde_json::json!({"streamId":uuid_string(id),"headSeq":s.next_seq,"pushedSeq":s.progress.get(&device).map_or(0,|x|x.pushed),"usedBytes":s.used,"mediaBytes":s.media_used()})).collect::<Vec<_>>();
             return Ok(json(200, &serde_json::json!({"streams":rows})));
         }
         let mut segments = segments;
@@ -699,10 +711,15 @@ impl MemoryServer {
                 account.expire_staging(now);
                 let total = account.media_total();
                 let quota = account.media_quota;
-                if stream_id != owner
-                    && !account.modules.contains_key(&stream_id)
-                    && account.modules.len() >= 31
+                if account
+                    .modules
+                    .get(&stream_id)
+                    .and_then(|s| s.blobs.get(&blob))
+                    .is_some_and(|b| b.deleted)
                 {
+                    return Err(fail(410, "blob_deleted"));
+                }
+                if stream_id != owner && account.module_slots_full_for(&stream_id) {
                     return Err(fail(409, "stream_limit"));
                 }
                 if total + r.total_size > quota
@@ -1080,7 +1097,7 @@ impl MemoryServer {
         if owner == id {
             return write(&mut o.main, total, quota, self.now, &mut self.crash_once);
         }
-        if o.modules.len() >= 31 && !o.modules.contains_key(&id) {
+        if o.module_slots_full_for(&id) {
             return Err(fail(409, "stream_limit"));
         }
         let s = o.modules.entry(id).or_insert_with(Stream::new);
@@ -1615,7 +1632,20 @@ mod v2_tests {
             assert_eq!(start(&mut s, n), 204);
         }
         assert_eq!(push(&mut s, 33, "a", 5).1["error"], "stream_limit");
-        s.advance(2 * DAY);
+        assert_eq!(
+            s.handle(
+                "DELETE",
+                &format!("{base}?deviceId={}", name(7)),
+                Some("a"),
+                &[]
+            )
+            .status,
+            204
+        );
         assert_eq!(push(&mut s, 33, "a", 5).0, 200);
+        assert_eq!(start(&mut s, 2), 410);
+        assert_eq!(push(&mut s, 2, "a", 6).1["error"], "stream_limit");
+        s.advance(2 * DAY);
+        assert_eq!(push(&mut s, 34, "a", 6).0, 200);
     }
 }

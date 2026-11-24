@@ -202,6 +202,10 @@ enum AttachmentAction {
 }
 #[derive(Subcommand)]
 enum AccountAction {
+    Takeover {
+        #[arg(long)]
+        token_file: PathBuf,
+    },
     /// Първи профил на акаунта: нов AMK и еднократен код за възстановяване.
     Create {
         #[arg(long)]
@@ -387,6 +391,18 @@ pub fn run() -> Result<()> {
             emit(request(&p, r)?, true)
         }
         Action::Account {
+            action: AccountAction::Takeover { token_file },
+        } => {
+            let mut r = Request::new("account-takeover");
+            let bytes = zeroize::Zeroizing::new(secure::read(&token_file)?);
+            let t = std::str::from_utf8(&bytes).safe("E_TOKEN_FILE")?.trim();
+            if t.is_empty() || t.len() > 4096 || !t.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("E_TOKEN_FILE");
+            }
+            r.token = t.into();
+            emit(request(&p, r)?, true)
+        }
+        Action::Account {
             action:
                 AccountAction::Create {
                     server,
@@ -436,12 +452,18 @@ pub fn run() -> Result<()> {
             emit(request(&p, r)?, true)
         }
         Action::TestRecordAdd { date } => {
+            warn_test_record();
             let mut r = Request::new("test-record-add");
             r.date = date;
             r.body = String::new();
             emit(request(&p, r)?, true)
         }
-        Action::Sync => emit(request(&p, Request::new("sync"))?, true),
+        Action::Sync => {
+            if p.root().join("modules/test-record").exists() {
+                warn_test_record();
+            }
+            emit(request(&p, Request::new("sync"))?, true)
+        }
         Action::Lock => emit(request(&p, Request::new("lock"))?, true),
         Action::Status => emit(request(&p, Request::new("status"))?, true),
         Action::List => emit(request(&p, Request::new("list"))?, true),
@@ -735,6 +757,7 @@ fn check(r: &Reply) -> Result<()> {
         "E_NOT_CONFIRMED" => "E_NOT_CONFIRMED",
         "E_ALREADY_CONFIRMED" => "E_ALREADY_CONFIRMED",
         "E_SYNC_AUTH" => "E_SYNC_AUTH",
+        "E_BINDING_REQUIRED" => "E_BINDING_REQUIRED",
         "E_SYNC_DEVICE" => "E_SYNC_DEVICE",
         "E_SYNC_QUOTA" => "E_SYNC_QUOTA",
         "E_MODULE_SYNC" => "E_MODULE_SYNC",
@@ -770,6 +793,12 @@ fn check(r: &Reply) -> Result<()> {
         _ => "E_AGENT",
     })
 }
+fn warn_test_record() {
+    eprintln!(
+        "Преди запис или синхронизация обновете всички устройства, които използват test-record. След първия типизиран запис по-стар клиент може да спре да прилага промените в този поток."
+    );
+}
+
 fn emit(r: Reply, newline: bool) -> Result<()> {
     check(&r)?;
     output(&r.body)?;

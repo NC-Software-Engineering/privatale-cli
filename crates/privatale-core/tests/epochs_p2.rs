@@ -541,3 +541,17 @@ fn recovery_resource_limit_fallback_keeps_copy_and_discards_partial_candidate() 
     assert_eq!(c.markdown(), a.markdown());
     assert!(!contains_secret(&copy.snapshot().unwrap().bytes));
 }
+
+#[test]
+fn journal_bodies_keep_the_legacy_loro_prefix() {
+    let mut entry = seed();
+    let version = entry.version();
+    entry.splice(0, 0, "updated ").unwrap();
+
+    let change = entry.changes_since(&version).unwrap();
+    let snapshot = entry.snapshot().unwrap();
+    let epoch = entry.forget_history().unwrap();
+    for (kind, packet) in [("change", change), ("snapshot", snapshot), ("epoch", epoch)] {
+        assert!(packet.bytes.starts_with(b"loro"), "{kind} prefix changed");
+    }
+}

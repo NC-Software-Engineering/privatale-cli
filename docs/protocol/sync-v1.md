@@ -585,6 +585,33 @@ handshake is a configuration error, not a retryable failure.
 
 ### Public reference server: stream addressing
 
-`/sync/v2/{streamId}/` and `/blobs/v2/{streamId}/` select a stream within the authenticated owner's namespace; v1 addresses the main stream (`streamId = ownerId`). Device and key operations remain account-wide. `GET /sync/v2/streams?deviceId=…` lists main and durable streams, including media tombstones; staging-only uploads reserve slots until expiry. At most 32 slots including main are available. New allocations at the limit return `409 stream_limit`. Item quota and blob quota are shared across the owner's streams. `headSeq` is exclusive; `pushedSeq` is specific to the calling device and stream. `usedBytes` counts live item bytes; `mediaBytes` counts all blob bytes reserved against the blob quota, including staged uploads.
+`/sync/v2/{streamId}/` and `/blobs/v2/{streamId}/` select a stream within the authenticated owner's namespace; v1 addresses the main stream (`streamId = ownerId`). Device and key operations remain account-wide. `GET /sync/v2/streams?deviceId=…` lists main and durable streams, including committed live media. A deleted media blob still returns `410 blob_deleted`, but its tombstone alone neither lists the stream nor reserves a slot; staging-only uploads reserve slots until expiry. At most 32 slots including main are available. New allocations at the limit return `409 stream_limit`. Item quota and blob quota are shared across the owner's streams. `headSeq` is exclusive; `pushedSeq` is specific to the calling device and stream. `usedBytes` counts live item bytes; `mediaBytes` counts all blob bytes reserved against the blob quota, including staged uploads.
 
 The client syncs main through its v1 alias first. With a locally selected module it probes `/sync/v2/streams`: 404 leaves module changes local and reports unsupported modules. Authentication and malformed responses are not treated as absence of support. Module items retain PTI1 and owner AAD, with a version-specific stream key.
+
+Related experimental contract: [native device takeover (P16)](device-takeover-v1.md).
+
+### Typed document bodies
+
+After authenticated decryption of a change or snapshot, the experimental reader
+recognizes the four ASCII bytes `PTT1`, followed by three nonzero, unsigned
+16-bit big-endian integers (type, schema version, rules version) and a nonempty
+payload. The ten header bytes count towards the existing body size limits.
+The registered tuple (1, 1, 1) uses a Loro payload in the `test-record` module
+stream derived from the owner's version-one AMK. Unmarked legacy records use
+the existing decoder. Purge uses its authenticated outer kind.
+
+An unknown tuple or a tuple outside its registered stream parks the complete
+encrypted item in that stream's waiting table (reason 5). Later records for
+the same document wait behind it. Other documents can advance within the
+existing waiting budget. A received purge can retire the document and remove
+its parked rows. Normal retry checks the earliest parked sequence again after
+an upgrade. Paged checkpoint snapshots use the same registry and durable
+queue. The registered test-record writer prefixes each Change and compaction Snapshot
+before encryption, including blob-backed bodies. Local Loro snapshots stay directly
+readable. The CLI warns on standard error before adding a test record or syncing a
+locally selected test-record stream. Upgrade all readers of that stream before
+writing its first typed body. The historical v1 reader at `d9a7b20` stops at an
+authenticated typed body delivered on its own stream; the v1 journal retains its
+unmarked format. Reproduce the legacy decoder check with
+`bash scripts/check-legacy-typed-body.sh` from a checkout containing that commit.

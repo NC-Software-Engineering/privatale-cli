@@ -129,6 +129,20 @@ fn main() {
     // `--mint <slot> <file>`: write one synthetic session token to an
     // owner-only file for CLI end-to-end tests, then exit.
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--test-progress" {
+        let token = Zeroizing::new(std::fs::read_to_string(&args[2]).expect("token file"));
+        let r = remote.control(
+            "/__harness/progress",
+            serde_json::json!({"token":token.as_str()}),
+        );
+        println!("{}", r["digest"].as_str().expect("digest"));
+        return;
+    }
+    if args.len() == 3 && args[1] == "--revoke-test-session" {
+        let token = std::fs::read_to_string(&args[2]).expect("token file");
+        remote.control("/__harness/revoke", serde_json::json!({"token":token}));
+        return;
+    }
     if args.len() == 4 && args[1] == "--mint" {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;

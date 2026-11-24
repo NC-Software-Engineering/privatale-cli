@@ -565,6 +565,123 @@ impl<E: Exchange> Client<E> {
         parse_uuid(&r.owner_id).map_err(|_| SyncError::Protocol)
     }
 
+    pub fn takeover(
+        &mut self,
+        old: [u8; 16],
+        sk: &[u8; 32],
+        origin: &str,
+        now: u64,
+    ) -> Result<[u8; 16], SyncError> {
+        use privatale_core::amk_v1::{device_public_key, p16_open};
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Session {
+            owner_id: String,
+            session_id: String,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Challenge {
+            owner_id: String,
+            device_id: String,
+            old_session_id: String,
+            new_session_id: String,
+            challenge_id: String,
+            expires_at: u64,
+            frame: String,
+        }
+        let parse = |s: &str| parse_uuid(s).map_err(|_| SyncError::Protocol);
+        let s: Session = self
+            .call("GET", "/devices/v1/session", None::<&()>, 200)?
+            .ok_or(SyncError::Protocol)?;
+        let new = parse(&s.session_id)?;
+        if parse(&s.owner_id)? != self.owner || new == [0; 16] {
+            return Err(SyncError::Protocol);
+        }
+        // Includes retry after a committed confirm with a lost response/local save.
+        match self.registered_binding() {
+            Ok(Some(id)) if id == new => return Ok(new),
+            Err(SyncError::DeviceMismatch) => (),
+            Err(e) => return Err(e),
+            _ => return Err(SyncError::Protocol),
+        }
+        let c: Challenge = self
+            .call(
+                "POST",
+                "/devices/v1/takeover/challenge",
+                Some(&serde_json::json!({"deviceId":uuid_string(&self.device)})),
+                200,
+            )?
+            .ok_or(SyncError::Protocol)?;
+        let id = parse(&c.challenge_id)?;
+        if id == [0; 16]
+            || old == new
+            || parse(&c.owner_id)? != self.owner
+            || parse(&c.device_id)? != self.device
+            || parse(&c.old_session_id)? != old
+            || parse(&c.new_session_id)? != new
+            || c.expires_at <= now
+            || c.expires_at > now + 120
+        {
+            return Err(SyncError::Protocol);
+        }
+        let mut context = [self.owner, self.device, old, new, id].concat();
+        context.extend(c.expires_at.to_be_bytes());
+        context.extend(device_public_key(sk).map_err(|_| SyncError::Protocol)?);
+        context.extend(
+            u16::try_from(origin.len())
+                .map_err(|_| SyncError::Protocol)?
+                .to_be_bytes(),
+        );
+        context.extend(origin.bytes());
+        if c.frame.len() != 112
+            || !c
+                .frame
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(SyncError::Protocol);
+        }
+        let frame = b64_decode(&c.frame.replace('-', "+").replace('_', "/"))
+            .map_err(|_| SyncError::Protocol)?;
+        let proof = p16_open(sk, &context, &frame).map_err(|_| SyncError::Protocol)?;
+        let payload = serde_json::json!({"challengeId":c.challenge_id,"proof":b64_encode(&proof).trim_end_matches('=').replace('+',"-").replace('/',"_")});
+        let result = self.call::<serde_json::Value>(
+            "POST",
+            "/devices/v1/takeover/confirm",
+            Some(&payload),
+            204,
+        );
+        if self.registered_binding()? != Some(new) {
+            return Err(result.err().unwrap_or(SyncError::Protocol));
+        }
+        Ok(new)
+    }
+    /// Authenticated read-only binding for an existing device. A legacy host lacks this route.
+    pub fn registered_binding(&mut self) -> Result<Option<[u8; 16]>, SyncError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Binding {
+            owner_id: String,
+            device_id: String,
+            session_id: String,
+        }
+        let target = format!("/devices/v1/binding?{}", self.device_query());
+        let response: Binding = match self.call("GET", &target, None::<&()>, 200) {
+            Err(SyncError::NotFound) => return Ok(None),
+            other => other?.ok_or(SyncError::Protocol)?,
+        };
+        let id = |s: &str| parse_uuid(s).map_err(|_| SyncError::Protocol);
+        let session = id(&response.session_id)?;
+        if id(&response.owner_id)? != self.owner
+            || id(&response.device_id)? != self.device
+            || session == [0; 16]
+        {
+            return Err(SyncError::Protocol);
+        }
+        Ok(Some(session))
+    }
+
     /// Replace the AAD owner after learning it from [`Client::account`].
     pub fn set_owner(&mut self, owner: [u8; 16]) {
         self.stream = None;

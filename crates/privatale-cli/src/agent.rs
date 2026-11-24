@@ -327,7 +327,11 @@ fn dispatch(
         });
         return Ok(Reply::success("unlocked".into()));
     }
-    if !r.password.is_empty() || !r.token.is_empty() || !r.server.is_empty() || !r.ca.is_empty() {
+    if !r.password.is_empty()
+        || (!r.token.is_empty() && r.op != "account-takeover")
+        || !r.server.is_empty()
+        || !r.ca.is_empty()
+    {
         return Err("E_PROTOCOL");
     }
     if r.op != "account-confirm" && !r.code.is_empty() {
@@ -377,6 +381,7 @@ fn dispatch(
             )
             .safe("E_DOCUMENT")?;
             let (amk, v) = a.ring.current(a.keys.amk());
+            a.ring.install(&mut module, a.keys.amk())?;
             module.local_commit(&entry, None, amk, v).safe("E_STORE")?;
             Reply::success(crate::hex(&id))
         }
@@ -602,6 +607,10 @@ fn dispatch(
                 .local_commit(&e.entry, Some(e.revision), amk, v)
                 .safe("E_STORE")?;
             Reply::success("saved".into())
+        }
+        "account-takeover" => {
+            crate::account::takeover(p, config.as_ref().ok_or("E_PROFILE")?, &a.keys, &r.token)?;
+            Reply::success("confirmed".into())
         }
         "account-confirm" => {
             let c = config.as_ref().ok_or("E_PROFILE")?;

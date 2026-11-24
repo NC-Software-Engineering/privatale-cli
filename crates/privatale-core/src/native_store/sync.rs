@@ -26,10 +26,10 @@ mod review;
 use entry::*;
 pub use entry::{DurableNotice, PreparedReviewCopy, PurgeDue};
 use history::*;
-pub(super) use keys::seal_item;
+pub(super) use keys::Ring;
 pub(super) use keys::well_formed;
 pub use keys::{LARGE_MAGIC, MAX_LARGE_BODY as MAX_LARGE_ITEM_BODY, large_join, large_parts};
-use keys::{MAX_LARGE_BODY, Ring};
+
 pub use review::*;
 use zeroize::Zeroizing;
 
@@ -312,6 +312,13 @@ pub enum Refusal {
     ItemConflict,
     BlobMissing,
 }
+#[derive(Clone, Copy)]
+enum ReadPosition {
+    Next,
+    Ahead(u64),
+    Parked(DocumentId),
+}
+
 pub struct SyncStore {
     stream: [u8; 16],
     store: Store,
@@ -684,7 +691,6 @@ impl SyncStore {
         if !has_table(&self.store.db, "mailbox", "waiting")? {
             return Ok(());
         }
-        let keys = &Ring::new(amk, version, &self.keys).in_stream(self.stream);
         let parts = (self.store.replica, self.store.budget, self.store.owner);
         let docs: Vec<Vec<u8>> = self
             .store
@@ -696,13 +702,27 @@ impl SyncStore {
             .collect::<Result<_, _>>()
             .map_err(|_| Error::Database)?;
         for doc in docs {
+            let doc = array(doc)?;
+            loop {
+                let result = self.apply_at_hook(
+                    amk,
+                    version,
+                    Some(now),
+                    ReadPosition::Parked(doc),
+                    &mut |_| {},
+                )?;
+                if matches!(result, ApplyResult::PendingDependencies | ApplyResult::Gap) {
+                    break;
+                }
+            }
+            let keys = &Ring::new(amk, version, &self.keys).in_stream(self.stream);
             let tx = self
                 .store
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|_| Error::Database)?;
             fence(&tx, self.store.owner, self.store.replica)?;
-            settle_quietly(&tx, array(doc)?, None, parts, keys, Some(now))?;
+            settle_quietly(&tx, doc, None, parts, keys, Some(now))?;
             tx.commit().map_err(|_| Error::Database)?;
         }
         Ok(())
@@ -794,6 +814,19 @@ impl SyncStore {
             )
             .map_err(|_| Error::Database)?;
         u64::try_from(n).map_err(|_| Error::Database)
+    }
+    /// Items retained for a new reader in this stream, including their ordered followers.
+    pub fn parked_items(&self) -> Result<u64, Error> {
+        let count: i64 = self
+            .store
+            .db
+            .query_row(
+                "SELECT count(*) FROM mailbox.waiting WHERE reason=?1",
+                [WAIT_PARKED],
+                |r| r.get(0),
+            )
+            .map_err(|_| Error::Database)?;
+        u64::try_from(count).map_err(|_| Error::Database)
     }
     /// Received items kept until they can be applied. Counts only.
     pub fn waiting_items(&self) -> Result<u64, Error> {
@@ -1012,7 +1045,7 @@ impl SyncStore {
             epoch,
             covers_up_to_seq: Some(covers),
         };
-        if bytes.len() > MAX_LARGE_BODY {
+        if bytes.len() > keys.body_limit(&context)? {
             return Ok(None);
         }
         let ciphertext = keys.seal(&context, &bytes)?;
@@ -1345,7 +1378,7 @@ impl SyncStore {
         created_at: Option<u64>,
         mut hook: impl FnMut(u8),
     ) -> Result<ApplyResult, Error> {
-        self.apply_at_hook(amk, version, created_at, None, &mut hook)
+        self.apply_at_hook(amk, version, created_at, ReadPosition::Next, &mut hook)
     }
 
     /// Apply one authenticated transition ahead of the blocked inbox head.
@@ -1368,7 +1401,13 @@ impl SyncStore {
                 params![after.to_be_bytes().as_slice(), through.to_be_bytes().as_slice(),head.to_be_bytes().as_slice()], |r| r.get(0)).map_err(|_| Error::Database)?;
             let Some(seq) = seq else { return Ok(false) };
             after = number(seq)?;
-            match self.apply_at_hook(amk, version, Some(at), Some(after), &mut |_| {})? {
+            match self.apply_at_hook(
+                amk,
+                version,
+                Some(at),
+                ReadPosition::Ahead(after),
+                &mut |_| {},
+            )? {
                 ApplyResult::PendingDependencies | ApplyResult::Gap => continue,
                 _ => return Ok(true),
             }
@@ -1379,7 +1418,7 @@ impl SyncStore {
         amk: &[u8; 32],
         version: u32,
         created_at: Option<u64>,
-        ahead: Option<u64>,
+        position: ReadPosition,
         mut hook: impl FnMut(u8),
     ) -> Result<ApplyResult, Error> {
         let keys = &Ring::new(amk, version, &self.keys).in_stream(self.stream);
@@ -1389,18 +1428,67 @@ impl SyncStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Error::Database)?;
         fence(&tx, self.store.owner, self.store.replica)?;
-        let seq = ahead.unwrap_or(cursor(&tx)?.checked_add(1).ok_or(Error::CounterExhausted)?);
-        let Some(item) = inbox_row(&tx, seq, self.store.owner)? else {
+        let seq = match position {
+            ReadPosition::Next => cursor(&tx)?.checked_add(1).ok_or(Error::CounterExhausted)?,
+            ReadPosition::Ahead(seq) => seq,
+            ReadPosition::Parked(doc) => {
+                let head: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT min(seq) FROM mailbox.waiting WHERE doc=?1 AND reason=?2",
+                        params![doc.as_slice(), WAIT_PARKED],
+                        |r| r.get(0),
+                    )
+                    .map_err(|_| Error::Database)?;
+                let Some(head) = head else {
+                    return Ok(ApplyResult::Gap);
+                };
+                number(head)?
+            }
+        };
+        let replay = matches!(position, ReadPosition::Parked(_));
+        let item = if replay {
+            queued_row(&tx, "mailbox.waiting", seq, self.store.owner)?
+        } else {
+            inbox_row(&tx, seq, self.store.owner)?
+        };
+        let Some(item) = item else {
             return Ok(ApplyResult::Gap);
         };
         let kind = item.context.kind;
         // KEY-03: an item that does not decrypt (or is not a valid epoch) is
         // kept aside with a notice and the queue moves on; a missing AMK
         // version is `MissingKey` (the caller fetches it, nothing moves).
-        let bytes = match keys.open(&item.context, &item.ciphertext) {
+        let opened = keys.open(&item.context, &item.ciphertext);
+        let doc = item.context.doc_id;
+        if kind != sync_item_v1::Kind::Purge
+            && (opened == Err(Error::UnsupportedBody)
+                || (!replay && opened.is_ok() && has_parked(&tx, doc)?))
+            && !is_retired(&tx, doc)?
+        {
+            if !matches!(position, ReadPosition::Next)
+                || !keep_waiting(&tx, seq, &item, WAIT_PARKED, false)?
+            {
+                return Ok(ApplyResult::PendingDependencies);
+            }
+            return finish(tx, seq, &item, Step::Waiting, &mut hook);
+        }
+        if replay {
+            // Replace the parked row and its receipt together with the ordinary apply outcome.
+            drop_waiting(&tx, seq)?;
+            let removed = tx
+                .execute(
+                    "DELETE FROM mailbox.handled WHERE seq=?1 AND digest=?2",
+                    params![seq.to_be_bytes().as_slice(), fingerprint(&item)?],
+                )
+                .map_err(|_| Error::Database)?;
+            if removed != 1 {
+                return Err(Error::InvalidSequence);
+            }
+        }
+        let bytes = match opened {
             Ok(b) if kind == sync_item_v1::Kind::Epoch && !is_shallow(&b) => None,
             Ok(b) => Some(b),
-            Err(Error::Crypto) => None,
+            Err(Error::Crypto | Error::InvalidDocument | Error::UnsupportedBody) => None,
             Err(e) => return Err(e),
         };
         let Some(bytes) = bytes else {
@@ -1667,6 +1755,15 @@ const WAIT_REVIEW: u8 = 2;
 const WAIT_BEHIND: u8 = 3;
 /// A change of a newer epoch whose start has not arrived.
 const WAIT_START: u8 = 4;
+const WAIT_PARKED: u8 = 5;
+fn has_parked(tx: &Connection, doc: DocumentId) -> Result<bool, Error> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mailbox.waiting WHERE doc=?1 AND reason=?2)",
+        params![doc.as_slice(), WAIT_PARKED],
+        |row| row.get(0),
+    )
+    .map_err(|_| Error::Database)
+}
 const WAIT_UNAPPLIED: u8 = 6;
 /// Room for received items that wait: rows, and their ciphertext in total.
 const WAITING_ROWS: i64 = 1024;
@@ -1715,6 +1812,14 @@ fn keep_waiting(
     reason: u8,
     must: bool,
 ) -> Result<bool, Error> {
+    // An epoch, snapshot or purge that can resolve a hold must fit.
+    if !must && !has_waiting_space(tx, item)? {
+        return Ok(false);
+    }
+    insert_waiting(tx, seq, item, reason, 0)?;
+    Ok(true)
+}
+fn has_waiting_space(tx: &Connection, item: &EncryptedItem) -> Result<bool, Error> {
     let (rows, bytes): (i64, i64) = tx
         .query_row(
             "SELECT count(*),coalesce(sum(length(ciphertext)),0) FROM mailbox.waiting WHERE reason<>7",
@@ -1723,12 +1828,7 @@ fn keep_waiting(
         )
         .map_err(|_| Error::Database)?;
     let size = i64::try_from(item.ciphertext.len()).map_err(|_| Error::Database)?;
-    // An epoch, snapshot or purge is the way out of waiting: never refused.
-    if !must && (rows >= WAITING_ROWS || bytes.saturating_add(size) > WAITING_BYTES) {
-        return Ok(false);
-    }
-    insert_waiting(tx, seq, item, reason, 0)?;
-    Ok(true)
+    Ok(rows < WAITING_ROWS && bytes.saturating_add(size) <= WAITING_BYTES)
 }
 fn insert_waiting(
     tx: &Connection,
@@ -1923,6 +2023,9 @@ fn settle(
                 }
             }
             // A pending purge is first, even without its own delivery.
+            return Ok(());
+        }
+        if has_parked(tx, doc)? {
             return Ok(());
         }
         let Some((epoch, _, _)) = row(tx, doc)? else {
@@ -2208,6 +2311,11 @@ impl SyncStore {
                     continue;
                 }
             }
+            // This older bulk API has plaintext packets only. Never overwrite a parked
+            // predecessor: the paged API can retain the original encrypted snapshot.
+            if packet.is_some() && has_parked(&tx, *id)? {
+                return Err(Error::UnsupportedBody);
+            }
             let p = plan_reset(&tx, *id, packet, parts, created_at, &seen, &mut generated)?;
             blocked |= p.blocked;
             plans.push(p);
@@ -2324,7 +2432,10 @@ impl SyncStore {
                         epoch: c.epoch,
                         bytes,
                     }),
-                    Err(Error::Crypto) => return Ok(DocumentReset::Unverified),
+                    Err(Error::UnsupportedBody) => None, // Retain this snapshot after replay checks below.
+                    Err(Error::Crypto | Error::InvalidDocument) => {
+                        return Ok(DocumentReset::Unverified);
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -2341,19 +2452,21 @@ impl SyncStore {
         let digest = if let Some(d) = snapshot {
             let digest = fingerprint(&d.item)?;
             let seq = d.seq.to_be_bytes();
-            let handled: Option<(Vec<u8>, bool)> = tx
+            let handled: Option<(Vec<u8>, Option<u8>)> = tx
                 .query_row(
-                    "SELECT digest,EXISTS(SELECT 1 FROM mailbox.waiting WHERE seq=?1 AND reason=?2)
+                    "SELECT digest,(SELECT reason FROM mailbox.waiting WHERE seq=?1)
                      FROM mailbox.handled WHERE seq=?1",
-                    params![seq.as_slice(), WAIT_REVIEW],
+                    [seq.as_slice()],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(|_| Error::Database)?;
-            if let Some((old, review)) = handled {
+            if let Some((old, reason)) = handled {
                 return if old != digest {
                     Err(Error::InvalidSequence)
-                } else if review {
+                } else if reason == Some(WAIT_PARKED) {
+                    Ok(DocumentReset::Parked)
+                } else if reason == Some(WAIT_REVIEW) {
                     Ok(DocumentReset::NeedsReview)
                 } else {
                     Ok(DocumentReset::Installed)
@@ -2376,6 +2489,24 @@ impl SyncStore {
                 tx.commit().map_err(|_| Error::Database)?;
             }
             return Ok(DocumentReset::Installed);
+        }
+        if let Some(d) = snapshot
+            && (packet.is_none() || has_parked(&tx, id)?)
+        {
+            if !has_waiting_space(&tx, &d.item)? {
+                return Err(Error::QueueFull);
+            }
+            insert_waiting(&tx, d.seq, &d.item, WAIT_PARKED, 1)?;
+            let seq = d.seq.to_be_bytes();
+            tx.execute(
+                "INSERT INTO mailbox.handled VALUES(?1,?2)",
+                params![seq.as_slice(), fingerprint(&d.item)?],
+            )
+            .map_err(|_| Error::Database)?;
+            tx.execute("DELETE FROM mailbox.inbox WHERE seq=?1", [seq.as_slice()])
+                .map_err(|_| Error::Database)?;
+            tx.commit().map_err(|_| Error::Database)?;
+            return Ok(DocumentReset::Parked);
         }
         if snapshot.is_none() && purge_review_row(&tx, id)?.is_some() {
             return Ok(DocumentReset::NeedsReview);
@@ -2496,6 +2627,8 @@ impl SyncStore {
 #[derive(Debug, PartialEq, Eq)]
 pub enum DocumentReset {
     Installed,
+    /// Authenticated ciphertext retained for a future reader.
+    Parked,
     /// The document is unchanged; its review does not block the checkpoint.
     NeedsReview,
     /// The snapshot did not decrypt (KEY-03); nothing changed.
@@ -2589,7 +2722,13 @@ fn epoch_start(
         .map_err(|_| Error::Database)?;
     let Some(next) = next else { return Ok(None) };
     let item = inbox_row(tx, number(next)?, owner)?.ok_or(Error::InvalidSchema)?;
-    let bytes = keys.open(&item.context, &item.ciphertext)?;
+    let bytes = match keys.open(&item.context, &item.ciphertext) {
+        Ok(bytes) => bytes,
+        // A future or malformed snapshot cannot supply a usable epoch start.
+        // Let the current change wait; classify the snapshot at its own sequence.
+        Err(Error::UnsupportedBody | Error::InvalidDocument) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     Ok(Some(Packet {
         doc_id: packet.doc_id,
         epoch: packet.epoch,

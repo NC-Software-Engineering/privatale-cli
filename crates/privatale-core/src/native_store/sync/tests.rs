@@ -3636,3 +3636,204 @@ fn abandon_and_confirmed_purge_preserve_transition_and_rollback_on_veto() {
     s.purge_confirmed(ID, rev, &A, 1, 9, true).unwrap();
     assert!(s.is_retired(ID).unwrap());
 }
+
+#[test]
+fn module_reader_parks_across_restart_applies_other_record_and_purges() {
+    use sync_item_v1::Kind;
+    let f = Fixture::new();
+    let stream = crate::stream_v1::module_id(&A, &O, "test-record");
+    let key = crate::stream_v1::item_base(&A, &O, &stream);
+    let raw = Store::create(&f.path(), &K, O, D, M, budget()).unwrap();
+    let mut store = SyncStore::for_stream(raw, stream).unwrap();
+    let other_id = [42; 16];
+    let other = Entry::create(
+        other_id,
+        1,
+        store.replica(),
+        budget(),
+        1,
+        "2026-11-12",
+        "other",
+    )
+    .unwrap();
+    let make = |seq: u64, id, kind, covers, bytes: &[u8]| {
+        let context = sync_item_v1::Context {
+            owner_id: O,
+            doc_id: id,
+            item_id: [seq as u8; 16],
+            device_id: [8; 16],
+            key_version: 1,
+            kind,
+            epoch: 1,
+            covers_up_to_seq: covers,
+        };
+        let ciphertext = sync_item_v1::seal(&key, &context, bytes).unwrap();
+        Delivery {
+            seq,
+            item: EncryptedItem {
+                context,
+                ciphertext,
+            },
+        }
+    };
+    let mut known = b"PTT1\x00\x01\x00\x01\x00\x01".to_vec();
+    known.extend(other.snapshot().unwrap().bytes);
+    let unknown = make(
+        1,
+        ID,
+        Kind::Change,
+        None,
+        b"PTT1\x00\x01\x00\x01\x00\x02future",
+    );
+    f.transport().receive(&unknown).unwrap();
+    assert_eq!(
+        store.apply_next_at(&A, 1, 10).unwrap(),
+        ApplyResult::Waiting(1)
+    );
+    drop(store);
+    let raw = Store::open(&f.path(), &K, O, D, M, budget()).unwrap();
+    let mut store = SyncStore::for_stream(raw, stream).unwrap();
+    assert_eq!(store.waiting_counts().unwrap().1[&WAIT_PARKED], 1);
+    assert_eq!(
+        queued_row(&store.store.db, "mailbox.waiting", 1, O)
+            .unwrap()
+            .unwrap()
+            .ciphertext,
+        unknown.item.ciphertext
+    );
+    assert!(!f.transport().receive(&unknown).unwrap());
+    let behind = doc(&store).snapshot().unwrap();
+    f.transport()
+        .receive(&make(2, ID, Kind::Change, None, &behind.bytes))
+        .unwrap();
+    assert_eq!(
+        store.apply_next_at(&A, 1, 10).unwrap(),
+        ApplyResult::Waiting(2)
+    );
+    f.transport()
+        .receive(&make(3, other_id, Kind::Change, None, &known))
+        .unwrap();
+    assert_eq!(
+        store.apply_next_at(&A, 1, 10).unwrap(),
+        ApplyResult::Applied(3)
+    );
+    assert_eq!(
+        store.load(other_id).unwrap().unwrap().entry.markdown(),
+        "other"
+    );
+    assert!(store.load(ID).unwrap().is_none());
+    let snapshot = make(
+        4,
+        ID,
+        Kind::Snapshot,
+        Some(3),
+        b"PTT1\x00\x02\x00\x01\x00\x01future",
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .checkpoint_document(3, Some(&snapshot), ID, &A, 1, 10)
+                .unwrap(),
+            DocumentReset::Parked
+        );
+    }
+    store.finish_checkpoint(3).unwrap();
+    f.transport().receive(&snapshot).unwrap();
+    f.transport()
+        .receive(&make(5, ID, Kind::Purge, None, &[]))
+        .unwrap();
+    // Replayed checkpoint snapshot already has a durable receipt.
+    assert_eq!(store.skip_empty(5).unwrap(), 4);
+    assert_eq!(
+        store.apply_next_at(&A, 1, 10).unwrap(),
+        ApplyResult::Applied(5)
+    );
+    assert_eq!(store.waiting_items().unwrap(), 0);
+    assert!(is_retired(&store.store.db, ID).unwrap());
+    assert!(store.load(other_id).unwrap().is_some());
+}
+
+#[test]
+fn registered_reader_retries_a_previously_parked_body_once() {
+    let f = Fixture::new();
+    let raw = Store::create(&f.path(), &K, O, D, M, budget()).unwrap();
+    let stream = crate::stream_v1::module_id(&A, &O, "test-record");
+    let mut s = SyncStore::for_stream(raw, stream).unwrap();
+    let packet = doc(&s).snapshot().unwrap();
+    let mut d = delivery(&packet, 1);
+    let body = [b"PTT1\x00\x01\x00\x01\x00\x01".as_slice(), &packet.bytes].concat();
+    let key = crate::stream_v1::item_base(&A, &O, &stream);
+    d.item.ciphertext = sync_item_v1::seal(&key, &d.item.context, &body).unwrap();
+    f.transport().receive(&d).unwrap();
+    // State left by a reader that did not register this schema yet.
+    let tx = s.store.db.transaction().unwrap();
+    assert!(keep_waiting(&tx, 1, &d.item, WAIT_PARKED, false).unwrap());
+    finish(tx, 1, &d.item, Step::Waiting, &mut |_| {}).unwrap();
+    for _ in 0..2 {
+        s.retry_waiting(&A, 1, 10).unwrap();
+        assert_eq!(s.cursor().unwrap(), 1);
+        assert_eq!(s.waiting_items().unwrap(), 0);
+        assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET");
+        assert!(!f.transport().receive(&d).unwrap());
+    }
+}
+
+#[test]
+fn parked_limit_keeps_ciphertext_in_inbox_until_a_purge_releases_room() {
+    use sync_item_v1::Kind;
+    let f = Fixture::new();
+    let mut s = f.create();
+    // Fill the existing shared waiting budget for one synthetic document.
+    for seq in 0..WAITING_ROWS {
+        s.store.db.execute(
+            "INSERT INTO mailbox.waiting(doc,reason,kind,epoch,ciphertext) VALUES(?1,?2,1,?3,?4)",
+            params![ID.as_slice(),WAIT_PARKED,1u64.to_be_bytes().as_slice(),seq.to_be_bytes().as_slice()],
+        ).unwrap();
+    }
+    let other = [42; 16];
+    let future = delivery(
+        &Packet {
+            doc_id: other,
+            epoch: 1,
+            bytes: b"PTT1\0\x01\0\x01\0\x02future".to_vec(),
+        },
+        1,
+    );
+    f.transport().receive(&future).unwrap();
+    assert_eq!(
+        s.apply_next_at(&A, 1, 10).unwrap(),
+        ApplyResult::PendingDependencies
+    );
+    assert_eq!(s.cursor().unwrap(), 0);
+    assert_eq!(
+        inbox_row(&s.store.db, 1, O).unwrap().unwrap().ciphertext,
+        future.item.ciphertext
+    );
+    let purge = delivery_as(
+        &Packet {
+            doc_id: ID,
+            epoch: 1,
+            bytes: Vec::new(),
+        },
+        2,
+        Kind::Purge,
+        None,
+    );
+    f.transport().receive(&purge).unwrap();
+    assert!(s.relieve_waiting(&A, 1, 10, 2).unwrap());
+    assert_eq!(s.apply_next_at(&A, 1, 10).unwrap(), ApplyResult::Waiting(1));
+    assert_eq!(s.parked_items().unwrap(), 1);
+    let malformed = delivery(
+        &Packet {
+            doc_id: [43; 16],
+            epoch: 1,
+            bytes: b"PTX1\0\x01\0\x01\0\x01future".to_vec(),
+        },
+        3,
+    );
+    f.transport().receive(&malformed).unwrap();
+    assert_eq!(s.skip_empty(3).unwrap(), 2);
+    assert_eq!(s.apply_next_at(&A, 1, 10).unwrap(), ApplyResult::Waiting(3));
+    assert_eq!(s.waiting_counts().unwrap().1[&WAIT_UNAPPLIED], 1);
+    assert_eq!(s.parked_items().unwrap(), 1);
+}

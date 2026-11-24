@@ -146,8 +146,11 @@ def scenario(root, stack, cli, bridge_path, stage):
     run = partial(subprocess.run, env=env, cwd=root, stdout=subprocess.PIPE,
                   stderr=subprocess.PIPE, timeout=60)
 
-    def pv(profile, *args, stdin=b"", error=None):
+    def pv(profile, *args, stdin=b"", error=None, expect_upgrade_warning=None):
         result = run([*commands[profile], *args], input=stdin)
+        if expect_upgrade_warning is not None:
+            warning = "обновете всички устройства, които използват test-record".encode()
+            require((warning in result.stderr) == expect_upgrade_warning)
         if error is None:
             require(result.returncode == 0)
         else:
@@ -192,10 +195,10 @@ def scenario(root, stack, cli, bridge_path, stage):
 
     stage("v1 journal delivery and original module ID queued")
     first = record_id("a", "add", "--date", "2026-11-26", stdin=b"Synthetic first journal\n")
-    original = record_id("a", "test-record-add", "2026-11-26")
-    pv("a", "sync", error=b"E_MODULES_UNSUPPORTED")
+    original = record_id("a", "test-record-add", "2026-11-26", expect_upgrade_warning=True)
+    pv("a", "sync", error=b"E_MODULES_UNSUPPORTED", expect_upgrade_warning=True)
     require(queue(root, "a") == [original])
-    require(json.loads(pv("b", "sync"))["applied"] == 1)
+    require(json.loads(pv("b", "sync", expect_upgrade_warning=False))["applied"] == 1)
     require([(path, ids) for path, ids in host.b_pulls if ids] == [("/sync/v1/pull", [first])])
     journal("a", [first])
     journal("b", [first])

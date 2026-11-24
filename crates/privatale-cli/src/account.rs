@@ -387,6 +387,91 @@ pub fn join(
     Ok(())
 }
 
+pub fn takeover(p: &Paths, c: &Config, k: &Keys, token: &str) -> Result<()> {
+    let mut a = load(p, c, k)?.ok_or("E_NO_ACCOUNT")?;
+    let path = p.root().join("device-binding.pte");
+    let mut ctx = context(c);
+    ctx.item_id = *b"privatale-bind-1";
+    let plain = Zeroizing::new(
+        envelope::open(
+            &key(c, k),
+            &ctx,
+            &secure::read(&path).map_err(|_| "E_BINDING_REQUIRED")?,
+        )
+        .safe("E_ACCOUNT")?,
+    );
+    if plain.len() != 32 || plain[..16] != c.device {
+        return Err("E_ACCOUNT");
+    }
+    let uri: ureq::http::Uri = a.server.parse().safe("E_SERVER")?;
+    if uri.scheme_str() != Some("https") || uri.query().is_some() || !matches!(uri.path(), "" | "/")
+    {
+        return Err("E_SERVER");
+    }
+    let host = uri.host().ok_or("E_SERVER")?.to_ascii_lowercase();
+    let origin = match uri.port_u16() {
+        None | Some(443) => format!("https://{host}"),
+        Some(port) => format!("https://{host}:{port}"),
+    };
+    let mut remote = client(&a.server, &a.ca_pem, token, c.device, c.owner)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .safe("E_CLOCK")?
+        .as_secs();
+    let new = remote
+        .takeover(
+            plain[16..].try_into().map_err(|_| "E_ACCOUNT")?,
+            a.device_secret.as_ref().ok_or("E_ACCOUNT")?,
+            &origin,
+            now,
+        )
+        .map_err(sync_error)?;
+    a.token.zeroize();
+    a.token = token.into();
+    save(p, c, k, &a)?;
+    let sealed = envelope::seal_with_nonce(
+        &key(c, k),
+        &crate::random()?,
+        &ctx,
+        &[c.device, new].concat(),
+    )
+    .safe("E_ACCOUNT")?;
+    secure::replace(&path, &sealed)
+}
+// A separate sealed file keeps the legacy account.pte JSON readable by older binaries.
+fn remember_binding<E: Exchange>(
+    p: &Paths,
+    c: &Config,
+    k: &Keys,
+    client: &mut Client<E>,
+) -> Result<()> {
+    let path = p.root().join("device-binding.pte");
+    let mut ctx = context(c);
+    ctx.item_id = *b"privatale-bind-1";
+    let cached = match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let bytes = secure::read(&path)?;
+            let plain = Zeroizing::new(envelope::open(&key(c, k), &ctx, &bytes).safe("E_ACCOUNT")?);
+            if plain.len() != 32 || plain[..16] != c.device {
+                return Err("E_ACCOUNT");
+            }
+            Some(<[u8; 16]>::try_from(&plain[16..]).map_err(|_| "E_ACCOUNT")?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("E_ACCOUNT"),
+    };
+    if let Some(session) = client.registered_binding().map_err(sync_error)? {
+        if cached == Some(session) {
+            return Ok(());
+        }
+        let plain = [c.device, session].concat();
+        let sealed = envelope::seal_with_nonce(&key(c, k), &crate::random()?, &ctx, &plain)
+            .safe("E_ACCOUNT")?;
+        secure::replace(&path, &sealed)?;
+    }
+    Ok(())
+}
+
 /// Generate (once) and register (idempotently) this device's envelope key
 /// with a proof under the newest AMK version (§6.1). Saved before it is sent,
 /// so a retry sends the same values.
@@ -398,7 +483,7 @@ pub fn ensure_device_key<E: Exchange>(
     client: &mut Client<E>,
 ) -> Result<()> {
     if a.device_key_registered {
-        return Ok(());
+        return remember_binding(p, c, k, client);
     }
     if a.device_secret.is_none() {
         let ring = a.ring();
@@ -416,7 +501,8 @@ pub fn ensure_device_key<E: Exchange>(
         .set_device_key(&public, &proof, version)
         .map_err(sync_error)?;
     a.device_key_registered = true;
-    save(p, c, k, a)
+    save(p, c, k, a)?;
+    remember_binding(p, c, k, client)
 }
 
 /// KEY-07/CONF-13 (§6.1): register this device's key if needed, then rotate.

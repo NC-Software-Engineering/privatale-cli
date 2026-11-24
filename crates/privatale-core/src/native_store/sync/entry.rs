@@ -970,12 +970,12 @@ impl SyncStore {
         amk: &[u8; 32],
         version: u32,
     ) -> Result<Commit, Error> {
-        self.store.commit(
+        self.store.commit_staged(
             e,
             expected,
-            &crate::stream_v1::item_base(amk, &self.store.owner, &self.stream),
-            version,
+            &Ring::new(amk, version, &self.keys).in_stream(self.stream),
             self.store.cursor()?,
+            |_| {},
         )
     }
     /// Atomically publish the user's own forget-history operation at once, for

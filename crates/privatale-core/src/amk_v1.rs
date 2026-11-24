@@ -463,6 +463,43 @@ fn password_with_entropy(
     let nonce = fresh::<24>(fill)?;
     fixture_password_seal(c, password, amk, &salt, &nonce, t)
 }
+/// RFC 9180 PTP1 transport; callers construct the canonical context per device-takeover-v1.
+#[cfg(target_os = "linux")]
+pub fn p16_seal(pk: &[u8; 32], context: &[u8], proof: &[u8; 32]) -> Result<Vec<u8>, Error> {
+    let info = [b"privatale/p16/proof/v1\0".as_slice(), context].concat();
+    let pk = <X as Kem>::PublicKey::from_bytes(pk).map_err(|_| Error::InvalidContext)?;
+    let mut rng = Coins {
+        bytes: fresh::<32>(&mut os_fill)?,
+        used: false,
+    };
+    let (enc, mut ctx) = hpke::setup_sender_with_rng::<ChaCha20Poly1305, HkdfSha256, X>(
+        &OpModeS::Base,
+        &pk,
+        &info,
+        &mut rng,
+    )
+    .map_err(|_| Error::Authentication)?;
+    let mut frame = b"PTP1".to_vec();
+    frame.extend(enc.to_bytes());
+    frame.extend(ctx.seal(proof, &frame).map_err(|_| Error::Authentication)?);
+    Ok(frame)
+}
+pub fn p16_open(sk: &[u8; 32], context: &[u8], frame: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if frame.len() != 84 || &frame[..4] != b"PTP1" {
+        return Err(Error::InvalidEnvelope);
+    }
+    let info = [b"privatale/p16/proof/v1\0".as_slice(), context].concat();
+    let sk = <X as Kem>::PrivateKey::from_bytes(sk).map_err(|_| Error::InvalidContext)?;
+    let enc =
+        <X as Kem>::EncappedKey::from_bytes(&frame[4..36]).map_err(|_| Error::InvalidEnvelope)?;
+    let mut ctx =
+        hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, X>(&OpModeR::Base, &sk, &enc, &info)
+            .map_err(|_| Error::Authentication)?;
+    ctx.open(&frame[36..], &frame[..36])
+        .map(Zeroizing::new)
+        .map_err(|_| Error::Authentication)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

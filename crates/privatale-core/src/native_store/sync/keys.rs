@@ -152,6 +152,8 @@ pub(crate) fn open_item(
     Ok(std::mem::take(&mut *body))
 }
 
+// type, schema, rules, in network byte order
+const TEST_RECORD_HEADER: &[u8; 10] = b"PTT1\x00\x01\x00\x01\x00\x01";
 /// The AMK versions a store can open; new items use `version`.
 pub(crate) struct Ring<'a> {
     stream: Option<[u8; 16]>,
@@ -195,7 +197,49 @@ impl<'a> Ring<'a> {
             &c.owner_id,
             &self.stream.unwrap_or(c.owner_id),
         );
-        open_item(&base, c, ciphertext)
+        let mut bytes = open_item(&base, c, ciphertext)?;
+        if !bytes.starts_with(b"PTT1") || c.kind == sync_item_v1::Kind::Purge {
+            return Ok(bytes);
+        }
+        if !matches!(
+            c.kind,
+            sync_item_v1::Kind::Change | sync_item_v1::Kind::Snapshot
+        ) || bytes.len() <= 10
+        {
+            return Err(Error::InvalidDocument);
+        }
+        let word = |at| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+        let descriptor = (word(4), word(6), word(8));
+        if descriptor.0 == 0 || descriptor.1 == 0 || descriptor.2 == 0 {
+            return Err(Error::InvalidDocument);
+        }
+        if !bytes.starts_with(TEST_RECORD_HEADER) || !self.test_record_stream(&c.owner_id)? {
+            return Err(Error::UnsupportedBody);
+        }
+        if !bytes[10..].starts_with(b"loro") {
+            return Err(Error::InvalidDocument);
+        }
+        bytes.drain(..10);
+        Ok(bytes)
+    }
+    fn test_record_stream(&self, owner: &[u8; 16]) -> Result<bool, Error> {
+        let Some(stream) = self.stream.filter(|id| id != owner) else {
+            return Ok(false);
+        };
+        Ok(stream == crate::stream_v1::module_id(self.get(1)?, owner, "test-record"))
+    }
+    fn body_header(&self, c: &sync_item_v1::Context) -> Result<&'static [u8], Error> {
+        if matches!(
+            c.kind,
+            sync_item_v1::Kind::Change | sync_item_v1::Kind::Snapshot
+        ) && self.test_record_stream(&c.owner_id)?
+        {
+            return Ok(TEST_RECORD_HEADER);
+        }
+        Ok(&[])
+    }
+    pub(super) fn body_limit(&self, c: &sync_item_v1::Context) -> Result<usize, Error> {
+        Ok(MAX_LARGE_BODY - self.body_header(c)?.len())
     }
     pub fn seal(&self, c: &sync_item_v1::Context, body: &[u8]) -> Result<Vec<u8>, Error> {
         if c.key_version != self.version {
@@ -203,7 +247,17 @@ impl<'a> Ring<'a> {
         }
         let base =
             crate::stream_v1::item_base(self.amk, &c.owner_id, &self.stream.unwrap_or(c.owner_id));
-        seal_item(&base, c, body)
+        let header = self.body_header(c)?;
+        if header.is_empty() {
+            return seal_item(&base, c, body);
+        }
+        if body.len() > MAX_LARGE_BODY - header.len() {
+            return Err(Error::Crypto);
+        }
+        let mut framed = Zeroizing::new(Vec::with_capacity(header.len() + body.len()));
+        framed.extend_from_slice(header);
+        framed.extend_from_slice(body);
+        seal_item(&base, c, &framed)
     }
 }
 
@@ -278,5 +332,63 @@ mod tests {
         v3.key_version = 3;
         assert_eq!(ring.open(&v3, &old), Err(Error::MissingKey));
         assert!(ring.holds(1) && ring.holds(2) && !ring.holds(3));
+    }
+}
+
+#[cfg(test)]
+mod typed_read_tests {
+    use super::*;
+    use crate::sync_item_v1::{Context, Kind};
+
+    #[test]
+    fn typed_descriptor_checks_structure_stream_and_versions_after_authentication() {
+        let first = [7; 32];
+        let rotated = [8; 32];
+        let owner = [1; 16];
+        let stream = crate::stream_v1::module_id(&first, &owner, "test-record");
+        let older = BTreeMap::from([(1, Zeroizing::new(first))]);
+        let ring = Ring::new(&rotated, 2, &older).in_stream(stream);
+        let context = Context {
+            owner_id: owner,
+            doc_id: [2; 16],
+            device_id: [3; 16],
+            item_id: [4; 16],
+            key_version: 2,
+            epoch: 1,
+            kind: Kind::Snapshot,
+            covers_up_to_seq: Some(2),
+        };
+        let base = crate::stream_v1::item_base(&rotated, &owner, &stream);
+        let read = |body: &[u8]| ring.open(&context, &seal_item(&base, &context, body).unwrap());
+        assert_eq!(read(b"PTT1"), Err(Error::InvalidDocument));
+        assert_eq!(
+            read(b"PTT1\0\x01\0\0\0\x01loro"),
+            Err(Error::InvalidDocument)
+        );
+        assert_eq!(read(b"PTT1\0\x01\0\x01\0\x01"), Err(Error::InvalidDocument));
+        assert_eq!(
+            read(b"PTT1\0\x01\0\x01\0\x01invalid"),
+            Err(Error::InvalidDocument)
+        );
+        assert_eq!(
+            read(b"PTT1\0\x01\0\x02\0\x01future"),
+            Err(Error::UnsupportedBody)
+        );
+        let written = ring.seal(&context, b"loro").unwrap();
+        assert_eq!(
+            open_item(&base, &context, &written).unwrap(),
+            b"PTT1\0\x01\0\x01\0\x01loro"
+        );
+        assert_eq!(ring.body_limit(&context).unwrap(), MAX_LARGE_BODY - 10);
+        let supported = b"PTT1\0\x01\0\x01\0\x01loro";
+        assert_eq!(read(supported).unwrap(), b"loro");
+        let main = Ring::new(&rotated, 2, &older).in_stream(owner);
+        assert_eq!(
+            main.open(&context, &main.seal(&context, supported).unwrap()),
+            Err(Error::UnsupportedBody)
+        );
+        let mut corrupted = ring.seal(&context, supported).unwrap();
+        *corrupted.last_mut().unwrap() ^= 1;
+        assert_eq!(ring.open(&context, &corrupted), Err(Error::Crypto));
     }
 }

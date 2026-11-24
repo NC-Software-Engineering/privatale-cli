@@ -120,6 +120,8 @@ pub struct Summary {
     pub received: u64,
     pub applied: u64,
     pub quarantined: u64,
+    /// Authenticated items waiting for a compatible reader in this stream.
+    pub parked: u64,
     pub resets: u64,
     /// Snapshots uploaded by this round (STO-05).
     pub compacted: u64,
@@ -751,6 +753,7 @@ impl<E: Exchange> Engine<'_, E> {
         s.forgets_waiting = store_err(self.store.forget_requests())?;
         s.notices = store_err(self.store.notices())?.len() as u64;
         s.cursor = store_err(self.store.cursor())?;
+        s.parked = store_err(self.store.parked_items())?;
         Ok(s)
     }
 }
@@ -1778,6 +1781,91 @@ mod tests {
         );
     }
 
+    fn select_module(d: &mut Dev, id: [u8; 16]) {
+        let modules = crate::secure::directory(&d.base.join("modules")).unwrap();
+        let dir = modules.join("test-record");
+        let device = d.store.replica().device_id;
+        let raw = Store::create(
+            &dir,
+            &[8; 32],
+            owner(),
+            device,
+            [3; 32],
+            crate::profile::BUDGET,
+        )
+        .unwrap();
+        d.store = SyncStore::for_stream(raw, id).unwrap();
+        d.client.select_stream(Some(id));
+        d.db = dir;
+        d.media = Media::open(&d.db).unwrap();
+    }
+
+    #[test]
+    fn module_round_resumes_after_parking_and_purges_only_the_parked_record() {
+        let relay = Shared::new();
+        let mut writer = dev(&relay);
+        let mut reader = dev(&relay);
+        let stream = privatale_core::stream_v1::module_id(&AMK, &owner(), "test-record");
+        select_module(&mut writer, stream);
+        select_module(&mut reader, stream);
+        let future = crate::uuid().unwrap();
+        let sender = writer.store.replica().device_id;
+        let key = privatale_core::stream_v1::item_base(&AMK, &owner(), &stream);
+        let item = |kind, bytes: &[u8]| {
+            let context = privatale_core::sync_item_v1::Context {
+                owner_id: owner(),
+                device_id: sender,
+                doc_id: future,
+                item_id: crate::uuid().unwrap(),
+                key_version: 1,
+                kind,
+                epoch: 1,
+                covers_up_to_seq: None,
+            };
+            EncryptedItem {
+                ciphertext: privatale_core::sync_item_v1::seal(&key, &context, bytes).unwrap(),
+                context,
+            }
+        };
+        assert_eq!(
+            writer
+                .client
+                .push(&[item(Kind::Change, b"PTT1\0\x01\0\x01\0\x02future")])
+                .unwrap()
+                .0[0]
+                .status,
+            PushStatus::Stored
+        );
+        assert_eq!(reader.round().parked, 1);
+        let device = reader.store.replica().device_id;
+        reader.store = SyncStore::for_stream(
+            Store::open(
+                &reader.db,
+                &[8; 32],
+                owner(),
+                device,
+                [3; 32],
+                crate::profile::BUDGET,
+            )
+            .unwrap(),
+            stream,
+        )
+        .unwrap();
+        let other = writer.add("separate record");
+        writer.push_only();
+        let second = reader.round();
+        assert_eq!((second.parked, second.applied), (1, 1));
+        assert_eq!(reader.text(other).as_deref(), Some("separate record"));
+        assert_eq!(
+            writer.client.push(&[item(Kind::Purge, &[])]).unwrap().0[0].status,
+            PushStatus::Stored
+        );
+        let last = reader.round();
+        assert_eq!((last.parked, last.applied), (0, 1));
+        assert_eq!(reader.text(future), None);
+        assert_eq!(reader.text(other).as_deref(), Some("separate record"));
+    }
+
     #[test]
     fn module_round_keeps_main_separate_and_rejects_substituted_ciphertext() {
         let relay = Shared::new();
@@ -1787,24 +1875,8 @@ mod tests {
         a.round();
         b.round();
         let id = privatale_core::stream_v1::module_id(&AMK, &owner(), "test-record");
-        for d in [&mut a, &mut b] {
-            let modules = crate::secure::directory(&d.base.join("modules")).unwrap();
-            let dir = modules.join("test-record");
-            let device = d.store.replica().device_id;
-            let raw = Store::create(
-                &dir,
-                &[8; 32],
-                owner(),
-                device,
-                [3; 32],
-                crate::profile::BUDGET,
-            )
-            .unwrap();
-            d.store = SyncStore::for_stream(raw, id).unwrap();
-            d.client.select_stream(Some(id));
-            d.db = dir;
-            d.media = Media::open(&d.db).unwrap();
-        }
+        select_module(&mut a, id);
+        select_module(&mut b, id);
         let record = a.add("module only");
         let item = LockedMailbox::open(&a.db, owner())
             .unwrap()
@@ -1848,6 +1920,69 @@ mod tests {
                 (b'a' + (x >> 16) as u8 % 26) as char
             })
             .collect()
+    }
+
+    #[test]
+    fn typed_test_record_changes_and_compacted_snapshot_restore_the_same_record() {
+        let relay = Shared::new();
+        let stream = privatale_core::stream_v1::module_id(&AMK, &owner(), "test-record");
+        let key = privatale_core::stream_v1::item_base(&AMK, &owner(), &stream);
+        let check_header = |item: &EncryptedItem, kind| {
+            assert_eq!(item.context.kind, kind);
+            let plain =
+                privatale_core::sync_item_v1::open(&key, &item.context, &item.ciphertext).unwrap();
+            assert!(plain.starts_with(b"PTT1\0\x01\0\x01\0\x01loro"));
+        };
+        let mut writer = dev(&relay);
+        let mut reader = dev(&relay);
+        select_module(&mut writer, stream);
+        select_module(&mut reader, stream);
+        let id = writer.add(&letters(330 * 1024, 73));
+        writer.append(id, " second");
+        let items = LockedMailbox::open(&writer.db, owner())
+            .unwrap()
+            .queued()
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        for item in items {
+            check_header(&item.item, Kind::Change);
+        }
+        writer.push_only();
+        let received = reader.pull_only();
+        assert_eq!((received.applied, received.resets), (2, 0));
+        let by_changes = reader.store.load(id).unwrap().unwrap().entry;
+        let original = writer.store.load(id).unwrap().unwrap().entry;
+        assert_eq!(by_changes.markdown(), original.markdown());
+        assert_eq!(by_changes.version(), original.version());
+
+        assert_eq!(writer.round().compacted, 1);
+        let mut fresh = dev(&relay);
+        select_module(&mut fresh, stream);
+        assert!(fresh.store.load(id).unwrap().is_none());
+        let checkpoint = fresh.client.checkpoint().unwrap();
+        assert_eq!(checkpoint.snapshots.len(), 1);
+        assert_eq!(checkpoint.covers, 2);
+        let remaining = fresh.client.pull(checkpoint.covers, 10).unwrap();
+        assert!(!remaining.more);
+        assert_eq!(remaining.deliveries.len(), 1);
+        assert_eq!(
+            remaining.deliveries[0].item.context.item_id,
+            checkpoint.snapshots[0].item.context.item_id
+        );
+        let snapshot = &checkpoint.snapshots[0].item;
+        assert_eq!(snapshot.context.doc_id, id);
+        check_header(snapshot, Kind::Snapshot);
+        let restored = fresh.round();
+        assert_eq!((restored.resets, restored.parked), (1, 0));
+        let from_snapshot = fresh.store.load(id).unwrap().unwrap().entry;
+        assert_eq!(from_snapshot.id(), by_changes.id());
+        assert_eq!(from_snapshot.epoch(), by_changes.epoch());
+        assert_eq!(from_snapshot.version(), by_changes.version());
+        assert_eq!(from_snapshot.markdown(), by_changes.markdown());
+        assert_eq!(
+            from_snapshot.entry_date().unwrap(),
+            by_changes.entry_date().unwrap()
+        );
     }
 
     #[test]
