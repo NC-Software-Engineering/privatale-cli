@@ -42,6 +42,22 @@ def require(condition, label):
     checked += 1
 
 
+# Four-byte big-endian length followed by exactly that many payload bytes.
+def read_frame(recv, max_length):
+    def exact(size):
+        data = bytearray()
+        while len(data) < size:
+            part = recv(size - len(data))
+            if not part:
+                raise AssertionError("truncated synthetic RPC")
+            data.extend(part)
+        return data
+
+    length, = struct.unpack("!I", exact(4))
+    require(length <= max_length, "bounded reply")
+    return exact(length)
+
+
 with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfile.TemporaryDirectory(prefix="privatale-p3-case-", dir="/dev/shm") as runtime:
     scratch, runtime = Path(scratch), Path(runtime)
     data, vault = scratch / "data", scratch / "vault"
@@ -62,17 +78,7 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.connect(str(runtime / "a.sock"))
             sock.sendall(struct.pack("!I", len(packet)) + packet)
-            def exact(n):
-                out = b""
-                while len(out) < n:
-                    part = sock.recv(n - len(out))
-                    if not part:
-                        raise AssertionError("truncated synthetic RPC")
-                    out += part
-                return out
-            length = struct.unpack("!I", exact(4))[0]
-            require(length <= 2 * 1024 * 1024, "bounded reply")
-            return json.loads(exact(length))
+            return json.loads(read_frame(sock.recv, 2 * 1024 * 1024))
 
     def pid(profile="a"):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -214,9 +220,19 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.connect(str(runtime / "a.sock"))
             sock.sendall(struct.pack("!I", 2**32 - 1))
-            sock.settimeout(3)
-            response = sock.recv(4096)
-            require(b"E_LIMIT" in response and PASSWORD not in response, "bounded IPC")
+            deadline = time.monotonic() + 3
+
+            def recv_fragment(size):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("bounded IPC")
+                sock.settimeout(remaining)
+                # Exercise short reads of both prefix and body on the real reply.
+                return sock.recv(min(size, 2))
+
+            response = read_frame(recv_fragment, 10 * 1024 * 1024)  # secure::MAX_FRAME
+            error = json.loads(response)
+            require(not error["ok"] and error["code"] == "E_LIMIT" and PASSWORD not in response, "bounded IPC")
         require(run("status").returncode == 0, "agent survives malformed client")
         stop()
         stop("b")
