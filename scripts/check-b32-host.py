@@ -167,7 +167,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
-    contacts = legacy == "--contacts"
+    relations = legacy == "--contact-links"
+    contacts = legacy == "--contacts" or relations
     finance = legacy in ("--finance", "--finance-bench")
     bench = legacy == "--finance-bench"
     calendar = legacy == "--calendar"
@@ -426,6 +427,32 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             agents[device].wait(timeout=5)
             agents[device] = start_agent(device)
             pv(device, "unlock", "--password-stdin", stdin=password)
+
+        if relations:
+            stage("contact relationships across two profiles")
+            for device in tokens:
+                pv(device,"journal-disable")
+                contact(device,"enable")
+            person, other = [contact("a","create",value=name)["id"] for name in ("Casey Example","Riley Example")]
+            def exchange(sender, receiver):
+                pv(sender,"sync")
+                pv(receiver,"sync")
+            contact("a","link",person,other)
+            exchange("a","b")
+            require(contact("b","show",person)["links"]=={other:"available"})
+            contact("b","unlink",person,other)
+            exchange("b","a")
+            require(contact("a","show",person)["links"]=={})
+            contact("a","link",person,other)
+            exchange("a","b")
+            contact("b","delete",other)
+            exchange("b","a")
+            for device in tokens:
+                row=contact(device,"show",person)
+                require(row["links"]=={other:"deleted"} and not row["deleted"])
+                require(contact(device,"show",other)["deleted"])
+            require(not host.failed)
+            return
 
         stage("contact initialization and independent fields")
         for device in tokens:
@@ -1039,6 +1066,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--contact-links"]:
+        print("PASS: contact link, unlink and deleted target on two profiles")
+        return 0
     if sys.argv[3:] == ["--contacts"]:
         print("PASS: independent contact fields, durable competing edits, interrupted pull and synchronized choice")
         return 0

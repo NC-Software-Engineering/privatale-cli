@@ -1168,7 +1168,10 @@ impl Format {
                 ),
                 crate::agent::contacts::Command::Enable
                 | crate::agent::contacts::Command::Disable => ("record", &["enabled"]),
-                _ => ("record", &["id", "fields", "needsReview"]),
+                _ => (
+                    "record",
+                    &["id", "fields", "needsReview", "links", "deleted"],
+                ),
             },
             Action::Finance { action, .. } => match action {
                 crate::finance::Command::List(_) => (

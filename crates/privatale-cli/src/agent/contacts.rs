@@ -41,6 +41,17 @@ pub(crate) enum Command {
         id: String,
     },
     List(crate::calendar::Calendar),
+    Link {
+        id: String,
+        target: String,
+    },
+    Unlink {
+        id: String,
+        target: String,
+    },
+    Delete {
+        id: String,
+    },
     /// Нова стойност на поле от stdin.
     Set {
         id: String,
@@ -122,10 +133,30 @@ fn append(entry: &mut Entry, field: Field, value: &str, replaces: BTreeSet<Strin
         .safe("E_DOCUMENT")
 }
 
-fn view(id: &str, entry: &Entry) -> Result<Value> {
+pub(super) fn target_status(store: &SyncStore, id: &str) -> Result<&'static str> {
+    match store.load(crate::id(id)?).safe("E_STORE")? {
+        None => Ok("missing"),
+        Some(saved) if saved.entry.privacy().safe("E_DOCUMENT")?.encrypted_only => Ok("denied"),
+        Some(saved) if saved.entry.is_deleted().safe("E_DOCUMENT")? => Ok("deleted"),
+        Some(_) => Ok("available"),
+    }
+}
+
+fn view(store: &SyncStore, id: &str, entry: &Entry) -> Result<Value> {
     entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
+    if entry.is_deleted().safe("E_DOCUMENT")? {
+        return Ok(json!({"id":id,"deleted":true,"needsReview":false}));
+    }
     let fields = fields(entry)?;
-    Ok(json!({"id":id,"needsReview":fields.values().any(|choices|choices.len()>1),"fields":fields}))
+    let mut links = BTreeMap::new();
+    for (tag, present) in entry.tags().safe("E_DOCUMENT")? {
+        if present && let Some(target) = tag.strip_prefix("contact-") {
+            links.insert(target.to_owned(), target_status(store, target)?);
+        }
+    }
+    Ok(
+        json!({"id":id,"deleted":false,"links":links,"needsReview":fields.values().any(|choices|choices.len()>1),"fields":fields}),
+    )
 }
 
 pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Result<Reply> {
@@ -160,7 +191,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
             .safe("E_DOCUMENT")?;
             append(&mut entry, Field::Name, &r.body, BTreeSet::new())?;
             store.local_commit(&entry, None, amk, v).safe("E_STORE")?;
-            view(&crate::hex(&id), &entry)?
+            view(&store, &crate::hex(&id), &entry)?
         }
         Command::List(query) => {
             let mut page: Value = serde_json::from_str(&query.page(&store)?).safe("E_PROTOCOL")?;
@@ -170,7 +201,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                     .load(crate::id(id)?)
                     .safe("E_STORE")?
                     .ok_or("E_NOT_FOUND")?;
-                row["needsReview"] = view(id, &saved.entry)?["needsReview"].clone();
+                row["needsReview"] = view(&store, id, &saved.entry)?["needsReview"].clone();
             }
             page
         }
@@ -179,7 +210,44 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                 .load(crate::id(&id)?)
                 .safe("E_STORE")?
                 .ok_or("E_NOT_FOUND")?;
-            view(&id, &saved.entry)?
+            view(&store, &id, &saved.entry)?
+        }
+        Command::Link { ref id, .. }
+        | Command::Unlink { ref id, .. }
+        | Command::Delete { ref id } => {
+            let mut saved = store
+                .load(crate::id(id)?)
+                .safe("E_STORE")?
+                .ok_or("E_NOT_FOUND")?;
+            saved.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
+            if saved.entry.is_deleted().safe("E_DOCUMENT")? {
+                return Err("E_DELETED");
+            }
+            match &cmd {
+                Command::Delete { .. } => saved
+                    .entry
+                    .mark_deleted(now_ms()? / 1000)
+                    .safe("E_DOCUMENT")?,
+                Command::Link { target, .. } | Command::Unlink { target, .. } => {
+                    crate::id(target)?;
+                    let add = matches!(cmd, Command::Link { .. });
+                    if target == id {
+                        return Err("E_USAGE");
+                    }
+                    if add && target_status(&store, target)? != "available" {
+                        return Err("E_NOT_FOUND");
+                    }
+                    saved
+                        .entry
+                        .set_tag(&format!("contact-{target}"), add)
+                        .safe("E_DOCUMENT")?;
+                }
+                _ => unreachable!(),
+            }
+            store
+                .local_commit(&saved.entry, Some(saved.revision), amk, v)
+                .safe("E_STORE")?;
+            view(&store, id, &saved.entry)?
         }
         Command::Set { ref id, field } | Command::Resolve { ref id, field, .. } => {
             let mut saved = store
@@ -187,6 +255,9 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                 .safe("E_STORE")?
                 .ok_or("E_NOT_FOUND")?;
             saved.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
+            if saved.entry.is_deleted().safe("E_DOCUMENT")? {
+                return Err("E_DELETED");
+            }
             let choices = fields(&saved.entry)?.remove(&field).unwrap_or_default();
             let replaces: BTreeSet<_> = choices.keys().cloned().collect();
             let value = match &cmd {
@@ -204,7 +275,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
             store
                 .local_commit(&saved.entry, Some(saved.revision), amk, v)
                 .safe("E_STORE")?;
-            view(id, &saved.entry)?
+            view(&store, id, &saved.entry)?
         }
     };
     Ok(Reply::success(result.to_string()))
