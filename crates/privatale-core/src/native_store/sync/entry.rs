@@ -957,7 +957,23 @@ impl SyncStore {
             .unchecked_transaction()
             .map_err(|_| Error::Database)?;
         fence(&tx, self.store.owner, self.store.replica)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS journal_search_ids(id BLOB NOT NULL UNIQUE);
+        // Early projections used an implicit rowid, which VACUUM may renumber.
+        // Rebuild that disposable index before using its document mapping.
+        if has_table(&tx, "main", "journal_search_ids")? {
+            let stable: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal_search_ids') WHERE name='search_id' AND pk=1)",
+                [], |row| row.get(0),
+            ).map_err(|_|Error::Database)?;
+            if !stable {
+                tx.execute_batch(
+                    "DROP TRIGGER IF EXISTS invalidate_search_update;
+                    DROP TRIGGER IF EXISTS invalidate_search_delete;
+                    DROP TABLE IF EXISTS journal_fts; DROP TABLE journal_search_ids;",
+                )
+                .map_err(|_| Error::Database)?;
+            }
+        }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS journal_search_ids(search_id INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE);
             CREATE VIRTUAL TABLE IF NOT EXISTS journal_fts USING fts5(body);
             CREATE TRIGGER IF NOT EXISTS invalidate_search_update AFTER UPDATE ON documents BEGIN
                 DELETE FROM journal_fts WHERE rowid=(SELECT rowid FROM journal_search_ids WHERE id=old.id);

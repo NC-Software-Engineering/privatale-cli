@@ -3949,3 +3949,28 @@ fn diagnostics_report_disabled_protections_and_unreadable_queues() {
         .unwrap();
     assert_eq!(store.diagnostic_checks(), (true, false, None));
 }
+
+#[test]
+fn journal_search_rebuilds_early_projection_and_respects_privacy_after_vacuum() {
+    let fixture = Fixture::new();
+    let mut store = fixture.create();
+    let mut entry = doc(&store);
+    store.local_commit(&entry, None, &A, 1).unwrap();
+    store
+        .store
+        .db
+        .execute_batch(
+            "CREATE TABLE journal_search_ids(id BLOB NOT NULL UNIQUE);
+        INSERT INTO journal_search_ids VALUES(zeroblob(16))",
+        )
+        .unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), vec![ID]);
+    store.store.db.execute_batch("VACUUM main").unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), vec![ID]);
+    let revision = store.load(ID).unwrap().unwrap().revision;
+    entry
+        .set_privacy(crate::documents::PrivacyFlag::EncryptedOnly, true)
+        .unwrap();
+    store.local_commit(&entry, Some(revision), &A, 1).unwrap();
+    assert!(store.search_journal("SECRET").unwrap().is_empty());
+}
