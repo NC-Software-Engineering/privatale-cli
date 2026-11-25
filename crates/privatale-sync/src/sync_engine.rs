@@ -873,9 +873,13 @@ impl<E: Exchange> Engine<'_, E> {
         // An interrupted checkpoint may be followed by ordinary pull rather
         // than another reset. Discard only its provisional reviews first.
         store_err(self.store.begin_checkpoint())?;
+        // A restored module can contain fresh-looking edits. Detect a newer
+        // server position before a file upload or push can mask that gap.
+        let checked_before_push =
+            self.store.stream_id() != self.owner && self.verify_progress(Some(&BTreeSet::new()))?;
         let held = self.upload_media(&mut s)?;
         self.push(&mut s, &held)?;
-        let verified = self.verify_progress(None)?;
+        let verified = checked_before_push || self.verify_progress(None)?;
         // What waited for a review or for its turn is tried again first.
         let (amk, v) = self.current();
         store_err(self.store.retry_waiting(&amk, v, self.now))?;

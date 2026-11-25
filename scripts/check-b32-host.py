@@ -135,7 +135,8 @@ def pending_state(root, profile):
 
 def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
-    if selection:
+    stale_module = legacy == "--stale-module"
+    if selection or stale_module:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -233,6 +234,38 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
+
+    if stale_module:
+        stage("restored module directory with an unattempted edit")
+        host.v2 = True
+        doc = record_id("a", "test-record-add", "2026-11-26", "--with-file")
+        stop(agents["a"])
+        directory = root / "a/data/a/modules/test-record"
+        backup = root / "old-module"
+        shutil.copytree(directory, backup)
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "sync")
+        revision = json.loads(pv("a", "test-record-show", doc))["revision"]
+        pv("a", "test-record-edit", doc, "--revision", str(revision), stdin=b"later revision")
+        pv("a", "sync")
+        record_id("b", "test-record-add", "2026-11-27")
+        pv("b", "sync")
+        require(json.loads(pv("b", "test-record-show", doc))["body"] == "later revision")
+        stop(agents["a"])
+        directory.rename(root / "current-module")
+        backup.rename(directory)
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        offset = len(host.paths)
+        pv("a", "sync", error=b"E_RESTORE_REQUIRED")
+        require("/sync/v2/streams" in host.paths[offset:])
+        require(all(method == "GET" for method, path in zip(host.methods[offset:], host.paths[offset:])
+                    if "/v2/" in path))
+        require(queue(root, "a") == [doc])
+        require(json.loads(pv("b", "test-record-show", doc))["body"] == "later revision")
+        require(not host.failed)
+        return
 
     if selection:
         stage("paused journal after restart and independent profile locks")
@@ -594,6 +627,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--stale-module"]:
+        print("PASS: restored module refused before upload, remote record preserved")
+        return 0
     if sys.argv[3:] == ["--selection"]:
         print("PASS: paused journal restart, account key exchange, module delivery and profile isolation")
         return 0

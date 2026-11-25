@@ -915,6 +915,9 @@ fn dispatch(
                                 crate::sync_engine::Failure::Sync(e) => {
                                     crate::account::sync_error(e)
                                 }
+                                crate::sync_engine::Failure::RestoreRequired => {
+                                    "E_RESTORE_REQUIRED"
+                                }
                                 _ => "E_MODULE_SYNC",
                             });
                             client.select_stream(None);
