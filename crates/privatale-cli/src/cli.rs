@@ -845,15 +845,22 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 "launcherMemlock":secure::inspect_memlock(),
                 "runtime":runtime.as_ref().err().copied().unwrap_or("ok"),
                 "tmpfs":"unchecked","agent":"unchecked","agentMemlock":"unchecked","keyStore":"unchecked",
-                "sqlcipher":"unchecked","schema":"unchecked","journalQueued":null,"log":"skipped",
-                "hint":"Check private directory ownership and mode 0700. For E_MEMLOCK_LIMIT check the service limits and its journal (205/LIMITS). Unlock to inspect journal storage."
+                "sqlcipher":"unchecked","schema":"unchecked","journalQueued":null,"log":"skipped"
             });
             report["profile"] = existing_directory(&p.root())
-                .and_then(|_| secure::open(&p.config()).map(drop))
+                .and_then(|_| privatale_sync::secure::inspect_file(&p.config()))
                 .err()
                 .unwrap_or("ok")
                 .into();
             report["vaultDirectory"] = existing_directory(&p.vault).err().unwrap_or("ok").into();
+            report["vaultFile"] = if report["vaultDirectory"] == "ok" {
+                privatale_sync::secure::inspect_file(&p.vault_file())
+                    .err()
+                    .unwrap_or("ok")
+            } else {
+                "unchecked"
+            }
+            .into();
             if runtime.is_ok() {
                 let mount = secure::tmpfs(&p.runtime);
                 report["tmpfs"] = mount.err().unwrap_or("ok").into();
@@ -875,6 +882,41 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                     }
                 }
             }
+            let mut hints = std::collections::BTreeSet::new();
+            for code in report
+                .as_object()
+                .ok_or("E_PROTOCOL")?
+                .values()
+                .filter_map(|v| v.as_str())
+            {
+                if let Some(hint) = match code {
+                    "E_PATH" | "E_FILE" => {
+                        Some("Check the profile selection and the existing profile files.")
+                    }
+                    "E_PERMISSIONS" => {
+                        Some("Check owner, private directory mode 0700 and file mode 0600.")
+                    }
+                    "E_MEMLOCK_LIMIT" => Some(
+                        "Inspect the service journal for 205/LIMITS and its service-specific 64 MiB limit.",
+                    ),
+                    "E_TMPFS" => Some("Use a private directory on the runtime tmpfs."),
+                    "E_AGENT_UNAVAILABLE" | "E_SOCKET" => {
+                        Some("Check the foreground agent or its service journal.")
+                    }
+                    "E_SECRET_SERVICE" => Some("Check the session keyring and session bus."),
+                    "locked" => Some("Unlock interactively to inspect the protected store."),
+                    "E_SQLCIPHER" => Some(
+                        "Check the SQLCipher build and its memory, temp-store and secure-delete settings.",
+                    ),
+                    "E_SCHEMA" => Some(
+                        "Check the installed client version and the database pair before opening it.",
+                    ),
+                    _ => None,
+                } {
+                    hints.insert(hint);
+                }
+            }
+            report["hints"] = serde_json::json!(hints);
             output(&format!("{report}\n"))
         }
         Action::Status => fmt.emit(request(&p, Request::new("status"))?, true),

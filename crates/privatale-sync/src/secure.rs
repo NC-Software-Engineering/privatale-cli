@@ -83,8 +83,13 @@ pub fn open(path: &Path) -> Result<File> {
     validate(&f)?;
     Ok(f)
 }
+pub fn inspect_file(path: &Path) -> Result<()> {
+    validate_metadata(fs::symlink_metadata(path).safe("E_FILE")?)
+}
 pub fn validate(f: &File) -> Result<()> {
-    let m = f.metadata().safe("E_FILE")?;
+    validate_metadata(f.metadata().safe("E_FILE")?)
+}
+fn validate_metadata(m: fs::Metadata) -> Result<()> {
     if !m.is_file() || m.uid() != uid() || m.mode() & 0o777 != 0o600 || m.nlink() != 1 {
         return Err("E_PERMISSIONS");
     }

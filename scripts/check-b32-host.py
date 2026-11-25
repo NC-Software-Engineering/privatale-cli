@@ -314,8 +314,17 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         pv("a","lock")
         pv("a","doctor","--preview",error=b"E_LOCKED")
         os.chmod(root/"a"/"keys",0o755)
-        require(report()["vaultDirectory"]=="E_PERMISSIONS" and not host.paths)
+        permissions=report()
+        require(permissions["vaultDirectory"]=="E_PERMISSIONS" and any("0700" in h for h in permissions["hints"]))
+        require(not host.paths)
         os.chmod(root/"a"/"keys",0o700)
+        vault=root/"a"/"keys"/"a.json"
+        os.chmod(vault,0o644)
+        require(report()["vaultFile"]=="E_PERMISSIONS")
+        os.chmod(vault,0o600)
+        stop(agents["a"])
+        missing_agent=report()
+        require(missing_agent["agent"]=="E_AGENT_UNAVAILABLE" and missing_agent["hints"])
         return
     if search:
         stage("offline FTS5 search with a locked profile, updates and deletion")
@@ -336,6 +345,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(run([*commands["a"],"edit",doc],env=dict(env,VISUAL="/bin/sh "+str(editor))).returncode==0)
         require(hits("old")==[] and hits("new term")==[doc])
         pv("a","rm",doc)
+        require(hits("new term")==[])
+        pv("a","purge",doc,"--yes")
         require(hits("new term")==[] and not host.paths)
         return
     if calendar:

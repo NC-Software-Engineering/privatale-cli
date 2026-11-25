@@ -3914,3 +3914,38 @@ fn stream_retries_survive_reopen_and_ignore_missing_connectivity() {
     store.record_retry("contacts", now, None).unwrap();
     assert!(store.retry_due("contacts", now).unwrap());
 }
+
+#[test]
+fn diagnostics_report_disabled_protections_and_unreadable_queues() {
+    let fixture = Fixture::new();
+    let store = fixture.create();
+    assert_eq!(store.diagnostic_checks(), (true, true, Some(0)));
+    for (off, on) in [
+        ("PRAGMA temp_store=FILE", "PRAGMA temp_store=MEMORY"),
+        (
+            "PRAGMA main.secure_delete=OFF",
+            "PRAGMA main.secure_delete=ON",
+        ),
+        (
+            "PRAGMA mailbox.secure_delete=OFF",
+            "PRAGMA mailbox.secure_delete=ON",
+        ),
+    ] {
+        store.store.db.execute_batch(off).unwrap();
+        assert!(!store.diagnostic_checks().0);
+        store.store.db.execute_batch(on).unwrap();
+        assert!(store.diagnostic_checks().0);
+    }
+    store
+        .store
+        .db
+        .execute_batch("DROP TABLE mailbox.outbox")
+        .unwrap();
+    assert_eq!(store.diagnostic_checks(), (true, true, None));
+    store
+        .store
+        .db
+        .execute_batch("PRAGMA mailbox.user_version=99")
+        .unwrap();
+    assert_eq!(store.diagnostic_checks(), (true, false, None));
+}
