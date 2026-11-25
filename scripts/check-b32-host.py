@@ -175,6 +175,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
+    throttle = legacy == "--throttle"
     timer = legacy == "--schedule"
     doctor = legacy == "--doctor"
     memlock = legacy == "--memlock"
@@ -188,7 +189,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     calendar = legacy == "--calendar"
     link = legacy == "--link"
     replay = legacy == "--confirm-retry"
-    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer:
+    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -207,7 +208,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
     stack.callback(stop, bridge)
-    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts or integration or memlock or timer else Handler))
+    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts or integration or memlock or timer or throttle else Handler))
     host.bridge, host.b_token, host.b_pulls, host.failed = bridge, tokens["b"], [], False
     host.expired, host.checkpoints = [], []
     host.paths = []
@@ -488,6 +489,44 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
+
+    if throttle:
+        stage("bounded scheduled retry after controlled HTTP 429")
+        records = {}
+        for i in range(24):
+            body = f"synthetic throttle {i}".encode()
+            records[record_id("a", "add", "--date", "2026-01-01", stdin=body)] = body
+        require(len(records) == 24)
+        pv("a", "sync")
+        host.b_pulls.clear()
+        start = time.monotonic()
+        mark = len(host.paths)
+        host.pull_error = 429
+        pv("b", "sync", "--scheduled", error=b"E_SYNC_UNAVAILABLE")
+        attempts = host.paths[mark:].count("/sync/v1/pull")
+        require(attempts == 1)
+        journal("b", [])
+        host.pull_error = 0
+        mark = len(host.paths)
+        pv("b", "sync", "--scheduled")
+        require("/sync/v1/pull" not in host.paths[mark:])
+        while not host.b_pulls:
+            require(time.monotonic() - start < 100)
+            time.sleep(2)
+            pv("b", "sync", "--scheduled")
+        elapsed = time.monotonic() - start
+        recovery_paths = host.paths[mark:]
+        require(recovery_paths.count("/sync/v1/pull") == 1)
+        require(sorted(i for _, ids in host.b_pulls for i in ids) == sorted(records))
+        journal("b", records)
+        for doc, body in records.items():
+            require(pv("b", "show", doc).rstrip(b"\n") == body)
+        pv("b", "sync")
+        require(sum(len(ids) for _, ids in host.b_pulls) == len(records))
+        print(json.dumps(dict(records=len(records), throttledPulls=attempts,
+                              recoveryHttpRequests=len(recovery_paths),
+                              recoveryPulls=recovery_paths.count("/sync/v1/pull"), catchupSeconds=round(elapsed,2))))
+        return
 
     if timer:
         stage("manual and scheduled round share the running agent round")
@@ -1369,6 +1408,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--throttle"]:
+        print("PASS: controlled HTTP 429 and scheduled catch-up")
+        return 0
     if sys.argv[3:] == ["--schedule"]:
         print("PASS: locked timer, overlapping rounds, killed caller and one delivery")
         return 0
