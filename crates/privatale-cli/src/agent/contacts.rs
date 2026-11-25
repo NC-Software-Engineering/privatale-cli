@@ -142,7 +142,7 @@ pub(super) fn target_status(store: &SyncStore, id: &str) -> Result<&'static str>
     }
 }
 
-fn view(store: &SyncStore, id: &str, entry: &Entry) -> Result<Value> {
+pub(super) fn view(store: &SyncStore, id: &str, entry: &Entry) -> Result<Value> {
     entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
     if entry.is_deleted().safe("E_DOCUMENT")? {
         return Ok(json!({"id":id,"deleted":true,"needsReview":false}));

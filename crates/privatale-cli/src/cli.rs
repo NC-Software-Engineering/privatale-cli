@@ -164,7 +164,14 @@ enum Action {
     JournalEnable,
     /// Създай локален тестов запис за проверка на модулната синхронизация.
     #[command(hide = true)]
+    TestRecordOpenContact {
+        id: String,
+        #[arg(long)]
+        enable: bool,
+    },
     TestRecordAdd {
+        #[arg(long)]
+        contact: Option<String>,
         #[arg(long, default_value = "test-record")]
         module: String,
         date: String,
@@ -647,7 +654,33 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             fmt.emit(request(&p, r)?, true)
         }
+        Action::TestRecordOpenContact { id, enable } => {
+            let mut r = Request::new("test-record-open-contact");
+            r.id = id;
+            let probe = || {
+                let mut q = Request::new("test-record-open-contact");
+                q.id = r.id.clone();
+                request(&p, q)
+            };
+            let mut reply = probe()?;
+            check(&reply)?;
+            let current: serde_json::Value =
+                serde_json::from_str(&reply.body).safe("E_PROTOCOL")?;
+            if enable && matches!(current["status"].as_str(), Some("disabled" | "not-enabled")) {
+                warn_test_record("contacts");
+                let mut select = Request::new("contacts");
+                select.choice = serde_json::to_string(&crate::agent::contacts::Command::Enable)
+                    .safe("E_PROTOCOL")?;
+                check(&request(&p, select)?)?;
+                let mut sync = Request::new("sync");
+                sync.choice = "contacts".into();
+                check(&request(&p, sync)?)?;
+                reply = request(&p, r)?;
+            }
+            fmt.emit(reply, true)
+        }
         Action::TestRecordAdd {
+            contact,
             module,
             date,
             with_file,
@@ -659,7 +692,10 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 "test-record-add"
             });
             r.date = date;
-            r.body = String::new();
+            if let Some(id) = contact {
+                crate::id(&id)?;
+                r.choice = id;
+            }
             r.module = module;
             fmt.emit(request(&p, r)?, true)
         }

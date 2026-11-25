@@ -24,9 +24,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut server = MemoryServer::new();
     let quota_file = std::env::var_os("B32_TEST_QUOTA_FILE");
+    let mut owner = [7; 16];
     for token_file in std::env::args_os().skip(1) {
+        if token_file == "--other-owner" {
+            owner = [8; 16];
+            continue;
+        }
         let token = std::fs::read_to_string(token_file)?;
-        server.issue_session([7; 16], &token);
+        server.issue_session(owner, &token);
     }
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {

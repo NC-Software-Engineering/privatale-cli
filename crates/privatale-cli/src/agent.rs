@@ -520,6 +520,7 @@ fn dispatch(
         }
         "test-record-add"
         | "test-record-add-with-file"
+        | "test-record-open-contact"
         | "test-record-show"
         | "test-record-edit"
         | "test-record-disable" => {
@@ -542,6 +543,53 @@ fn dispatch(
                     module.set_sync_selected(false).safe("E_STORE")?;
                     a.last = Instant::now();
                     return Ok(Reply::success("disabled".into()));
+                }
+                "test-record-open-contact" => {
+                    let saved = module
+                        .load(crate::id(&r.id)?)
+                        .safe("E_STORE")?
+                        .ok_or("E_NOT_FOUND")?;
+                    saved.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
+                    if saved.entry.is_deleted().safe("E_DOCUMENT")? {
+                        return Err("E_DELETED");
+                    }
+                    let id = saved
+                        .entry
+                        .module_values()
+                        .safe("E_DOCUMENT")?
+                        .remove("contact")
+                        .ok_or("E_NOT_FOUND")?;
+                    crate::id(&id)?;
+                    let result = match module_store(
+                        p,
+                        c,
+                        a,
+                        privatale_core::stream_v1::CONTACTS,
+                        false,
+                    ) {
+                        Err("E_NOT_FOUND") => serde_json::json!({"status":"not-enabled"}),
+                        Err("E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => {
+                            serde_json::json!({"status":"disabled"})
+                        }
+                        Err(code) => return Err(code),
+                        Ok(store) if !store.sync_selected().safe("E_STORE")? => {
+                            serde_json::json!({"status":"disabled"})
+                        }
+                        Ok(store) => {
+                            let state = contacts::target_status(&store, &id)?;
+                            if state == "available" {
+                                let target = store
+                                    .load(crate::id(&id)?)
+                                    .safe("E_STORE")?
+                                    .ok_or("E_NOT_FOUND")?;
+                                serde_json::json!({"status":state,"contact":contacts::view(&store,&id,&target.entry)?})
+                            } else {
+                                serde_json::json!({"status":state})
+                            }
+                        }
+                    };
+                    a.last = Instant::now();
+                    return Ok(Reply::success(result.to_string()));
                 }
                 "test-record-show" => {
                     let saved = module
@@ -593,6 +641,12 @@ fn dispatch(
                 "test-record",
             )
             .safe("E_DOCUMENT")?;
+            if !r.choice.is_empty() {
+                crate::id(&r.choice)?;
+                entry
+                    .append_module_values(&[("contact", &r.choice)])
+                    .safe("E_DOCUMENT")?;
+            }
             let (amk, v) = a.ring.current(a.keys.amk());
             a.ring.install(&mut module, a.keys.amk())?;
             if r.op == "test-record-add-with-file" {

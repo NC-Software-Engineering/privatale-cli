@@ -167,6 +167,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
+    integration = legacy == "--integration"
     standalone = legacy == "--privatecon"
     relations = legacy == "--contact-links" or standalone
     contacts = legacy == "--contacts" or relations
@@ -175,11 +176,13 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     calendar = legacy == "--calendar"
     link = legacy == "--link"
     replay = legacy == "--confirm-retry"
-    if selection or stale_module or three or replay or link or calendar or finance or contacts:
+    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
     tokens = {p: secrets.token_hex(24) for p in ("a", "b")}
+    if integration:
+        tokens["work"] = secrets.token_hex(24)
     for p, token in tokens.items():
         (root / f"{p}.token").write_text(token)
     quota_file = root / "test-quota"
@@ -187,11 +190,12 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     if legacy:
         quota_file.write_text(str(64 * 1024 * 1024))
         bridge_env["B32_TEST_QUOTA_FILE"] = str(quota_file)
-    bridge = subprocess.Popen([bridge_path, root / "a.token", root / "b.token"],
+    bridge = subprocess.Popen([bridge_path, root / "a.token", root / "b.token",
+                               *(["--other-owner",root/"work.token"] if integration else [])],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
     stack.callback(stop, bridge)
-    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts else Handler))
+    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts or integration else Handler))
     host.bridge, host.b_token, host.b_pulls, host.failed = bridge, tokens["b"], [], False
     host.expired, host.checkpoints = [], []
     host.paths = []
@@ -413,6 +417,95 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         pv("a", "sync")
         require(json.loads(pv("b", "sync"))["applied"] == 1)
         require(b"confirmed once" in pv("b", "show", doc))
+        require(not host.failed)
+        return
+
+    if integration:
+        host.v2 = True
+        def contact(device,*args,value=None):
+            return json.loads(pv(device,"--json","contacts",*args,stdin=value.encode() if value else b""))
+        def follow(device, source, *args):
+            return json.loads(pv(device,"test-record-open-contact",source,*args))
+        def sync(*devices):
+            for device in devices:
+                pv(device,"sync")
+        stage("different owners and local selection")
+        work_code = pv("work",*account("work","create"),stdin=password)
+        pv("work","unlock","--password-stdin",stdin=password)
+        pv("work","account","confirm","--code-stdin",stdin=work_code)
+        for device in tokens:
+            pv(device,"test-record-enable")
+        contact("a","enable")
+        person=contact("a","create",value="Private Example")["id"]
+        task=record_id("a","test-record-add","2026-11-25","--contact",person)
+        missing=record_id("a","test-record-add","2026-11-25","--contact","ab"*16)
+        sync("a","b","work")
+        pv("work","test-record-open-contact",task,error=b"E_NOT_FOUND")
+        mark=len(host.paths)
+        require(follow("b",task)=={"status":"not-enabled"})
+        require(follow("b",task)=={"status":"not-enabled"} and mark==len(host.paths))
+        require(follow("b",task,"--enable")["contact"]["id"]==person)
+        require(follow("b",missing)=={"status":"missing"})
+        pv("b","lock")
+        pv("b","test-record-open-contact",task,error=b"E_LOCKED")
+        require(follow("a",task)["status"]=="available")
+        pv("b","unlock","--password-stdin",stdin=password)
+        contact("b","disable")
+        mark=len(host.paths)
+        require(follow("b",task)=={"status":"disabled"} and len(host.paths)==mark)
+        require(follow("b",task,"--enable")["status"]=="available")
+        stage("late financial selection and group release")
+        def fin(device,*args):
+            return json.loads(pv(device,"--json","finance",*args))
+        fin("a","enable")
+        acct=fin("a","account","Cash","--currency","EUR","--scale","2")["id"]
+        summary=json.loads(pv("a","sync"))
+        require(set(summary["modules"])=={"finance","contacts","test-record"})
+        mark=len(host.paths)
+        require(set(json.loads(pv("b","sync"))["modules"])=={"contacts","test-record"})
+        fin("b","enable")
+        sync("b")
+        require(fin("b","show",acct)["value"]=="Cash")
+        fin("b","disable")
+        fin("b","expense",acct,"1")
+        contact("b","disable")
+        group=json.loads(pv("b","modules-release","--all"))
+        require(group=={"contacts":{"status":"released"},"finance":{"status":"skipped","reason":"unsent_changes"}})
+        require(json.loads(pv("work","modules-release"))=={})
+        require(follow("b",task,"--enable")["status"]=="available")
+        stage("offline contact edits survive restart and expired cursor")
+        other=contact("b","create",value="Another Example")["id"]
+        sync("b","a")
+        contact("a","set",person,"phone",value="+1 202 555 0101")
+        contact("a","disable")
+        agents["a"].kill()
+        agents["a"].wait(timeout=5)
+        agents["a"]=start_agent("a")
+        pv("a","unlock","--password-stdin",stdin=password)
+        # Every live contact must have a snapshot before covers can advance.
+        for document in (person,other):
+            for n in range(203):
+                contact("b","set",document,"name",value=f"Example {n}")
+            outcome=json.loads(pv("b","sync"))["modules"]["contacts"]
+            require(outcome["compacted"]>0)
+            sync("b")
+        mark=len(host.paths)
+        require("contacts" not in json.loads(pv("a","sync"))["modules"])
+        disabled_count=len(host.paths)-mark
+        host.expired.clear()
+        host.checkpoints.clear()
+        contact("a","enable")
+        sync("a","b")
+        require(any(other in ids for _,_,ids in host.checkpoints) and host.expired)
+        contact_path=host.checkpoints[-1][0].rsplit("/",1)[0]
+        require(not any(path.startswith(contact_path) for path in host.paths[mark:mark+disabled_count]))
+        for device in ("a","b"):
+            require(list(contact(device,"show",other)["fields"]["name"].values())==["Example 202"])
+            require(list(contact(device,"show",person)["fields"]["phone"].values())==["+1 202 555 0101"])
+        contact("a","delete",person)
+        sync("a","b")
+        require(follow("b",task)=={"status":"deleted"})
+        require(json.loads(pv("b","test-record-show",task))["body"]=="test-record")
         require(not host.failed)
         return
 
@@ -1071,6 +1164,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--integration"]:
+        print("PASS: module selection, scoped contact links, owner isolation, group release and checkpoint catch-up")
+        return 0
     if sys.argv[3:] == ["--privatecon"]:
         print("PASS: standalone contacts on two profiles without journal traffic")
         return 0
