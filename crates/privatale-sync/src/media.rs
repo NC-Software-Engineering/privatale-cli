@@ -63,6 +63,15 @@ pub struct Sealed {
     pub file_key: FileKey,
 }
 
+impl Sealed {
+    fn fresh() -> Result<Self> {
+        Ok(Self {
+            blob_id: crate::uuid()?,
+            file_key: FileKey::new(crate::random()?),
+        })
+    }
+}
+
 /// Why a download or export failed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Fetch {
@@ -269,7 +278,7 @@ impl Media {
         input: &mut impl Read,
         size: u64,
     ) -> Result<Sealed> {
-        self.seal_with(owner, doc, size, |enc, records, emit| {
+        self.seal_with(owner, doc, size, Sealed::fresh()?, |enc, records, emit| {
             let mut buf = Zeroizing::new(vec![0; blob_v1::CHUNK]);
             for _ in 0..records {
                 let n = enc.next_body_len().safe("E_CRYPTO")?;
@@ -291,6 +300,7 @@ impl Media {
         owner: [u8; 16],
         doc: DocumentId,
         size: u64,
+        identity: Sealed,
         produce: impl FnOnce(
             &mut Encoder,
             u64,
@@ -298,8 +308,7 @@ impl Media {
         ) -> std::result::Result<(), E>,
     ) -> std::result::Result<Sealed, E> {
         let (total, records) = stream_size(size)?;
-        let blob_id = crate::uuid()?;
-        let file_key = FileKey::new(crate::random::<32>()?);
+        let Sealed { blob_id, file_key } = identity;
         secure::directory(&self.doc_dir(doc))?;
         let part = self.path(doc, blob_id, "new");
         let mut out = create(&part)?;
@@ -339,6 +348,45 @@ impl Media {
         Ok(Sealed { blob_id, file_key })
     }
 
+    /// Copy an attachment to a fresh migration directory. Its metadata also
+    /// occurs in the document history, so retain the reference and file key.
+    pub fn copy_for_owner(
+        &self,
+        target: &Media,
+        old_owner: [u8; 16],
+        new_owner: [u8; 16],
+        doc: DocumentId,
+        m: &AttachmentMetadata,
+    ) -> Result<()> {
+        let mut source = secure::open(&self.path(doc, m.blob_id, ""))?;
+        let path = target.path(doc, m.blob_id, "");
+        if path.try_exists().safe("E_MEDIA")? {
+            return Err("E_EXISTS");
+        }
+        let identity = Sealed {
+            blob_id: m.blob_id,
+            file_key: m.file_key.clone(),
+        };
+        let mut before = Sha256Stream::default();
+        target.seal_with(new_owner, doc, m.size, identity, |enc, _, emit| {
+            open_stream(old_owner, doc, m, &mut source, |body| {
+                before.update(body);
+                emit(&enc.next(body).map_err(|_| Fetch::Crypto)?).map_err(Fetch::Io)
+            })
+            .map_err(|_| "E_MEDIA")
+        })?;
+        let mut after = Sha256Stream::default();
+        open_stream(new_owner, doc, m, &mut secure::open(&path)?, |body| {
+            after.update(body);
+            Ok(())
+        })
+        .map_err(|_| "E_MEDIA")?;
+        if before.finish() != after.finish() {
+            return Err("E_MEDIA");
+        }
+        Ok(())
+    }
+
     /// Authenticate and reseal each record in memory. Never fetch a missing
     /// attachment and never publish a stream unless its source finished.
     fn reseal_local(
@@ -367,7 +415,7 @@ impl Media {
         if !file.metadata().safe("E_MEDIA")?.is_file() {
             return Err("E_MEDIA".into());
         }
-        let sealed = self.seal_with(owner, copy, m.size, |enc, _, emit| {
+        let sealed = self.seal_with(owner, copy, m.size, Sealed::fresh()?, |enc, _, emit| {
             open_stream(owner, source, m, &mut file, |body| {
                 emit(&enc.next(body).map_err(|_| Fetch::Io("E_CRYPTO"))?).map_err(Fetch::Io)
             })
@@ -744,6 +792,48 @@ impl Media {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_authenticates_both_copies_and_retains_the_attachment_reference() {
+        let root = std::env::temp_dir().join(crate::hex(&crate::uuid().unwrap()));
+        let old = Media::open(&root.join("old")).unwrap();
+        let new = Media::open(&root.join("new")).unwrap();
+        let photo = vec![0xa5; blob_v1::CHUNK + 17];
+        let doc = [3; 16];
+        let sealed = old
+            .seal([1; 16], doc, &mut photo.as_slice(), photo.len() as u64)
+            .unwrap();
+        let meta = AttachmentMetadata {
+            id: [4; 16],
+            blob_id: sealed.blob_id,
+            mime: "image/jpeg".into(),
+            size: photo.len() as u64,
+            created_at: 123,
+            caption: "photo".into(),
+            file_key: sealed.file_key,
+            deleted: false,
+        };
+        assert!(
+            old.copy_for_owner(&new, [9; 16], [2; 16], doc, &meta)
+                .is_err()
+        );
+        assert!(!new.has(doc, meta.blob_id));
+        old.copy_for_owner(&new, [1; 16], [2; 16], doc, &meta)
+            .unwrap();
+        let a = old.path(doc, meta.blob_id, "");
+        let b = new.path(doc, meta.blob_id, "");
+        assert_ne!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+        for (owner, path) in [([1; 16], a), ([2; 16], b)] {
+            let mut actual = vec![];
+            open_stream(owner, doc, &meta, &mut File::open(path).unwrap(), |bytes| {
+                actual.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(actual, photo);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn stream_sizes_follow_the_blob_profile() {
