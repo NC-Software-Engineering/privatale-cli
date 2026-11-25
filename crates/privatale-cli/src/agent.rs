@@ -421,7 +421,10 @@ fn dispatch(
         store.protect_memory().safe("E_MEMORY")?;
         let mut store = SyncStore::new(store).safe("E_STORE")?;
         let ring = match crate::account::load(p, c, &keys)? {
-            Some(account) => account.ring(),
+            Some(account) => {
+                store.mark_account().safe("E_STORE")?;
+                account.ring()
+            }
             None => {
                 // No account: nothing waits for a server, so the queue limit
                 // must not stop local work. A store that has ever synced

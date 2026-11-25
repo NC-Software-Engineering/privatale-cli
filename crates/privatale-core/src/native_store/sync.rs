@@ -549,7 +549,7 @@ impl SyncStore {
         }
         // Additive (P4): applied changes since the last snapshot per document,
         // used only to decide when to compact (STO-05). Losing it is harmless.
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS sync_compaction(doc BLOB PRIMARY KEY,changes INTEGER NOT NULL,bytes INTEGER NOT NULL) WITHOUT ROWID;").map_err(|_| Error::Database)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS sync_account(id INTEGER PRIMARY KEY CHECK(id=1)); CREATE TABLE IF NOT EXISTS sync_compaction(doc BLOB PRIMARY KEY,changes INTEGER NOT NULL,bytes INTEGER NOT NULL) WITHOUT ROWID;").map_err(|_| Error::Database)?;
         // Additive (P4.7): the order and `baseSeq` of queued items (sync-v1
         // §3), forget-history requests waiting for the server (§5.7) and
         // compaction snapshots whose response was not seen (CONF-10).
@@ -635,7 +635,7 @@ impl SyncStore {
         fence(&tx, self.store.owner, self.store.replica)?;
         let synced: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sync_control WHERE ack_seq<>?1 OR suspect=?1)
+                "SELECT EXISTS(SELECT 1 FROM sync_account) OR EXISTS(SELECT 1 FROM sync_control WHERE ack_seq<>?1 OR suspect=?1)
                     OR EXISTS(SELECT 1 FROM mailbox.inbox)
                     OR EXISTS(SELECT 1 FROM mailbox.handled)
                     OR EXISTS(SELECT 1 FROM mailbox.unverified)
@@ -661,6 +661,21 @@ impl SyncStore {
         self.store.local = true;
         Ok(true)
     }
+    /// Once enrolled, an absent credential sidecar must never cause queue deletion.
+    pub fn mark_account(&mut self) -> Result<(), Error> {
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        tx.execute("INSERT OR IGNORE INTO sync_account VALUES(1)", [])
+            .map_err(|_| Error::Database)?;
+        tx.commit().map_err(|_| Error::Database)?;
+        self.store.local = false;
+        Ok(())
+    }
+
     /// True after [`Self::keep_local`] took effect on this handle.
     pub fn is_local(&self) -> bool {
         self.store.local

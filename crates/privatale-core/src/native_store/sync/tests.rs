@@ -3119,6 +3119,21 @@ fn numbered(n: u32) -> DocumentId {
     id
 }
 #[test]
+fn enrolled_without_any_round_preserves_unattempted_work_after_reopen() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    s.mark_account().unwrap();
+    s.local_commit(&doc(&s), None, &A, 1).unwrap();
+    let before = queued(&s);
+    drop(s);
+    let mut s = f.open();
+    assert!(!s.keep_local().unwrap());
+    assert!(!s.is_local());
+    assert_eq!(before, queued(&s));
+    assert!(before.1 > 0);
+}
+
+#[test]
 fn a_store_without_an_account_queues_nothing_and_has_no_record_limit() {
     let f = Fixture::new();
     let mut s = f.create();

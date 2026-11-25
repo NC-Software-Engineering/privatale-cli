@@ -243,7 +243,14 @@ pub fn create(
     {
         return Err("E_ACCOUNT_EXISTS");
     }
-    let keys = crate::profile::create(p, headless, password, owner, device, None)?;
+    let keys = crate::profile::create(
+        p,
+        headless,
+        password,
+        owner,
+        device,
+        crate::profile::Origin::NewAccount,
+    )?;
     let c = Config::read(p)?;
     let secret: [u8; 32] = crate::random()?;
     let code = format_code(&secret);
@@ -386,7 +393,14 @@ pub fn join(
         }
         envelopes = remote.envelopes(ring.max() + 1).map_err(sync_error)?;
     }
-    let keys = crate::profile::create(p, headless, password, owner, device, Some(&amk))?;
+    let keys = crate::profile::create(
+        p,
+        headless,
+        password,
+        owner,
+        device,
+        crate::profile::Origin::Joined(&amk),
+    )?;
     let c = Config::read(p)?;
     let a = Account {
         version: 1,

@@ -241,9 +241,14 @@ pub(crate) fn init(p: &Paths, headless: bool, password: &str) -> Result<()> {
         password,
         crate::uuid()?,
         crate::uuid()?,
-        None,
+        Origin::Offline,
     )?);
     Ok(())
+}
+pub(crate) enum Origin<'a> {
+    Offline,
+    NewAccount,
+    Joined(&'a [u8; 32]),
 }
 /// Create the local profile. `owner` is a random local id for an offline
 /// profile, or the account owner for a synced one; `amk` is supplied only when
@@ -254,7 +259,7 @@ pub(crate) fn create(
     password: &str,
     owner: [u8; 16],
     device: [u8; 16],
-    amk: Option<&[u8; 32]>,
+    origin: Origin<'_>,
 ) -> Result<secure::PinnedKeys> {
     if p.config().exists() {
         return Err("E_EXISTS");
@@ -269,7 +274,7 @@ pub(crate) fn create(
     }
     let mut k = Keys::new()?;
     getrandom::fill(k.bytes()).safe("E_ENTROPY")?;
-    if let Some(amk) = amk {
+    if let Origin::Joined(amk) = origin {
         k.bytes()[..32].copy_from_slice(amk);
     }
     let mut c = Config {
@@ -298,7 +303,11 @@ pub(crate) fn create(
     )
     .safe("E_STORE")?;
     store.protect_memory().safe("E_MEMORY")?;
-    drop(SyncStore::new(store).safe("E_STORE")?);
+    let mut store = SyncStore::new(store).safe("E_STORE")?;
+    if !matches!(origin, Origin::Offline) {
+        store.mark_account().safe("E_STORE")?;
+    }
+    drop(store);
     persist_vault(p, &c, wrapped_marker)?;
     secure::create(&p.config(), &serde_json::to_vec(&c).safe("E_PROFILE")?)?;
     Ok(k)
