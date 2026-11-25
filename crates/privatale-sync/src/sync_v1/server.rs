@@ -105,6 +105,14 @@ struct Owner {
     media_quota: u64,
 }
 impl Owner {
+    fn has_vault_data(&self) -> bool {
+        !self.envelopes.is_empty()
+            || self.devices.values().any(|device| device.key.is_some())
+            || std::iter::once(&self.main)
+                .chain(self.modules.values())
+                .any(|stream| stream.next_seq > 1 || !stream.blobs.is_empty())
+    }
+
     fn module_slots_full_for(&self, id: &[u8; 16]) -> bool {
         let occupies = |s: &Stream| s.next_seq > 1 || s.blobs.values().any(|b| !b.deleted);
         !self.modules.get(id).is_some_and(occupies)
@@ -510,12 +518,7 @@ impl MemoryServer {
                 .values()
                 .filter(|e| e.key_version == 1 && e.recipient_type == "recovery");
             let root = roots.next();
-            if roots.next().is_some()
-                || root.is_none()
-                    && (!o.envelopes.is_empty()
-                        || o.main.next_seq > 1
-                        || o.modules.values().any(|s| s.next_seq > 1))
-            {
+            if roots.next().is_some() || root.is_none() && o.has_vault_data() {
                 return Err(fail(409, "vault_conflict"));
             }
             return Ok(json(
@@ -977,10 +980,7 @@ impl MemoryServer {
                     if roots.next().is_some() || live.values().any(initial) {
                         return Err(fail(409, "envelope_conflict"));
                     }
-                    if !o.envelopes.is_empty()
-                        || o.main.next_seq > 1
-                        || o.modules.values().any(|s| s.next_seq > 1)
-                    {
+                    if o.has_vault_data() {
                         return Err(fail(409, "vault_conflict"));
                     }
                     let frame =
