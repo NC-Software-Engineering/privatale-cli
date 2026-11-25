@@ -627,6 +627,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         other=contact("b","create",value="Another Example")["id"]
         sync("b","a")
         contact("a","set",person,"phone",value="+1 202 555 0101")
+        contact("a","set",person,"email",value="first@example.invalid")
+        contact("b","set",person,"email",value="second@example.invalid")
         contact("a","disable")
         agents["a"].kill()
         agents["a"].wait(timeout=5)
@@ -652,6 +654,20 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         for device in ("a","b"):
             require(list(contact(device,"show",other)["fields"]["name"].values())==["Example 202"])
             require(list(contact(device,"show",person)["fields"]["phone"].values())==["+1 202 555 0101"])
+        stage("concurrent resolutions after checkpoint preserve both review choices")
+        sync("a","b","a")
+        def email_heads(device):
+            return contact(device,"show",person)["fields"]["email"]
+        heads=email_heads("a")
+        require(email_heads("b")==heads and set(heads.values())=={"first@example.invalid","second@example.invalid"})
+        for device,choice in zip(("a","b"),sorted(heads)):
+            contact(device,"resolve",person,"email","--choose",choice,"--heads",",".join(heads))
+        sync("b","a","b")
+        resolved=email_heads("a")
+        require(email_heads("b")==resolved and set(resolved.values())==set(heads.values()) and set(resolved).isdisjoint(heads))
+        contact("a","resolve",person,"email","--choose",min(resolved),"--heads",",".join(resolved))
+        sync("a","b")
+        require(email_heads("a")==email_heads("b") and len(email_heads("b"))==1)
         contact("a","delete",person)
         sync("a","b")
         require(follow("b",task)=={"status":"deleted"})
