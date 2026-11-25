@@ -85,6 +85,13 @@ pv a unlock --password-stdin <<<"$PASS" >/dev/null
 expect_fail E_NOT_CONFIRMED pverr a sync
 expect_fail E_RECOVERY_CODE pverr b account join --headless --password-stdin --code-stdin "${server[@]}" --token-file "$W/b.token" <<<"$PASS"$'\n'"$WRONG"
 expect_fail E_RECOVERY_CODE pverr a account confirm --code-stdin <<<"$WRONG"
+# A crash after the server committed the envelope can leave this exact sealed
+# pending state on disk. Restore it while locked and repeat with the same code.
+cp "$W/a/data/a/account.pte" "$W/a.pending.pte"
+pv a account confirm --code-stdin <<<"$CODE" >/dev/null; ok
+pv a lock >/dev/null
+cp "$W/a.pending.pte" "$W/a/data/a/account.pte"
+pv a unlock --password-stdin <<<"$PASS" >/dev/null
 pv a account confirm --code-stdin <<<"$CODE" >/dev/null; ok
 expect_fail E_ALREADY_CONFIRMED pverr a account confirm --code-stdin <<<"$CODE"
 expect_fail E_ACCOUNT_EXISTS pverr c account create --headless --password-stdin "${server[@]}" --token-file "$W/c.token" <<<"$PASS"
