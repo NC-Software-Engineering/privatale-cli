@@ -23,8 +23,38 @@ pub const TEST_MODULES: &[&str] = &["test-record", "test-record-2", "test-record
 
 pub const FINANCE: &str = "finance";
 
+// PTT1 followed by type, schema and rules (network byte order).
+pub(crate) const TEST_RECORD_HEADER: &[u8; 10] = b"PTT1\x00\x01\x00\x01\x00\x01";
+pub(crate) const FINANCE_HEADER: &[u8; 10] = b"PTT1\x00\x02\x00\x01\x00\x01";
+
+pub(crate) struct ModuleCodec {
+    pub header: &'static [u8; 10],
+    pub accepts_legacy: bool,
+}
+
+pub(crate) fn codecs() -> impl Iterator<Item = (&'static str, ModuleCodec)> {
+    TEST_MODULES
+        .iter()
+        .map(|&label| {
+            (
+                label,
+                ModuleCodec {
+                    header: TEST_RECORD_HEADER,
+                    accepts_legacy: true,
+                },
+            )
+        })
+        .chain(std::iter::once((
+            FINANCE,
+            ModuleCodec {
+                header: FINANCE_HEADER,
+                accepts_legacy: false,
+            },
+        )))
+}
+
 pub fn modules() -> impl Iterator<Item = &'static str> {
-    TEST_MODULES.iter().copied().chain(std::iter::once(FINANCE))
+    codecs().map(|(label, _)| label)
 }
 
 /// Stable across rotations: always supply version one of the account master key.

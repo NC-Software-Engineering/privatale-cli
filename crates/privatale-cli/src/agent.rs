@@ -1117,8 +1117,25 @@ fn attachment(
     fd: Option<OwnedFd>,
 ) -> Result<Reply> {
     let id = crate::id(&r.id)?;
-    let media = crate::media::Media::open(&p.root())?;
-    let mut e = a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?;
+    let mut dir = p.root();
+    let mut module = match r.module.as_str() {
+        "" => None,
+        privatale_core::stream_v1::FINANCE => {
+            let mut store = module_store(p, c, a, &r.module, false)?;
+            a.ring.install(&mut store, a.keys.amk())?;
+            dir = dir.join("modules").join(&r.module);
+            Some(store)
+        }
+        _ => return Err("E_PROTOCOL"),
+    };
+    let store = module.as_mut().unwrap_or(&mut a.store);
+    let media = crate::media::Media::open(&dir)?;
+    let mut e = store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?;
+    if r.op == "attachment-revision" {
+        let mut reply = Reply::success(String::new());
+        reply.revision = Some(e.revision);
+        return Ok(reply);
+    }
     if r.op == "attachment-list" {
         // Captions are record text: same plaintext policy as `show`.
         e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
@@ -1154,7 +1171,7 @@ fn attachment(
         // Download only what is not stored here; that needs the account.
         let mut client = if media.has(id, m.blob_id) {
             None
-        } else if !a.store.sync_selected().safe("E_STORE")? {
+        } else if !store.sync_selected().safe("E_STORE")? {
             return Err("E_MEDIA_MISSING");
         } else {
             let account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
@@ -1166,6 +1183,11 @@ fn attachment(
                 c.owner,
             )?)
         };
+        if !r.module.is_empty()
+            && let Some(client) = client.as_mut()
+        {
+            client.select_stream(Some(store.stream_id()));
+        }
         use crate::media::Fetch;
         media
             .export(c.owner, id, &m, client.as_mut(), &mut out)
@@ -1212,7 +1234,7 @@ fn attachment(
                 .edit_at(stamp, |entry| entry.add_attachment(&spec))
                 .map_err(attachment_error)
                 .and_then(|_| {
-                    a.store
+                    store
                         .local_commit(&e.entry, Some(e.revision), amk, v)
                         .safe("E_STORE")
                 });
@@ -1246,7 +1268,7 @@ fn attachment(
                     privatale_core::documents::Error::InvalidSchema => "E_COMMAND",
                     e => attachment_error(e),
                 })?;
-            a.store
+            store
                 .local_commit(&e.entry, Some(e.revision), amk, v)
                 .safe("E_STORE")?;
         }

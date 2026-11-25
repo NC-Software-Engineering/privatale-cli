@@ -65,6 +65,8 @@ enum Action {
         action: crate::finance::Command,
         #[arg(long)]
         date: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Създаване или изрично възстановяване на локален профил.
     Profile {
@@ -212,6 +214,8 @@ enum Action {
     RotateKey,
     /// Прикачени файлове на запис (CONF-12): криптират се локално, качват се при sync.
     Attachment {
+        #[arg(long, value_parser=["finance"])]
+        module: Option<String>,
         #[command(subcommand)]
         action: AttachmentAction,
     },
@@ -568,8 +572,21 @@ pub fn run() -> Result<()> {
             start(&p, 900)?;
             fmt.emit(request(&p, r)?, true)
         }
-        Action::Finance { action, date } => {
+        Action::Finance { action, date, tag } => {
+            use crate::finance::Command;
+            if (date.is_some() || tag.is_some())
+                && !matches!(
+                    action,
+                    Command::Account { .. }
+                        | Command::Income { .. }
+                        | Command::Expense { .. }
+                        | Command::Transfer { .. }
+                )
+            {
+                return Err("E_USAGE");
+            }
             let mut r = Request::new("finance");
+            r.choice = tag.unwrap_or_default();
             r.date = match date {
                 Some(d) => d,
                 None => today()?,
@@ -816,10 +833,20 @@ pub fn run() -> Result<()> {
             fmt.emit(request(&p, r)?, true)
         }
         Action::RotateKey => fmt.emit(request(&p, Request::new("rotate"))?, true),
-        Action::Attachment { action } => attachment(&fmt, &p, action),
+        Action::Attachment { action, module } => {
+            attachment(&fmt, &p, action, module.as_deref().unwrap_or(""))
+        }
     }
 }
-fn attachment(fmt: &Format, p: &Paths, action: AttachmentAction) -> Result<()> {
+fn attachment(fmt: &Format, p: &Paths, action: AttachmentAction, module: &str) -> Result<()> {
+    if !module.is_empty()
+        && !matches!(
+            action,
+            AttachmentAction::List { .. } | AttachmentAction::Get { .. }
+        )
+    {
+        warn_test_record(module);
+    }
     match action {
         AttachmentAction::Add { record, file, mime } => {
             crate::id(&record)?;
@@ -828,11 +855,17 @@ fn attachment(fmt: &Format, p: &Paths, action: AttachmentAction) -> Result<()> {
             if !f.metadata().safe("E_FILE")?.is_file() {
                 return Err("E_FILE");
             }
-            let mut show = Request::new("revision");
+            let mut show = Request::new(if module.is_empty() {
+                "revision"
+            } else {
+                "attachment-revision"
+            });
+            show.module = module.into();
             show.id = record.clone();
             let current = request(p, show)?;
             check(&current)?;
             let mut r = Request::new("attachment-add");
+            r.module = module.into();
             r.id = record;
             r.mime = mime.unwrap_or_default();
             r.revision = current.revision;
@@ -842,23 +875,24 @@ fn attachment(fmt: &Format, p: &Paths, action: AttachmentAction) -> Result<()> {
         AttachmentAction::List { record } => {
             crate::id(&record)?;
             let mut r = Request::new("attachment-list");
+            r.module = module.into();
             r.id = record;
             fmt.emit(request(p, r)?, true)
         }
         AttachmentAction::Caption { record, attachment } => {
             let caption = input()?;
-            revised_with(fmt, p, "attachment-caption", record, |r| {
+            revised_with(fmt, p, module, "attachment-caption", record, |r| {
                 r.attachment = attachment;
                 r.body = caption.to_string();
             })
         }
         AttachmentAction::Remove { record, attachment } => {
-            revised_with(fmt, p, "attachment-remove", record, |r| {
+            revised_with(fmt, p, module, "attachment-remove", record, |r| {
                 r.attachment = attachment
             })
         }
         AttachmentAction::Restore { record, attachment } => {
-            revised_with(fmt, p, "attachment-restore", record, |r| {
+            revised_with(fmt, p, module, "attachment-restore", record, |r| {
                 r.attachment = attachment
             })
         }
@@ -867,7 +901,7 @@ fn attachment(fmt: &Format, p: &Paths, action: AttachmentAction) -> Result<()> {
             attachment,
             keep_deleted,
             restore: _,
-        } => revised_with(fmt, p, "attachment-review", record, |r| {
+        } => revised_with(fmt, p, module, "attachment-review", record, |r| {
             r.attachment = attachment;
             r.choice = if keep_deleted {
                 "keep-deleted"
@@ -883,7 +917,7 @@ fn attachment(fmt: &Format, p: &Paths, action: AttachmentAction) -> Result<()> {
         } => {
             crate::id(&record)?;
             crate::id(&attachment)?;
-            get_attachment(fmt, p, record, attachment, &out)
+            get_attachment(fmt, p, record, attachment, &out, module)
         }
     }
 }
@@ -895,6 +929,7 @@ fn get_attachment(
     record: String,
     attachment: String,
     out: &std::path::Path,
+    module: &str,
 ) -> Result<()> {
     use std::os::{fd::AsFd, unix::ffi::OsStrExt};
     if std::fs::symlink_metadata(out).is_ok() {
@@ -918,6 +953,7 @@ fn get_attachment(
     }
     let tmp = unsafe { File::from_raw_fd(fd) };
     let mut r = Request::new("attachment-get");
+    r.module = module.into();
     r.id = record;
     r.attachment = attachment;
     check(&agent::call_with_fd(p, &r, tmp.as_fd())?)?;
@@ -950,21 +986,28 @@ fn get_attachment(
 }
 /// An operation bound to the record's current revision (stale writes are refused).
 fn revised(fmt: &Format, p: &Paths, op: &str, id: String) -> Result<()> {
-    revised_with(fmt, p, op, id, |_| {})
+    revised_with(fmt, p, "", op, id, |_| {})
 }
 fn revised_with(
     fmt: &Format,
     p: &Paths,
+    module: &str,
     op: &str,
     id: String,
     fill: impl FnOnce(&mut Request),
 ) -> Result<()> {
     crate::id(&id)?;
-    let mut show = Request::new("revision");
+    let mut show = Request::new(if module.is_empty() {
+        "revision"
+    } else {
+        "attachment-revision"
+    });
+    show.module = module.into();
     show.id = id.clone();
     let current = request(p, show)?;
     check(&current)?;
     let mut r = Request::new(op);
+    r.module = module.into();
     r.id = id;
     r.revision = current.revision;
     fill(&mut r);

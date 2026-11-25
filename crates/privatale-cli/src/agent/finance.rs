@@ -25,6 +25,7 @@ fn read(store: &SyncStore, id: &str) -> Result<Record> {
         .safe("E_STORE")?
         .ok_or("E_NOT_FOUND")?
         .entry;
+    entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
     Record::read(id, entry.module_values().safe("E_DOCUMENT")?)
 }
 
@@ -40,6 +41,7 @@ fn show(store: &SyncStore, id: &str) -> Result<Value> {
         .load(crate::id(id)?)
         .safe("E_STORE")?
         .ok_or("E_NOT_FOUND")?;
+    s.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
     let rec = Record::read(id, s.entry.module_values().safe("E_DOCUMENT")?)?;
     let heads: Vec<_> = rec
         .heads
@@ -123,6 +125,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                 .load(crate::id(id)?)
                 .safe("E_STORE")?
                 .ok_or("E_NOT_FOUND")?;
+            saved.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
             let rec = Record::read(id, saved.entry.module_values().safe("E_DOCUMENT")?)?;
             let version = match &cmd {
                 Command::Correct { base, value, .. } => rec.correction(base, value)?,
@@ -198,6 +201,9 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                 "",
             )
             .safe("E_DOCUMENT")?;
+            if !r.choice.is_empty() {
+                entry.set_tag(&r.choice, true).safe("E_DOCUMENT")?;
+            }
             entry
                 .append_module_values(&[
                     (

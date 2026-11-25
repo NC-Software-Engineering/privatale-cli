@@ -616,8 +616,10 @@ recognizes the four ASCII bytes `PTT1`, followed by three nonzero, unsigned
 16-bit big-endian integers (type, schema version, rules version) and a nonempty
 payload. The ten header bytes count towards the existing body size limits.
 The registered tuple (1, 1, 1) uses a Loro payload in the `test-record` module
-stream derived from the owner's version-one AMK. Unmarked legacy records use
-the existing decoder. Purge uses its authenticated outer kind.
+stream derived from the owner's version-one AMK. Tuple (2, 1, 1) is registered
+for the finance stream and carries a Loro payload with module-owned posting and
+version fields. Finance requires this typed body for each Change and Snapshot.
+Unmarked legacy journal and test records use the existing decoder. Purge uses its authenticated outer kind.
 
 An unknown tuple or a tuple outside its registered stream parks the complete
 encrypted item in that stream's waiting table (reason 5). Later records for

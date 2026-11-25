@@ -36,10 +36,16 @@ cargo=cargo
 if ! command -v cargo >/dev/null && [[ -x ${HOME:-}/.cargo/bin/cargo ]]; then
     cargo=$HOME/.cargo/bin/cargo
 fi
-if ! { "$cargo" build --locked --target-dir "$repo/target" -p privatale-cli --bin privatale &&
-       "$cargo" build --locked --target-dir "$repo/target" -p privatale-sync --example b32-memory-server; } >/dev/null 2>&1; then
+profile=debug
+build_flags=()
+if [[ ${1:-} == --finance || ${1:-} == --finance-bench ]]; then
+    profile=release
+    build_flags+=(--release)
+fi
+if ! { "$cargo" build "${build_flags[@]}" --locked --target-dir "$repo/target" -p privatale-cli --bin privatale &&
+       "$cargo" build "${build_flags[@]}" --locked --target-dir "$repo/target" -p privatale-sync --example b32-memory-server; } >/dev/null 2>&1; then
     echo 'FAIL: could not build the host CLI and MemoryServer example' >&2
     exit 1
 fi
-exec python3 -I scripts/check-b32-host.py "$repo/target/debug/privatale" \
-    "$repo/target/debug/examples/b32-memory-server" "$@"
+exec python3 -I scripts/check-b32-host.py "$repo/target/$profile/privatale" \
+    "$repo/target/$profile/examples/b32-memory-server" "$@"

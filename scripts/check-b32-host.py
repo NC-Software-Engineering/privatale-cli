@@ -74,6 +74,7 @@ def tls_files(root):
 class Host(HTTPServer):
     v2 = False
     finance = False
+    refuse_media_confirmation = False
 
     def handle_error(self, request, client_address):
         self.failed = True
@@ -90,7 +91,9 @@ class Handler(BaseHTTPRequestHandler):
         host.paths.append(path)
         host.methods.append(self.command)
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        if host.fail_blob_read and self.command == "GET" and path.startswith("/blobs/v2/"):
+        if host.refuse_media_confirmation and path.startswith("/blobs/v2/") and path.endswith("/commit"):
+            status, response = 503, b'{"error":"contention"}'
+        elif host.fail_blob_read and self.command == "GET" and path.startswith("/blobs/v2/"):
             status, response = 503, b"{}"
         elif host.fail_stream_list and path == "/sync/v2/streams":
             status, response = 503, b"{}"
@@ -137,6 +140,10 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = exchange
 
 
+class FinanceHandler(Handler):
+    protocol_version = "HTTP/1.1"
+
+
 def queue(root, profile):
     mailbox = root / profile / "data" / profile / "modules/test-record/mailbox.db"
     with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
@@ -175,7 +182,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
     stack.callback(stop, bridge)
-    host = stack.enter_context(Host(("127.0.0.1", 0), Handler))
+    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance else Handler))
     host.bridge, host.b_token, host.b_pulls, host.failed = bridge, tokens["b"], [], False
     host.expired, host.checkpoints = [], []
     host.paths = []
@@ -221,6 +228,10 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             warning = f"обновете всички устройства, които използват {label}.".encode()
             require((warning in result.stderr) == expect_upgrade_warning)
         if error is None:
+            if finance and result.returncode:
+                codes = re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)
+                operation = next((arg for arg in args if arg in ("sync","get","add","balance","enable","disable","modules-release","show","account","transfer","resolve","correct")), "cli")
+                stage(f"financial {profile} {operation} " + ",".join(code.decode() for code in codes))
             require(result.returncode == 0)
         else:
             require(result.returncode != 0 and error in result.stderr.splitlines())
@@ -409,6 +420,10 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         left, right = new_account("A", "EUR"), new_account("B", "EUR")
         usd = new_account("C", "USD")
         fin("a", "transfer", left, usd, "10", error=b"E_CURRENCY")
+        if not bench:
+            pv("a","sync")
+            pv("b","sync")
+            host.fin_results.clear()
         transfer = fin("a", "transfer", left, right, "10")["id"]
         if bench:
             stage("3,000 small financial postings and peer catch-up")
@@ -449,7 +464,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         pv("a", "sync")
         stored = {(r["itemId"],r["seq"]) for r in host.fin_results if r["status"]=="stored"}
         duplicate = {(r["itemId"],r["seq"]) for r in host.fin_results if r["status"]=="duplicate"}
-        require(stored and duplicate == stored)
+        require(len(stored)==1 and duplicate == stored)
         pv("b", "sync")
         def balances(p, amount):
             require(fin(p,"balance",left)["balance"] == "-" + amount)
@@ -474,6 +489,37 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             pv(device,"sync")
             balances(device,"12.00")
             require(not fin(device,"show",transfer)["needsReview"])
+        stage("financial expense with an encrypted receipt and local release")
+        expense = fin("a","--tag","receipt","--date","2026-01-04","expense",left,"0.01")["id"]
+        items = fin("a","list","--tag","receipt","--since","2026-01-04","--until","2026-01-04")["items"]
+        require([row["id"] for row in items]==[expense])
+        receipt = root/"synthetic-receipt"
+        receipt.write_bytes(b"synthetic receipt\x00\xff")
+        def attach(device, *args):
+            return pv(device,"attachment","--module","finance",*args)
+        aid = attach("a","add",expense,receipt).decode().strip()
+        fin("a","disable")
+        require(json.loads(pv("a","modules-release","finance"))["finance"]["reason"]=="unsent_changes")
+        fin("a","enable")
+        pv("a","sync")
+        pv("b","sync")
+        require(fin("b","balance",left)["balance"]=="-12.01")
+        attach("b","get",expense,aid,"--out",root/"receipt-b")
+        require((root/"receipt-b").read_bytes()==receipt.read_bytes())
+        fin("a","disable")
+        host.refuse_media_confirmation = True
+        refused=json.loads(pv("a","modules-release","finance"))["finance"]
+        require(refused=={"status":"skipped","reason":"E_RELEASE_FILE"})
+        require(fin("a","show",expense)["value"]=="0.01")
+        attach("a","get",expense,aid,"--out",root/"retained")
+        require((root/"retained").read_bytes()==receipt.read_bytes())
+        host.refuse_media_confirmation = False
+        result=json.loads(pv("a","modules-release","finance"))["finance"]
+        stage("financial release " + result.get("reason",result["status"]))
+        require(result["status"]=="released")
+        fin("a","enable")
+        attach("a","get",expense,aid,"--out",root/"receipt-a")
+        require((root/"receipt-a").read_bytes()==receipt.read_bytes())
         require(not host.failed)
         return
 

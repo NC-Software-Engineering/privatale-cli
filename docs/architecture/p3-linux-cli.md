@@ -240,3 +240,53 @@ Acceptance of the local CLI/agent phase still requires the full sequential
 regression set and independent review. Do not use these prototypes with real
 keys/journals or treat passing focused tests as Linux key-management security
 certification. Physical-memory/swap/editor-backup erasure is not claimed.
+
+## Financial prototype
+
+An unlocked, enrolled Linux profile selects the finance stream with
+`privatale finance enable`. The first selection on a new device creates an
+empty encrypted module. Use `privatale sync` on both devices to exchange
+changes. The following example uses synthetic names and amounts. Each
+assignment extracts the stable document ID returned by the CLI.
+
+```sh
+left=$(privatale --json finance account Cash --currency EUR --scale 2 | jq -r .id)
+right=$(privatale --json finance account Savings --currency EUR --scale 2 | jq -r .id)
+payment=$(privatale --json finance transfer "$left" "$right" 10 | jq -r .id)
+privatale finance balance "$left"
+privatale finance balance "$right"
+privatale finance show "$payment"
+```
+
+The balances in this example are `-10.00` and `10.00`. Amounts use exact
+decimal strings with the account's currency and scale. Income credits one
+account, expense debits one and transfer links two accounts of the same unit.
+The stable posting ID identifies both sides. Balance reads project the
+currently agreed values from local records. An account can be negative.
+
+After both devices have the initial transfer, run
+`privatale finance correct "$payment" 12 --base "$payment"` on the first
+and the same command with amount 15 on the second before syncing.
+After exchanging changes, `finance show` returns both proposals in
+`heads`, the agreed value `10.00` and `needsReview: true`.
+Choose one reviewed version with
+`privatale finance resolve "$payment" --choose "$choice" --heads "$first,$second"`.
+A stale set of proposals returns `E_CONFLICT`. After syncing, both devices
+apply the choice to both balances. The same correction command renames an
+account using its current agreed version.
+
+Use `privatale finance list --limit 100` for calendar pages and
+`privatale attachment --module finance add "$payment" "$file"` for a receipt.
+The corresponding attachment list and get commands operate on the same
+module. Explicitly disabling the stream keeps local edits queued.
+The synthetic two-agent demonstrations run on Linux with a 64 MiB memlock
+allowance, Python 3 and OpenSSL:
+
+```sh
+bash scripts/check-b32-host.sh --finance
+bash scripts/check-b32-host.sh --finance-bench
+```
+
+The first scenario interrupts the sender after the HTTPS server has stored a
+batch. The second creates 3,000 income postings and measures the complete
+receiver sync round, maximum serialized wire item and sampled locked memory.

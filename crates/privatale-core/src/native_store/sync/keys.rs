@@ -152,9 +152,6 @@ pub(crate) fn open_item(
     Ok(std::mem::take(&mut *body))
 }
 
-// type, schema, rules, in network byte order
-const TEST_RECORD_HEADER: &[u8; 10] = b"PTT1\x00\x01\x00\x01\x00\x01";
-const FINANCE_HEADER: &[u8; 10] = b"PTT1\x00\x02\x00\x01\x00\x01";
 /// The AMK versions a store can open; new items use `version`.
 pub(crate) struct Ring<'a> {
     stream: Option<[u8; 16]>,
@@ -203,7 +200,7 @@ impl<'a> Ring<'a> {
             return Ok(bytes);
         }
         if !bytes.starts_with(b"PTT1") {
-            if self.body_header(c)? == FINANCE_HEADER {
+            if self.codec(c)?.is_some_and(|codec| !codec.accepts_legacy) {
                 return Err(Error::UnsupportedBody);
             }
             return Ok(bytes);
@@ -230,27 +227,28 @@ impl<'a> Ring<'a> {
         bytes.drain(..10);
         Ok(bytes)
     }
-    fn body_header(&self, c: &sync_item_v1::Context) -> Result<&'static [u8], Error> {
+    fn codec(
+        &self,
+        c: &sync_item_v1::Context,
+    ) -> Result<Option<crate::stream_v1::ModuleCodec>, Error> {
         if !matches!(
             c.kind,
             sync_item_v1::Kind::Change | sync_item_v1::Kind::Snapshot
         ) {
-            return Ok(&[]);
+            return Ok(None);
         }
         let Some(stream) = self.stream.filter(|id| id != &c.owner_id) else {
-            return Ok(&[]);
+            return Ok(None);
         };
         let key = self.get(1)?;
-        for label in crate::stream_v1::modules() {
-            if stream == crate::stream_v1::module_id(key, &c.owner_id, label) {
-                return Ok(if label == crate::stream_v1::FINANCE {
-                    FINANCE_HEADER
-                } else {
-                    TEST_RECORD_HEADER
-                });
-            }
-        }
-        Ok(&[])
+        Ok(crate::stream_v1::codecs().find_map(|(label, codec)| {
+            (stream == crate::stream_v1::module_id(key, &c.owner_id, label)).then_some(codec)
+        }))
+    }
+    fn body_header(&self, c: &sync_item_v1::Context) -> Result<&'static [u8], Error> {
+        Ok(self
+            .codec(c)?
+            .map_or(&[][..], |codec| codec.header.as_slice()))
     }
     pub(super) fn body_limit(&self, c: &sync_item_v1::Context) -> Result<usize, Error> {
         Ok(MAX_LARGE_BODY - self.body_header(c)?.len())
@@ -396,6 +394,23 @@ mod typed_read_tests {
         assert_eq!(ring.body_limit(&context).unwrap(), MAX_LARGE_BODY - 10);
         let supported = b"PTT1\0\x01\0\x01\0\x01loro";
         assert_eq!(read(supported).unwrap(), b"loro");
+        let financial_stream =
+            crate::stream_v1::module_id(&first, &owner, crate::stream_v1::FINANCE);
+        let financial = Ring::new(&rotated, 2, &older).in_stream(financial_stream);
+        let fbase = crate::stream_v1::item_base(&rotated, &owner, &financial_stream);
+        let fbody = financial.seal(&context, b"loro").unwrap();
+        assert_eq!(
+            open_item(&fbase, &context, &fbody).unwrap(),
+            [crate::stream_v1::FINANCE_HEADER.as_slice(), b"loro"].concat()
+        );
+        assert_eq!(financial.open(&context, &fbody).unwrap(), b"loro");
+        for wrong in [supported.as_slice(), b"loro".as_slice()] {
+            assert!(
+                financial
+                    .open(&context, &seal_item(&fbase, &context, wrong).unwrap())
+                    .is_err()
+            );
+        }
         let main = Ring::new(&rotated, 2, &older).in_stream(owner);
         assert_eq!(
             main.open(&context, &main.seal(&context, supported).unwrap()),
