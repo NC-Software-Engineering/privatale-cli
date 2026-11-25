@@ -352,6 +352,11 @@ the way:
   decoded ciphertext bytes in them, is `413 envelope_limit` and stores nothing;
   the limits count only envelopes that are not retired (§6.2), and a request
   that only repeats stored envelopes is `204` even at a limit.
+  The initial recovery envelope (version 1) is unique per owner across all
+  writers. New registrations use the 300-byte PTR1 frame and the envelope ID
+  as recipient ID. Concurrent independent initial registrations return one
+  success and one `409 envelope_conflict`. An exact replay succeeds. Existing
+  stored envelopes remain readable, including historical registrations.
 - `GET /keys/v1/envelopes?deviceId=&minKeyVersion=` returns the caller device's
   envelopes and the recovery envelopes with `keyVersion >= minKeyVersion`, in
   ascending `keyVersion`, at most 1000. A client that receives 1000 asks again

@@ -949,6 +949,21 @@ impl MemoryServer {
                         body: vec![],
                     });
                 }
+                let initial = |e: &Envelope| e.recipient_type == "recovery" && e.key_version == 1;
+                let mut roots = missing.iter().filter(|e| initial(e));
+                if let Some(e) = roots.next() {
+                    if roots.next().is_some() || live.values().any(initial) {
+                        return Err(fail(409, "envelope_conflict"));
+                    }
+                    let frame =
+                        b64_decode(&e.ciphertext).map_err(|_| fail(400, "invalid_request"))?;
+                    if e.envelope_id != e.recipient_id
+                        || frame.len() != 300
+                        || !frame.starts_with(b"PTR1")
+                    {
+                        return Err(fail(400, "invalid_request"));
+                    }
+                }
                 let mut next = live;
                 for e in missing.into_iter().filter(|e| !retired(e)) {
                     next.insert(e.envelope_id.clone(), e);

@@ -2107,18 +2107,18 @@ fn envelope_set_is_bounded<H: Harness>(h: &mut H) -> Outcome {
     let mut a = device(h, 11);
     let recipient = uuid_string(&crate::uuid().expect("entropy"));
     let heavy: Vec<_> = (0..305)
-        .map(|_| limit_envelope(1, "recovery", &recipient, 4096))
+        .map(|_| limit_envelope(2, "recovery", &recipient, 4096))
         .collect();
     put_all(&mut a, &heavy)?;
     ensure!(
-        a.put_envelopes(vec![limit_envelope(1, "recovery", &recipient, 4096)])
+        a.put_envelopes(vec![limit_envelope(2, "recovery", &recipient, 4096)])
             == Err(SyncError::EnvelopeLimit),
         "byte limit not enforced"
     );
     ensure!(
         a.put_envelopes(vec![
             heavy[0].clone(),
-            limit_envelope(1, "recovery", &recipient, 900)
+            limit_envelope(2, "recovery", &recipient, 900)
         ]) == Err(SyncError::EnvelopeLimit),
         "a request over the limit partially stored"
     );
@@ -2127,18 +2127,18 @@ fn envelope_set_is_bounded<H: Harness>(h: &mut H) -> Outcome {
     let stored = a.envelopes(1).map_err(|e| format!("{e:?}"))?.len();
     ensure!(stored == 305, "{stored} stored at the byte limit");
     ensure!(
-        a.put_envelopes(vec![limit_envelope(1, "recovery", &recipient, 4097)])
+        a.put_envelopes(vec![limit_envelope(2, "recovery", &recipient, 4097)])
             == Err(SyncError::InvalidRequest),
         "a ciphertext above 4096 bytes accepted"
     );
     // The count limit: 2000 small envelopes fit, the next does not.
     let mut b = device(h, 12);
     let small: Vec<_> = (0..2000)
-        .map(|_| limit_envelope(1, "recovery", &recipient, 1))
+        .map(|_| limit_envelope(2, "recovery", &recipient, 1))
         .collect();
     put_all(&mut b, &small)?;
     ensure!(
-        b.put_envelopes(vec![limit_envelope(1, "recovery", &recipient, 1)])
+        b.put_envelopes(vec![limit_envelope(2, "recovery", &recipient, 1)])
             == Err(SyncError::EnvelopeLimit),
         "count limit not enforced"
     );
@@ -2162,7 +2162,7 @@ fn revoked_devices_envelopes_are_retired<H: Harness>(h: &mut H) -> Outcome {
     put_all(&mut a, &full)?;
     let recovery = uuid_string(&crate::uuid().expect("entropy"));
     ensure!(
-        a.put_envelopes(vec![limit_envelope(1, "recovery", &recovery, 1)])
+        a.put_envelopes(vec![limit_envelope(2, "recovery", &recovery, 1)])
             == Err(SyncError::EnvelopeLimit),
         "the limit was not reached"
     );
@@ -2174,10 +2174,10 @@ fn revoked_devices_envelopes_are_retired<H: Harness>(h: &mut H) -> Outcome {
     // so no token serves the whole scenario.
     a = device(h, 13);
     a.account().map_err(|e| format!("{e:?}"))?;
-    a.put_envelopes(vec![limit_envelope(1, "recovery", &recovery, 1)])
+    a.put_envelopes(vec![limit_envelope(2, "recovery", &recovery, 1)])
         .map_err(|e| format!("a revoked device's envelopes still count: {e:?}"))?;
     let more: Vec<_> = (0..1998)
-        .map(|_| limit_envelope(1, "recovery", &recovery, 1))
+        .map(|_| limit_envelope(2, "recovery", &recovery, 1))
         .collect();
     put_all(&mut a, &more)?;
     Ok(())
@@ -2204,7 +2204,7 @@ fn declared_key_versions_retire_device_envelopes<H: Harness>(h: &mut H) -> Outco
     put_all(&mut a, &for_b)?;
     put_all(&mut a, &for_c)?;
     let recovery = uuid_string(&crate::uuid().expect("entropy"));
-    let more = || limit_envelope(1, "recovery", &recovery, 1);
+    let more = || limit_envelope(2, "recovery", &recovery, 1);
     ensure!(
         a.put_envelopes(vec![more()]) == Err(SyncError::EnvelopeLimit),
         "the limit was not reached"
@@ -2228,9 +2228,9 @@ fn declared_key_versions_retire_device_envelopes<H: Harness>(h: &mut H) -> Outco
         a.put_envelopes(vec![more()]) == Err(SyncError::EnvelopeLimit),
         "more than b's declared envelopes were retired"
     );
-    // Above version 1 only device envelopes are listed (the recovery ones are v1).
+    // Above version 2 only device envelopes are listed.
     let left: Vec<u32> = b
-        .envelopes(2)
+        .envelopes(3)
         .map_err(|e| format!("{e:?}"))?
         .into_iter()
         .filter(|e| e.recipient_type == "device")
@@ -2243,12 +2243,12 @@ fn declared_key_versions_retire_device_envelopes<H: Harness>(h: &mut H) -> Outco
         left.first()
     );
     let c_left = c
-        .envelopes(2)
+        .envelopes(3)
         .map_err(|e| format!("{e:?}"))?
         .into_iter()
         .filter(|e| e.recipient_type == "device")
         .count();
-    ensure!(c_left == 999, "c's envelopes retired: {c_left} left");
+    ensure!(c_left == 998, "c's envelopes retired: {c_left} left");
     // A retired id is forgotten: storing it again with other content is no conflict.
     let mut reused = for_b[0].clone();
     reused.ciphertext = super::wire::b64_encode(b"other");
