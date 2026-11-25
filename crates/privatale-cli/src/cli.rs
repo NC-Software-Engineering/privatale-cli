@@ -210,6 +210,10 @@ enum Action {
     ModulesRelease {
         #[arg(long, conflicts_with = "modules")]
         all: bool,
+        #[arg(long,conflicts_with_all=["all","sizes"],requires="modules")]
+        sync: bool,
+        #[arg(long,conflicts_with_all=["all","modules"])]
+        sizes: bool,
         modules: Vec<String>,
     },
     /// Включи test-record. След освобождаване възстанови записите и файловете от сървъра.
@@ -723,9 +727,21 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             r.module = module;
             fmt.emit(request(&p, r)?, true)
         }
-        Action::ModulesRelease { all, modules } => {
+        Action::ModulesRelease {
+            all,
+            sync,
+            sizes,
+            modules,
+        } => {
             let mut r = Request::new("modules-release");
-            r.choice = if all {
+            r.choice = if sync {
+                if modules.len() != 1 {
+                    return Err("E_USAGE");
+                }
+                "sync-one"
+            } else if sizes {
+                "sizes"
+            } else if all {
                 "all"
             } else if modules.is_empty() {
                 "list"

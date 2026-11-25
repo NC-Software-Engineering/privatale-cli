@@ -27,6 +27,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import sqlite3
 import ssl
 import subprocess
@@ -880,26 +881,52 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         aid = attach("a","add",expense,receipt).decode().strip()
         fin("a","disable")
         require(json.loads(pv("a","modules-release","finance"))["finance"]["reason"]=="unsent_changes")
-        fin("a","enable")
-        pv("a","sync")
-        pv("b","sync")
-        require(fin("b","balance",left)["balance"]=="-12.01")
-        attach("b","get",expense,aid,"--out",root/"receipt-b")
-        require((root/"receipt-b").read_bytes()==receipt.read_bytes())
-        fin("a","disable")
+        preview=json.loads(pv("a","modules-release","--sizes"))
+        require(set(preview)=={"finance"} and preview["finance"]["localBytes"]>receipt.stat().st_size)
+        # Stop just this fixture's listening socket. Keep the same bridge state
+        # and restore the same TLS endpoint after the offline attempt.
+        host.shutdown()
+        thread.join()
+        host.server_close()
+        try:
+            unavailable=json.loads(pv("a","modules-release","--sync","finance"))["finance"]
+            require(unavailable["status"]=="skipped" and fin("a","show",expense)["value"]=="0.01")
+        finally:
+            listener=socket.socket(host.address_family,host.socket_type)
+            host.socket=tls.wrap_socket(listener,server_side=True)
+            host.server_bind()
+            host.server_activate()
+            thread=threading.Thread(target=host.serve_forever)
+            thread.start()
+            stack.callback(thread.join)
+            stack.callback(host.shutdown)
+        host.fail_stream_list=True
+        refused=json.loads(pv("a","modules-release","--sync","finance"))["finance"]
+        require(refused["status"]=="skipped" and fin("a","show",expense)["value"]=="0.01")
+        host.fail_stream_list=False
         host.refuse_media_confirmation = True
-        refused=json.loads(pv("a","modules-release","finance"))["finance"]
-        require(refused=={"status":"skipped","reason":"E_RELEASE_FILE"})
+        refused=json.loads(pv("a","modules-release","--sync","finance"))["finance"]
+        require(refused["status"]=="skipped")
         require(fin("a","show",expense)["value"]=="0.01")
         attach("a","get",expense,aid,"--out",root/"retained")
         require((root/"retained").read_bytes()==receipt.read_bytes())
         host.refuse_media_confirmation = False
-        result=json.loads(pv("a","modules-release","finance"))["finance"]
+        result=json.loads(pv("a","modules-release","--sync","finance"))["finance"]
         stage("financial release " + result.get("reason",result["status"]))
         require(result["status"]=="released")
+        require("finance" not in json.loads(pv("a","sync")).get("modules",{}))
+        pv("b","sync")
+        require(fin("b","balance",left)["balance"]=="-12.01")
+        attach("b","get",expense,aid,"--out",root/"receipt-b")
+        require((root/"receipt-b").read_bytes()==receipt.read_bytes())
         fin("a","enable")
         attach("a","get",expense,aid,"--out",root/"receipt-a")
         require((root/"receipt-a").read_bytes()==receipt.read_bytes())
+        fin("a","disable")
+        host.refuse_media_confirmation=True
+        reconfirm=json.loads(pv("a","modules-release","--sync","finance"))["finance"]
+        require(reconfirm=={"status":"skipped","reason":"E_RELEASE_FILE"})
+        require(fin("a","show",expense)["value"]=="0.01")
         require(not host.failed)
         return
 

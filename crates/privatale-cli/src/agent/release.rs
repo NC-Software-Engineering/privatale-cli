@@ -187,7 +187,10 @@ pub(super) fn group(
 ) -> Result<Reply> {
     use privatale_core::stream_v1::modules;
     let selected: Vec<String> = serde_json::from_str(body).safe("E_PROTOCOL")?;
-    if !matches!(mode, "list" | "all" | "selected") || (mode == "selected") == selected.is_empty() {
+    if !matches!(mode, "list" | "sizes" | "all" | "selected" | "sync-one")
+        || matches!(mode, "selected" | "sync-one") == selected.is_empty()
+        || (mode == "sync-one" && selected.len() != 1)
+    {
         return Err("E_PROTOCOL");
     }
     if selected
@@ -198,15 +201,16 @@ pub(super) fn group(
     }
     let mut results = serde_json::Map::new();
     for label in modules() {
-        if mode == "selected" && !selected.iter().any(|name| name == label) {
+        if !selected.is_empty() && !selected.iter().any(|name| name == label) {
             continue;
         }
-        let result = match group_member(p, c, a, label, mode != "list") {
+        let listing = matches!(mode, "list" | "sizes");
+        let mut result = match group_member(p, c, a, label, !listing, mode == "sync-one") {
             Ok(Some(status)) => serde_json::json!({"status":status}),
-            Ok(None) if mode != "selected" => continue,
+            Ok(None) if selected.is_empty() => continue,
             Ok(None) => serde_json::json!({"status":"skipped","reason":"not_disabled_here"}),
             Err(reason)
-                if mode == "list"
+                if listing
                     && !matches!(
                         reason,
                         "unsent_changes"
@@ -219,6 +223,9 @@ pub(super) fn group(
             }
             Err(reason) => serde_json::json!({"status":"skipped","reason":reason}),
         };
+        if mode == "sizes" {
+            result["localBytes"] = local_bytes(&p.root().join("modules").join(label), 0)?.into();
+        }
         results.insert(label.into(), result);
     }
     Ok(Reply::success(
@@ -226,12 +233,32 @@ pub(super) fn group(
     ))
 }
 
+fn local_bytes(dir: &std::path::Path, depth: u8) -> Result<u64> {
+    if depth > 8 {
+        return Err("E_PATH");
+    }
+    privatale_sync::secure::existing_directory(dir)?;
+    let mut total = 0u64;
+    for entry in fs::read_dir(dir).safe("E_PATH")? {
+        let path = entry.safe("E_PATH")?.path();
+        let metadata = fs::symlink_metadata(&path).safe("E_PATH")?;
+        let length = if metadata.is_dir() {
+            local_bytes(&path, depth + 1)?
+        } else {
+            privatale_sync::secure::inspect_file(&path)?;
+            metadata.len()
+        };
+        total = total.checked_add(length).ok_or("E_LIMIT")?;
+    }
+    Ok(total)
+}
 fn group_member(
     p: &Paths,
     c: &Config,
     a: &mut Active,
     label: &str,
     execute: bool,
+    sync_pending: bool,
 ) -> Result<Option<&'static str>> {
     let mut store = match module_store(p, c, a, label, false) {
         Err("E_NOT_FOUND" | "E_MODULE_RELEASED") => return Ok(None),
@@ -246,18 +273,19 @@ fn group_member(
     if store.sync_selected().safe("E_STORE")? {
         return Ok(None);
     }
-    if store.has_outgoing().safe("E_STORE")? {
+    if !sync_pending && store.has_outgoing().safe("E_STORE")? {
         return Err("unsent_changes");
     }
     let dir = p.root().join("modules").join(label);
     let media = crate::media::Media::open(&dir)?;
-    if media.release_inventory().safe("E_STORE")?.is_none() {
+    if !sync_pending && media.release_inventory().safe("E_STORE")?.is_none() {
         return Err("E_RELEASE_MEDIA_PENDING");
     }
-    if store
-        .release_position(|| Ok(true))
-        .safe("E_STORE")?
-        .is_none()
+    if !sync_pending
+        && store
+            .release_position(|| Ok(true))
+            .safe("E_STORE")?
+            .is_none()
     {
         return Err("E_RELEASE_PENDING");
     }

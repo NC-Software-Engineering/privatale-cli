@@ -44,3 +44,10 @@ bash scripts/check-b32-host.sh --integration
 python3 scripts/check-sync-boundary.py
 python3 scripts/check-public-source.py
 ```
+
+For a paused module, `modules-release --sizes` previews local file bytes.
+The group operation skips pending changes. The explicit single-module command
+`modules-release --sync finance` exchanges the paused stream once, checks
+the uploaded receipts, then frees its local files if the final transaction
+confirms the same state. Inspect the returned per-module status and reason.
+A successful release leaves the module paused until the user enables it.
