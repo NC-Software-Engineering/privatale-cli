@@ -848,6 +848,15 @@ impl<E: Exchange> Engine<'_, E> {
         Ok(())
     }
 
+    /// Refresh account keys without reading or writing the paused journal on the server.
+    pub fn keys_only(&mut self) -> Result<Summary, Failure> {
+        self.fetch_keys()?;
+        Ok(Summary {
+            cursor: store_err(self.store.cursor())?,
+            ..Summary::default()
+        })
+    }
+
     /// Push, pull, purge what spent 30 days in the trash, compact, make the
     /// epochs of waiting forget requests (after the pull, so they cover what
     /// this device has seen, sync-v1 §5.7), then

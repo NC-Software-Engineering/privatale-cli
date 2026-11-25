@@ -136,6 +136,10 @@ enum Action {
     },
     /// Един sync кръг: изпращане, изтегляне и прилагане (агентът трябва да е отключен).
     Sync,
+    /// Спри обмена на дневника в този профил.
+    JournalDisable,
+    /// Възобнови обмена на дневника.
+    JournalEnable,
     /// Създай локален тестов запис за проверка на модулната синхронизация.
     #[command(hide = true)]
     TestRecordAdd {
@@ -513,6 +517,8 @@ pub fn run() -> Result<()> {
             true,
         ),
         Action::TestRecordEnable => emit(request(&p, Request::new("test-record-enable"))?, true),
+        Action::JournalDisable => emit(request(&p, Request::new("journal-disable"))?, true),
+        Action::JournalEnable => emit(request(&p, Request::new("journal-enable"))?, true),
         Action::TestRecordDisable => emit(request(&p, Request::new("test-record-disable"))?, true),
         Action::TestRecordShow { id } => {
             crate::id(&id)?;

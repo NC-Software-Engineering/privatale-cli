@@ -407,6 +407,14 @@ fn dispatch(
     }
     let a = active.as_mut().ok_or("E_LOCKED")?;
     let result = match r.op.as_str() {
+        "journal-enable" | "journal-disable" => {
+            if a.store.is_local() {
+                return Err("E_NO_ACCOUNT");
+            }
+            let selected = r.op == "journal-enable";
+            a.store.set_sync_selected(selected).safe("E_STORE")?;
+            Reply::success(if selected { "enabled" } else { "disabled" }.into())
+        }
         "list" => {
             let mut rows = Vec::new();
             for id in a.store.document_ids(10000).safe("E_STORE")? {
@@ -838,7 +846,8 @@ fn dispatch(
                     let module_dir = p.root().join("modules").join(label);
                     let module_exists = module_dir.try_exists().safe("E_PATH")?;
                     // Main always uses its backwards-compatible v1 alias.
-                    let summary = crate::sync_engine::Engine {
+                    let selected = a.store.sync_selected().safe("E_STORE")?;
+                    let mut engine = crate::sync_engine::Engine {
                         dir: &p.store(),
                         owner: c.owner,
                         store: &mut a.store,
@@ -850,9 +859,13 @@ fn dispatch(
                             .last_trash_check
                             .is_none_or(|t| t.elapsed() >= TRASH_CHECK),
                         media: Some(&media),
-                    }
-                    .round();
-                    if summary.is_ok() {
+                    };
+                    let summary = if selected {
+                        engine.round()
+                    } else {
+                        engine.keys_only()
+                    };
+                    if selected && summary.is_ok() {
                         a.last_trash_check = Some(Instant::now());
                     }
                     let module_result = if module_exists
@@ -1069,6 +1082,8 @@ fn attachment(
         // Download only what is not stored here; that needs the account.
         let mut client = if media.has(id, m.blob_id) {
             None
+        } else if !a.store.sync_selected().safe("E_STORE")? {
+            return Err("E_MEDIA_MISSING");
         } else {
             let account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
             Some(crate::account::client(

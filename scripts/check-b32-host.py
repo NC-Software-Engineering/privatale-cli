@@ -134,6 +134,9 @@ def pending_state(root, profile):
 
 
 def scenario(root, stack, cli, bridge_path, stage, legacy=None):
+    selection = legacy == "--selection"
+    if selection:
+        legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
     tokens = {p: secrets.token_hex(24) for p in ("a", "b")}
@@ -230,6 +233,40 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
+
+    if selection:
+        stage("paused journal after restart and independent profile locks")
+        host.v2 = True
+        pv("a", "journal-disable")
+        doc = record_id("a", "add", "--date", "2026-11-26", stdin=b"queued journal")
+        module = record_id("a", "test-record-add", "2026-11-26")
+        pv("a", "lock")
+        pv("a", "show", doc, error=b"E_LOCKED")
+        journal("b", [])
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        offset = len(host.paths)
+        summary = json.loads(pv("a", "sync"))
+        paths = host.paths[offset:]
+        require(summary["main"]["pushed"] == 0 and summary["modules"]["test-record"]["pushed"] == 1)
+        require(not any(path.startswith(("/sync/v1/", "/blobs/v1/")) for path in paths))
+        require("/keys/v1/envelopes" in paths and "/devices/v1/binding" in paths)
+        for agent in agents.values():
+            status = Path(f"/proc/{agent.pid}/status").read_text()
+            locked = int(re.search(r"^VmLck:\s+(\d+) kB", status, re.M).group(1))
+            require(0 < locked <= 65536)
+        pv("b", "sync")
+        journal("b", [])
+        require(b"queued journal" in pv("a", "show", doc))
+        pv("a", "journal-enable")
+        require(json.loads(pv("a", "sync"))["main"]["pushed"] == 1)
+        require(json.loads(pv("a", "sync"))["main"]["pushed"] == 0)
+        require(json.loads(pv("b", "sync"))["applied"] == 1)
+        require(pv("b", "show", doc) == pv("a", "show", doc))
+        require(json.loads(pv("a", "test-record-show", module))["body"] == "test-record")
+        require(not host.failed)
+        return
 
     if legacy:
         stage("historical journal client against shared log quota")
@@ -557,6 +594,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--selection"]:
+        print("PASS: paused journal restart, account key exchange, module delivery and profile isolation")
+        return 0
     if len(sys.argv) == 4:
         print("PASS: historical CLI journal isolation, shared quota refusal and durable retry")
         return 0
