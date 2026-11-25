@@ -193,7 +193,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     def pv(profile, *args, stdin=b"", error=None, expect_upgrade_warning=None):
         result = run([*commands[profile], *args], input=stdin)
         if expect_upgrade_warning is not None:
-            warning = "обновете всички устройства, които използват test-record".encode()
+            label = args[args.index("--module") + 1] if "--module" in args else "test-record"
+            warning = f"обновете всички устройства, които използват {label}.".encode()
             require((warning in result.stderr) == expect_upgrade_warning)
         if error is None:
             require(result.returncode == 0)
@@ -260,7 +261,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         stage("three independent selections and mixed group release")
         host.v2 = True
         labels = ["test-record", "test-record-2", "test-record-3"]
-        docs = {label: record_id("a", "test-record-add", "2026-11-26", "--module", label)
+        docs = {label: record_id("a", "test-record-add", "2026-11-26", "--module", label, expect_upgrade_warning=True)
                 for label in labels}
         require(set(json.loads(pv("a", "sync"))["modules"]) == set(labels))
         for label in labels[:2]:

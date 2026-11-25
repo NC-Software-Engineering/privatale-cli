@@ -500,7 +500,7 @@ pub fn run() -> Result<()> {
             date,
             with_file,
         } => {
-            warn_test_record();
+            warn_test_record(&module);
             let mut r = Request::new(if with_file {
                 "test-record-add-with-file"
             } else {
@@ -558,7 +558,7 @@ pub fn run() -> Result<()> {
             revision,
         } => {
             crate::id(&id)?;
-            warn_test_record();
+            warn_test_record(&module);
             let mut r = Request::new("test-record-edit");
             r.id = id;
             r.revision = Some(revision);
@@ -567,8 +567,10 @@ pub fn run() -> Result<()> {
             emit(request(&p, r)?, true)
         }
         Action::Sync => {
-            if p.root().join("modules/test-record").exists() {
-                warn_test_record();
+            for &module in privatale_core::stream_v1::TEST_MODULES {
+                if p.root().join("modules").join(module).exists() {
+                    warn_test_record(module);
+                }
             }
             emit(request(&p, Request::new("sync"))?, true)
         }
@@ -916,9 +918,12 @@ fn check(r: &Reply) -> Result<()> {
         _ => "E_AGENT",
     })
 }
-fn warn_test_record() {
+fn warn_test_record(module: &str) {
+    if !privatale_core::stream_v1::TEST_MODULES.contains(&module) {
+        return;
+    }
     eprintln!(
-        "Преди запис или синхронизация обновете всички устройства, които използват test-record. След първия типизиран запис по-стар клиент може да спре да прилага промените в този поток."
+        "Преди запис или синхронизация обновете всички устройства, които използват {module}. След първия типизиран запис по-стар клиент може да спре да прилага промените в този поток."
     );
 }
 
