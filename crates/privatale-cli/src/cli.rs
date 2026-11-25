@@ -396,7 +396,34 @@ fn paths(a: &Args) -> Result<Paths> {
     Ok(p)
 }
 pub fn run() -> Result<()> {
-    let a = match Args::try_parse() {
+    run_parsed(Args::try_parse(), false)
+}
+
+pub fn run_contacts() -> Result<()> {
+    use clap::{CommandFactory, FromArgMatches};
+    let shared = Args::command();
+    let commands = shared
+        .get_subcommands()
+        .filter(|cmd| {
+            matches!(
+                cmd.get_name(),
+                "agent" | "account" | "unlock" | "lock" | "status" | "contacts" | "sync"
+            )
+        })
+        .cloned();
+    let parsed = clap::Command::new("privatecon")
+        .version(env!("CARGO_PKG_VERSION"))
+        .about("Linux contacts client")
+        .subcommand_required(true)
+        .args(shared.get_arguments().cloned())
+        .subcommands(commands)
+        .try_get_matches()
+        .and_then(|matches| Args::from_arg_matches(&matches));
+    run_parsed(parsed, true)
+}
+
+fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: bool) -> Result<()> {
+    let a = match parsed {
         Ok(a) => a,
         Err(e) => {
             if matches!(
@@ -696,11 +723,17 @@ pub fn run() -> Result<()> {
         Action::Sync => {
             let target = crate::agent::link::effective(&p)?;
             for module in privatale_core::stream_v1::modules() {
-                if target.root().join("modules").join(module).exists() {
+                if (!contacts_only || module == privatale_core::stream_v1::CONTACTS)
+                    && target.root().join("modules").join(module).exists()
+                {
                     warn_test_record(module);
                 }
             }
-            fmt.emit(request(&p, Request::new("sync"))?, true)
+            let mut r = Request::new("sync");
+            if contacts_only {
+                r.choice = "contacts".into();
+            }
+            fmt.emit(request(&p, r)?, true)
         }
         Action::Lock => fmt.emit(request(&p, Request::new("lock"))?, true),
         Action::Status => fmt.emit(request(&p, Request::new("status"))?, true),

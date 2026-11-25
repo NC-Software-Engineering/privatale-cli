@@ -950,7 +950,12 @@ fn dispatch(
                 "sync" => {
                     let media = crate::media::Media::open(&p.root())?;
                     // Main always uses its backwards-compatible v1 alias.
-                    let selected = a.store.sync_selected().safe("E_STORE")?;
+                    let contacts_only = match r.choice.as_str() {
+                        "" => false,
+                        "contacts" => true,
+                        _ => return Err("E_PROTOCOL"),
+                    };
+                    let selected = !contacts_only && a.store.sync_selected().safe("E_STORE")?;
                     let mut engine = crate::sync_engine::Engine {
                         dir: &p.store(),
                         owner: c.owner,
@@ -984,6 +989,9 @@ fn dispatch(
                             ))
                     ) {
                         for label in privatale_core::stream_v1::modules() {
+                            if contacts_only && label != privatale_core::stream_v1::CONTACTS {
+                                continue;
+                            }
                             let result = sync_module(label, p, c, a, &mut client, now_ms()? / 1000);
                             match result {
                                 Ok(Some(summary)) => {

@@ -36,16 +36,18 @@ cargo=cargo
 if ! command -v cargo >/dev/null && [[ -x ${HOME:-}/.cargo/bin/cargo ]]; then
     cargo=$HOME/.cargo/bin/cargo
 fi
+binary=privatale
+if [[ ${1:-} == --privatecon ]]; then binary=privatecon; fi
 profile=debug
 build_flags=()
-if [[ ${1:-} == --finance || ${1:-} == --finance-bench || ${1:-} == --contacts || ${1:-} == --contact-links ]]; then
+if [[ ${1:-} == --finance || ${1:-} == --finance-bench || ${1:-} == --contacts || ${1:-} == --contact-links || ${1:-} == --privatecon ]]; then
     profile=release
     build_flags+=(--release)
 fi
-if ! { "$cargo" build "${build_flags[@]}" --locked --target-dir "$repo/target" -p privatale-cli --bin privatale &&
+if ! { "$cargo" build "${build_flags[@]}" --locked --target-dir "$repo/target" -p privatale-cli --bin "$binary" &&
        "$cargo" build "${build_flags[@]}" --locked --target-dir "$repo/target" -p privatale-sync --example b32-memory-server; } >/dev/null 2>&1; then
     echo 'FAIL: could not build the host CLI and MemoryServer example' >&2
     exit 1
 fi
-exec python3 -I scripts/check-b32-host.py "$repo/target/$profile/privatale" \
+exec python3 -I scripts/check-b32-host.py "$repo/target/$profile/$binary" \
     "$repo/target/$profile/examples/b32-memory-server" "$@"

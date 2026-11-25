@@ -316,3 +316,14 @@ decision. A sync on the sender and then the receiver distributes that choice.
 Run `bash scripts/check-b32-host.sh --contacts` for the synthetic two-profile
 scenario, including a killed agent during pull, offline reads after restart,
 a stale decision and final convergence.
+
+Build the standalone Linux client with `cargo build --release --locked -p
+privatale-cli --bin privatecon`. Use `privatecon account`, `agent`, `unlock`,
+`lock`, `status`, `contacts` and `sync` with the same profile options.
+Its sync command exchanges account keys and the selected contacts stream.
+Profile identity still uses the shared main database. For a directed link
+between two synthetic contacts use `privatecon contacts link SOURCE TARGET`.
+After sync, `contacts show SOURCE` reports the target ID and its local state.
+`contacts unlink SOURCE TARGET` removes the relationship. Deleting the target
+keeps the source and its link visible with status `deleted`.
+Run `bash scripts/check-b32-host.sh --privatecon` for the standalone demo.

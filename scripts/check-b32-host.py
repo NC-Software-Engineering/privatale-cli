@@ -167,7 +167,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
-    relations = legacy == "--contact-links"
+    standalone = legacy == "--privatecon"
+    relations = legacy == "--contact-links" or standalone
     contacts = legacy == "--contacts" or relations
     finance = legacy in ("--finance", "--finance-bench")
     bench = legacy == "--finance-bench"
@@ -431,7 +432,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         if relations:
             stage("contact relationships across two profiles")
             for device in tokens:
-                pv(device,"journal-disable")
+                if not standalone:
+                    pv(device,"journal-disable")
                 contact(device,"enable")
             person, other = [contact("a","create",value=name)["id"] for name in ("Casey Example","Riley Example")]
             def exchange(sender, receiver):
@@ -451,6 +453,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                 row=contact(device,"show",person)
                 require(row["links"]=={other:"deleted"} and not row["deleted"])
                 require(contact(device,"show",other)["deleted"])
+            if standalone:
+                require(run([*commands["a"],"add"]).returncode != 0)
+                require(not any(path.startswith(("/sync/v1/","/blobs/v1/")) and path!="/sync/v1/account" for path in host.paths))
             require(not host.failed)
             return
 
@@ -1066,6 +1071,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--privatecon"]:
+        print("PASS: standalone contacts on two profiles without journal traffic")
+        return 0
     if sys.argv[3:] == ["--contact-links"]:
         print("PASS: contact link, unlink and deleted target on two profiles")
         return 0
