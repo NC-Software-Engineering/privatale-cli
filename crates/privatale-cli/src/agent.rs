@@ -38,6 +38,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 mod allocation;
+mod finance;
 pub(crate) mod link;
 mod rebuild;
 mod release;
@@ -501,6 +502,7 @@ fn dispatch(
             a.store.set_sync_selected(selected).safe("E_STORE")?;
             Reply::success(if selected { "enabled" } else { "disabled" }.into())
         }
+        "finance" => finance::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
         "calendar" => {
             let query: crate::calendar::Calendar = serde_json::from_str(&r.body).safe("E_USAGE")?;
             Reply::success(query.page(&a.store)?)

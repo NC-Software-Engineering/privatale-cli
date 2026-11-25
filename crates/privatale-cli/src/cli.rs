@@ -59,6 +59,13 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Сметки, преводи и преглед на конкурентни поправки.
+    Finance {
+        #[command(subcommand)]
+        action: crate::finance::Command,
+        #[arg(long)]
+        date: Option<String>,
+    },
     /// Създаване или изрично възстановяване на локален профил.
     Profile {
         #[command(subcommand)]
@@ -561,6 +568,23 @@ pub fn run() -> Result<()> {
             start(&p, 900)?;
             fmt.emit(request(&p, r)?, true)
         }
+        Action::Finance { action, date } => {
+            let mut r = Request::new("finance");
+            r.date = match date {
+                Some(d) => d,
+                None => today()?,
+            };
+            r.body = serde_json::to_string(&action).safe("E_PROTOCOL")?;
+            if !matches!(
+                action,
+                crate::finance::Command::Show { .. }
+                    | crate::finance::Command::Balance { .. }
+                    | crate::finance::Command::List(_)
+            ) {
+                warn_test_record("finance");
+            }
+            fmt.emit(request(&p, r)?, true)
+        }
         Action::TestRecordAdd {
             module,
             date,
@@ -636,7 +660,7 @@ pub fn run() -> Result<()> {
         }
         Action::Sync => {
             let target = crate::agent::link::effective(&p)?;
-            for &module in privatale_core::stream_v1::TEST_MODULES {
+            for module in privatale_core::stream_v1::modules() {
                 if target.root().join("modules").join(module).exists() {
                     warn_test_record(module);
                 }
@@ -1042,12 +1066,15 @@ fn check(r: &Reply) -> Result<()> {
         "E_INPUT_CHANGED" => "E_INPUT_CHANGED",
         "E_LIMIT" => "E_LIMIT",
         "E_MEMLOCK_LIMIT" => "E_MEMLOCK_LIMIT",
+        "E_FINANCE" => "E_FINANCE",
+        "E_MONEY" => "E_MONEY",
+        "E_CURRENCY" => "E_CURRENCY",
         "E_COMMAND" => "E_COMMAND",
         _ => "E_AGENT",
     })
 }
 fn warn_test_record(module: &str) {
-    if !privatale_core::stream_v1::TEST_MODULES.contains(&module) {
+    if !privatale_core::stream_v1::modules().any(|m| m == module) {
         return;
     }
     eprintln!(
@@ -1073,6 +1100,31 @@ impl Format {
                 "record",
                 &["id", "date", "revision", "deleted", "needsReview", "text"],
             ),
+            Action::Finance { action, .. } => match action {
+                crate::finance::Command::List(_) => (
+                    "list",
+                    &["id", "date", "revision", "deleted", "needsReview"],
+                ),
+                crate::finance::Command::Balance { .. } => {
+                    ("record", &["account", "balance", "currency", "scale"])
+                }
+                crate::finance::Command::Enable | crate::finance::Command::Disable => {
+                    ("record", &["enabled"])
+                }
+                _ => (
+                    "record",
+                    &[
+                        "id",
+                        "revision",
+                        "date",
+                        "header",
+                        "value",
+                        "agreedVersion",
+                        "heads",
+                        "needsReview",
+                    ],
+                ),
+            },
             Action::Status => ("status", &["status"]),
             _ => ("result", &["result"]),
         };

@@ -73,6 +73,7 @@ def tls_files(root):
 
 class Host(HTTPServer):
     v2 = False
+    finance = False
 
     def handle_error(self, request, client_address):
         self.failed = True
@@ -100,6 +101,14 @@ class Handler(BaseHTTPRequestHandler):
             host.bridge.stdin.flush()
             status, payload = json.loads(host.bridge.stdout.readline())
             response = bytes(payload)
+            if host.finance and status == 200 and path.startswith("/sync/v2/") and path.endswith("/push"):
+                items = json.loads(body)["items"]
+                host.max_wire = max(host.max_wire, *(len(json.dumps(it, separators=(",", ":")).encode()) for it in items))
+                host.fin_results.extend(json.loads(response)["results"])
+                if host.crash_after_push is not None:
+                    host.crash_after_push.kill()
+                    host.crash_after_push = None
+                    return
             if self.command == "POST" and path == "/sync/v1/snapshot" and status == 200 and host.watch_initial:
                 reply = json.loads(response)
                 host.initial_replies.append((reply["itemId"], reply["seq"], reply["status"]))
@@ -145,10 +154,12 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
+    finance = legacy in ("--finance", "--finance-bench")
+    bench = legacy == "--finance-bench"
     calendar = legacy == "--calendar"
     link = legacy == "--link"
     replay = legacy == "--confirm-retry"
-    if selection or stale_module or three or replay or link or calendar:
+    if selection or stale_module or three or replay or link or calendar or finance:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -169,6 +180,10 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     host.expired, host.checkpoints = [], []
     host.paths = []
     host.methods = []
+    host.finance = finance
+    host.fin_results = []
+    host.max_wire = 0
+    host.crash_after_push = None
     host.watch_initial = False
     host.initial_replies = []
     host.lose_confirm = replay
@@ -200,7 +215,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                   stderr=subprocess.PIPE, timeout=60)
 
     def pv(profile, *args, stdin=b"", error=None, expect_upgrade_warning=None):
-        result = run([*commands[profile], *args], input=stdin)
+        result = run([*commands[profile], *args], input=stdin, timeout=600 if bench else 60)
         if expect_upgrade_warning is not None:
             label = args[args.index("--module") + 1] if "--module" in args else "test-record"
             warning = f"обновете всички устройства, които използват {label}.".encode()
@@ -377,6 +392,88 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         pv("a", "sync")
         require(json.loads(pv("b", "sync"))["applied"] == 1)
         require(b"confirmed once" in pv("b", "show", doc))
+        require(not host.failed)
+        return
+
+    if finance:
+        stage("financial accounts and exact transfer")
+        host.v2 = True
+        def fin(p, *args, **kw):
+            data = pv(p, "--json", "finance", *args, **kw)
+            return json.loads(data) if data else None
+
+        for device in tokens:
+            fin(device, "enable")
+        def new_account(name, currency):
+            return fin("a", "account", name, "--currency", currency, "--scale", "2")["id"]
+        left, right = new_account("A", "EUR"), new_account("B", "EUR")
+        usd = new_account("C", "USD")
+        fin("a", "transfer", left, usd, "10", error=b"E_CURRENCY")
+        transfer = fin("a", "transfer", left, right, "10")["id"]
+        if bench:
+            stage("3,000 small financial postings and peer catch-up")
+            for _ in range(3000):
+                fin("a", "income", left, "0.01")
+            pv("a", "sync")
+            sampled = []
+            done = threading.Event()
+            def sample():
+                while not done.is_set():
+                    for child in agents.values():
+                        status = Path(f"/proc/{child.pid}/status").read_text()
+                        sampled.append(int(re.search(r"^VmLck:\s+(\d+) kB", status, re.M)[1]))
+                    done.wait(.025)
+            monitor = threading.Thread(target=sample)
+            monitor.start()
+            try:
+                began = time.monotonic()
+                result = json.loads(pv("b", "sync"))
+                elapsed = time.monotonic() - began
+            finally:
+                done.set()
+                monitor.join()
+            applied = result["modules"]["finance"]["applied"]
+            print(f"records={applied} round_seconds={elapsed:.3f} ms_per_record={1000*elapsed/applied:.3f} "
+                  f"max_wire_bytes={host.max_wire} peak_sampled_locked_KiB={max(sampled)}", flush=True)
+            require(applied == 3004 and elapsed/applied <= .1 and 0 < host.max_wire <= 65536
+                    and 0 < max(sampled) <= 65536)
+            require(fin("b", "balance", left)["balance"] == "20.00")
+            return
+
+        stage("agent death after remote commit and duplicate on retry")
+        host.crash_after_push = agents["a"]
+        require(run([*commands["a"], "sync"]).returncode != 0 and host.crash_after_push is None)
+        agents["a"].wait(timeout=5)
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "sync")
+        stored = {(r["itemId"],r["seq"]) for r in host.fin_results if r["status"]=="stored"}
+        duplicate = {(r["itemId"],r["seq"]) for r in host.fin_results if r["status"]=="duplicate"}
+        require(stored and duplicate == stored)
+        pv("b", "sync")
+        def balances(p, amount):
+            require(fin(p,"balance",left)["balance"] == "-" + amount)
+            require(fin(p,"balance",right)["balance"] == amount)
+        for device in tokens:
+            balances(device,"10.00")
+        stage("opposite local arrival order and explicit selection")
+        mark = len(host.paths)
+        tips = [fin(device,"correct",transfer,value,"--base",transfer)["agreedVersion"]
+                for device,value in (("a","12"),("b","15"))]
+        require(len(host.paths)==mark)
+        for device in ("b","a","b"):
+            pv(device,"sync")
+        for device in tokens:
+            row = fin(device,"show",transfer)
+            require(row["needsReview"] and row["agreedVersion"]==transfer
+                    and {h["value"] for h in row["heads"]}=={"12.00","15.00"})
+            balances(device,"10.00")
+        fin("a","resolve",transfer,"--choose",tips[0],"--heads",tips[0],error=b"E_CONFLICT")
+        fin("a","resolve",transfer,"--choose",tips[0],"--heads",",".join(tips))
+        for device in tokens:
+            pv(device,"sync")
+            balances(device,"12.00")
+            require(not fin(device,"show",transfer)["needsReview"])
         require(not host.failed)
         return
 
@@ -819,6 +916,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] in (["--finance"], ["--finance-bench"]):
+        print("PASS: " + sys.argv[3])
+        return 0
     if sys.argv[3:] == ["--calendar"]:
         print("PASS: 10,001 offline calendar entries, keyset pages, tag, explicit fields, restart, zero network")
         return 0

@@ -263,6 +263,52 @@ impl Record {
     }
 }
 
+#[derive(Debug, clap::Subcommand, Serialize, Deserialize)]
+pub(crate) enum Command {
+    Enable,
+    Disable,
+    Account {
+        name: String,
+        #[arg(long)]
+        currency: String,
+        #[arg(long)]
+        scale: u8,
+    },
+    Income {
+        account: String,
+        amount: String,
+    },
+    Expense {
+        account: String,
+        amount: String,
+    },
+    Transfer {
+        from: String,
+        to: String,
+        amount: String,
+    },
+    Show {
+        id: String,
+    },
+    Balance {
+        account: String,
+    },
+    List(crate::calendar::Calendar),
+    Correct {
+        id: String,
+        value: String,
+        #[arg(long)]
+        base: String,
+    },
+    Resolve {
+        id: String,
+        #[arg(long)]
+        choose: String,
+        #[arg(long, value_delimiter = ',')]
+        heads: Vec<String>,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
