@@ -82,20 +82,34 @@ does not configure an implemented remote service.
 
 The `privatale` agent locks every page it maps, so its `RLIMIT_MEMLOCK` must
 have a hard limit of at least 64 MiB. At startup the launcher and agent raise a lower soft limit to 64 MiB without sudo. If the hard limit is too low the agent refuses to start (`E_MEMLOCK_LIMIT`)
-instead of aborting halfway through a large record or attachment. Many
-distributions default to 8 MiB. On a systemd desktop, raise it for the user
-manager and its services, then log in again:
+instead of aborting halfway through a large record or attachment. Check the launcher's inherited limits with `ulimit -Sl` and `ulimit -Hl`
+(KiB). With a sufficient hard limit, manually run
+`privatale --profile demo agent run` in the foreground.
+
+For a per-profile user service, install the release binary on the service's
+PATH and copy `config/systemd/privatale-agent@.service` into
+`~/.config/systemd/user/`. Run `systemctl --user daemon-reload`, then
+`systemctl --user start privatale-agent@demo.service`. This sets 64 MiB for
+that service. Inspect `journalctl --user -u privatale-agent@demo.service`:
+`205/LIMITS` means systemd failed to apply a resource limit before executing
+the agent. A user manager with an 8 MiB hard ceiling cannot grant 64 MiB.
+For that case an administrator can launch just the agent as the logged-in
+user in a dedicated system service. For example, from that user's Linux login
+with its standard runtime directory and session bus:
 
 ```sh
-sudo install -d /etc/systemd/system/user@.service.d /etc/systemd/user.conf.d
-printf '[Service]\nLimitMEMLOCK=64M\n' | sudo tee /etc/systemd/system/user@.service.d/90-privatale-memlock.conf
-printf '[Manager]\nDefaultLimitMEMLOCK=64M\n' | sudo tee /etc/systemd/user.conf.d/90-privatale-memlock.conf
-sudo systemctl daemon-reload
+sudo systemd-run --unit=privatale-agent-demo --uid="$(id -un)" \
+  --property=LimitMEMLOCK=64M --setenv="HOME=$HOME" \
+  --setenv="XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" \
+  --setenv="DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus" \
+  /usr/local/bin/privatale --profile demo agent run
 ```
 
-Logins through PAM (a console or SSH) read `/etc/security/limits.d/` instead,
-for example `<user> - memlock 65536`. `bash scripts/check-p3.sh` runs the real
-agent and needs the same limit; CI raises it for that step.
+Use the actual installed executable and the same profile directories as the CLI.
+The synthetic two-agent measurement is `bash scripts/check-b32-host.sh --memlock`;
+run it in an isolated scope with soft and hard memlock set to exactly 64 MiB.
+It reads each agent's effective limits, samples locked pages and compares the
+full 1 MiB journal record on the second device.
 
 ## License
 

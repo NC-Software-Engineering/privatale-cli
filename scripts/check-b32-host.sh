@@ -40,7 +40,7 @@ binary=privatale
 if [[ ${1:-} == --privatecon ]]; then binary=privatecon; fi
 profile=debug
 build_flags=()
-if [[ ${1:-} == --finance || ${1:-} == --finance-bench || ${1:-} == --contacts || ${1:-} == --contact-links || ${1:-} == --privatecon || ${1:-} == --integration || ${1:-} == --search ]]; then
+if [[ ${1:-} == --finance || ${1:-} == --finance-bench || ${1:-} == --contacts || ${1:-} == --contact-links || ${1:-} == --privatecon || ${1:-} == --integration || ${1:-} == --memlock || ${1:-} == --search ]]; then
     profile=release
     build_flags+=(--release)
 fi

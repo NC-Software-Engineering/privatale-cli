@@ -167,6 +167,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
+    memlock = legacy == "--memlock"
     search = legacy == "--search"
     integration = legacy == "--integration"
     standalone = legacy == "--privatecon"
@@ -177,7 +178,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     calendar = legacy == "--calendar"
     link = legacy == "--link"
     replay = legacy == "--confirm-retry"
-    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search:
+    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -196,7 +197,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
     stack.callback(stop, bridge)
-    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts or integration else Handler))
+    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts or integration or memlock else Handler))
     host.bridge, host.b_token, host.b_pulls, host.failed = bridge, tokens["b"], [], False
     host.expired, host.checkpoints = [], []
     host.paths = []
@@ -432,6 +433,35 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
+
+    if memlock:
+        import random
+        stage("effective agent limits and locked pages during full record exchange")
+        status_paths = [Path(f"/proc/{child.pid}/status") for child in agents.values()]
+        for status_path in status_paths:
+            limits = status_path.with_name("limits").read_text()
+            require(re.search(r"^Max locked memory\s+67108864\s+67108864\s+bytes", limits, re.M))
+        samples = []
+        done = threading.Event()
+        def sample_locked():
+            while not done.is_set():
+                for path in status_paths:
+                    samples.append(int(re.search(r"^VmLck:\s+(\d+) kB", path.read_text(), re.M)[1]))
+                done.wait(.005)
+        monitor = threading.Thread(target=sample_locked)
+        monitor.start()
+        try:
+            body = random.Random(6).randbytes(512*1024).hex().encode()
+            doc = record_id("a", "add", "--date", "2026-11-25", stdin=body)
+            pv("a", "sync")
+            pv("b", "sync")
+            require(pv("b", "show", doc).strip() == body)
+        finally:
+            done.set()
+            monitor.join()
+        require(0 < max(samples) <= 65536)
+        print(f"agent limits 67108864/67108864 bytes; 1048576 bytes delivered; peak VmLck {max(samples)} KiB")
+        return
 
     if replay:
         stage("independent device reads the record after confirmation retry")
@@ -1186,6 +1216,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--memlock"]:
+        print("PASS: service memory budget on both agents")
+        return
     if sys.argv[3:] == ["--search"]:
         print("PASS: encrypted local FTS5, restart, lock and deletion with zero network")
         return 0
