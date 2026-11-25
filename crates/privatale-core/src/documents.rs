@@ -496,7 +496,7 @@ fn check_identity(id: DocumentId, replica: Replica) -> Result<(), Error> {
         Ok(())
     }
 }
-fn valid_date(date: &str) -> bool {
+pub fn valid_date(date: &str) -> bool {
     let b = date.as_bytes();
     if b.len() != 10
         || b[4] != b'-'

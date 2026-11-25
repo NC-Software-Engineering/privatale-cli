@@ -103,7 +103,8 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
         run("agent", "start", "--timeout-seconds", "3")
         pid()
         require(run("status").stdout.strip() == b"locked", "initial lock")
-        run("add", payload=BODY, success=False)
+        locked = run("add", "--json", payload=BODY, success=False)
+        require(locked.returncode == 3 and not locked.stdout and b"privatale unlock" in locked.stderr, "locked exit and hint")
         run("unlock", "--password-stdin", payload=b"different-test-passphrase\n", success=False)
         run("unlock", "--password-stdin", payload=PASSWORD + b"\n")
         document = run("add", "--date", "2026-11-12", payload=BODY).stdout.decode().strip()
@@ -111,6 +112,10 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
         require(run("show", document).stdout == BODY, "exact Markdown")
         rows = json.loads(run("list").stdout)
         require(len(rows) == 1 and rows[0]["date"] == "2026-11-12" and not rows[0]["deleted"], "list metadata")
+        require(json.loads(run("show", document, "--json", "--fields", "id").stdout) == {"id": document}, "metadata projection")
+        require(json.loads(run("show", document, "--json", "--fields", "text").stdout) == {"text": BODY.decode()}, "explicit Markdown projection")
+        invalid = run("add", "--json", "--fields", "password", payload=BODY, success=False)
+        require(invalid.returncode == 2 and not invalid.stdout, "invalid field before saving")
         writer = scratch / "editor.py"
         writer.write_text("import sys\nwith open(sys.argv[1], 'r+b') as f:\n f.seek(0); f.write('Edited синтетично 🦀\\n'.encode()); f.truncate()\n")
         editor = {"VISUAL": "python3 " + str(writer)}

@@ -422,3 +422,27 @@ For a paused fixture, enabling resumes the existing replica locally. For a relea
 While a module is paused, consecutive never-attempted edits to the same record and epoch share one outgoing Change and one pending recovery snapshot. On the next edit the agent can also fold eligible changes already queued before the pause. The replacement carries the operations from the earliest folded edit, within the existing packet and queue limits. The document, its new outgoing item and its pending snapshot commit together. Once a push has been attempted, its item ID and ciphertext are preserved for retry. Later edits queue behind it, so a lost response can be resolved by the server’s duplicate check.
 
 Run `privatale modules-release` to list paused local module stores in the current unlocked profile. A pending edit is reported as `unsent_changes` before any network request. Pass module names to release a selection or `--all` to process all candidates. Each eligible module runs its own sync and release checks and reports its own result. A skipped module retains its local data. A later explicit retry can finish interrupted cleanup.
+
+## CLI output and calendar pages
+
+Use `--json` for scripts. A successful command writes one JSON value to stdout.
+`status` returns `{"status":"locked"}` or the active state. `add` and `new`
+return an object with `id` and `saved: "local"`. Other service and account
+commands return their reply under `result`. A recovery code is sensitive.
+`show ID --json` returns metadata. Request Markdown explicitly with
+`show ID --json --fields text`; plain `show ID` to a pipe retains its bytes.
+
+`list --json --since 2026-01-01 --until 2026-01-31 --tag sample --limit 50
+--fields date,id` returns `items` and `nextCursor`. Dates are inclusive.
+The ordering key is the entry date followed by its ID. Pass the returned cursor
+to the same query with `--cursor`. A null cursor ends the list. A page has
+100 rows by default and at most 1,000. Add a tag with `add --tag sample`.
+Allowed metadata fields are `id,date,revision,deleted,needsReview`. Use the
+same filter for all pages. Edits during a traversal can change its result.
+For compatibility an unformatted, unfiltered list sent to a pipe returns the
+complete metadata array. The agent scans the encrypted local documents.
+
+Exit statuses are 0 for success, 1 for other failures, 2 for usage, 3 for a
+locked profile, 4 for network unavailability, 5 for a conflict and 6 for a
+sync quota refusal. Diagnostics go to stderr. Run `bash scripts/check-b32-host.sh
+--calendar` for the two-agent fixture with 10,001 same-day journal entries.

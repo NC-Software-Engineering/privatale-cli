@@ -212,6 +212,7 @@ pub fn sync_error(e: SyncError) -> &'static str {
         SyncError::QuotaExceeded { .. } => "E_SYNC_QUOTA",
         SyncError::StreamLimit => "E_SYNC_STREAM_LIMIT",
         SyncError::EnvelopeLimit => "E_SYNC_ENVELOPE_LIMIT",
+        SyncError::Conflict | SyncError::StaleEpoch => "E_CONFLICT",
         SyncError::Transient => "E_SYNC_UNAVAILABLE",
         SyncError::Tls => "E_SYNC_TLS",
         SyncError::CursorAhead => "E_SYNC_AHEAD",

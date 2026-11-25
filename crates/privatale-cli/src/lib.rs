@@ -18,6 +18,7 @@
 #![cfg(target_os = "linux")]
 mod account;
 mod agent;
+mod calendar;
 pub use privatale_sync::keyring;
 // Key material must not pass through glibc's userspace getrandom cache, which
 // lives in a kernel-droppable mapping the agent cannot mlock (memory_lock.rs).

@@ -50,6 +50,10 @@ struct Args {
     key_dir: Option<PathBuf>,
     #[arg(long, global = true)]
     runtime_dir: Option<PathBuf>,
+    #[arg(long, global = true)]
+    json: bool,
+    #[arg(long, global = true, requires = "json", value_delimiter = ',')]
+    fields: Vec<String>,
     #[command(subcommand)]
     command: Action,
 }
@@ -74,13 +78,17 @@ enum Action {
     Add {
         #[arg(long)]
         date: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Създаване чрез доверения $VISUAL/$EDITOR.
     New {
         #[arg(long)]
         date: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
     },
-    List,
+    List(crate::calendar::Calendar),
     Show {
         id: String,
     },
@@ -385,6 +393,7 @@ pub fn run() -> Result<()> {
             return Err("E_USAGE");
         }
     };
+    let fmt = Format::new(&a)?;
     secure::harden()?;
     agent::signals()?;
     let p = paths(&a)?;
@@ -414,7 +423,7 @@ pub fn run() -> Result<()> {
             let mut r = Request::new("init");
             r.headless = headless;
             r.password = pass.to_string();
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::Profile {
             action: ProfileAction::Restore { password_stdin },
@@ -431,7 +440,7 @@ pub fn run() -> Result<()> {
             start(&p, 900)?;
             let mut r = Request::new("restore");
             r.password = pass.to_string();
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::Agent {
             action: AgentAction::Run { timeout_seconds },
@@ -440,11 +449,11 @@ pub fn run() -> Result<()> {
             action: AgentAction::Start { timeout_seconds },
         } => {
             start(&p, timeout_seconds)?;
-            output("running\n")
+            fmt.emit(Reply::success("running".into()), true)
         }
         Action::Agent {
             action: AgentAction::Stop,
-        } => emit(request(&p, Request::new("stop"))?, true),
+        } => fmt.emit(request(&p, Request::new("stop"))?, true),
         Action::Unlock { password_stdin } => {
             let c = Config::read(&p)?;
             start(&p, 900)?;
@@ -454,7 +463,7 @@ pub fn run() -> Result<()> {
             } else if password_stdin {
                 return Err("E_BACKEND");
             }
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::Account {
             action:
@@ -475,7 +484,7 @@ pub fn run() -> Result<()> {
                 r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
             }
             start(&p, 900)?;
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::Account {
             action:
@@ -490,7 +499,7 @@ pub fn run() -> Result<()> {
             }
             r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
             start(&p, 900)?;
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::Account {
             action: AccountAction::Takeover { token_file },
@@ -502,7 +511,7 @@ pub fn run() -> Result<()> {
                 return Err("E_TOKEN_FILE");
             }
             r.token = t.into();
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::Account {
             action:
@@ -524,15 +533,14 @@ pub fn run() -> Result<()> {
             eprintln!(
                 "Код за възстановяване: запишете го сега, показва се само веднъж. Без него и без устройства данните се губят. Акаунтът се активира с `privatale account confirm`."
             );
-            output(&reply.body)?;
-            output("\n")
+            fmt.emit(reply, true)
         }
         Action::Account {
             action: AccountAction::Confirm { code_stdin },
         } => {
             let mut r = Request::new("account-confirm");
             r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::Account {
             action:
@@ -551,7 +559,7 @@ pub fn run() -> Result<()> {
             r.password = pass.to_string();
             r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
             start(&p, 900)?;
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::TestRecordAdd {
             module,
@@ -567,7 +575,7 @@ pub fn run() -> Result<()> {
             r.date = date;
             r.body = String::new();
             r.module = module;
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::ModulesRelease { all, modules } => {
             let mut r = Request::new("modules-release");
@@ -580,35 +588,37 @@ pub fn run() -> Result<()> {
             }
             .into();
             r.body = serde_json::to_string(&modules).safe("E_PROTOCOL")?;
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
-        Action::TestRecordRelease => emit(request(&p, Request::new("test-record-release"))?, true),
-        Action::TestRecordBeginRelease => emit(
+        Action::TestRecordRelease => {
+            fmt.emit(request(&p, Request::new("test-record-release"))?, true)
+        }
+        Action::TestRecordBeginRelease => fmt.emit(
             request(&p, Request::new("test-record-begin-release"))?,
             true,
         ),
-        Action::TestRecordCheckRelease => emit(
+        Action::TestRecordCheckRelease => fmt.emit(
             request(&p, Request::new("test-record-check-release"))?,
             true,
         ),
         Action::TestRecordEnable { module } => {
             let mut r = Request::new("test-record-enable");
             r.module = module;
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
-        Action::JournalDisable => emit(request(&p, Request::new("journal-disable"))?, true),
-        Action::JournalEnable => emit(request(&p, Request::new("journal-enable"))?, true),
+        Action::JournalDisable => fmt.emit(request(&p, Request::new("journal-disable"))?, true),
+        Action::JournalEnable => fmt.emit(request(&p, Request::new("journal-enable"))?, true),
         Action::TestRecordDisable { module } => {
             let mut r = Request::new("test-record-disable");
             r.module = module;
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::TestRecordShow { module, id } => {
             crate::id(&id)?;
             let mut r = Request::new("test-record-show");
             r.id = id;
             r.module = module;
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::TestRecordEdit {
             module,
@@ -622,7 +632,7 @@ pub fn run() -> Result<()> {
             r.revision = Some(revision);
             r.body = input()?.to_string();
             r.module = module;
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::Sync => {
             let target = crate::agent::link::effective(&p)?;
@@ -631,13 +641,54 @@ pub fn run() -> Result<()> {
                     warn_test_record(module);
                 }
             }
-            emit(request(&p, Request::new("sync"))?, true)
+            fmt.emit(request(&p, Request::new("sync"))?, true)
         }
-        Action::Lock => emit(request(&p, Request::new("lock"))?, true),
-        Action::Status => emit(request(&p, Request::new("status"))?, true),
-        Action::List => emit(request(&p, Request::new("list"))?, true),
+        Action::Lock => fmt.emit(request(&p, Request::new("lock"))?, true),
+        Action::Status => fmt.emit(request(&p, Request::new("status"))?, true),
+        Action::List(mut query) => {
+            let legacy = query.since.is_none()
+                && query.until.is_none()
+                && query.limit.is_none()
+                && query.tag.is_none()
+                && query.cursor.is_none()
+                && !a.json
+                && !std::io::stdout().is_terminal();
+            let page = |query: &crate::calendar::Calendar| -> Result<Reply> {
+                let mut r = Request::new("calendar");
+                r.body = serde_json::to_string(query).safe("E_PROTOCOL")?;
+                request(&p, r)
+            };
+            if !legacy {
+                return fmt.emit(page(&query)?, true);
+            }
+            // Existing unformatted pipe consumers expect one complete metadata array.
+            query.limit = Some(1000);
+            let mut items = Vec::new();
+            loop {
+                let response = page(&query)?;
+                check(&response)?;
+                let mut result: serde_json::Value =
+                    serde_json::from_str(&response.body).safe("E_PROTOCOL")?;
+                items.append(result["items"].as_array_mut().ok_or("E_PROTOCOL")?);
+                query.cursor = result["nextCursor"].as_str().map(str::to_owned);
+                if query.cursor.is_none() {
+                    break;
+                }
+            }
+            output(&format!("{}\n", serde_json::Value::Array(items)))
+        }
         Action::Show { id } => {
             crate::id(&id)?;
+            if fmt.json {
+                let mut r = Request::new("show-json");
+                r.id = id;
+                r.choice = if fmt.fields.iter().any(|f| f == "text") {
+                    "text".into()
+                } else {
+                    String::new()
+                };
+                return fmt.emit(request(&p, r)?, true);
+            }
             let terminal = std::io::stdout().is_terminal();
             let mut r = Request::new(if terminal { "view" } else { "show" });
             r.id = id;
@@ -646,21 +697,21 @@ pub fn run() -> Result<()> {
             if terminal {
                 output(&terminal_text(&reply.body))
             } else {
-                emit(reply, false)
+                fmt.emit(reply, false)
             }
         }
-        Action::Add { date } => {
+        Action::Add { date, tag } => {
             let body = input()?;
-            add(&p, &body, date)
+            add(&fmt, &p, &body, date, tag)
         }
-        Action::New { date } => {
+        Action::New { date, tag } => {
             let state = request(&p, Request::new("status"))?;
             check(&state)?;
             if state.body != "unlocked" {
                 return Err("E_LOCKED");
             }
             let body = editor(&p, "")?;
-            add(&p, &body, date)
+            add(&fmt, &p, &body, date, tag)
         }
         Action::Edit { id } => {
             crate::id(&id)?;
@@ -673,18 +724,18 @@ pub fn run() -> Result<()> {
             update.id = id;
             update.body = edited.to_string();
             update.revision = current.revision;
-            emit(request(&p, update)?, true)
+            fmt.emit(request(&p, update)?, true)
         }
-        Action::Rm { id } => revised(&p, "rm", id),
-        Action::Forget { id } => revised(&p, "forget", id),
-        Action::SyncWaiting => emit(request(&p, Request::new("sync-waiting"))?, true),
+        Action::Rm { id } => revised(&fmt, &p, "rm", id),
+        Action::Forget { id } => revised(&fmt, &p, "forget", id),
+        Action::SyncWaiting => fmt.emit(request(&p, Request::new("sync-waiting"))?, true),
         Action::AbandonWaiting { id, yes } => {
             if !yes {
                 return Err("E_CONFIRM_REQUIRED");
             }
             let mut r = Request::new("abandon-waiting");
             r.id = id;
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
         Action::Purge {
             id,
@@ -695,6 +746,7 @@ pub fn run() -> Result<()> {
                 return Err("E_CONFIRM_REQUIRED");
             }
             revised(
+                &fmt,
                 &p,
                 if discard_unapplied {
                     "purge-discard-unapplied"
@@ -704,8 +756,8 @@ pub fn run() -> Result<()> {
                 id,
             )
         }
-        Action::Notices => emit(request(&p, Request::new("notices"))?, true),
-        Action::SyncReviews => emit(request(&p, Request::new("sync-reviews"))?, true),
+        Action::Notices => fmt.emit(request(&p, Request::new("notices"))?, true),
+        Action::SyncReviews => fmt.emit(request(&p, Request::new("sync-reviews"))?, true),
         Action::ResolveSyncReview {
             id,
             sequence,
@@ -727,9 +779,9 @@ pub fn run() -> Result<()> {
                 SyncReviewChoice::KeepCopyWithoutUnreadable => "keep-copy-without-unreadable",
             }
             .into();
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
-        Action::Devices => emit(request(&p, Request::new("devices"))?, true),
+        Action::Devices => fmt.emit(request(&p, Request::new("devices"))?, true),
         Action::Revoke { device, yes } => {
             if !yes {
                 return Err("E_CONFIRM_REQUIRED");
@@ -737,13 +789,13 @@ pub fn run() -> Result<()> {
             crate::sync_v1::wire::parse_uuid(&device).map_err(|_| "E_DEVICE_ID")?;
             let mut r = Request::new("revoke");
             r.id = device;
-            emit(request(&p, r)?, true)
+            fmt.emit(request(&p, r)?, true)
         }
-        Action::RotateKey => emit(request(&p, Request::new("rotate"))?, true),
-        Action::Attachment { action } => attachment(&p, action),
+        Action::RotateKey => fmt.emit(request(&p, Request::new("rotate"))?, true),
+        Action::Attachment { action } => attachment(&fmt, &p, action),
     }
 }
-fn attachment(p: &Paths, action: AttachmentAction) -> Result<()> {
+fn attachment(fmt: &Format, p: &Paths, action: AttachmentAction) -> Result<()> {
     match action {
         AttachmentAction::Add { record, file, mime } => {
             crate::id(&record)?;
@@ -761,28 +813,28 @@ fn attachment(p: &Paths, action: AttachmentAction) -> Result<()> {
             r.mime = mime.unwrap_or_default();
             r.revision = current.revision;
             use std::os::fd::AsFd;
-            emit(agent::call_with_fd(p, &r, f.as_fd())?, true)
+            fmt.emit(agent::call_with_fd(p, &r, f.as_fd())?, true)
         }
         AttachmentAction::List { record } => {
             crate::id(&record)?;
             let mut r = Request::new("attachment-list");
             r.id = record;
-            emit(request(p, r)?, true)
+            fmt.emit(request(p, r)?, true)
         }
         AttachmentAction::Caption { record, attachment } => {
             let caption = input()?;
-            revised_with(p, "attachment-caption", record, |r| {
+            revised_with(fmt, p, "attachment-caption", record, |r| {
                 r.attachment = attachment;
                 r.body = caption.to_string();
             })
         }
         AttachmentAction::Remove { record, attachment } => {
-            revised_with(p, "attachment-remove", record, |r| {
+            revised_with(fmt, p, "attachment-remove", record, |r| {
                 r.attachment = attachment
             })
         }
         AttachmentAction::Restore { record, attachment } => {
-            revised_with(p, "attachment-restore", record, |r| {
+            revised_with(fmt, p, "attachment-restore", record, |r| {
                 r.attachment = attachment
             })
         }
@@ -791,7 +843,7 @@ fn attachment(p: &Paths, action: AttachmentAction) -> Result<()> {
             attachment,
             keep_deleted,
             restore: _,
-        } => revised_with(p, "attachment-review", record, |r| {
+        } => revised_with(fmt, p, "attachment-review", record, |r| {
             r.attachment = attachment;
             r.choice = if keep_deleted {
                 "keep-deleted"
@@ -807,13 +859,14 @@ fn attachment(p: &Paths, action: AttachmentAction) -> Result<()> {
         } => {
             crate::id(&record)?;
             crate::id(&attachment)?;
-            get_attachment(p, record, attachment, &out)
+            get_attachment(fmt, p, record, attachment, &out)
         }
     }
 }
 /// The agent writes the plaintext into an unlinked `O_TMPFILE` in the target
 /// directory; only a complete, verified export is linked as `out`.
 fn get_attachment(
+    fmt: &Format,
     p: &Paths,
     record: String,
     attachment: String,
@@ -869,13 +922,19 @@ fn get_attachment(
         .safe("E_OUTPUT")?
         .sync_all()
         .safe("E_OUTPUT")?;
-    output("saved\n")
+    fmt.emit(Reply::success("saved".into()), true)
 }
 /// An operation bound to the record's current revision (stale writes are refused).
-fn revised(p: &Paths, op: &str, id: String) -> Result<()> {
-    revised_with(p, op, id, |_| {})
+fn revised(fmt: &Format, p: &Paths, op: &str, id: String) -> Result<()> {
+    revised_with(fmt, p, op, id, |_| {})
 }
-fn revised_with(p: &Paths, op: &str, id: String, fill: impl FnOnce(&mut Request)) -> Result<()> {
+fn revised_with(
+    fmt: &Format,
+    p: &Paths,
+    op: &str,
+    id: String,
+    fill: impl FnOnce(&mut Request),
+) -> Result<()> {
     crate::id(&id)?;
     let mut show = Request::new("revision");
     show.id = id.clone();
@@ -885,16 +944,23 @@ fn revised_with(p: &Paths, op: &str, id: String, fill: impl FnOnce(&mut Request)
     r.id = id;
     r.revision = current.revision;
     fill(&mut r);
-    emit(request(p, r)?, true)
+    fmt.emit(request(p, r)?, true)
 }
-fn add(p: &Paths, body: &str, date: Option<String>) -> Result<()> {
+fn add(
+    fmt: &Format,
+    p: &Paths,
+    body: &str,
+    date: Option<String>,
+    tag: Option<String>,
+) -> Result<()> {
     let mut r = Request::new("add");
+    r.choice = tag.unwrap_or_default();
     r.body = body.to_owned();
     r.date = match date {
         Some(d) => d,
         None => today()?,
     };
-    emit(request(p, r)?, true)
+    fmt.emit(request(p, r)?, true)
 }
 fn request(p: &Paths, r: Request) -> Result<Reply> {
     agent::call(p, &r)
@@ -904,6 +970,7 @@ fn check(r: &Reply) -> Result<()> {
         return Ok(());
     }
     Err(match r.code.as_str() {
+        "E_USAGE" => "E_USAGE",
         "E_WEAK_PASSWORD" => "E_WEAK_PASSWORD",
         "E_EXISTS" => "E_EXISTS",
         "E_BUSY" => "E_BUSY",
@@ -921,6 +988,7 @@ fn check(r: &Reply) -> Result<()> {
         "E_DOCUMENT" => "E_DOCUMENT",
         "E_ACCOUNT_EXISTS" => "E_ACCOUNT_EXISTS",
         "E_RECOVERY_CODE" => "E_RECOVERY_CODE",
+        "E_CONFLICT" => "E_CONFLICT",
         "E_ACCOUNT_CONFLICT" => "E_ACCOUNT_CONFLICT",
         "E_NO_ACCOUNT" => "E_NO_ACCOUNT",
         "E_RELOCK" => "E_RELOCK",
@@ -987,13 +1055,105 @@ fn warn_test_record(module: &str) {
     );
 }
 
-fn emit(r: Reply, newline: bool) -> Result<()> {
-    check(&r)?;
-    output(&r.body)?;
-    if newline {
-        output("\n")?;
+struct Format {
+    json: bool,
+    kind: &'static str,
+    fields: Vec<String>,
+}
+
+impl Format {
+    fn new(args: &Args) -> Result<Self> {
+        let (kind, allowed): (_, &[&str]) = match &args.command {
+            Action::Add { .. } | Action::New { .. } => ("write", &["id", "saved"]),
+            Action::List(_) => (
+                "list",
+                &["id", "date", "revision", "deleted", "needsReview"],
+            ),
+            Action::Show { .. } => (
+                "record",
+                &["id", "date", "revision", "deleted", "needsReview", "text"],
+            ),
+            Action::Status => ("status", &["status"]),
+            _ => ("result", &["result"]),
+        };
+        if args.fields.iter().any(|f| !allowed.contains(&f.as_str())) {
+            return Err("E_USAGE");
+        }
+        Ok(Self {
+            json: args.json,
+            kind,
+            fields: args.fields.clone(),
+        })
     }
-    Ok(())
+    fn project(&self, row: &mut serde_json::Value) {
+        if !self.fields.is_empty()
+            && let Some(object) = row.as_object_mut()
+        {
+            object.retain(|k, _| self.fields.contains(k));
+        }
+    }
+    fn emit(&self, r: Reply, newline: bool) -> Result<()> {
+        check(&r)?;
+        if self.json {
+            use serde_json::{Value, json};
+            let mut value = match self.kind {
+                "list" | "record" => serde_json::from_str(&r.body).safe("E_PROTOCOL")?,
+                "write" => json!({"id":r.body,"saved":"local"}),
+                "status" => json!({"status":r.body}),
+                _ => {
+                    let result = if r.body.starts_with(['{', '[']) {
+                        serde_json::from_str(&r.body).safe("E_PROTOCOL")?
+                    } else {
+                        Value::String(r.body.clone())
+                    };
+                    json!({"result":result})
+                }
+            };
+            if self.kind == "list" {
+                for row in value["items"].as_array_mut().ok_or("E_PROTOCOL")? {
+                    self.project(row);
+                }
+            } else {
+                self.project(&mut value);
+            }
+            return output(&format!("{value}\n"));
+        }
+        if self.kind == "list" && std::io::stdout().is_terminal() {
+            let page: serde_json::Value = serde_json::from_str(&r.body).safe("E_PROTOCOL")?;
+            for row in page["items"].as_array().ok_or("E_PROTOCOL")? {
+                output(&format!(
+                    "{}  {}\n",
+                    row["date"].as_str().ok_or("E_PROTOCOL")?,
+                    row["id"].as_str().ok_or("E_PROTOCOL")?
+                ))?;
+            }
+            if let Some(cursor) = page["nextCursor"].as_str() {
+                output(&format!("Следваща страница с --cursor {cursor}\n"))?;
+            }
+            return Ok(());
+        }
+        if self.kind == "write" && std::io::stdout().is_terminal() {
+            output("Запазено на това устройство. ")?;
+        }
+        output(&r.body)?;
+        if newline {
+            output("\n")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn diagnostic(code: &str) -> (i32, Option<&'static str>) {
+    match code {
+        "E_USAGE" => (2, Some("privatale --help")),
+        "E_LOCKED" => (3, Some("privatale unlock")),
+        "E_SYNC_UNAVAILABLE" => (4, Some("Проверете връзката и повторете.")),
+        "E_ACCOUNT_CONFLICT" | "E_STALE_REVISION" | "E_CONFLICT" => {
+            (5, Some("Прочетете актуалното състояние преди повторение."))
+        }
+        "E_SYNC_QUOTA" => (6, Some("Проверете квотата на акаунта.")),
+        _ => (1, None),
+    }
 }
 fn output(s: &str) -> Result<()> {
     std::io::stdout().write_all(s.as_bytes()).safe("E_OUTPUT")
@@ -1244,6 +1404,22 @@ fn terminal_text(text: &str) -> Zeroizing<String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outcomes_have_distinct_exit_statuses_and_actionable_hints() {
+        for (code, expected) in [
+            ("E_USAGE", 2),
+            ("E_LOCKED", 3),
+            ("E_SYNC_UNAVAILABLE", 4),
+            ("E_STALE_REVISION", 5),
+            ("E_ACCOUNT_CONFLICT", 5),
+            ("E_SYNC_QUOTA", 6),
+        ] {
+            let (status, hint) = super::diagnostic(code);
+            assert_eq!(status, expected);
+            assert!(hint.is_some_and(|h| !h.is_empty()));
+        }
+        assert_eq!(super::diagnostic("E_INTERNAL"), (1, None));
+    }
     #[test]
     fn waiting_limit_is_reported_to_the_caller() {
         assert_eq!(

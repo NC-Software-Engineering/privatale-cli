@@ -501,6 +501,10 @@ fn dispatch(
             a.store.set_sync_selected(selected).safe("E_STORE")?;
             Reply::success(if selected { "enabled" } else { "disabled" }.into())
         }
+        "calendar" => {
+            let query: crate::calendar::Calendar = serde_json::from_str(&r.body).safe("E_USAGE")?;
+            Reply::success(query.page(&a.store)?)
+        }
         "list" => {
             let mut rows = Vec::new();
             for id in a.store.document_ids(10000).safe("E_STORE")? {
@@ -627,6 +631,9 @@ fn dispatch(
                 &r.body,
             )
             .safe("E_DOCUMENT")?;
+            if !r.choice.is_empty() {
+                e.set_tag(&r.choice, true).safe("E_DOCUMENT")?;
+            }
             e.edit_at(now_ms()?, |_| Ok(())).safe("E_DOCUMENT")?;
             let (amk, v) = a.ring.current(a.keys.amk());
             a.store.local_commit(&e, None, amk, v).safe("E_STORE")?;
@@ -718,7 +725,8 @@ fn dispatch(
             });
             Reply::success(serde_json::to_string(&body).safe("E_PROTOCOL")?)
         }
-        "show"
+        "show-json"
+        | "show"
         | "view"
         | "revision"
         | "begin-edit"
@@ -729,6 +737,15 @@ fn dispatch(
         | "purge-discard-unapplied" => {
             let id = crate::id(&r.id)?;
             let mut e = a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?;
+            if r.op == "show-json" {
+                let mut row = serde_json::json!({"id":r.id,"revision":e.revision,"date":e.entry.entry_date().safe("E_DOCUMENT")?,"deleted":e.entry.is_deleted().safe("E_DOCUMENT")?, "needsReview":e.entry.review().safe("E_DOCUMENT")?.is_some()});
+                if r.choice == "text" {
+                    e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
+                    row["text"] = e.entry.markdown().into();
+                }
+                a.last = Instant::now();
+                return Ok(Reply::success(row.to_string()));
+            }
             if r.op == "revision" {
                 let mut reply = Reply::success(String::new());
                 reply.revision = Some(e.revision);

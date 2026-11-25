@@ -688,6 +688,11 @@ impl SyncStore {
         if !self.is_local() {
             return Err(Error::InvalidSequence);
         }
+        self.document_page(after)
+    }
+
+    /// Bounded primary-key scan under the active profile's writer lease.
+    pub fn document_page(&self, after: Option<DocumentId>) -> Result<Vec<DocumentId>, Error> {
         let mut query = self
             .store
             .db

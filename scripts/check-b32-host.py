@@ -145,9 +145,10 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
+    calendar = legacy == "--calendar"
     link = legacy == "--link"
     replay = legacy == "--confirm-retry"
-    if selection or stale_module or three or replay or link:
+    if selection or stale_module or three or replay or link or calendar:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -231,6 +232,33 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                 "--ca", root / ca, "--token-file", root / f"{p}.token")
 
     password = secrets.token_hex(24).encode() + b"\n"
+    if calendar:
+        stage("calendar across restart and 10,001 same-day records")
+        pv("a", "profile", "init", "--headless", "--password-stdin", stdin=password)
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        ids = set()
+        for _ in range(10001):
+            row = json.loads(pv("a", "add", "--json", "--tag", "sample", "--date", "2026-11-10", stdin=b"Synthetic"))
+            require(row["saved"] == "local")
+            ids.add(row["id"])
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        args = ["list", "--json", "--fields", "id,date", "--since", "2026-11-10",
+                "--until", "2026-11-10", "--tag", "sample", "--limit", "1000"]
+        seen = []
+        cursor = []
+        while True:
+            page = json.loads(pv("a", *args, *cursor))
+            require(all(set(row) == {"id","date"} and row["date"] == "2026-11-10" for row in page["items"]))
+            seen.extend(row["id"] for row in page["items"])
+            if page["nextCursor"] is None:
+                break
+            require(len(page["items"]) == 1000)
+            cursor = ["--cursor", page["nextCursor"]]
+        require(len(ids) == 10001 and seen == sorted(ids))
+        require(not host.paths)
+        return
     if link:
         stage("link offline journal and photo to a new vault")
         host.v2 = True
@@ -791,6 +819,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--calendar"]:
+        print("PASS: 10,001 offline calendar entries, keyset pages, tag, explicit fields, restart, zero network")
+        return 0
     if sys.argv[3:] == ["--link"]:
         print("PASS: offline owner migration, restart before and after publication, selected initial snapshots and photos")
         return 0

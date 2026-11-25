@@ -19,8 +19,12 @@ fn main() {
     // Never print payload-bearing errors, paths, passwords or panic debug data.
     std::panic::set_hook(Box::new(|_| eprintln!("E_INTERNAL")));
     if let Err(code) = privatale_cli::cli::run() {
+        let (status, hint) = privatale_cli::cli::diagnostic(code);
+        if let Some(hint) = hint {
+            eprintln!("{hint}");
+        }
         eprintln!("{code}");
-        std::process::exit(1);
+        std::process::exit(status);
     }
 }
 #[cfg(not(target_os = "linux"))]
