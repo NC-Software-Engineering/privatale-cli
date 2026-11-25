@@ -102,6 +102,8 @@ enum Action {
         #[arg(long)]
         tag: Option<String>,
     },
+    /// Търсене на фраза от stdin в отключения локален дневник.
+    Search,
     List(crate::calendar::Calendar),
     Show {
         id: String,
@@ -773,6 +775,14 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
         }
         Action::Lock => fmt.emit(request(&p, Request::new("lock"))?, true),
         Action::Status => fmt.emit(request(&p, Request::new("status"))?, true),
+        Action::Search => {
+            let mut r = Request::new("search");
+            r.body = input()?.trim().to_owned();
+            if r.body.is_empty() || r.body.len() > 1024 || r.body.chars().any(char::is_control) {
+                return Err("E_USAGE");
+            }
+            fmt.emit(request(&p, r)?, true)
+        }
         Action::List(mut query) => {
             let legacy = query.since.is_none()
                 && query.until.is_none()
@@ -1267,6 +1277,7 @@ impl Format {
                     ],
                 ),
             },
+            Action::Search => ("record", &["ids"]),
             Action::Status => ("status", &["status"]),
             _ => ("result", &["result"]),
         };

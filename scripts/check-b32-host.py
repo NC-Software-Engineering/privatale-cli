@@ -167,6 +167,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
+    search = legacy == "--search"
     integration = legacy == "--integration"
     standalone = legacy == "--privatecon"
     relations = legacy == "--contact-links" or standalone
@@ -176,7 +177,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     calendar = legacy == "--calendar"
     link = legacy == "--link"
     replay = legacy == "--confirm-retry"
-    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration:
+    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -272,6 +273,27 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                 "--ca", root / ca, "--token-file", root / f"{p}.token")
 
     password = secrets.token_hex(24).encode() + b"\n"
+    if search:
+        stage("offline FTS5 search with a locked profile, updates and deletion")
+        pv("a","profile","init","--headless","--password-stdin",stdin=password)
+        pv("a","unlock","--password-stdin",stdin=password)
+        doc=pv("a","add","--date","2026-11-25",stdin=b"synthetic old phrase").decode().strip()
+        def hits(text):
+            return json.loads(pv("a","--json","search",stdin=text.encode()))["ids"]
+        require(hits("old phrase")==[doc])
+        agents["a"].kill()
+        agents["a"].wait(timeout=5)
+        agents["a"]=start_agent("a")
+        pv("a","search",stdin=b"old",error=b"E_LOCKED")
+        pv("a","unlock","--password-stdin",stdin=password)
+        require(hits("old")==[doc])
+        editor=root/"write-edit.sh"
+        editor.write_text('printf %s "new term" > "$1"\n')
+        require(run([*commands["a"],"edit",doc],env=dict(env,VISUAL="/bin/sh "+str(editor))).returncode==0)
+        require(hits("old")==[] and hits("new term")==[doc])
+        pv("a","rm",doc)
+        require(hits("new term")==[] and not host.paths)
+        return
     if calendar:
         stage("calendar across restart and 10,001 same-day records")
         pv("a", "profile", "init", "--headless", "--password-stdin", stdin=password)
@@ -1164,6 +1186,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--search"]:
+        print("PASS: encrypted local FTS5, restart, lock and deletion with zero network")
+        return 0
     if sys.argv[3:] == ["--integration"]:
         print("PASS: module selection, scoped contact links, owner isolation, group release and checkpoint catch-up")
         return 0

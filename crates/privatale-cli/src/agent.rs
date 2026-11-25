@@ -505,6 +505,13 @@ fn dispatch(
         }
         "contacts" => contacts::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
         "finance" => finance::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
+        "search" => {
+            let ids = a.store.search_journal(&r.body).safe("E_STORE")?;
+            Reply::success(
+                serde_json::json!({"ids":ids.iter().map(|id|crate::hex(id)).collect::<Vec<_>>()})
+                    .to_string(),
+            )
+        }
         "calendar" => {
             let query: crate::calendar::Calendar = serde_json::from_str(&r.body).safe("E_USAGE")?;
             Reply::success(query.page(&a.store)?)

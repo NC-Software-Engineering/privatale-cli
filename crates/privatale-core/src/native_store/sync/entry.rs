@@ -945,6 +945,81 @@ pub(super) fn accept_review_epoch(
 }
 
 impl SyncStore {
+    /// Local journal search. Only unlocked SQLCipher state holds the disposable
+    /// projection. Document commits invalidate changed rows in the same transaction.
+    pub fn search_journal(&self, phrase: &str) -> Result<Vec<DocumentId>, Error> {
+        if phrase.trim().is_empty() || phrase.len() > 1024 || phrase.chars().any(char::is_control) {
+            return Err(Error::InvalidDocument);
+        }
+        let tx = self
+            .store
+            .db
+            .unchecked_transaction()
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS journal_search_ids(id BLOB NOT NULL UNIQUE);
+            CREATE VIRTUAL TABLE IF NOT EXISTS journal_fts USING fts5(body);
+            CREATE TRIGGER IF NOT EXISTS invalidate_search_update AFTER UPDATE ON documents BEGIN
+                DELETE FROM journal_fts WHERE rowid=(SELECT rowid FROM journal_search_ids WHERE id=old.id);
+                DELETE FROM journal_search_ids WHERE id=old.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS invalidate_search_delete AFTER DELETE ON documents BEGIN
+                DELETE FROM journal_fts WHERE rowid=(SELECT rowid FROM journal_search_ids WHERE id=old.id);
+                DELETE FROM journal_search_ids WHERE id=old.id;
+            END;").map_err(|_|Error::Database)?;
+        tx.execute(
+            "INSERT INTO journal_fts(journal_fts,rank) VALUES('secure-delete',1)",
+            [],
+        )
+        .map_err(|_| Error::Database)?;
+        loop {
+            let mut query=tx.prepare("SELECT id FROM documents WHERE id NOT IN (SELECT id FROM journal_search_ids) LIMIT 64").map_err(|_|Error::Database)?;
+            let ids = query
+                .query_map([], |r| r.get::<_, DocumentId>(0))
+                .map_err(|_| Error::Database)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| Error::Database)?;
+            if ids.is_empty() {
+                break;
+            }
+            for id in ids {
+                tx.execute(
+                    "INSERT INTO journal_search_ids(id) VALUES(?1)",
+                    [id.as_slice()],
+                )
+                .map_err(|_| Error::Database)?;
+                let rowid = tx.last_insert_rowid();
+                if let Some(saved) = self.load(id)?
+                    && !saved
+                        .entry
+                        .is_deleted()
+                        .map_err(|_| Error::InvalidDocument)?
+                    && !saved
+                        .entry
+                        .privacy()
+                        .map_err(|_| Error::InvalidDocument)?
+                        .encrypted_only
+                {
+                    tx.execute(
+                        "INSERT INTO journal_fts(rowid,body) VALUES(?1,?2)",
+                        params![rowid, saved.entry.markdown()],
+                    )
+                    .map_err(|_| Error::Database)?;
+                }
+            }
+        }
+        let quoted = format!("\"{}\"", phrase.replace('"', "\"\""));
+        let mut q=tx.prepare("SELECT i.id FROM journal_fts JOIN journal_search_ids i ON i.rowid=journal_fts.rowid WHERE journal_fts MATCH ?1 ORDER BY i.id LIMIT 100").map_err(|_|Error::Database)?;
+        let results = q
+            .query_map([quoted], |r| r.get::<_, DocumentId>(0))
+            .map_err(|_| Error::Database)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Error::Database)?;
+        drop(q);
+        tx.commit().map_err(|_| Error::Database)?;
+        Ok(results)
+    }
+
     /// Import a verified local snapshot into a fresh, paused staging store.
     /// The sealed initial item and the local record survive the same transaction.
     pub fn import_offline(
