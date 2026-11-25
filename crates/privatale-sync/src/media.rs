@@ -217,6 +217,17 @@ impl From<&'static str> for ResealError {
     }
 }
 
+pub(crate) type FileInventory = std::collections::BTreeSet<(DocumentId, [u8; 16])>;
+
+pub(crate) fn inventory_digest(files: &FileInventory) -> [u8; 32] {
+    let mut hash = Sha256Stream::default();
+    for (doc, blob) in files {
+        hash.update(doc);
+        hash.update(blob);
+    }
+    hash.finish()
+}
+
 pub struct Media {
     dir: PathBuf,
 }
@@ -495,6 +506,86 @@ impl Media {
             }
         }
         Ok(out)
+    }
+
+    /// Any staging, upload or delete marker is unfinished local work.
+    pub(crate) fn settled_files(&self) -> Result<Option<FileInventory>> {
+        let mut files = std::collections::BTreeSet::new();
+        // The upload sweep ignores unrelated names. Here an unknown path is
+        // locally retained data whose recoverability we cannot establish.
+        for dir in fs::read_dir(&self.dir).safe("E_MEDIA")? {
+            let dir = dir.safe("E_MEDIA")?;
+            let Some(doc) = dir.file_name().to_str().and_then(parse_hex::<16>) else {
+                return Ok(None);
+            };
+            if !dir.file_type().safe("E_MEDIA")?.is_dir() {
+                return Ok(None);
+            }
+            for entry in fs::read_dir(dir.path()).safe("E_MEDIA")? {
+                let entry = entry.safe("E_MEDIA")?;
+                let Some(blob) = entry.file_name().to_str().and_then(parse_hex::<16>) else {
+                    return Ok(None);
+                };
+                if !entry.file_type().safe("E_MEDIA")?.is_file() || !files.insert((doc, blob)) {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(files))
+    }
+
+    /// Sorted fixed-width document/blob pairs, retained only during physical cleanup.
+    pub fn release_manifest(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self.settled_files()?.map(|files| {
+            let mut bytes = Vec::with_capacity(files.len() * 32);
+            for (doc, blob) in files {
+                bytes.extend(doc);
+                bytes.extend(blob);
+            }
+            bytes
+        }))
+    }
+
+    pub fn release_inventory(&self) -> std::result::Result<Option<[u8; 32]>, StoreError> {
+        Ok(self
+            .settled_files()
+            .map_err(|_| StoreError::Io)?
+            .as_ref()
+            .map(inventory_digest))
+    }
+
+    /// A repeated start can create an empty staging entry. Only commit
+    /// confirms that the server actually holds the matching ciphertext.
+    pub(crate) fn confirm_file<E: Exchange>(
+        &self,
+        client: &mut Client<E>,
+        doc: DocumentId,
+        meta: &AttachmentMetadata,
+    ) -> Result<()> {
+        let mut file = secure::open(&self.path(doc, meta.blob_id, "")).safe("E_RELEASE_FILE")?;
+        let (size, _) = stream_size(meta.size)?;
+        if file.metadata().safe("E_RELEASE_FILE")?.len() != size {
+            return Err("E_RELEASE_FILE");
+        }
+        let mut sha = Sha256Stream::default();
+        let mut buf = vec![0; blob_v1::CHUNK];
+        let mut remaining = size;
+        while remaining > 0 {
+            let n = remaining.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..n]).safe("E_RELEASE_FILE")?;
+            sha.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        client
+            .start_blob(
+                meta.blob_id,
+                Purpose::Media,
+                size,
+                size.div_ceil(MAX_CHUNK_BYTES as u64),
+                &sha.finish(),
+            )
+            .safe("E_RELEASE_FILE")?;
+        client.commit_blob(meta.blob_id).safe("E_RELEASE_FILE")
     }
 
     /// Upload and commit one stream (§7: before any item that references

@@ -23,6 +23,89 @@ use crate::documents::{
     TextEdit,
 };
 
+/// Fold the never-attempted suffix of ordinary edits in a paused stream.
+/// The encrypted delta records the first operation it carries for each peer.
+/// Rewinding just those counters preserves dependencies on already sent work.
+pub(in crate::native_store) fn fold_paused_changes(
+    db: &Connection,
+    keys: &Ring,
+    next: &sync_item_v1::Context,
+    entry: &Entry,
+    previous: &loro::VersionVector,
+) -> Result<Option<Packet>, Error> {
+    if stream_selected(db)? {
+        return Ok(None);
+    }
+    let mut base = previous.clone();
+    let mut stmt = db
+        .prepare(
+            "SELECT o.item, o.key_version, o.ciphertext,
+                q.sent=0 AND o.device=?2 AND o.epoch=?3 AND p.acked=0
+                AND k.item IS NULL AND h.item IS NULL
+         FROM mailbox.outbox o JOIN mailbox.outbox_order q USING(item)
+         LEFT JOIN sync_pending p USING(item)
+         LEFT JOIN mailbox.outbox_kind k USING(item)
+         LEFT JOIN mailbox.outbox_held h USING(item)
+         WHERE o.doc=?1 ORDER BY q.n DESC",
+        )
+        .map_err(|_| Error::Database)?;
+    let mut rows = stmt
+        .query(params![
+            next.doc_id.as_slice(),
+            next.device_id.as_slice(),
+            next.epoch.to_be_bytes().as_slice()
+        ])
+        .map_err(|_| Error::Database)?;
+    let mut replaced = Vec::new();
+    while let Some(row) = rows.next().map_err(|_| Error::Database)? {
+        if row.get::<_, Option<bool>>(3).map_err(|_| Error::Database)? != Some(true) {
+            break;
+        }
+        let item_id = row.get(0).map_err(|_| Error::Database)?;
+        let key_version = row.get(1).map_err(|_| Error::Database)?;
+        if !keys.holds(key_version) {
+            break;
+        }
+        let context = sync_item_v1::Context {
+            item_id,
+            key_version,
+            ..next.clone()
+        };
+        let ciphertext: Vec<u8> = row.get(2).map_err(|_| Error::Database)?;
+        let bytes = keys.open(&context, &ciphertext)?;
+        let meta = loro::LoroDoc::decode_import_blob_meta(&bytes, true)
+            .map_err(|_| Error::InvalidDocument)?;
+        if !matches!(meta.mode, loro::EncodedBlobMode::Updates) {
+            break;
+        }
+        for (peer, start) in meta.partial_start_vv.iter() {
+            if meta.partial_end_vv.get(peer) > base.get(peer) {
+                return Err(Error::InvalidDocument);
+            }
+            base.insert(*peer, *start);
+        }
+        replaced.push(item_id);
+    }
+    drop(rows);
+    drop(stmt);
+    if replaced.is_empty() {
+        return Ok(None);
+    }
+    let combined = match entry.changes_since(&base) {
+        Ok(packet) => packet,
+        // An individual edit can fit even when the combined encoding cannot.
+        // Keep the earlier queue intact in that case.
+        Err(crate::documents::Error::TooLarge) => return Ok(None),
+        Err(_) => return Err(Error::InvalidDocument),
+    };
+    for item in replaced {
+        unqueue(db, &item)?;
+        db.execute("DELETE FROM sync_pending WHERE item=?1", [item.as_slice()])
+            .map_err(|_| Error::Database)?;
+    }
+    Ok(Some(combined))
+}
+
 #[derive(Debug)]
 pub struct DurableNotice {
     pub token: NoticeToken,

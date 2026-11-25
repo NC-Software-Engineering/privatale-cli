@@ -48,6 +48,7 @@ pub enum Error {
     Database,
     WrongOwner,
     WrongMailbox,
+    ReleaseInProgress,
     RestoreRequired,
     InvalidSchema,
     StaleRevision,
@@ -481,9 +482,18 @@ impl Store {
             epoch: entry.epoch(),
             covers_up_to_seq: None,
         };
-        let changes = entry
-            .changes_since(&old_version)
-            .map_err(|_| Error::InvalidDocument)?;
+        let enqueue = !self.local && !sync::forget_pending(&tx, entry.id())?;
+        let combined = if enqueue {
+            sync::fold_paused_changes(&tx, keys, &context, entry, &old_version)?
+        } else {
+            None
+        };
+        let changes = match combined {
+            Some(packet) => packet,
+            None => entry
+                .changes_since(&old_version)
+                .map_err(|_| Error::InvalidDocument)?,
+        };
         let ciphertext = keys.seal(&context, &changes.bytes)?;
         tx.execute("INSERT INTO documents(id,epoch,snapshot,revision) VALUES(?1,?2,?3,?4)
             ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch,snapshot=excluded.snapshot,revision=excluded.revision",
@@ -492,7 +502,7 @@ impl Store {
         stage(Stage::State);
         // sync-v1 §5.7: while a forget request waits, the change stays local;
         // the epoch made after the next pull carries its result.
-        if !self.local && !sync::forget_pending(&tx, entry.id())? {
+        if enqueue {
             tx.execute(
                 "INSERT INTO mailbox.outbox VALUES(?1,?2,?3,?4,?5,?6)",
                 params![
@@ -725,6 +735,9 @@ fn schema_version(db: &Connection, schema: &str) -> Result<i64, Error> {
     let version: i64 = db
         .query_row(&format!("PRAGMA {schema}.user_version"), [], |r| r.get(0))
         .map_err(|_| Error::Database)?;
+    if sync::release_layout(version).is_some() {
+        return Err(Error::ReleaseInProgress);
+    }
     if !known_schema(version) {
         return Err(Error::InvalidSchema);
     }

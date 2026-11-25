@@ -3083,6 +3083,36 @@ fn queued(s: &SyncStore) -> (i64, i64) {
         n("SELECT count(*) FROM sync_pending"),
     )
 }
+#[test]
+fn paused_edits_fold_existing_queue_and_pending_snapshots_across_reopen() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut entry = doc(&s);
+    let first = s.local_commit(&entry, None, &A, 1).unwrap();
+    entry.splice(0, 0, "B").unwrap();
+    let second = s.local_commit(&entry, Some(first.revision), &A, 1).unwrap();
+    s.set_sync_selected(false).unwrap();
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(queued(&s), (4, 2));
+    entry.splice(0, 0, "C").unwrap();
+    let last = s
+        .local_commit(&entry, Some(second.revision), &A, 1)
+        .unwrap();
+    // A sender that read the queue before this commit must re-read the batch.
+    assert_eq!(
+        s.mark_sent(&[last.item_id, first.item_id]),
+        Err(Error::StaleRevision)
+    );
+    drop(s);
+    let s = f.open();
+    assert_eq!(queued(&s), (2, 1));
+    let queue = LockedMailbox::open(&f.path(), O).unwrap().queued().unwrap();
+    assert!(!queue[0].sent);
+    assert_eq!(queue[0].item.context.item_id, last.item_id);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "CBSECRET");
+}
+
 fn numbered(n: u32) -> DocumentId {
     let mut id = [7; 16];
     id[..4].copy_from_slice(&n.to_be_bytes());

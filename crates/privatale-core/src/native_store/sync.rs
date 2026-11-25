@@ -22,13 +22,17 @@ use std::collections::{BTreeMap, BTreeSet};
 mod entry;
 mod history;
 mod keys;
+mod release;
 mod review;
+pub(super) use entry::fold_paused_changes;
 use entry::*;
 pub use entry::{DurableNotice, PreparedReviewCopy, PurgeDue};
 use history::*;
 pub(super) use keys::Ring;
 pub(super) use keys::well_formed;
 pub use keys::{LARGE_MAGIC, MAX_LARGE_BODY as MAX_LARGE_ITEM_BODY, large_join, large_parts};
+pub(super) use release::release_layout;
+pub use release::{ReleaseReceipt, ReleaseRecovery, VerifiedRelease, recover_module_release};
 
 pub use review::*;
 use zeroize::Zeroizing;
@@ -136,6 +140,15 @@ fn unqueue(db: &Connection, item: &[u8]) -> Result<(), Error> {
         db.execute(sql, [item]).map_err(|_| Error::Database)?;
     }
     Ok(())
+}
+fn stream_selected(db: &Connection) -> Result<bool, Error> {
+    if !has_table(db, "main", "sync_disabled")? {
+        return Ok(true);
+    }
+    db.query_row("SELECT NOT EXISTS(SELECT 1 FROM sync_disabled)", [], |r| {
+        r.get(0)
+    })
+    .map_err(|_| Error::Database)
 }
 /// A forget-history request waits for the server (sync-v1 §5.7): the
 /// document's changes stay local until its epoch is stored.
@@ -436,6 +449,31 @@ impl SyncStore {
     pub fn stream_id(&self) -> [u8; 16] {
         self.stream
     }
+    /// Selection is local to this encrypted database. Existing streams default to on.
+    pub fn sync_selected(&self) -> Result<bool, Error> {
+        stream_selected(&self.store.db)
+    }
+
+    pub fn set_sync_selected(&mut self, selected: bool) -> Result<(), Error> {
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sync_disabled(id INTEGER PRIMARY KEY CHECK(id=1))",
+        )
+        .map_err(|_| Error::Database)?;
+        let sql = if selected {
+            "DELETE FROM sync_disabled"
+        } else {
+            "INSERT OR IGNORE INTO sync_disabled VALUES(1)"
+        };
+        tx.execute(sql, []).map_err(|_| Error::Database)?;
+        tx.commit().map_err(|_| Error::Database)
+    }
+
     pub fn for_stream(mut store: Store, stream: [u8; 16]) -> Result<Self, Error> {
         let tx = store
             .db
@@ -873,6 +911,18 @@ impl SyncStore {
                 [item.as_slice()],
             )
             .map_err(|_| Error::Database)?;
+            // A concurrent edit may have folded an item since the queue was read.
+            // Never submit the stale batch. Legacy unordered items still exist in outbox.
+            if !tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mailbox.outbox WHERE item=?1)",
+                    [item.as_slice()],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|_| Error::Database)?
+            {
+                return Err(Error::StaleRevision);
+            }
             tx.execute(
                 "UPDATE mailbox.outbox_order SET sent=sent+1 WHERE item=?1",
                 [item.as_slice()],

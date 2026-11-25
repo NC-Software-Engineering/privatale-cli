@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import sqlite3
 import ssl
@@ -33,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
 
 def require(condition):
@@ -84,8 +86,12 @@ class Handler(BaseHTTPRequestHandler):
         host = self.server
         path = self.path.partition("?")[0]
         token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+        host.paths.append(path)
+        host.methods.append(self.command)
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        if not host.v2 and path.startswith(("/sync/v2/", "/blobs/v2/")):
+        if host.fail_blob_read and self.command == "GET" and path.startswith("/blobs/v2/"):
+            status, response = 503, b"{}"
+        elif not host.v2 and path.startswith(("/sync/v2/", "/blobs/v2/")):
             status, response = 404, b"{}"
         else:
             host.bridge.stdin.write(json.dumps([self.command, self.path, token, list(body)]) + "\n")
@@ -95,6 +101,15 @@ class Handler(BaseHTTPRequestHandler):
         if status == 200 and self.command == "GET" and path.endswith("/pull") and token == host.b_token:
             ids = [item["docId"].replace("-", "") for item in json.loads(response)["items"]]
             host.b_pulls.append((path, ids))
+        if token != host.b_token and path.startswith("/sync/v2/"):
+            if status == 410 and path.endswith("/pull"):
+                since = int(parse_qs(urlsplit(self.path).query)["since"][0])
+                error = json.loads(response)
+                host.expired.append((path, since, error["error"], error["minSeq"]))
+            elif status == 200 and path.endswith("/checkpoint"):
+                page = json.loads(response)
+                ids = [item["docId"].replace("-", "") for item in page["snapshots"]]
+                host.checkpoints.append((path, page["covers"], ids))
         self.send_response(status)
         self.send_header("Content-Length", str(len(response)))
         self.end_headers()
@@ -109,6 +124,13 @@ def queue(root, profile):
         return [doc.hex() for (doc,) in db.execute("SELECT doc FROM outbox")]
 
 
+def pending_state(root, profile):
+    mailbox = root / profile / "data" / profile / "modules/test-record/mailbox.db"
+    with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
+        return (db.execute("SELECT item, doc, ciphertext FROM outbox ORDER BY item").fetchall(),
+                db.execute("SELECT floor FROM transport WHERE id=1").fetchone())
+
+
 def scenario(root, stack, cli, bridge_path, stage):
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -121,6 +143,10 @@ def scenario(root, stack, cli, bridge_path, stage):
     stack.callback(stop, bridge)
     host = stack.enter_context(Host(("127.0.0.1", 0), Handler))
     host.bridge, host.b_token, host.b_pulls, host.failed = bridge, tokens["b"], [], False
+    host.expired, host.checkpoints = [], []
+    host.paths = []
+    host.methods = []
+    host.fail_blob_read = False
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(root / "leaf.pem", root / "leaf.key")
     host.socket = tls.wrap_socket(host.socket, server_side=True)
@@ -158,7 +184,7 @@ def scenario(root, stack, cli, bridge_path, stage):
         return result.stdout
 
     # Start the foreground agents ourselves so cleanup can reap exactly those children.
-    for p in tokens:
+    def start_agent(p):
         child = subprocess.Popen([*commands[p], "agent", "run", "--timeout-seconds", "900"],
                                  env=env, cwd=root, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -167,6 +193,10 @@ def scenario(root, stack, cli, bridge_path, stage):
         while run([*commands[p], "status"]).returncode:
             require(child.poll() is None and time.monotonic() < deadline)
             time.sleep(0.025)
+
+        return child
+
+    agents = {p: start_agent(p) for p in tokens}
 
     def account(p, action, ca="ca.pem"):
         return ("account", action, "--headless", "--password-stdin",
@@ -235,6 +265,216 @@ def scenario(root, stack, cli, bridge_path, stage):
         journal(p, [first, second])
     require(pv("a", "show", second) == pv("b", "show", second) and not host.failed)
 
+    stage("disabled module survives agent restart with an unsent edit")
+    def saved(p):
+        return json.loads(pv(p, "test-record-show", original))
+
+    before = saved("b")
+    pv("a", "test-record-edit", original, "--revision", str(saved("a")["revision"]),
+       stdin=b"Unsent module edit")
+    require(queue(root, "a") == [original])
+    pending = pending_state(root, "a")
+    offset = len(host.paths)
+    pv("a", "test-record-disable")
+    stop(agents["a"])
+    agents["a"] = start_agent("a")
+    pv("a", "unlock", "--password-stdin", stdin=password)
+    third = record_id("a", "add", "--date", "2026-11-28", stdin=b"Journal while disabled")
+    require(json.loads(pv("a", "sync"))["pushed"] == 1)
+    require(json.loads(pv("a", "sync"))["pushed"] == 0)
+    paths = host.paths[offset:]
+    require("/sync/v1/push" in paths and not any("/v2/" in path for path in paths))
+    require(pending_state(root, "a") == pending)
+    result = json.loads(pv("b", "sync"))
+    require(result["main"]["applied"] == 1 and result["modules"]["test-record"]["received"] == 0)
+    require(pv("a", "show", third) == pv("b", "show", third) and saved("b") == before)
+
+    pv("a", "test-record-check-release", error=b"E_RELEASE_PENDING")
+    require(pending_state(root, "a") == pending)
+
+    stage("paused edits fold into one change after restart")
+    for body in (b"intermediate edit", b"final paused edit"):
+        pv("a", "test-record-edit", original, "--revision", str(saved("a")["revision"]), stdin=body)
+        require(queue(root, "a") == [original])
+    stage("re-enabled module delivers exactly one edit")
+    offset = len(host.b_pulls)
+    pv("a", "test-record-enable")
+    require(json.loads(pv("a", "sync"))["modules"]["test-record"]["pushed"] == 1)
+    module = json.loads(pv("b", "sync"))["modules"]["test-record"]
+    require(module["received"] == module["applied"] == 1 and queue(root, "a") == [])
+    after = saved("b")
+    require(after["body"] == "final paused edit" and after["revision"] == before["revision"] + 1)
+    require(json.loads(pv("a", "sync"))["modules"]["test-record"]["pushed"] == 0)
+    module = json.loads(pv("b", "sync"))["modules"]["test-record"]
+    require(module["received"] == module["applied"] == 0 and saved("b") == after)
+    require([(path, ids) for path, ids in host.b_pulls[offset:] if ids] == [(pulls[0][0], [original])])
+    stage("paused changes survive restart and the other device's compaction")
+    baseline = after["body"]
+    cursor = json.loads(pv("a", "sync"))["modules"]["test-record"]["cursor"]
+    pv("a", "test-record-disable")
+    for prefix in ("local ", "local merged "):
+        pv("a", "test-record-edit", original, "--revision", str(saved("a")["revision"]),
+           stdin=(prefix + baseline).encode())
+    pending = pending_state(root, "a")
+    require(queue(root, "a") == [original])
+    stop(agents["a"])
+
+    # Compact both live documents so no early Change pins the stream's covers.
+    # Use the ordinary 200-change threshold and bounded push batches.
+    compacted = 0
+    stems = {doc: json.loads(pv("b", "test-record-show", doc))["body"] for doc in (seed, original)}
+    for start in range(1, 202, 32):
+        for doc, stem in stems.items():
+            revision = json.loads(pv("b", "test-record-show", doc))["revision"]
+            for n in range(start, min(start + 32, 202)):
+                pv("b", "test-record-edit", doc, "--revision", str(revision),
+                   stdin=f"{stem} remote {n}".encode())
+                revision += 1
+        compacted += json.loads(pv("b", "sync"))["modules"]["test-record"]["compacted"]
+    # Pull the first snapshot before the second document can cover its sequence.
+    compacted += json.loads(pv("b", "sync"))["modules"]["test-record"]["compacted"]
+    suffix = " remote 201"
+    require(compacted == 2 and saved("b")["body"] == baseline + suffix)
+
+    agents["a"] = start_agent("a")
+    pv("a", "unlock", "--password-stdin", stdin=password)
+    require(pending_state(root, "a") == pending and saved("a")["body"] == "local merged " + baseline)
+    offset = len(host.paths)
+    pv("a", "sync")
+    require(not any("/v2/" in path for path in host.paths[offset:]))
+    host.expired.clear()
+    host.checkpoints.clear()
+    pv("a", "test-record-enable")
+    resumed = json.loads(pv("a", "sync"))["modules"]["test-record"]
+    require(resumed["pushed"] == resumed["resets"] == 1 and resumed["quarantined"] == 0)
+    module_pull = pulls[0][0]
+    checkpoint_path = module_pull.removesuffix("/pull") + "/checkpoint"
+    require(len(host.checkpoints) == 1)
+    path, covers, ids = host.checkpoints[0]
+    require(path == checkpoint_path and original in ids and cursor < covers <= resumed["cursor"])
+    require(host.expired == [(module_pull, cursor, "cursor_expired", covers)])
+    expected = "local merged " + baseline + suffix
+    require(saved("a")["body"] == expected and queue(root, "a") == [])
+    pv("b", "sync")
+    require(saved("b")["body"] == expected)
+    for profile_id in ("a", "b"):
+        steady = json.loads(pv(profile_id, "sync"))["modules"]["test-record"]
+        require(steady["pushed"] == steady["received"] == steady["resets"] == 0)
+    pv("a", "test-record-disable")
+    require(pv("a", "test-record-check-release").strip() == b"ready")
+    require(saved("a")["body"] == expected)
+    stage("durable release marker and recovery")
+    revision = str(saved("a")["revision"])
+    require(pv("a", "test-record-begin-release").strip() == b"releasing")
+    pv("a", "test-record-edit", original, "--revision", revision, stdin=b"too late",
+       error=b"E_RELEASE_IN_PROGRESS")
+    agents["a"].kill()
+    agents["a"].wait(timeout=5)
+    stage("invalid release MAC cancels without deleting the record")
+    mailbox = root / "a/data/a/modules/test-record/mailbox.db"
+    with closing(sqlite3.connect(mailbox)) as db:
+        require(db.execute("UPDATE module_release SET mac=zeroblob(32)").rowcount == 1)
+        db.commit()
+    agents["a"] = start_agent("a")
+    require(b"release cancelled" in pv("a", "unlock", "--password-stdin", stdin=password))
+    require(saved("a")["body"] == expected)
+    pv("a", "test-record-edit", original, "--revision", revision, stdin=b"after cancellation")
+    require(queue(root, "a") == [original])
+    stage("unlock completes a valid marked release")
+    pv("a", "test-record-enable")
+    pv("a", "sync")
+    pv("b", "sync")
+    require(saved("b")["body"] == "after cancellation")
+    pv("a", "test-record-disable")
+    pv("a", "test-record-begin-release")
+    agents["a"].kill()
+    agents["a"].wait(timeout=5)
+    agents["a"] = start_agent("a")
+    require(b"test-record released" in pv("a", "unlock", "--password-stdin", stdin=password))
+    require(not mailbox.parent.exists())
+    require(pv("a", "test-record-release").strip() == b"released")
+    pv("a", "test-record-add", "2026-11-25", error=b"E_MODULE_RELEASED")
+    offset = len(host.paths)
+    pv("a", "sync")
+    require(not any("/v2/" in path for path in host.paths[offset:]))
+    require(pv("a", "show", third) == pv("b", "show", third))
+    require(saved("b")["body"] == "after cancellation")
+
+    stage("explicit release completes in a single command")
+    pv("b", "test-record-disable")
+    require(pv("b", "test-record-release").strip() == b"released")
+    require(not (root / "b/data/b/modules/test-record").exists())
+    stage("matching release progress restores the record and its file")
+    pv("a", "test-record-enable")
+    require(saved("a")["body"] == "after cancellation")
+    attached = record_id("a", "test-record-add", "2026-11-25", "--with-file")
+    pv("a", "sync")
+    module_dir = mailbox.parent
+    blob, = (module_dir / "media" / attached).iterdir()
+    ciphertext = blob.read_bytes()
+    def pair_id():
+        with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute("SELECT pair_id FROM identity").fetchone()[0]
+
+    old_pair = pair_id()
+    pv("a", "test-record-disable")
+    pv("a", "test-record-release")
+    require(not module_dir.exists())
+    # Save the released profile of this device. Its later successful push
+    # will make this exact receipt stale, with the same real HTTPS server.
+    stop(agents["a"])
+    profile = root / "a/data/a"
+    released_copy = root / "released-profile"
+    shutil.copytree(profile / "store", released_copy)
+    agents["a"] = start_agent("a")
+    pv("a", "unlock", "--password-stdin", stdin=password)
+    host.fail_blob_read = True
+    pv("a", "test-record-enable", error=b"E_RELEASE_FILE")
+    host.fail_blob_read = False
+    require(not module_dir.exists())
+    pv("a", "test-record-add", "2026-11-25", error=b"E_MODULE_RELEASED")
+    offset = len(host.paths)
+    pv("a", "test-record-enable")
+    paths = host.paths[offset:]
+    require(any(p.startswith("/blobs/v2/") and "/chunks/" in p for p in paths))
+    require(not any(p.endswith(("/push", "/commit", "/ack")) for p in paths))
+    require(set(host.methods[offset:]) == {"GET"})
+    require(pair_id() != old_pair and blob.read_bytes() == ciphertext)
+    record = json.loads(pv("a", "test-record-show", attached))
+    require(record["body"] == "test-record")
+    # Replay a crash after directory publication and before receipt consumption.
+    # Keep the published database and reinstate only the saved receipt-bearing journal.
+    new_pair = pair_id()
+    stop(agents["a"])
+    def restore_journal():
+        # The vault binds the inode of state.db. Restore the bytes in place
+        # while the agent is down, preserving this profile's actual binding.
+        journal_dir = profile / "store"
+        require(set(p.name for p in journal_dir.iterdir()) == set(p.name for p in released_copy.iterdir()))
+        for backup in released_copy.iterdir():
+            shutil.copyfile(backup, journal_dir / backup.name)
+
+    restore_journal()
+    agents["a"] = start_agent("a")
+    pv("a", "unlock", "--password-stdin", stdin=password)
+    pv("a", "test-record-enable")
+    require(pair_id() == new_pair and blob.read_bytes() == ciphertext)
+    pv("a", "test-record-edit", attached, "--revision", str(record["revision"]), stdin=b"later write")
+    require(json.loads(pv("a", "sync"))["modules"]["test-record"]["pushed"] == 1)
+
+    stage("a newer own-device push stops enable before the first write")
+    stop(agents["a"])
+    module_dir.rename(root / "advanced-module")
+    restore_journal()
+    agents["a"] = start_agent("a")
+    pv("a", "unlock", "--password-stdin", stdin=password)
+    offset = len(host.paths)
+    pv("a", "test-record-enable", error=b"E_RELEASE_DEVICE_AHEAD")
+    require(host.paths[offset:] == ["/sync/v2/streams"] and host.methods[offset:] == ["GET"])
+    require(not module_dir.exists() and not list(module_dir.parent.glob(".rebuild-*")))
+    pv("a", "test-record-add", "2026-11-25", error=b"E_MODULE_RELEASED")
+    require(not host.failed)
+
 
 def main():
     def interrupted(_signum, _frame):
@@ -266,7 +506,7 @@ def main():
         return 1
     print("PASS: TLS CA validation; v1 journal and queued original module ID; "
           "unique v2 B pull by original ID and applied summary; empty queues; "
-          "journal isolation and second v1 sync")
+          "journal isolation; expired cursor and merged edit after checkpoint; disabled stream restart and exactly-once edit delivery; invalid MAC cancellation; durable release, matching-progress file recovery and newer-device-write refusal")
     return 0
 
 

@@ -140,6 +140,28 @@ enum Action {
     #[command(hide = true)]
     TestRecordAdd {
         date: String,
+        #[arg(long)]
+        with_file: bool,
+    },
+    /// Спри синхронизацията на test-record в този профил.
+    TestRecordDisable,
+    /// Провери дали изключеният test-record е готов за освобождаване.
+    TestRecordCheckRelease,
+    /// Маркирай модула за освобождаване. Агентът ще го освободи при следващото отключване.
+    TestRecordBeginRelease,
+    /// Запиши разписката и освободи локалните файлове на изключения test-record.
+    TestRecordRelease,
+    /// Включи test-record. След освобождаване възстанови записите и файловете от сървъра.
+    TestRecordEnable,
+    #[command(hide = true)]
+    TestRecordShow {
+        id: String,
+    },
+    #[command(hide = true)]
+    TestRecordEdit {
+        id: String,
+        #[arg(long)]
+        revision: u64,
     },
     /// Устройствата на акаунта; неизползваните 180 дни са отбелязани (SYNC-12).
     Devices,
@@ -451,11 +473,41 @@ pub fn run() -> Result<()> {
             start(&p, 900)?;
             emit(request(&p, r)?, true)
         }
-        Action::TestRecordAdd { date } => {
+        Action::TestRecordAdd { date, with_file } => {
             warn_test_record();
-            let mut r = Request::new("test-record-add");
+            let mut r = Request::new(if with_file {
+                "test-record-add-with-file"
+            } else {
+                "test-record-add"
+            });
             r.date = date;
             r.body = String::new();
+            emit(request(&p, r)?, true)
+        }
+        Action::TestRecordRelease => emit(request(&p, Request::new("test-record-release"))?, true),
+        Action::TestRecordBeginRelease => emit(
+            request(&p, Request::new("test-record-begin-release"))?,
+            true,
+        ),
+        Action::TestRecordCheckRelease => emit(
+            request(&p, Request::new("test-record-check-release"))?,
+            true,
+        ),
+        Action::TestRecordEnable => emit(request(&p, Request::new("test-record-enable"))?, true),
+        Action::TestRecordDisable => emit(request(&p, Request::new("test-record-disable"))?, true),
+        Action::TestRecordShow { id } => {
+            crate::id(&id)?;
+            let mut r = Request::new("test-record-show");
+            r.id = id;
+            emit(request(&p, r)?, true)
+        }
+        Action::TestRecordEdit { id, revision } => {
+            crate::id(&id)?;
+            warn_test_record();
+            let mut r = Request::new("test-record-edit");
+            r.id = id;
+            r.revision = Some(revision);
+            r.body = input()?.to_string();
             emit(request(&p, r)?, true)
         }
         Action::Sync => {
@@ -760,6 +812,21 @@ fn check(r: &Reply) -> Result<()> {
         "E_BINDING_REQUIRED" => "E_BINDING_REQUIRED",
         "E_SYNC_DEVICE" => "E_SYNC_DEVICE",
         "E_SYNC_QUOTA" => "E_SYNC_QUOTA",
+        "E_RELEASE_SELECTION" => "E_RELEASE_SELECTION",
+        "E_RELEASE_MEDIA_PENDING" => "E_RELEASE_MEDIA_PENDING",
+        "E_RELEASE_PENDING" => "E_RELEASE_PENDING",
+        "E_RELEASE_PULL" => "E_RELEASE_PULL",
+        "E_RELEASE_DEVICE_AHEAD" => {
+            eprintln!(
+                "Сървърът е приел по-нов запис от същото устройство след освобождаването. Потокът остава изключен."
+            );
+            "E_RELEASE_DEVICE_AHEAD"
+        }
+        "E_RELEASE_PROGRESS" => "E_RELEASE_PROGRESS",
+        "E_RELEASE_IN_PROGRESS" => "E_RELEASE_IN_PROGRESS",
+        "E_MODULE_RELEASED" => "E_MODULE_RELEASED",
+        "E_RELEASE_RECOVERY" => "E_RELEASE_RECOVERY",
+        "E_RELEASE_FILE" => "E_RELEASE_FILE",
         "E_MODULE_SYNC" => "E_MODULE_SYNC",
         "E_MODULES_UNSUPPORTED" => "E_MODULES_UNSUPPORTED",
         "E_SYNC_STREAM_LIMIT" => "E_SYNC_STREAM_LIMIT",

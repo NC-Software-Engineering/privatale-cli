@@ -195,6 +195,97 @@ pub struct Engine<'a, E: Exchange> {
     pub media: Option<&'a Media>,
 }
 
+struct ReleaseCheck {
+    position: (u64, u64),
+    files: BTreeSet<([u8; 16], [u8; 16])>,
+}
+
+impl ReleaseCheck {
+    fn confirm<E: Exchange>(
+        store: &mut SyncStore,
+        media: &Media,
+        client: &mut Client<E>,
+    ) -> crate::Result<Self> {
+        use crate::Safe;
+        if client.stream_id() != store.stream_id() || store.sync_selected().safe("E_STORE")? {
+            return Err("E_RELEASE_SELECTION");
+        }
+        let files = media.settled_files()?.ok_or("E_RELEASE_MEDIA_PENDING")?;
+        let position = store
+            .release_position(|| Ok(true))
+            .safe("E_STORE")?
+            .ok_or("E_RELEASE_PENDING")?;
+        let (cursor, pushed_seq) = position;
+        let page = client.pull(cursor, 1).safe("E_RELEASE_PULL")?;
+        if !page.deliveries.is_empty()
+            || page.more
+            || page.next_since != cursor
+            || page.head_seq.checked_sub(1) != Some(cursor)
+        {
+            return Err("E_RELEASE_PULL");
+        }
+        let progress = client
+            .stream_progress()
+            .safe("E_RELEASE_PROGRESS")?
+            .ok_or("E_RELEASE_PROGRESS")?;
+        if progress.get(&store.stream_id()) != Some(&pushed_seq) {
+            return Err("E_RELEASE_PROGRESS");
+        }
+        let mut confirmed = BTreeSet::new();
+        for doc in store.document_ids(MAX_DOCUMENTS).safe("E_STORE")? {
+            let entry = store.load(doc).safe("E_STORE")?.ok_or("E_STORE")?;
+            for meta in entry.entry.attachments().safe("E_DOCUMENT")?.values() {
+                media.confirm_file(client, doc, meta)?;
+                confirmed.insert((doc, meta.blob_id));
+            }
+        }
+        if files != confirmed {
+            return Err("E_RELEASE_FILE");
+        }
+        Ok(Self { position, files })
+    }
+
+    fn recheck(
+        self,
+        store: &mut SyncStore,
+        media: &Media,
+        mark_with: Option<&[u8; 32]>,
+    ) -> crate::Result<()> {
+        use crate::Safe;
+        let digest = crate::media::inventory_digest(&self.files);
+        let matches = || Ok(media.release_inventory()? == Some(digest));
+        let ready = match mark_with {
+            Some(key) => store
+                .mark_releasing(key, self.position, digest, matches)
+                .safe("E_STORE")?,
+            None => store.release_position(matches).safe("E_STORE")? == Some(self.position),
+        };
+        if !ready {
+            return Err("E_RELEASE_PENDING");
+        }
+        Ok(())
+    }
+}
+
+/// Explicit, non-destructive preflight for a paused module. The returned
+/// observation is valid only at the final local transaction.
+pub fn check_release<E: Exchange>(
+    store: &mut SyncStore,
+    media: &Media,
+    client: &mut Client<E>,
+) -> crate::Result<()> {
+    ReleaseCheck::confirm(store, media, client)?.recheck(store, media, None)
+}
+
+pub fn begin_release<E: Exchange>(
+    store: &mut SyncStore,
+    media: &Media,
+    client: &mut Client<E>,
+    module_key: &[u8; 32],
+) -> crate::Result<()> {
+    ReleaseCheck::confirm(store, media, client)?.recheck(store, media, Some(module_key))
+}
+
 impl<E: Exchange> Engine<'_, E> {
     /// The newest AMK version, copied so the store can be borrowed mutably.
     fn current(&self) -> (Zeroizing<[u8; 32]>, u32) {
@@ -378,7 +469,7 @@ impl<E: Exchange> Engine<'_, E> {
     /// large the account is (STO-06). The cursor moves to `covers` only after
     /// the last page; a `covers` that changes between pages (a compaction ran)
     /// starts it over. Review holds only the affected record.
-    fn reset(&mut self, s: &mut Summary) -> Result<(), Failure> {
+    fn reset(&mut self, s: &mut Summary, rebuilding: bool) -> Result<(), Failure> {
         s.resets += 1;
         let cursor = store_err(self.store.cursor())?;
         'attempt: for _ in 0..CHECKPOINT_ATTEMPTS {
@@ -400,7 +491,15 @@ impl<E: Exchange> Engine<'_, E> {
                 for mut d in page.snapshots {
                     self.materialize(&mut d)?;
                     let doc = d.item.context.doc_id;
-                    self.install_document(c, Some(&d), doc)?;
+                    let outcome = self.install_document(c, Some(&d), doc)?;
+                    if rebuilding
+                        && matches!(
+                            outcome,
+                            DocumentReset::Unverified | DocumentReset::NeedsReview
+                        )
+                    {
+                        return Err(Failure::RestoreRequired);
+                    }
                 }
                 for doc in page.purged {
                     self.install_document(c, None, doc)?;
@@ -467,7 +566,7 @@ impl<E: Exchange> Engine<'_, E> {
     }
 
     /// Receive all pages, including after any completed checkpoint.
-    fn pull(&mut self, s: &mut Summary) -> Result<(), Failure> {
+    fn pull(&mut self, s: &mut Summary, acknowledge: bool) -> Result<(), Failure> {
         let mut transport = store_err(MailboxTransport::open(self.dir, self.owner))?;
         let mut resets = 0;
         // Pages are contiguous from the cursor, so everything through `since`
@@ -478,7 +577,7 @@ impl<E: Exchange> Engine<'_, E> {
             let page = match self.client.pull(since, PULL_LIMIT) {
                 Err(SyncError::CursorExpired { .. }) if resets < 2 => {
                     resets += 1;
-                    self.reset(s)?;
+                    self.reset(s, !acknowledge)?;
                     since = store_err(self.store.cursor())?;
                     continue;
                 }
@@ -505,7 +604,7 @@ impl<E: Exchange> Engine<'_, E> {
             s.pending_dependencies = false;
             let drained = self.drain(page.next_since, s)?;
             let cursor = store_err(self.store.cursor())?;
-            if cursor > 0 && cursor < page.head_seq {
+            if acknowledge && cursor > 0 && cursor < page.head_seq {
                 self.client.ack(cursor)?;
             }
             if !page.more {
@@ -704,6 +803,51 @@ impl<E: Exchange> Engine<'_, E> {
         Ok(true)
     }
 
+    /// Reconstruct offline-accessible records and authenticate each ciphertext
+    /// file. No pushes, compaction, purge, or server acknowledgments during import.
+    pub fn rebuild_released(
+        &mut self,
+        released_cursor: u64,
+        pushed_seq: u64,
+    ) -> Result<(), Failure> {
+        if self.client.stream_id() != self.store.stream_id() || self.store.stream_id() == self.owner
+        {
+            return Err(Failure::Store);
+        }
+        self.ring
+            .install(self.store, self.amk)
+            .map_err(|_| Failure::Store)?;
+        if pushed_seq > 0 {
+            store_err(self.store.record_own_seq(pushed_seq))?;
+        }
+        let mut summary = Summary::default();
+        self.pull(&mut summary, false)?;
+        if store_err(self.store.cursor())? < released_cursor || summary.quarantined > 0 {
+            return Err(Failure::RestoreRequired);
+        }
+        let media = self.media.ok_or(Failure::Media)?;
+        for id in store_err(self.store.document_ids(MAX_DOCUMENTS))? {
+            let saved = store_err(self.store.load(id))?.ok_or(Failure::Store)?;
+            for meta in saved
+                .entry
+                .attachments()
+                .map_err(|_| Failure::Store)?
+                .values()
+            {
+                media
+                    .export(
+                        self.owner,
+                        id,
+                        meta,
+                        Some(self.client),
+                        &mut std::io::sink(),
+                    )
+                    .map_err(|_| Failure::Media)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Push, pull, purge what spent 30 days in the trash, compact, make the
     /// epochs of waiting forget requests (after the pull, so they cover what
     /// this device has seen, sync-v1 §5.7), then
@@ -726,7 +870,7 @@ impl<E: Exchange> Engine<'_, E> {
         // What waited for a review or for its turn is tried again first.
         let (amk, v) = self.current();
         store_err(self.store.retry_waiting(&amk, v, self.now))?;
-        self.pull(&mut s)?;
+        self.pull(&mut s, true)?;
         // Reached only after the last page drained without hitting the waiting limit.
         // The store fences purge and compaction for each waiting record.
         if self.purge_trash {
@@ -890,7 +1034,7 @@ mod tests {
                 purge_trash: false,
                 media: Some(&self.media),
             }
-            .pull(&mut s)
+            .pull(&mut s, true)
             .unwrap();
             s
         }
@@ -1781,7 +1925,7 @@ mod tests {
         );
     }
 
-    fn select_module(d: &mut Dev, id: [u8; 16]) {
+    fn select_module<E: Exchange>(d: &mut Dev<E>, id: [u8; 16]) {
         let modules = crate::secure::directory(&d.base.join("modules")).unwrap();
         let dir = modules.join("test-record");
         let device = d.store.replica().device_id;
@@ -1798,6 +1942,210 @@ mod tests {
         d.client.select_stream(Some(id));
         d.db = dir;
         d.media = Media::open(&d.db).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "run the 4097-edit disk test in release mode"
+    )]
+    fn paused_stream_folds_more_than_the_queue_limit_and_delivers_once() {
+        let relay = Shared::new();
+        let stream = privatale_core::stream_v1::module_id(&AMK, &owner(), "test-record");
+        let (mut a, mut b) = (dev(&relay), dev(&relay));
+        select_module(&mut a, stream);
+        select_module(&mut b, stream);
+        let id = a.add("baseline");
+        a.round();
+        b.round();
+        a.store.set_sync_selected(false).unwrap();
+        let mailbox = LockedMailbox::open(&a.db, owner()).unwrap();
+        for n in 1..=4097 {
+            a.append(id, "x");
+            if [1, 1000, 4097].contains(&n) {
+                let queued = mailbox.queued().unwrap();
+                assert_eq!(queued.len(), 1);
+                assert!(!queued[0].sent);
+                eprintln!(
+                    "{n} edits: state={} mailbox={} queued_ciphertext={}",
+                    a.db.join("state.db").metadata().unwrap().len(),
+                    a.db.join("mailbox.db").metadata().unwrap().len(),
+                    queued[0].item.ciphertext.len()
+                );
+            }
+        }
+        assert_eq!(b.round().received, 0);
+        assert_eq!(b.text(id).as_deref(), Some("baseline"));
+        a.store.set_sync_selected(true).unwrap();
+        // Observe delivery before normal maintenance may compact this large change.
+        assert_eq!(a.push_only().pushed, 1);
+        assert!(mailbox.queued().unwrap().is_empty());
+        assert_eq!(b.pull_only().applied, 1);
+        let expected = format!("baseline{}", "x".repeat(4097));
+        assert_eq!(b.text(id).unwrap(), expected);
+        assert_eq!(b.pull_only().received, 0);
+        a.round();
+        b.round();
+        assert_eq!(b.text(id).unwrap(), expected);
+    }
+
+    #[test]
+    fn paused_stream_keeps_unanswered_push_separate_from_following_edits() {
+        let relay = Shared::new();
+        let stream = privatale_core::stream_v1::module_id(&AMK, &owner(), "test-record");
+        let mut a = dev_via(&relay, |s| LoseResponse(s, "/sync/v2/", "change", 1));
+        let mut b = dev(&relay);
+        select_module(&mut a, stream);
+        select_module(&mut b, stream);
+        let id = a.add("stored");
+        assert_eq!(a.try_round(), Err(Failure::Sync(SyncError::Transient)));
+        assert_eq!(b.round().applied, 1);
+        assert_eq!(b.text(id).as_deref(), Some("stored"));
+        a.store.set_sync_selected(false).unwrap();
+        let mailbox = LockedMailbox::open(&a.db, owner()).unwrap();
+        let original = mailbox.queued().unwrap().remove(0);
+        a.append(id, " after");
+        a.append(id, " loss");
+        let q = mailbox.queued().unwrap();
+        assert_eq!(q.len(), 2);
+        assert!(q[0].sent && !q[1].sent);
+        assert_eq!(q[0].item.context.item_id, original.item.context.item_id);
+        assert_eq!(q[0].item.ciphertext, original.item.ciphertext);
+        assert_ne!(q[0].item.context.item_id, q[1].item.context.item_id);
+        a.store.set_sync_selected(true).unwrap();
+        let result = a.round();
+        assert_eq!((result.duplicates, result.pushed), (1, 1));
+        assert!(mailbox.queued().unwrap().is_empty());
+        assert_eq!(b.round().applied, 1);
+        assert_eq!(b.text(id).as_deref(), Some("stored after loss"));
+        assert_eq!(b.round().received, 0);
+    }
+
+    #[test]
+    fn release_check_rejects_unsent_and_intervening_edit_after_server_confirmation() {
+        let relay = Shared::new();
+        let mut a = dev(&relay);
+        let stream = privatale_core::stream_v1::module_id(&AMK, &owner(), "test-record");
+        select_module(&mut a, stream);
+        let id = a.add("original");
+        a.store.set_sync_selected(false).unwrap();
+        assert_eq!(
+            check_release(&mut a.store, &a.media, &mut a.client),
+            Err("E_RELEASE_PENDING")
+        );
+        let attachment = a.attach(id, b"keep this attachment");
+        a.round();
+        check_release(&mut a.store, &a.media, &mut a.client).unwrap();
+        let proof = ReleaseCheck::confirm(&mut a.store, &a.media, &mut a.client).unwrap();
+        a.edit(id, |e| e.update_markdown("edit after confirmation"));
+        assert_eq!(
+            proof.recheck(&mut a.store, &a.media, Some(&[8; 32])),
+            Err("E_RELEASE_PENDING")
+        );
+        let device = a.store.replica().device_id;
+        a.store = SyncStore::for_stream(
+            Store::open(
+                &a.db,
+                &[8; 32],
+                owner(),
+                device,
+                [3; 32],
+                crate::profile::BUDGET,
+            )
+            .unwrap(),
+            stream,
+        )
+        .unwrap();
+        assert_eq!(a.text(id).as_deref(), Some("edit after confirmation"));
+        assert_eq!(
+            LockedMailbox::open(&a.db, owner())
+                .unwrap()
+                .outbox()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!a.store.sync_selected().unwrap());
+        assert_eq!(a.fetch(id, attachment).unwrap(), b"keep this attachment");
+    }
+
+    #[test]
+    fn release_marker_fences_open_writers_and_rechecks_media_on_recovery() {
+        use privatale_core::native_store::{ReleaseRecovery, recover_module_release};
+        let mut a = dev(&Shared::new());
+        let stream = privatale_core::stream_v1::module_id(&AMK, &owner(), "test-record");
+        select_module(&mut a, stream);
+        let doc = a.add("before marker");
+        let delivery = Delivery {
+            seq: 1,
+            item: LockedMailbox::open(&a.db, owner())
+                .unwrap()
+                .outbox()
+                .unwrap()
+                .remove(0),
+        };
+        a.round();
+        let mut saved = a.store.load(doc).unwrap().unwrap();
+        let device = a.store.replica().device_id;
+        let mut transport = MailboxTransport::open(&a.db, owner()).unwrap();
+        a.store.set_sync_selected(false).unwrap();
+        begin_release(&mut a.store, &a.media, &mut a.client, &[8; 32]).unwrap();
+        saved
+            .entry
+            .edit_at(a.now * 1000, |e| e.update_markdown("after marker"))
+            .unwrap();
+        assert!(matches!(
+            a.store
+                .local_commit(&saved.entry, Some(saved.revision), &AMK, 1),
+            Err(StoreError::ReleaseInProgress)
+        ));
+        assert_eq!(
+            transport.receive(&delivery),
+            Err(StoreError::ReleaseInProgress)
+        );
+        let recover = || {
+            recover_module_release(&a.db, &[8; 32], owner(), device, [3; 32], stream, || {
+                a.media.release_inventory()
+            })
+            .unwrap()
+        };
+        assert!(matches!(recover(), ReleaseRecovery::Confirmed(_)));
+        assert_eq!(
+            a.store.set_sync_selected(true),
+            Err(StoreError::ReleaseInProgress)
+        );
+        let staged = a.media.seal(owner(), doc, &mut &b"x"[..], 1).unwrap();
+        assert_eq!(recover(), ReleaseRecovery::Cancelled);
+        assert_eq!(recover(), ReleaseRecovery::Unmarked);
+        assert!(a.media.has(doc, staged.blob_id));
+        assert_eq!(a.text(doc).as_deref(), Some("before marker"));
+        a.store.set_sync_selected(true).unwrap();
+    }
+
+    #[test]
+    fn release_check_requires_commit_for_each_file_even_after_successful_start() {
+        let relay = Shared::new();
+        let mut a = dev(&relay);
+        let stream = privatale_core::stream_v1::module_id(&AMK, &owner(), "test-record");
+        select_module(&mut a, stream);
+        let doc = a.add("confirmed document");
+        let attachment = a.attach(doc, b"only local ciphertext");
+        let blob = a.meta(doc, attachment).blob_id;
+        // Simulate an already-cleared marker for a file missing on the server.
+        let marker =
+            a.db.join("media")
+                .join(crate::hex(&doc))
+                .join(format!("{}.up", crate::hex(&blob)));
+        std::fs::remove_file(marker).unwrap();
+        a.round();
+        a.store.set_sync_selected(false).unwrap();
+        assert_eq!(
+            check_release(&mut a.store, &a.media, &mut a.client),
+            Err("E_RELEASE_FILE")
+        );
+        assert!(a.media.has(doc, blob));
+        assert_eq!(a.fetch(doc, attachment).unwrap(), b"only local ciphertext");
+        assert_eq!(a.text(doc).as_deref(), Some("confirmed document"));
     }
 
     #[test]
@@ -1920,6 +2268,63 @@ mod tests {
                 (b'a' + (x >> 16) as u8 % 26) as char
             })
             .collect()
+    }
+
+    #[test]
+    fn rebuild_after_compaction_restores_file_offline_with_new_replica() {
+        let relay = Shared::new();
+        let mut a = dev(&relay);
+        let stream = privatale_core::stream_v1::module_id(&AMK, &owner(), "test-record");
+        select_module(&mut a, stream);
+        let text = letters(330 * 1024, 29);
+        let doc = a.add(&text);
+        let bytes = b"synthetic file for offline recovery";
+        let attachment = a.attach(doc, bytes);
+        assert_eq!(a.round().compacted, 1);
+        a.round();
+        let cursor = a.store.cursor().unwrap();
+        let pushed = a.client.stream_progress().unwrap().unwrap()[&stream];
+        let original = a.store.replica();
+        a.db = a.base.join("rebuilt");
+        a.store = SyncStore::for_stream(
+            Store::create(
+                &a.db,
+                &[8; 32],
+                owner(),
+                original.device_id,
+                [3; 32],
+                crate::profile::BUDGET,
+            )
+            .unwrap(),
+            stream,
+        )
+        .unwrap();
+        a.media = Media::open(&a.db).unwrap();
+        assert_ne!(original.peer_id, a.store.replica().peer_id);
+        Engine {
+            dir: &a.db,
+            owner: owner(),
+            store: &mut a.store,
+            amk: &AMK,
+            ring: &mut a.ring,
+            client: &mut a.client,
+            now: a.now,
+            purge_trash: false,
+            media: Some(&a.media),
+        }
+        .rebuild_released(cursor, pushed)
+        .unwrap();
+        assert_eq!(a.text(doc).as_deref(), Some(text.as_str()));
+        let meta = a.meta(doc, attachment);
+        let mut offline = Vec::new();
+        a.media
+            .export::<Shared>(owner(), doc, &meta, None, &mut offline)
+            .unwrap();
+        assert_eq!(offline, bytes);
+        assert_eq!(
+            a.client.stream_progress().unwrap().unwrap()[&stream],
+            pushed
+        );
     }
 
     #[test]
