@@ -264,6 +264,13 @@ carries a `blobRef` (STO-06). Errors: as in push, with `409 doc_purged`,
 `409 stale_epoch`, `409 blob_missing` and `400 invalid_request` (covers out of
 range) returned as the whole response.
 
+The enrollment lookup `GET /keys/v1/enrollment` takes an authenticated
+session and no device ID. It returns the session's `ownerId` and the
+encrypted version-one recovery envelope in `root`, or `null` for an empty
+vault. A vault with existing encrypted records or envelopes and no unique
+root returns `409 vault_conflict`. Initial registration also checks for an
+occupied vault at the common envelope write endpoint.
+
 ### 5.5 `GET /sync/v1/account?deviceId=`
 
 Response `200`: `{"ownerId": "uuid"}`, the owner of the authenticated session.

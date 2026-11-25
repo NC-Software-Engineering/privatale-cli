@@ -1554,6 +1554,15 @@ fn envelope_requests_and_versions<H: Harness>(h: &mut H) -> Outcome {
         env(42, &recipient),
     ])
     .map_err(|e| format!("{e:?}"))?;
+    let mut initial = env(1, &recipient);
+    initial.envelope_id = recipient.clone();
+    let mut frame = [0u8; 300];
+    frame[..4].copy_from_slice(b"PTR1");
+    initial.ciphertext = b64_encode(&frame);
+    ensure!(
+        a.put_envelopes(vec![initial]) == Err(SyncError::Conflict),
+        "an occupied vault accepted a new initial recovery envelope"
+    );
     let got: Vec<u32> = a
         .envelopes(42)
         .map_err(|e| format!("{e:?}"))?

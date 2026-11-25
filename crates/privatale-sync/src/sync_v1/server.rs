@@ -977,6 +977,12 @@ impl MemoryServer {
                     if roots.next().is_some() || live.values().any(initial) {
                         return Err(fail(409, "envelope_conflict"));
                     }
+                    if !o.envelopes.is_empty()
+                        || o.main.next_seq > 1
+                        || o.modules.values().any(|s| s.next_seq > 1)
+                    {
+                        return Err(fail(409, "vault_conflict"));
+                    }
                     let frame =
                         b64_decode(&e.ciphertext).map_err(|_| fail(400, "invalid_request"))?;
                     if e.envelope_id != e.recipient_id
