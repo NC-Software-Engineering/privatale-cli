@@ -294,6 +294,13 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         second_pull, = [path for path, ids in host.b_pulls if doc in ids]
         require(not any(second_pull.rsplit("/", 1)[0] in path for path in host.paths[offset:]))
         require(json.loads(pv("a", "test-record-show", doc, "--module", labels[1]))["body"] == "held")
+        stage("release of a clean paused module with the HTTPS listener stopped")
+        pv("a", "test-record-disable", "--module", labels[2])
+        host.shutdown()
+        host.server_close()
+        offline = json.loads(pv("a", "modules-release", labels[2]))[labels[2]]
+        require(offline["status"] == "skipped" and offline["reason"])
+        require(json.loads(pv("a", "test-record-show", docs[labels[2]], "--module", labels[2]))["body"] == "test-record")
         require(not host.failed)
         return
 
