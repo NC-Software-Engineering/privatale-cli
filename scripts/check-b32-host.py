@@ -96,7 +96,9 @@ class Handler(BaseHTTPRequestHandler):
         host.paths.append(path)
         host.methods.append(self.command)
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        if host.refuse_media_confirmation and path.startswith("/blobs/v2/") and path.endswith("/commit"):
+        if path == "/sync/v1/pull" and getattr(host,"pull_error",0):
+            status, response = host.pull_error, b'{"error":"invalid_request"}'
+        elif host.refuse_media_confirmation and path.startswith("/blobs/v2/") and path.endswith("/commit"):
             status, response = 503, b'{"error":"contention"}'
         elif host.fail_blob_read and self.command == "GET" and path.startswith("/blobs/v2/"):
             status, response = 503, b"{}"
@@ -502,6 +504,21 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         pv("b","sync")
         require(pv("b","show",doc).strip()==b"scheduled edit")
         require(sum(ids.count(doc) for _,ids in host.b_pulls)==1)
+        stage("transient and persistent journal failures survive restart and manual retry")
+        for status,code in [(503,b"E_SYNC_UNAVAILABLE"),(400,b"E_SYNC_PROTOCOL")]:
+            host.pull_error=status
+            pv("a","sync","--scheduled",error=code)
+            host.pull_error=0
+            stop(agents["a"])
+            agents["a"]=start_agent("a")
+            pv("a","unlock","--password-stdin",stdin=password)
+            before=len(host.paths)
+            pv("a","sync","--scheduled")
+            require("/sync/v1/pull" not in host.paths[before:])
+            pv("a","sync")
+            before=len(host.paths)
+            pv("a","sync","--scheduled")
+            require("/sync/v1/pull" in host.paths[before:])
         return
 
     if memlock:

@@ -56,6 +56,8 @@ pub enum SyncError {
     Conflict,
     /// Connection failure, `429` or `5xx`: safe to retry with backoff.
     Transient,
+    /// No connection to the remote service. Scheduled work waits for connectivity.
+    Offline,
     /// The TLS handshake failed (wrong CA, bad certificate): retrying does
     /// not help, the configuration must change.
     Tls,

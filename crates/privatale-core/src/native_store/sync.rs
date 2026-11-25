@@ -831,8 +831,57 @@ impl SyncStore {
         }
         Ok(())
     }
-    /// Items held from push and ignored by the progress check while their
-    /// Aggregate only this local stream; never disclose record ids or content.
+    /// Scheduling metadata belongs to this local profile and survives agent restart.
+    pub fn retry_due(&self, label: &str, now: u64) -> Result<bool, Error> {
+        let db = &self.store.db;
+        if !has_table(db, "main", "sync_retry")? {
+            return Ok(true);
+        }
+        db.query_row("SELECT NOT EXISTS(SELECT 1 FROM sync_retry WHERE label=?1 AND (due IS NULL OR due>?2))",params![label,i64::try_from(now).map_err(|_|Error::InvalidDocument)?],|r|r.get(0)).map_err(|_|Error::Database)
+    }
+    pub fn record_retry(&self, label: &str, now: u64, code: Option<&str>) -> Result<(), Error> {
+        let db = &self.store.db;
+        if code == Some("E_SYNC_OFFLINE")
+            || (code.is_none() && !has_table(db, "main", "sync_retry")?)
+        {
+            return Ok(());
+        }
+        let tx = db.unchecked_transaction().map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS sync_retry(label TEXT PRIMARY KEY, attempts INTEGER NOT NULL, due INTEGER)").map_err(|_|Error::Database)?;
+        if code.is_none() {
+            tx.execute("DELETE FROM sync_retry WHERE label=?1", [label])
+                .map_err(|_| Error::Database)?;
+        } else {
+            let attempts: u32 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(attempts),0) FROM sync_retry WHERE label=?1",
+                    [label],
+                    |r| r.get(0),
+                )
+                .map_err(|_| Error::Database)?;
+            let delay = if code == Some("E_SYNC_UNAVAILABLE") {
+                let mut seed = Sha256::new();
+                seed.update(self.store.replica.device_id);
+                seed.update(label.as_bytes());
+                seed.update(now.to_be_bytes());
+                let jitter = 80 + u64::from(seed.finalize()[0]) % 41;
+                let seconds = ((60u64 << attempts.min(9)).min(21600) * jitter / 100).min(21600);
+                Some(
+                    i64::try_from(now.saturating_add(seconds))
+                        .map_err(|_| Error::InvalidDocument)?,
+                )
+            } else {
+                None
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO sync_retry VALUES(?1,?2,?3)",
+                params![label, attempts.saturating_add(1), delay],
+            )
+            .map_err(|_| Error::Database)?;
+        }
+        tx.commit().map_err(|_| Error::Database)
+    }
     pub fn diagnostic_checks(&self) -> (bool, bool, Option<i64>) {
         let db = &self.store.db;
         let flag = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).ok();
@@ -875,6 +924,7 @@ impl SyncStore {
     pub fn diagnostic_preview(&self) -> Result<String, Error> {
         self.store.db.query_row("SELECT report FROM diagnostic_run WHERE id=1 AND length(CAST(report AS BLOB))<=4096",[],|r|r.get(0)).map_err(|_|Error::Database)
     }
+    /// Aggregate only this local stream; never disclose record ids or content.
     pub fn waiting_counts(&self) -> Result<(i64, std::collections::BTreeMap<u8, i64>), Error> {
         let db = &self.store.db;
         if !has_table(db, "mailbox", "waiting")? {

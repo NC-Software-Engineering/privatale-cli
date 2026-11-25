@@ -178,6 +178,18 @@ fn classify(e: &ureq::Error) -> SyncError {
         // rustls reports handshake failures through the I/O layer. Only the
         // error's type and kind are inspected; nothing is logged.
         E::Io(io) if format!("{io:?}").contains("InvalidCertificate") => SyncError::Tls,
+        E::HostNotFound | E::ConnectionFailed => SyncError::Offline,
+        E::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NotConnected
+            ) =>
+        {
+            SyncError::Offline
+        }
         _ => SyncError::Transient,
     }
 }

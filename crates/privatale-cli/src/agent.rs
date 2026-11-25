@@ -271,6 +271,11 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
                                 let last = active.as_ref().map(|a| a.last);
                                 let mut request = request;
                                 request.op = "sync".into();
+                                request.choice = match (scheduled, request.choice.as_str()) {
+                                    (true, "") => "scheduled".into(),
+                                    (true, "contacts") => "scheduled-contacts".into(),
+                                    _ => request.choice.clone(),
+                                };
                                 let result = link::effective(p).and_then(|target| {
                                     dispatch(&target, &mut c, &mut active, &request, None)
                                 });
@@ -295,7 +300,11 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
                         Ok(r) => r,
                         Err(e) => {
                             eprintln!("{e}");
-                            Reply::failure(e)
+                            Reply::failure(if e == "E_SYNC_OFFLINE" {
+                                "E_SYNC_UNAVAILABLE"
+                            } else {
+                                e
+                            })
                         }
                     },
                     Err(e) => Reply::failure(e),
@@ -1047,7 +1056,20 @@ fn dispatch(
                 c.device,
                 c.owner,
             )?;
-            crate::account::ensure_device_key(p, c, &a.keys, &mut account, &mut client)?;
+            let scheduled =
+                r.op == "sync" && matches!(r.choice.as_str(), "scheduled" | "scheduled-contacts");
+            let now = now_ms()? / 1000;
+            if scheduled && !a.store.retry_due("account", now).safe("E_STORE")? {
+                return Ok(Reply::success("waiting".into()));
+            }
+            let registration =
+                crate::account::ensure_device_key(p, c, &a.keys, &mut account, &mut client);
+            if r.op == "sync" {
+                a.store
+                    .record_retry("account", now, registration.err())
+                    .safe("E_STORE")?;
+            }
+            registration?;
             a.ring.device_secret = account.device_secret.map(zeroize::Zeroizing::new);
             match r.op.as_str() {
                 "test-record-check-release"
@@ -1083,11 +1105,13 @@ fn dispatch(
                     let media = crate::media::Media::open(&p.root())?;
                     // Main always uses its backwards-compatible v1 alias.
                     let contacts_only = match r.choice.as_str() {
-                        "" => false,
-                        "contacts" => true,
+                        "" | "scheduled" => false,
+                        "contacts" | "scheduled-contacts" => true,
                         _ => return Err("E_PROTOCOL"),
                     };
                     let selected = !contacts_only && a.store.sync_selected().safe("E_STORE")?;
+                    let attempt_main =
+                        !scheduled || a.store.retry_due("main", now).safe("E_STORE")?;
                     let mut engine = crate::sync_engine::Engine {
                         dir: &p.store(),
                         owner: c.owner,
@@ -1101,12 +1125,14 @@ fn dispatch(
                             .is_none_or(|t| t.elapsed() >= TRASH_CHECK),
                         media: Some(&media),
                     };
-                    let summary = if selected {
+                    let summary = if !attempt_main {
+                        Ok(Default::default())
+                    } else if selected {
                         engine.round()
                     } else {
                         engine.keys_only()
                     };
-                    if selected && summary.is_ok() {
+                    if attempt_main && selected && summary.is_ok() {
                         a.last_trash_check = Some(Instant::now());
                     }
                     let mut modules = std::collections::BTreeMap::new();
@@ -1124,7 +1150,15 @@ fn dispatch(
                             if contacts_only && label != privatale_core::stream_v1::CONTACTS {
                                 continue;
                             }
-                            let result = sync_module(label, p, c, a, &mut client, now_ms()? / 1000);
+                            if scheduled && !a.store.retry_due(label, now).safe("E_STORE")? {
+                                continue;
+                            }
+                            let result = sync_module(label, p, c, a, &mut client, now);
+                            if !matches!(result, Ok(None)) {
+                                a.store
+                                    .record_retry(label, now, result.as_ref().err().copied())
+                                    .safe("E_STORE")?;
+                            }
                             match result {
                                 Ok(Some(summary)) => {
                                     modules.insert(label, summary);
@@ -1155,6 +1189,22 @@ fn dispatch(
                         crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
                         crate::sync_engine::Failure::Media => "E_MEDIA",
                     });
+                    if attempt_main {
+                        let failure = summary.as_ref().err().copied();
+                        let gate = if matches!(
+                            failure,
+                            Some("E_SYNC_AUTH" | "E_SYNC_DEVICE" | "E_RESTORE_REQUIRED")
+                        ) {
+                            "account"
+                        } else {
+                            "main"
+                        };
+                        // Preserve the specific restore refusal if the store fence
+                        // itself refuses to persist scheduling metadata.
+                        if a.store.record_retry(gate, now, failure).is_err() {
+                            return Err(failure.unwrap_or("E_STORE"));
+                        }
+                    }
                     if let Some(code) = module_error {
                         return Err(code);
                     }

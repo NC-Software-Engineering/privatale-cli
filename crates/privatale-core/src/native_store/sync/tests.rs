@@ -3882,3 +3882,35 @@ fn parked_limit_keeps_ciphertext_in_inbox_until_a_purge_releases_room() {
     assert_eq!(s.waiting_counts().unwrap().1[&WAIT_UNAPPLIED], 1);
     assert_eq!(s.parked_items().unwrap(), 1);
 }
+
+#[test]
+fn stream_retries_survive_reopen_and_ignore_missing_connectivity() {
+    let fixture = Fixture::new();
+    let store = fixture.create();
+    let now = 1200;
+    store
+        .record_retry("main", now, Some("E_SYNC_OFFLINE"))
+        .unwrap();
+    assert!(store.retry_due("main", now).unwrap());
+    for attempt in 0..15 {
+        store
+            .record_retry("main", now, Some("E_SYNC_UNAVAILABLE"))
+            .unwrap();
+        let base = (60u64 << attempt).min(21600);
+        assert!(!store.retry_due("main", now + base * 80 / 100 - 1).unwrap());
+        assert!(
+            store
+                .retry_due("main", now + (base * 120 / 100).min(21600))
+                .unwrap()
+        );
+    }
+    assert!(store.retry_due("contacts", now).unwrap());
+    store
+        .record_retry("contacts", now, Some("E_SYNC_TLS"))
+        .unwrap();
+    drop(store);
+    let store = fixture.open();
+    assert!(!store.retry_due("contacts", now + 99999).unwrap());
+    store.record_retry("contacts", now, None).unwrap();
+    assert!(store.retry_due("contacts", now).unwrap());
+}
