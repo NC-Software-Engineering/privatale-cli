@@ -291,6 +291,14 @@ mod tests {
     }
 
     #[test]
+    fn maximum_large_body_round_trips() {
+        let context = context(sync_item_v1::Kind::Change);
+        let body = vec![0xa5; MAX_LARGE_BODY];
+        let sealed = seal_item(&[7; 32], &context, &body).unwrap();
+        assert_eq!(open_item(&[7; 32], &context, &sealed).unwrap(), body);
+    }
+
+    #[test]
     fn large_items_round_trip_and_bind_blob_id_and_context() {
         let c = context(sync_item_v1::Kind::Change);
         let small = seal_item(&[7; 32], &c, b"small").unwrap();
