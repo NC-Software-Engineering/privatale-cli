@@ -38,7 +38,7 @@ if ! command -v cargo >/dev/null && [[ -x ${HOME:-}/.cargo/bin/cargo ]]; then
 fi
 profile=debug
 build_flags=()
-if [[ ${1:-} == --finance || ${1:-} == --finance-bench ]]; then
+if [[ ${1:-} == --finance || ${1:-} == --finance-bench || ${1:-} == --contacts ]]; then
     profile=release
     build_flags+=(--release)
 fi

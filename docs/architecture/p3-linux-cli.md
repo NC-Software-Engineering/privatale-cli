@@ -290,3 +290,29 @@ bash scripts/check-b32-host.sh --finance-bench
 The first scenario interrupts the sender after the HTTPS server has stored a
 batch. The second creates 3,000 income postings and measures the complete
 receiver sync round, maximum serialized wire item and sampled locked memory.
+
+## Contact fields
+
+An enrolled Linux profile enables its encrypted contact stream with
+`privatale contacts enable`. Name, email and phone values are read from stdin.
+In an unlocked synthetic profile:
+
+```sh
+id=$(printf '%s' 'Casey Example' | privatale --json contacts create | jq -r .id)
+printf '%s' 'casey@example.invalid' | privatale contacts set "$id" email
+privatale contacts show "$id"
+privatale sync
+```
+
+Enable the stream and run sync on a second profile of the same account. Edits
+to different fields survive in either arrival order. Each field in `show` maps
+version IDs to values. If both profiles edit the same field before syncing,
+both proposals remain visible and `needsReview` is true. To select a proposal
+after reading both IDs, use
+`privatale contacts resolve "$id" email --choose "$choice" --heads "$first,$second"`.
+The agent verifies the complete set of current versions before saving the
+decision. A sync on the sender and then the receiver distributes that choice.
+
+Run `bash scripts/check-b32-host.sh --contacts` for the synthetic two-profile
+scenario, including a killed agent during pull, offline reads after restart,
+a stale decision and final convergence.

@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 /// Modules using the synthetic test-record codec, in stable iteration order.
 pub const TEST_MODULES: &[&str] = &["test-record", "test-record-2", "test-record-3"];
 
+pub const CONTACTS: &str = "contacts";
 pub const FINANCE: &str = "finance";
 
 // PTT1 followed by type, schema and rules (network byte order).
@@ -44,13 +45,22 @@ pub(crate) fn codecs() -> impl Iterator<Item = (&'static str, ModuleCodec)> {
                 },
             )
         })
-        .chain(std::iter::once((
-            FINANCE,
-            ModuleCodec {
-                header: FINANCE_HEADER,
-                accepts_legacy: false,
-            },
-        )))
+        .chain([
+            (
+                FINANCE,
+                ModuleCodec {
+                    header: FINANCE_HEADER,
+                    accepts_legacy: false,
+                },
+            ),
+            (
+                CONTACTS,
+                ModuleCodec {
+                    header: b"PTT1\x00\x03\x00\x01\x00\x01",
+                    accepts_legacy: false,
+                },
+            ),
+        ])
 }
 
 pub fn modules() -> impl Iterator<Item = &'static str> {

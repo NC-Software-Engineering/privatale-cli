@@ -59,6 +59,11 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Контакти и преглед на конкурентни редакции.
+    Contacts {
+        #[command(subcommand)]
+        action: crate::agent::contacts::Command,
+    },
     /// Сметки, преводи и преглед на конкурентни поправки.
     Finance {
         #[command(subcommand)]
@@ -570,6 +575,19 @@ pub fn run() -> Result<()> {
             r.password = pass.to_string();
             r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
             start(&p, 900)?;
+            fmt.emit(request(&p, r)?, true)
+        }
+        Action::Contacts { action } => {
+            use crate::agent::contacts::Command;
+            let mut r = Request::new("contacts");
+            if matches!(&action, Command::Create | Command::Set { .. }) {
+                r.body = input()?.trim_end_matches(['\r', '\n']).to_owned();
+            }
+            if !matches!(&action, Command::Show { .. } | Command::List(_)) {
+                warn_test_record("contacts");
+            }
+            r.date = today()?;
+            r.choice = serde_json::to_string(&action).safe("E_PROTOCOL")?;
             fmt.emit(request(&p, r)?, true)
         }
         Action::Finance { action, date, tag } => {
@@ -1143,6 +1161,15 @@ impl Format {
                 "record",
                 &["id", "date", "revision", "deleted", "needsReview", "text"],
             ),
+            Action::Contacts { action } => match action {
+                crate::agent::contacts::Command::List(_) => (
+                    "list",
+                    &["id", "date", "revision", "needsReview", "deleted"],
+                ),
+                crate::agent::contacts::Command::Enable
+                | crate::agent::contacts::Command::Disable => ("record", &["enabled"]),
+                _ => ("record", &["id", "fields", "needsReview"]),
+            },
             Action::Finance { action, .. } => match action {
                 crate::finance::Command::List(_) => (
                     "list",

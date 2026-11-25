@@ -104,6 +104,12 @@ class Handler(BaseHTTPRequestHandler):
             host.bridge.stdin.flush()
             status, payload = json.loads(host.bridge.stdout.readline())
             response = bytes(payload)
+            if (host.crash_before_pull_reply is not None and token == host.b_token
+                    and path.startswith("/sync/v2/") and path.endswith("/pull")
+                    and status == 200 and json.loads(response)["items"]):
+                host.crash_before_pull_reply.kill()
+                host.crash_before_pull_reply = None
+                return
             if host.finance and status == 200 and path.startswith("/sync/v2/") and path.endswith("/push"):
                 items = json.loads(body)["items"]
                 host.max_wire = max(host.max_wire, *(len(json.dumps(it, separators=(",", ":")).encode()) for it in items))
@@ -161,12 +167,13 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
+    contacts = legacy == "--contacts"
     finance = legacy in ("--finance", "--finance-bench")
     bench = legacy == "--finance-bench"
     calendar = legacy == "--calendar"
     link = legacy == "--link"
     replay = legacy == "--confirm-retry"
-    if selection or stale_module or three or replay or link or calendar or finance:
+    if selection or stale_module or three or replay or link or calendar or finance or contacts:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -182,11 +189,12 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
     stack.callback(stop, bridge)
-    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance else Handler))
+    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts else Handler))
     host.bridge, host.b_token, host.b_pulls, host.failed = bridge, tokens["b"], [], False
     host.expired, host.checkpoints = [], []
     host.paths = []
     host.methods = []
+    host.crash_before_pull_reply = None
     host.finance = finance
     host.fin_results = []
     host.max_wire = 0
@@ -403,6 +411,75 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         pv("a", "sync")
         require(json.loads(pv("b", "sync"))["applied"] == 1)
         require(b"confirmed once" in pv("b", "show", doc))
+        require(not host.failed)
+        return
+
+    if contacts:
+        host.v2 = True
+
+        def contact(device, *args, value=None, error=None):
+            output = pv(device, "--json", "contacts", *args,
+                        stdin=value.encode() if value is not None else b"", error=error)
+            return json.loads(output) if output else None
+
+        def restart(device):
+            agents[device].wait(timeout=5)
+            agents[device] = start_agent(device)
+            pv(device, "unlock", "--password-stdin", stdin=password)
+
+        stage("contact initialization and independent fields")
+        for device in tokens:
+            pv(device, "journal-disable")
+            contact(device, "enable")
+        person = contact("a", "create", value="Casey Example")["id"]
+        pv("a", "sync")
+        pv("b", "sync")
+        email, phone = "casey@example.invalid", "+1 202 555 0100"
+        before = len(host.paths)
+        contact("a", "set", person, "email", value=email)
+        contact("b", "set", person, "phone", value=phone)
+        require(len(host.paths) == before)
+        for device in ("a", "b", "a"):
+            pv(device, "sync")
+        merged = contact("a", "show", person)
+        require(merged == contact("b", "show", person) and not merged["needsReview"])
+        require(list(merged["fields"]["email"].values()) == [email]
+                and list(merged["fields"]["phone"].values()) == [phone])
+
+        stage("concurrent email choices across interrupted pull and restart")
+        emails = {"a":"left@example.invalid", "b":"right@example.invalid"}
+        before = len(host.paths)
+        for device, value in emails.items():
+            contact(device, "set", person, "email", value=value)
+        require(len(host.paths) == before)
+        pv("a", "sync")
+        host.crash_before_pull_reply = agents["b"]
+        require(run([*commands["b"], "sync"]).returncode != 0 and host.crash_before_pull_reply is None)
+        restart("b")
+        for device in ("b", "a", "b"):
+            pv(device, "sync")
+        conflict = contact("a", "show", person)
+        for device in tokens:
+            agents[device].kill()
+            restart(device)
+            before = len(host.paths)
+            row = contact(device, "show", person)
+            require(row == conflict and row["needsReview"])
+            require(set(row["fields"]["email"].values()) == set(emails.values())
+                    and list(row["fields"]["phone"].values()) == [phone])
+            require([(r["id"],r["needsReview"]) for r in contact(device,"list")["items"]] == [(person,True)])
+            require(len(host.paths) == before)
+        stage("explicit choice with stale review rejected")
+        choices = conflict["fields"]["email"]
+        selected = next(key for key,value in choices.items() if value == emails["b"])
+        contact("a","set",person,"email",value="stale@example.invalid",error=b"E_CONFLICT")
+        contact("a","resolve",person,"email","--choose",selected,"--heads",selected,error=b"E_CONFLICT")
+        contact("a","resolve",person,"email","--choose",selected,"--heads",",".join(choices))
+        for device in tokens:
+            pv(device,"sync")
+            row = contact(device,"show",person)
+            require(not row["needsReview"] and list(row["fields"]["email"].values()) == [emails["b"]]
+                    and list(row["fields"]["phone"].values()) == [phone])
         require(not host.failed)
         return
 
@@ -962,6 +1039,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--contacts"]:
+        print("PASS: independent contact fields, durable competing edits, interrupted pull and synchronized choice")
+        return 0
     if sys.argv[3:] in (["--finance"], ["--finance-bench"]):
         print("PASS: " + sys.argv[3])
         return 0
