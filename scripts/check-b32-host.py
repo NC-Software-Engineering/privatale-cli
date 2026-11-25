@@ -100,6 +100,9 @@ class Handler(BaseHTTPRequestHandler):
             host.bridge.stdin.flush()
             status, payload = json.loads(host.bridge.stdout.readline())
             response = bytes(payload)
+            if host.lose_confirm and self.command == "PUT" and path == "/keys/v1/envelopes" and status == 204:
+                host.lose_confirm = False
+                status, response = 503, b'{"error":"contention"}'
         if status == 200 and self.command == "GET" and path.endswith("/pull") and token == host.b_token:
             ids = [item["docId"].replace("-", "") for item in json.loads(response)["items"]]
             host.b_pulls.append((path, ids))
@@ -137,7 +140,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
-    if selection or stale_module or three:
+    replay = legacy == "--confirm-retry"
+    if selection or stale_module or three or replay:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -158,6 +162,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     host.expired, host.checkpoints = [], []
     host.paths = []
     host.methods = []
+    host.lose_confirm = replay
     host.fail_blob_read = False
     host.fail_stream_list = False
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -220,6 +225,12 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     stage("profile A enrollment and confirmation")
     code = pv("a", *account("a", "create"), stdin=password)
     pv("a", "unlock", "--password-stdin", stdin=password)
+    if replay:
+        pv("a", "account", "confirm", "--code-stdin", stdin=code, error=b"E_SYNC_UNAVAILABLE")
+        require(not host.lose_confirm)
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
     pv("a", "account", "confirm", "--code-stdin", stdin=code)
     stage("CA validation with unrelated root")
     pv("b", *account("b", "join", "other.pem"), "--code-stdin",
@@ -235,6 +246,15 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
+
+    if replay:
+        stage("independent device reads the record after confirmation retry")
+        doc = record_id("a", "add", "--date", "2026-11-26", stdin=b"confirmed once")
+        pv("a", "sync")
+        require(json.loads(pv("b", "sync"))["applied"] == 1)
+        require(b"confirmed once" in pv("b", "show", doc))
+        require(not host.failed)
+        return
 
     if three:
         stage("three independent selections and mixed group release")
@@ -668,6 +688,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--confirm-retry"]:
+        print("PASS: persisted recovery key authenticated after lost confirmation and agent restart")
+        return 0
     if sys.argv[3:] == ["--three-modules"]:
         print("PASS: three streams, complete late selection and mixed group release")
         return 0

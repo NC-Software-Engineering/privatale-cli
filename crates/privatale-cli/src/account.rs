@@ -282,15 +282,42 @@ pub fn confirm(p: &Paths, c: &Config, k: &Keys, code: &str) -> Result<()> {
     )
     .safe("E_KEY_WRAP")?;
     let mut remote = client(&a.server, &a.ca_pem, &a.token, c.device, c.owner)?;
-    remote
-        .put_envelopes(vec![Envelope {
-            envelope_id: uuid_string(&a.recovery_envelope),
-            key_version: 1,
-            recipient_type: "recovery".into(),
-            recipient_id: uuid_string(&a.recovery_envelope),
-            ciphertext: b64_encode(&sealed),
-        }])
-        .map_err(sync_error)?;
+    let id = uuid_string(&a.recovery_envelope);
+    let envelope = Envelope {
+        envelope_id: id.clone(),
+        key_version: 1,
+        recipient_type: "recovery".into(),
+        recipient_id: id.clone(),
+        ciphertext: b64_encode(&sealed),
+    };
+    match remote.put_envelopes(vec![envelope]) {
+        Ok(()) => {}
+        Err(SyncError::Conflict) => {
+            // The previous PUT may have succeeded before the process stopped.
+            // Sealing again uses a fresh nonce. Authenticate the stored key.
+            let rows = remote.envelopes(1).map_err(sync_error)?;
+            let row = rows
+                .iter()
+                .find(|e| {
+                    e.envelope_id == id
+                        && e.recipient_id == id
+                        && e.key_version == 1
+                        && e.recipient_type == "recovery"
+                })
+                .ok_or("E_ACCOUNT_CONFLICT")?;
+            let bytes = b64_decode(&row.ciphertext).map_err(|_| "E_ACCOUNT_CONFLICT")?;
+            let key = amk_v1::recovery_open(
+                &recovery_context(c.owner, a.recovery_envelope),
+                &pending,
+                &bytes,
+            )
+            .safe("E_ACCOUNT_CONFLICT")?;
+            if subtle_eq(&key, k.amk()) != 1 {
+                return Err("E_ACCOUNT_CONFLICT");
+            }
+        }
+        Err(e) => return Err(sync_error(e)),
+    }
     a.pending_recovery = None;
     save(p, c, k, &a)
 }
