@@ -833,6 +833,48 @@ impl SyncStore {
     }
     /// Items held from push and ignored by the progress check while their
     /// Aggregate only this local stream; never disclose record ids or content.
+    pub fn diagnostic_checks(&self) -> (bool, bool, Option<i64>) {
+        let db = &self.store.db;
+        let flag = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).ok();
+        let cipher = db
+            .query_row("PRAGMA cipher_memory_security", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok();
+        let protected = cipher.as_deref() == Some("1")
+            && flag("PRAGMA temp_store") == Some(2)
+            && flag("PRAGMA main.secure_delete") == Some(1)
+            && flag("PRAGMA mailbox.secure_delete") == Some(1);
+        let schema = super::check_versions(db).is_ok();
+        (
+            protected,
+            schema,
+            if schema {
+                flag("SELECT count(*) FROM mailbox.outbox")
+            } else {
+                None
+            },
+        )
+    }
+    /// Retain the latest bounded diagnostic in the encrypted main database.
+    pub fn save_diagnostic(&self, log: &str) -> Result<(), Error> {
+        if log.len() > 4096 {
+            return Err(Error::InvalidDocument);
+        }
+        let tx = self
+            .store
+            .db
+            .unchecked_transaction()
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS diagnostic_run(id INTEGER PRIMARY KEY CHECK(id=1), report TEXT NOT NULL)").map_err(|_|Error::Database)?;
+        tx.execute("INSERT OR REPLACE INTO diagnostic_run VALUES(1,?1)", [log])
+            .map_err(|_| Error::Database)?;
+        tx.commit().map_err(|_| Error::Database)
+    }
+    pub fn diagnostic_preview(&self) -> Result<String, Error> {
+        self.store.db.query_row("SELECT report FROM diagnostic_run WHERE id=1 AND length(CAST(report AS BLOB))<=4096",[],|r|r.get(0)).map_err(|_|Error::Database)
+    }
     pub fn waiting_counts(&self) -> Result<(i64, std::collections::BTreeMap<u8, i64>), Error> {
         let db = &self.store.db;
         if !has_table(db, "mailbox", "waiting")? {

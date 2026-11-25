@@ -167,6 +167,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
+    doctor = legacy == "--doctor"
     memlock = legacy == "--memlock"
     search = legacy == "--search"
     integration = legacy == "--integration"
@@ -178,7 +179,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     calendar = legacy == "--calendar"
     link = legacy == "--link"
     replay = legacy == "--confirm-retry"
-    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock:
+    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -274,6 +275,40 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                 "--ca", root / ca, "--token-file", root / f"{p}.token")
 
     password = secrets.token_hex(24).encode() + b"\n"
+    if doctor:
+        stage("offline doctor with absent, locked and open profile")
+        unused = root / "unused"
+        args = [cli, "--profile", "absent", "--data-dir", unused/"data",
+                "--key-dir", unused/"keys", "--runtime-dir", unused/"run", "doctor"]
+        result = run(args)
+        require(result.returncode == 0 and not unused.exists())
+        absent = json.loads(result.stdout)
+        require(absent["profile"] == "E_PATH" and absent["journalQueued"] is None)
+        pv("a","profile","init","--headless","--password-stdin",stdin=password)
+        def report(*args):
+            return json.loads(pv("a","doctor",*args))
+        locked = report("--log")
+        require(locked["agent"]=="locked" and locked["keyStore"]=="headless"
+                and locked["journalQueued"] is None and locked["log"]=="skipped")
+        pv("a","unlock","--password-stdin",stdin=password)
+        row = report()
+        require(row["sqlcipher"]=="ok" and row["schema"]=="ok" and row["journalQueued"]==0)
+        pv("a","doctor","--preview",error=b"E_NOT_FOUND")
+        require(report("--log")["log"]=="saved")
+        raw,digest=pv("a","doctor","--preview").splitlines()
+        require(all(set(phase)=={"phase","durationMs","code"} for phase in json.loads(raw)))
+        export=root/"report.json"
+        pv("a","doctor","--export",export,"--confirm","wrong",error=b"E_STALE_REVISION")
+        require(not export.exists())
+        pv("a","doctor","--export",export,"--confirm",digest.decode())
+        require(export.read_bytes()==raw)
+        pv("a","doctor","--export",export,"--confirm",digest.decode(),error=b"E_EXISTS")
+        pv("a","lock")
+        pv("a","doctor","--preview",error=b"E_LOCKED")
+        os.chmod(root/"a"/"keys",0o755)
+        require(report()["vaultDirectory"]=="E_PERMISSIONS" and not host.paths)
+        os.chmod(root/"a"/"keys",0o700)
+        return
     if search:
         stage("offline FTS5 search with a locked profile, updates and deletion")
         pv("a","profile","init","--headless","--password-stdin",stdin=password)
@@ -1216,6 +1251,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--doctor"]:
+        print("PASS: offline diagnostics and confirmed bounded log export")
+        return 0
     if sys.argv[3:] == ["--memlock"]:
         print("PASS: service memory budget on both agents")
         return

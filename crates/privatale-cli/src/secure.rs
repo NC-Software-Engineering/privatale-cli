@@ -95,6 +95,19 @@ pub fn memlock_budget() -> Result<()> {
     }
     Ok(())
 }
+pub fn inspect_memlock() -> &'static str {
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limits) } != 0
+        || limits.rlim_max < MIN_MEMLOCK
+    {
+        "E_MEMLOCK_LIMIT"
+    } else {
+        "ok"
+    }
+}
 pub struct Lease {
     _file: File,
 }

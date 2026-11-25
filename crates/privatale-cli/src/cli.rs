@@ -88,6 +88,17 @@ enum Action {
     },
     Lock,
     Status,
+    /// Offline profile checks. Logging is opt-in for this invocation.
+    Doctor {
+        #[arg(long, conflicts_with_all=["preview","export"])]
+        log: bool,
+        #[arg(long, conflicts_with = "export")]
+        preview: bool,
+        #[arg(long, requires = "confirm")]
+        export: Option<PathBuf>,
+        #[arg(long, requires = "export")]
+        confirm: Option<String>,
+    },
     /// Добавяне на Markdown от stdin (не от аргумент).
     Add {
         #[arg(long)]
@@ -401,7 +412,11 @@ fn paths(a: &Args) -> Result<Paths> {
         runtime,
         profile: a.profile.clone(),
     };
-    p.prepare()?;
+    if matches!(a.command, Action::Doctor { .. }) {
+        p.validate_name()?;
+    } else {
+        p.prepare()?;
+    }
     Ok(p)
 }
 pub fn run() -> Result<()> {
@@ -774,6 +789,68 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             fmt.emit(request(&p, r)?, true)
         }
         Action::Lock => fmt.emit(request(&p, Request::new("lock"))?, true),
+        Action::Doctor {
+            log,
+            preview,
+            export,
+            confirm,
+        } => {
+            use privatale_sync::secure::existing_directory;
+            let runtime = existing_directory(&p.runtime);
+            if preview || export.is_some() {
+                runtime?;
+                secure::tmpfs(&p.runtime)?;
+                let reply = request(&p, Request::new("doctor-preview"))?;
+                check(&reply)?;
+                if reply.body.len() > 4096 {
+                    return Err("E_LIMIT");
+                }
+                let digest = crate::hex(&privatale_core::sha256(reply.body.as_bytes()));
+                if let Some(path) = export {
+                    if confirm.as_deref() != Some(&digest) {
+                        return Err("E_STALE_REVISION");
+                    }
+                    secure::create(&path, reply.body.as_bytes())?;
+                    return Ok(());
+                }
+                return output(&format!("{}\n{}\n", reply.body, digest));
+            }
+            let mut report = serde_json::json!({
+                "launcherMemlock":secure::inspect_memlock(),
+                "runtime":runtime.as_ref().err().copied().unwrap_or("ok"),
+                "tmpfs":"unchecked","agent":"unchecked","agentMemlock":"unchecked","keyStore":"unchecked",
+                "sqlcipher":"unchecked","schema":"unchecked","journalQueued":null,"log":"skipped",
+                "hint":"Check private directory ownership and mode 0700. For E_MEMLOCK_LIMIT check the service limits and its journal (205/LIMITS). Unlock to inspect journal storage."
+            });
+            report["profile"] = existing_directory(&p.root())
+                .and_then(|_| secure::open(&p.config()).map(drop))
+                .err()
+                .unwrap_or("ok")
+                .into();
+            report["vaultDirectory"] = existing_directory(&p.vault).err().unwrap_or("ok").into();
+            if runtime.is_ok() {
+                let mount = secure::tmpfs(&p.runtime);
+                report["tmpfs"] = mount.err().unwrap_or("ok").into();
+                if mount.is_ok() {
+                    let mut query = Request::new("doctor");
+                    if log {
+                        query.choice = "log".into()
+                    }
+                    match request(&p, query) {
+                        Ok(reply) if reply.ok => {
+                            let result: serde_json::Value =
+                                serde_json::from_str(&reply.body).safe("E_PROTOCOL")?;
+                            for (k, v) in result.as_object().ok_or("E_PROTOCOL")? {
+                                report[k] = v.clone();
+                            }
+                        }
+                        Err(code) => report["agent"] = code.into(),
+                        _ => report["agent"] = "E_PROTOCOL".into(),
+                    }
+                }
+            }
+            output(&format!("{report}\n"))
+        }
         Action::Status => fmt.emit(request(&p, Request::new("status"))?, true),
         Action::Search => {
             let mut r = Request::new("search");

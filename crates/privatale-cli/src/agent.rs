@@ -252,6 +252,11 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
                                 .ok();
                         }
                         outcome
+                    } else if matches!(request.op.as_str(), "doctor" | "doctor-preview")
+                        && request.version == 1
+                        && fd.is_none()
+                    {
+                        doctor(c.as_ref(), active.as_ref(), &request)
                     } else {
                         link::effective(p)
                             .and_then(|target| dispatch(&target, &mut c, &mut active, &request, fd))
@@ -334,6 +339,40 @@ fn now_ms() -> Result<u64> {
         .as_millis()
         .try_into()
         .safe("E_CLOCK")
+}
+fn doctor(config: Option<&Config>, active: Option<&Active>, r: &Request) -> Result<Reply> {
+    if r.op == "doctor-preview" {
+        return Ok(Reply::success(
+            active
+                .ok_or("E_LOCKED")?
+                .store
+                .diagnostic_preview()
+                .safe("E_NOT_FOUND")?,
+        ));
+    }
+    let started = Instant::now();
+    let backend = match config {
+        None => "unchecked",
+        Some(c) if c.headless => "headless",
+        Some(_) => crate::secret_service::readiness(),
+    };
+    let mut report = serde_json::json!({"agent": if active.is_some() {"unlocked"} else if config.is_some() {"locked"} else {"uninitialized"},
+        "keyStore":backend,"agentMemlock":secure::inspect_memlock()});
+    if let Some(a) = active {
+        let (protected, schema, queued) = a.store.diagnostic_checks();
+        let protection = if protected { "ok" } else { "E_SQLCIPHER" };
+        let version = if schema { "ok" } else { "E_SCHEMA" };
+        report["sqlcipher"] = protection.into();
+        report["schema"] = version.into();
+        report["journalQueued"] = queued.into();
+        if r.choice == "log" {
+            let log = serde_json::json!([{"phase":"storage","durationMs":started.elapsed().as_millis() as u64,"code":if !protected {protection}else{version}}]);
+            if a.store.save_diagnostic(&log.to_string()).is_ok() {
+                report["log"] = "saved".into()
+            }
+        }
+    }
+    Ok(Reply::success(report.to_string()))
 }
 fn dispatch(
     p: &Paths,

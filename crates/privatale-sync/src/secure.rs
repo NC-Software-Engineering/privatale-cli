@@ -30,6 +30,13 @@ pub fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 pub fn directory(path: &Path) -> Result<PathBuf> {
+    checked_directory(path, true)
+}
+/// Inspect an existing private directory without creating any component.
+pub fn existing_directory(path: &Path) -> Result<PathBuf> {
+    checked_directory(path, false)
+}
+fn checked_directory(path: &Path, create: bool) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err("E_PATH");
     }
@@ -43,7 +50,7 @@ pub fn directory(path: &Path) -> Result<PathBuf> {
         }
         current.push(c);
         match fs::symlink_metadata(&current) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
                 fs::DirBuilder::new()
                     .mode(0o700)
                     .create(&current)

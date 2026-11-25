@@ -37,7 +37,7 @@ pub struct Paths {
     pub profile: String,
 }
 impl Paths {
-    pub fn prepare(&mut self) -> Result<()> {
+    pub fn validate_name(&self) -> Result<()> {
         if self.profile.is_empty()
             || self.profile.len() > 64
             || !self
@@ -47,6 +47,10 @@ impl Paths {
         {
             return Err("E_PROFILE");
         }
+        Ok(())
+    }
+    pub fn prepare(&mut self) -> Result<()> {
+        self.validate_name()?;
         self.data = secure::directory(&self.data)?;
         self.vault = secure::directory(&self.vault)?;
         self.runtime = secure::directory(&self.runtime)?;

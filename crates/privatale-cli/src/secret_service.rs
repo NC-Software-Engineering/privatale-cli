@@ -23,6 +23,21 @@ fn attributes(id: &[u8; 16]) -> HashMap<String, String> {
         ("username".into(), crate::hex(id)),
     ])
 }
+pub fn readiness() -> &'static str {
+    let result = futures_lite::future::block_on(async {
+        oo7::dbus::Service::encrypted()
+            .await?
+            .default_collection()
+            .await?
+            .is_locked()
+            .await
+    });
+    match result {
+        Ok(false) => "ok",
+        Ok(true) => "locked",
+        Err(_) => "E_SECRET_SERVICE",
+    }
+}
 pub fn set(id: &[u8; 16], bytes: &[u8]) -> Result<()> {
     futures_lite::future::block_on(async {
         let service = oo7::dbus::Service::encrypted()
