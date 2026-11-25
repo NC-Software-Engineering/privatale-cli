@@ -18,6 +18,9 @@
 use crate::amk_v1::hkdf_key;
 use zeroize::Zeroizing;
 
+/// Modules using the synthetic test-record codec, in stable iteration order.
+pub const TEST_MODULES: &[&str] = &["test-record", "test-record-2", "test-record-3"];
+
 /// Stable across rotations: always supply version one of the account master key.
 pub fn module_id(first_amk: &[u8; 32], owner: &[u8; 16], label: &str) -> [u8; 16] {
     let info = [

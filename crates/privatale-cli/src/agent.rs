@@ -71,11 +71,8 @@ struct Active {
     /// When a sync round last purged expired trash (CONF-06).
     last_trash_check: Option<Instant>,
 }
+use privatale_core::stream_v1::TEST_MODULES;
 const TEST_RECORD: &str = "test-record";
-
-fn test_record_store(p: &Paths, c: &Config, a: &Active, create: bool) -> Result<SyncStore> {
-    module_store(p, c, a, TEST_RECORD, create)
-}
 
 fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) -> Result<SyncStore> {
     let stream = privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label);
@@ -111,6 +108,60 @@ fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) ->
         privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label),
     )
     .safe("E_STORE")
+}
+
+fn sync_module<E: crate::sync_v1::client::Exchange>(
+    label: &str,
+    p: &Paths,
+    c: &Config,
+    a: &mut Active,
+    client: &mut crate::sync_v1::client::Client<E>,
+    now: u64,
+) -> Result<Option<crate::sync_engine::Summary>> {
+    let module_dir = p.root().join("modules").join(label);
+
+    if !module_dir.try_exists().safe("E_PATH")? {
+        return Ok(None);
+    }
+    let mut store = match module_store(p, c, a, label, false) {
+        Err("E_RELEASE_IN_PROGRESS" | "E_MODULE_RELEASED") => {
+            return Ok(None);
+        }
+        other => other?,
+    };
+    if !store.sync_selected().safe("E_STORE")? {
+        return Ok(None);
+    }
+    if client
+        .stream_progress()
+        .map_err(crate::account::sync_error)?
+        .is_none()
+    {
+        return Err("E_MODULES_UNSUPPORTED");
+    }
+    let dir = module_dir;
+    let id = store.stream_id();
+    let media = crate::media::Media::open(&dir)?;
+    client.select_stream(Some(id));
+    let result = crate::sync_engine::Engine {
+        dir: &dir,
+        owner: c.owner,
+        store: &mut store,
+        amk: a.keys.amk(),
+        ring: &mut a.ring,
+        client,
+        now,
+        purge_trash: true,
+        media: Some(&media),
+    }
+    .round()
+    .map_err(|e| match e {
+        crate::sync_engine::Failure::Sync(e) => crate::account::sync_error(e),
+        crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
+        _ => "E_MODULE_SYNC",
+    });
+    client.select_stream(None);
+    result.map(Some)
 }
 
 fn finish_module(
@@ -380,12 +431,16 @@ fn dispatch(
             }
         };
         ring.install(&mut store, keys.amk())?;
-        let status = match finish_module(TEST_RECORD, p, c, &keys, &mut store) {
-            Ok(release::Outcome::Unmarked) => "unlocked",
-            Ok(release::Outcome::Released) => "unlocked; test-record released",
-            Ok(release::Outcome::Cancelled) => "unlocked; test-record release cancelled",
-            Err(_) => "unlocked; test-record release recovery unavailable",
-        };
+        let mut status = String::from("unlocked");
+        for &label in TEST_MODULES {
+            let message = match finish_module(label, p, c, &keys, &mut store) {
+                Ok(release::Outcome::Unmarked) => continue,
+                Ok(release::Outcome::Released) => "released",
+                Ok(release::Outcome::Cancelled) => "release cancelled",
+                Err(_) => "release recovery unavailable",
+            };
+            status.push_str(&format!("; {label} {message}"));
+        }
         *active = Some(Active {
             store,
             keys,
@@ -393,7 +448,7 @@ fn dispatch(
             last: Instant::now(),
             last_trash_check: None,
         });
-        return Ok(Reply::success(status.into()));
+        return Ok(Reply::success(status));
     }
     if !r.password.is_empty()
         || (!r.token.is_empty() && r.op != "account-takeover")
@@ -406,6 +461,13 @@ fn dispatch(
         return Err("E_PROTOCOL");
     }
     let a = active.as_mut().ok_or("E_LOCKED")?;
+    let label = if r.module.is_empty() {
+        TEST_RECORD
+    } else if r.op.starts_with("test-record-") && TEST_MODULES.contains(&r.module.as_str()) {
+        &r.module
+    } else {
+        return Err("E_PROTOCOL");
+    };
     let result = match r.op.as_str() {
         "journal-enable" | "journal-disable" => {
             if a.store.is_local() {
@@ -433,10 +495,11 @@ fn dispatch(
             if a.store.is_local() {
                 return Err("E_NO_ACCOUNT");
             }
-            let mut module = test_record_store(
+            let mut module = module_store(
                 p,
                 c,
                 a,
+                label,
                 matches!(
                     r.op.as_str(),
                     "test-record-add" | "test-record-add-with-file"
@@ -501,7 +564,7 @@ fn dispatch(
             let (amk, v) = a.ring.current(a.keys.amk());
             a.ring.install(&mut module, a.keys.amk())?;
             if r.op == "test-record-add-with-file" {
-                let media = crate::media::Media::open(&p.root().join("modules").join(TEST_RECORD))?;
+                let media = crate::media::Media::open(&p.root().join("modules").join(label))?;
                 let bytes = b"test-record attachment";
                 let attachment = crate::uuid()?;
                 let stamp = now_ms()?;
@@ -780,12 +843,12 @@ fn dispatch(
                 if a.store.is_local() {
                     return Err("E_NO_ACCOUNT");
                 }
-                rebuild::enable(p, c, a)?;
+                rebuild::enable(label, p, c, a)?;
                 a.last = Instant::now();
                 return Ok(Reply::success("enabled".into()));
             }
             if r.op == "test-record-release" {
-                match finish_module(TEST_RECORD, p, c, &a.keys, &mut a.store)? {
+                match finish_module(label, p, c, &a.keys, &mut a.store)? {
                     release::Outcome::Released => return Ok(Reply::success("released".into())),
                     release::Outcome::Cancelled => return Err("E_RELEASE_PENDING"),
                     release::Outcome::Unmarked => {}
@@ -813,20 +876,19 @@ fn dispatch(
                 "test-record-check-release"
                 | "test-record-begin-release"
                 | "test-record-release" => {
-                    let mut module = test_record_store(p, c, a, false)?;
+                    let mut module = module_store(p, c, a, label, false)?;
                     client.select_stream(Some(module.stream_id()));
-                    let media =
-                        crate::media::Media::open(&p.root().join("modules").join(TEST_RECORD))?;
+                    let media = crate::media::Media::open(&p.root().join("modules").join(label))?;
                     if r.op != "test-record-check-release" {
                         crate::sync_engine::begin_release(
                             &mut module,
                             &media,
                             &mut client,
-                            &c.module_dbkey(&a.keys, TEST_RECORD),
+                            &c.module_dbkey(&a.keys, label),
                         )?;
                         drop(module);
                         if r.op == "test-record-release" {
-                            if finish_module(TEST_RECORD, p, c, &a.keys, &mut a.store)?
+                            if finish_module(label, p, c, &a.keys, &mut a.store)?
                                 != release::Outcome::Released
                             {
                                 return Err("E_RELEASE_PENDING");
@@ -842,9 +904,6 @@ fn dispatch(
                 }
                 "sync" => {
                     let media = crate::media::Media::open(&p.root())?;
-                    let label = TEST_RECORD;
-                    let module_dir = p.root().join("modules").join(label);
-                    let module_exists = module_dir.try_exists().safe("E_PATH")?;
                     // Main always uses its backwards-compatible v1 alias.
                     let selected = a.store.sync_selected().safe("E_STORE")?;
                     let mut engine = crate::sync_engine::Engine {
@@ -868,65 +927,30 @@ fn dispatch(
                     if selected && summary.is_ok() {
                         a.last_trash_check = Some(Instant::now());
                     }
-                    let module_result = if module_exists
-                        && !matches!(
-                            &summary,
-                            Err(crate::sync_engine::Failure::RestoreRequired
-                                | crate::sync_engine::Failure::Sync(
-                                    crate::sync_v1::client::SyncError::Unauthenticated
-                                        | crate::sync_v1::client::SyncError::DeviceRevoked
-                                        | crate::sync_v1::client::SyncError::DeviceMismatch
-                                ))
-                        ) {
-                        (|| {
-                            let mut store = match test_record_store(p, c, a, false) {
-                                Err("E_RELEASE_IN_PROGRESS" | "E_MODULE_RELEASED") => {
-                                    return Ok(None);
+                    let mut modules = std::collections::BTreeMap::new();
+                    let mut module_error = None;
+                    if !matches!(
+                        &summary,
+                        Err(crate::sync_engine::Failure::RestoreRequired
+                            | crate::sync_engine::Failure::Sync(
+                                crate::sync_v1::client::SyncError::Unauthenticated
+                                    | crate::sync_v1::client::SyncError::DeviceRevoked
+                                    | crate::sync_v1::client::SyncError::DeviceMismatch
+                            ))
+                    ) {
+                        for &label in TEST_MODULES {
+                            let result = sync_module(label, p, c, a, &mut client, now_ms()? / 1000);
+                            match result {
+                                Ok(Some(summary)) => {
+                                    modules.insert(label, summary);
                                 }
-                                other => other?,
-                            };
-                            if !store.sync_selected().safe("E_STORE")? {
-                                return Ok(None);
-                            }
-                            if client
-                                .stream_progress()
-                                .map_err(crate::account::sync_error)?
-                                .is_none()
-                            {
-                                return Err("E_MODULES_UNSUPPORTED");
-                            }
-                            let dir = module_dir;
-                            let id = store.stream_id();
-                            let media = crate::media::Media::open(&dir)?;
-                            client.select_stream(Some(id));
-                            let result = crate::sync_engine::Engine {
-                                dir: &dir,
-                                owner: c.owner,
-                                store: &mut store,
-                                amk: a.keys.amk(),
-                                ring: &mut a.ring,
-                                client: &mut client,
-                                now: now_ms()? / 1000,
-                                purge_trash: true,
-                                media: Some(&media),
-                            }
-                            .round()
-                            .map_err(|e| match e {
-                                crate::sync_engine::Failure::Sync(e) => {
-                                    crate::account::sync_error(e)
+                                Ok(None) => {}
+                                Err(code) => {
+                                    module_error.get_or_insert(code);
                                 }
-                                crate::sync_engine::Failure::RestoreRequired => {
-                                    "E_RESTORE_REQUIRED"
-                                }
-                                _ => "E_MODULE_SYNC",
-                            });
-                            client.select_stream(None);
-                            result.map(Some)
-                        })()
-                        .transpose()
-                    } else {
-                        None
-                    };
+                            }
+                        }
+                    }
                     // Keep versions fetched by this round even when it failed later.
                     if a.ring.changed {
                         account.keys = a.ring.export();
@@ -946,10 +970,12 @@ fn dispatch(
                         crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
                         crate::sync_engine::Failure::Media => "E_MEDIA",
                     });
-                    if let Some(module) = module_result {
+                    if let Some(code) = module_error {
+                        return Err(code);
+                    }
+                    if !modules.is_empty() {
                         Reply::success(
-                            serde_json::json!({"main":summary?,"modules":{label:module?}})
-                                .to_string(),
+                            serde_json::json!({"main":summary?,"modules":modules}).to_string(),
                         )
                     } else {
                         Reply::success(serde_json::to_string(&summary?).safe("E_PROTOCOL")?)

@@ -136,7 +136,8 @@ def pending_state(root, profile):
 def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
-    if selection or stale_module:
+    three = legacy == "--three-modules"
+    if selection or stale_module or three:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -234,6 +235,46 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
+
+    if three:
+        stage("three independent selections and mixed group release")
+        host.v2 = True
+        labels = ["test-record", "test-record-2", "test-record-3"]
+        docs = {label: record_id("a", "test-record-add", "2026-11-26", "--module", label)
+                for label in labels}
+        require(set(json.loads(pv("a", "sync"))["modules"]) == set(labels))
+        for label in labels[:2]:
+            pv("b", "test-record-enable", "--module", label)
+        offset = len(host.paths)
+        result = json.loads(pv("b", "sync"))["modules"]
+        require(set(result) == set(labels[:2]))
+        require(all(row["applied"] == 1 and row["parked"] == 0 for row in result.values()))
+        early = host.paths[offset:]
+        require(not (root / "b/data/b/modules" / labels[2]).exists())
+        pv("b", "test-record-enable", "--module", labels[2])
+        result = json.loads(pv("b", "sync"))["modules"]
+        require(result[labels[2]]["applied"] == 1 and result[labels[2]]["parked"] == 0)
+        third_pull, = [path for path, ids in host.b_pulls if docs[labels[2]] in ids]
+        require(not any(third_pull.rsplit("/", 1)[0] in path for path in early))
+        for label in labels:
+            require(json.loads(pv("b", "test-record-show", docs[label], "--module", label))["body"] == "test-record")
+        for label in labels[:2]:
+            pv("a", "test-record-disable", "--module", label)
+        doc = docs[labels[1]]
+        revision = json.loads(pv("a", "test-record-show", doc, "--module", labels[1]))["revision"]
+        pv("a", "test-record-edit", doc, "--revision", str(revision), "--module", labels[1], stdin=b"held")
+        offset = len(host.paths)
+        require(set(json.loads(pv("a", "modules-release"))) == set(labels[:2]))
+        require(json.loads(pv("b", "modules-release")) == {})
+        require(len(host.paths) == offset)
+        result = json.loads(pv("a", "modules-release", "--all"))
+        require(result == {labels[0]: {"status": "released"},
+                           labels[1]: {"status": "skipped", "reason": "unsent_changes"}})
+        second_pull, = [path for path, ids in host.b_pulls if doc in ids]
+        require(not any(second_pull.rsplit("/", 1)[0] in path for path in host.paths[offset:]))
+        require(json.loads(pv("a", "test-record-show", doc, "--module", labels[1]))["body"] == "held")
+        require(not host.failed)
+        return
 
     if stale_module:
         stage("restored module directory with an unattempted edit")
@@ -627,6 +668,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--three-modules"]:
+        print("PASS: three streams, complete late selection and mixed group release")
+        return 0
     if sys.argv[3:] == ["--stale-module"]:
         print("PASS: restored module refused before upload, remote record preserved")
         return 0

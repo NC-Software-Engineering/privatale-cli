@@ -42,4 +42,4 @@ if ! { "$cargo" build --locked --target-dir "$repo/target" -p privatale-cli --bi
     exit 1
 fi
 exec python3 -I scripts/check-b32-host.py "$repo/target/debug/privatale" \
-    "$repo/target/debug/examples/b32-memory-server"
+    "$repo/target/debug/examples/b32-memory-server" "$@"

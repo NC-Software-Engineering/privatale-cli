@@ -143,12 +143,17 @@ enum Action {
     /// Създай локален тестов запис за проверка на модулната синхронизация.
     #[command(hide = true)]
     TestRecordAdd {
+        #[arg(long, default_value = "test-record")]
+        module: String,
         date: String,
         #[arg(long)]
         with_file: bool,
     },
     /// Спри синхронизацията на test-record в този профил.
-    TestRecordDisable,
+    TestRecordDisable {
+        #[arg(long, default_value = "test-record")]
+        module: String,
+    },
     /// Провери дали изключеният test-record е готов за освобождаване.
     TestRecordCheckRelease,
     /// Маркирай модула за освобождаване. Агентът ще го освободи при следващото отключване.
@@ -162,13 +167,20 @@ enum Action {
         modules: Vec<String>,
     },
     /// Включи test-record. След освобождаване възстанови записите и файловете от сървъра.
-    TestRecordEnable,
+    TestRecordEnable {
+        #[arg(long, default_value = "test-record")]
+        module: String,
+    },
     #[command(hide = true)]
     TestRecordShow {
+        #[arg(long, default_value = "test-record")]
+        module: String,
         id: String,
     },
     #[command(hide = true)]
     TestRecordEdit {
+        #[arg(long, default_value = "test-record")]
+        module: String,
         id: String,
         #[arg(long)]
         revision: u64,
@@ -483,7 +495,11 @@ pub fn run() -> Result<()> {
             start(&p, 900)?;
             emit(request(&p, r)?, true)
         }
-        Action::TestRecordAdd { date, with_file } => {
+        Action::TestRecordAdd {
+            module,
+            date,
+            with_file,
+        } => {
             warn_test_record();
             let mut r = Request::new(if with_file {
                 "test-record-add-with-file"
@@ -492,6 +508,7 @@ pub fn run() -> Result<()> {
             });
             r.date = date;
             r.body = String::new();
+            r.module = module;
             emit(request(&p, r)?, true)
         }
         Action::ModulesRelease { all, modules } => {
@@ -516,23 +533,37 @@ pub fn run() -> Result<()> {
             request(&p, Request::new("test-record-check-release"))?,
             true,
         ),
-        Action::TestRecordEnable => emit(request(&p, Request::new("test-record-enable"))?, true),
+        Action::TestRecordEnable { module } => {
+            let mut r = Request::new("test-record-enable");
+            r.module = module;
+            emit(request(&p, r)?, true)
+        }
         Action::JournalDisable => emit(request(&p, Request::new("journal-disable"))?, true),
         Action::JournalEnable => emit(request(&p, Request::new("journal-enable"))?, true),
-        Action::TestRecordDisable => emit(request(&p, Request::new("test-record-disable"))?, true),
-        Action::TestRecordShow { id } => {
+        Action::TestRecordDisable { module } => {
+            let mut r = Request::new("test-record-disable");
+            r.module = module;
+            emit(request(&p, r)?, true)
+        }
+        Action::TestRecordShow { module, id } => {
             crate::id(&id)?;
             let mut r = Request::new("test-record-show");
             r.id = id;
+            r.module = module;
             emit(request(&p, r)?, true)
         }
-        Action::TestRecordEdit { id, revision } => {
+        Action::TestRecordEdit {
+            module,
+            id,
+            revision,
+        } => {
             crate::id(&id)?;
             warn_test_record();
             let mut r = Request::new("test-record-edit");
             r.id = id;
             r.revision = Some(revision);
             r.body = input()?.to_string();
+            r.module = module;
             emit(request(&p, r)?, true)
         }
         Action::Sync => {

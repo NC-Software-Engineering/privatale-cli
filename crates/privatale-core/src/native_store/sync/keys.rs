@@ -226,7 +226,10 @@ impl<'a> Ring<'a> {
         let Some(stream) = self.stream.filter(|id| id != owner) else {
             return Ok(false);
         };
-        Ok(stream == crate::stream_v1::module_id(self.get(1)?, owner, "test-record"))
+        let key = self.get(1)?;
+        Ok(crate::stream_v1::TEST_MODULES
+            .iter()
+            .any(|label| stream == crate::stream_v1::module_id(key, owner, label)))
     }
     fn body_header(&self, c: &sync_item_v1::Context) -> Result<&'static [u8], Error> {
         if matches!(

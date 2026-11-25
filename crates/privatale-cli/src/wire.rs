@@ -32,6 +32,8 @@ pub struct Request {
     pub version: u32,
     pub headless: bool,
     pub op: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub module: String,
     pub id: String,
     pub body: String,
     pub date: String,
@@ -64,6 +66,7 @@ impl Request {
             version: 1,
             headless: false,
             op: op.into(),
+            module: String::new(),
             id: String::new(),
             body: String::new(),
             date: String::new(),

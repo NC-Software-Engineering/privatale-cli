@@ -185,7 +185,7 @@ pub(super) fn group(
     mode: &str,
     body: &str,
 ) -> Result<Reply> {
-    const MODULES: &[&str] = &[TEST_RECORD];
+    use privatale_core::stream_v1::TEST_MODULES as MODULES;
     let selected: Vec<String> = serde_json::from_str(body).safe("E_PROTOCOL")?;
     if !matches!(mode, "list" | "all" | "selected") || (mode == "selected") == selected.is_empty() {
         return Err("E_PROTOCOL");

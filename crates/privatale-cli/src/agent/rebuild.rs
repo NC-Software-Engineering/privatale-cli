@@ -55,10 +55,10 @@ fn reset_download(stage: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn enable(p: &Paths, c: &Config, a: &mut Active) -> Result<()> {
-    let stream = privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, TEST_RECORD);
+pub(super) fn enable(label: &str, p: &Paths, c: &Config, a: &mut Active) -> Result<()> {
+    let stream = privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label);
     let Some(receipt) = a.store.release_receipt(stream).safe("E_STORE")? else {
-        return test_record_store(p, c, a, false)?
+        return module_store(p, c, a, label, true)?
             .set_sync_selected(true)
             .safe("E_STORE");
     };
@@ -82,8 +82,8 @@ pub(super) fn enable(p: &Paths, c: &Config, a: &mut Active) -> Result<()> {
     // creation before checking this device's exact released position.
     require_progress(&mut client, &proof, c.owner)?;
     let parent = privatale_sync::secure::directory(&p.root().join("modules"))?;
-    let live = parent.join(TEST_RECORD);
-    let key = c.module_dbkey(&a.keys, TEST_RECORD);
+    let live = parent.join(label);
+    let key = c.module_dbkey(&a.keys, label);
     let stage = parent.join(format!(".rebuild-{}", crate::hex(proof.marker_mac())));
     if !live.try_exists().safe("E_PATH")? {
         // This receipt-specific scratch path only holds server downloads.
