@@ -100,6 +100,11 @@ class Handler(BaseHTTPRequestHandler):
             host.bridge.stdin.flush()
             status, payload = json.loads(host.bridge.stdout.readline())
             response = bytes(payload)
+            if self.command == "POST" and path == "/sync/v1/snapshot" and status == 200 and host.watch_initial:
+                reply = json.loads(response)
+                host.initial_replies.append((reply["itemId"], reply["seq"], reply["status"]))
+                if len(host.initial_replies) == 1:
+                    status, response = 503, b'{"error":"contention"}'
             if host.lose_confirm and self.command == "PUT" and path == "/keys/v1/envelopes" and status == 204:
                 host.lose_confirm = False
                 status, response = 503, b'{"error":"contention"}'
@@ -163,6 +168,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     host.expired, host.checkpoints = [], []
     host.paths = []
     host.methods = []
+    host.watch_initial = False
+    host.initial_replies = []
     host.lose_confirm = replay
     host.fail_blob_read = False
     host.fail_stream_list = False
@@ -282,8 +289,16 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(not any(path.startswith(("/sync/","/blobs/")) for path in host.paths[mark:]))
         stage("select journal and send one initial snapshot")
         pv("a","journal-enable")
-        require(json.loads(pv("a","sync"))["pushed"]==1)
-        require(host.paths[mark:].count("/sync/v1/snapshot")==1 and "/sync/v1/push" not in host.paths[mark:])
+        host.watch_initial = True
+        pv("a", "sync", error=b"E_SYNC_UNAVAILABLE")
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "sync")
+        host.watch_initial = False
+        first, retried = host.initial_replies
+        require(first[:2] == retried[:2] and first[2] == "stored" and retried[2] == "duplicate")
+        require(host.paths[mark:].count("/sync/v1/snapshot") == 2 and "/sync/v1/push" not in host.paths[mark:])
         stage("link another offline profile to the initialized vault")
         second = pv("b","add","--date","2026-11-26",stdin=b"second text").decode().strip()
         args = list(account("b","link"))
