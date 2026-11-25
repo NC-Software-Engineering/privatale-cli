@@ -1803,7 +1803,7 @@ fn schema(s: &SyncStore) -> String {
 }
 #[test]
 fn the_disk_schema_is_the_recorded_one() {
-    const RECORDED: &str = "20fdd8d6bd4093a88d93901bb745b0ce50a909f5f4a0bb8245db8f1e49d06a0d";
+    const RECORDED: &str = "b1eb66be5086aad1ac31df7857a77991736361e79c3c60a9d6f6bc41285c19d5";
     let f = Fixture::new();
     let mut s = f.create();
     let fresh = schema(&s);

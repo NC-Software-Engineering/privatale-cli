@@ -20,6 +20,22 @@ Google sign-in or hosted account is implied.
 - A failed create/join keeps the not-yet-used device id in `device.pending`, so a
   retry with the same session does not look like a different device.
 
+## Link an existing offline profile
+
+Run `privatale account link --server <https-url> --ca <ca.pem> --token-file <file>`
+in the offline profile. For an empty account vault, save the printed recovery
+code. For an initialized vault, add `--existing` and enter its recovery code.
+Run `privatale account link-confirm` and enter the code to finish. Headless
+profiles can read the password with `--password-stdin` and the recovery code
+with `--code-stdin`, in that order when both are needed.
+
+The agent builds and verifies a separate encrypted database and file set
+before switching the active profile. The original offline copy is retained.
+After an interruption, repeat `account link-confirm` with the same code.
+Select the journal with `privatale journal-enable` and run `privatale sync`
+to send the initial snapshots. An existing remote document with the same ID
+causes the create-only request to fail and leaves the local record available.
+
 ## Credentials
 
 - The native access token is read from an owner-only file (`--token-file`),

@@ -140,8 +140,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
+    link = legacy == "--link"
     replay = legacy == "--confirm-retry"
-    if selection or stale_module or three or replay:
+    if selection or stale_module or three or replay or link:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -223,6 +224,85 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                 "--ca", root / ca, "--token-file", root / f"{p}.token")
 
     password = secrets.token_hex(24).encode() + b"\n"
+    if link:
+        stage("link offline journal and photo to a new vault")
+        host.v2 = True
+        def enroll(p, existing=False, code=b""):
+            args = list(account(p, "link"))
+            args.remove("--headless")
+            if existing:
+                args.extend(["--existing", "--code-stdin"])
+            return pv(p, *args, stdin=password + code)
+        def confirm(p, code, error=None):
+            return pv(p, "account", "link-confirm", "--password-stdin", "--code-stdin", stdin=password+code, error=error)
+        for p in ("a","b"):
+            pv(p,"profile","init","--headless","--password-stdin",stdin=password)
+            pv(p,"unlock","--password-stdin",stdin=password)
+        doc = pv("a","add","--date","2026-11-25",stdin=b"offline text").decode().strip()
+        photo = root/"photo.jpg"
+        photo.write_bytes(b"synthetic photo"*9000)
+        aid = pv("a","attachment","add",doc,photo,"--mime","image/jpeg").decode().strip()
+        before = json.loads(pv("a","list"))[0]
+        vault = root / "a" / "keys" / "a.json"
+        offline_selector = vault.read_bytes()
+        mark = len(host.paths)
+        code = enroll("a")
+        require(host.paths[mark:] == ["/keys/v1/enrollment"])
+        wrong = (b"0" if code[:1]!=b"0" else b"1")+code[1:]
+        confirm("a", wrong, error=b"E_RECOVERY_CODE")
+        host.lose_confirm = True
+        confirm("a", code, error=b"E_SYNC_UNAVAILABLE")
+        require(not host.lose_confirm)
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a","unlock","--password-stdin",stdin=password)
+        require(json.loads(pv("a","list"))[0] == before)
+        pv("a","attachment","get",doc,aid,"--out",root/"before.jpg")
+        require((root/"before.jpg").read_bytes()==photo.read_bytes())
+        require(confirm("a", code).strip()==b"linked")
+        # Reconstruct the two durable outcomes of atomic replacement in this synthetic profile.
+        agents["a"].kill()
+        agents["a"].wait(timeout=5)
+        require("activeGeneration" in json.loads(vault.read_bytes()))
+        vault.write_bytes(offline_selector)
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        require(json.loads(pv("a","list"))[0] == before)
+        require(confirm("a", code).strip()==b"linked")
+        agents["a"].kill()
+        agents["a"].wait(timeout=5)
+        agents["a"] = start_agent("a")
+        require(confirm("a", code).strip()==b"linked")
+        pv("a","unlock","--password-stdin",stdin=password)
+        require(json.loads(pv("a","list"))[0] == before)
+        pv("a","attachment","get",doc,aid,"--out",root/"after.jpg")
+        require((root/"after.jpg").read_bytes()==photo.read_bytes())
+        mark = len(host.paths)
+        pv("a","sync")
+        require(not any(path.startswith(("/sync/","/blobs/")) for path in host.paths[mark:]))
+        stage("select journal and send one initial snapshot")
+        pv("a","journal-enable")
+        require(json.loads(pv("a","sync"))["pushed"]==1)
+        require(host.paths[mark:].count("/sync/v1/snapshot")==1 and "/sync/v1/push" not in host.paths[mark:])
+        stage("link another offline profile to the initialized vault")
+        second = pv("b","add","--date","2026-11-26",stdin=b"second text").decode().strip()
+        args = list(account("b","link"))
+        args.remove("--headless")
+        mark=len(host.paths)
+        pv("b",*args,"--existing","--code-stdin",stdin=password+wrong,error=b"E_RECOVERY_CODE")
+        require(host.paths[mark:]==["/keys/v1/enrollment"])
+        require(enroll("b", True, code).strip()==b"prepared")
+        confirm("b",code)
+        pv("b","unlock","--password-stdin",stdin=password)
+        pv("b","journal-enable")
+        pv("b","sync")
+        require(b"offline text" in pv("b","show",doc))
+        pv("b","attachment","get",doc,aid,"--out",root/"second.jpg")
+        require((root/"second.jpg").read_bytes()==photo.read_bytes())
+        pv("a","sync")
+        require(b"second text" in pv("a","show",second))
+        require(not host.failed)
+        return
     stage("profile A enrollment and confirmation")
     code = pv("a", *account("a", "create"), stdin=password)
     pv("a", "unlock", "--password-stdin", stdin=password)
@@ -696,6 +776,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--link"]:
+        print("PASS: offline owner migration, restart before and after publication, selected initial snapshots and photos")
+        return 0
     if sys.argv[3:] == ["--confirm-retry"]:
         print("PASS: persisted recovery key authenticated after lost confirmation and agent restart")
         return 0

@@ -198,6 +198,11 @@ fn persist_vault(p: &Paths, c: &Config, marker_envelope: Vec<u8>) -> Result<()> 
 }
 
 pub fn unlock(p: &Paths, c: &Config, password: &str) -> Result<Keys> {
+    let mut k = Keys::new()?;
+    unlock_into(p, c, password, &mut k)?;
+    Ok(k)
+}
+pub(crate) fn unlock_into(p: &Paths, c: &Config, password: &str, k: &mut Keys) -> Result<()> {
     let v: Vault =
         serde_json::from_slice(&secure::read(&p.vault_file()).map_err(|_| "E_RESTORE_REQUIRED")?)
             .safe("E_RESTORE_REQUIRED")?;
@@ -210,7 +215,7 @@ pub fn unlock(p: &Paths, c: &Config, password: &str) -> Result<Keys> {
     {
         return Err("E_RESTORE_REQUIRED");
     }
-    let mut k = Keys::new()?;
+
     if c.headless {
         let amk = amk_v1::password_open(&c.context(c.store_id), password.as_bytes(), &c.envelope)
             .safe("E_UNLOCK")?;
@@ -232,7 +237,7 @@ pub fn unlock(p: &Paths, c: &Config, password: &str) -> Result<Keys> {
         }
         k.bytes().copy_from_slice(b.as_bytes());
     }
-    Ok(k)
+    Ok(())
 }
 pub(crate) fn init(p: &Paths, headless: bool, password: &str) -> Result<()> {
     drop(create(
@@ -312,6 +317,18 @@ pub(crate) fn create(
     secure::create(&p.config(), &serde_json::to_vec(&c).safe("E_PROFILE")?)?;
     Ok(k)
 }
+/// The candidate has the draft's owner, store identity and wrapped keys, and
+/// its own SQLite inode. The canonical vault binding is written after creation.
+pub(crate) fn bind_candidate(draft: &Paths, target: &Paths, c: &Config) -> Result<()> {
+    let vault: Vault =
+        serde_json::from_slice(&secure::read(&draft.vault_file())?).safe("E_PROFILE")?;
+    if vault.credential != c.credential {
+        return Err("E_RESTORE_REQUIRED");
+    }
+    persist_vault(target, c, vault.marker_envelope)?;
+    secure::create(&target.config(), &serde_json::to_vec(c).safe("E_PROFILE")?)
+}
+
 pub(crate) fn restore(p: &Paths, password: &str) -> Result<()> {
     let mut c = Config::read(p)?;
     let mut k = Keys::new()?;

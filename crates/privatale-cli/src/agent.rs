@@ -38,6 +38,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 mod allocation;
+pub(crate) mod link;
 mod rebuild;
 mod release;
 
@@ -201,8 +202,9 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
     allocation::install()?;
     signals()?;
     let _lease = p.lease()?;
-    let mut c = if p.config().exists() {
-        Some(Config::read(p)?)
+    let initial = link::effective(p)?;
+    let mut c = if initial.config().exists() {
+        Some(Config::read(&initial)?)
     } else {
         None
     };
@@ -234,7 +236,24 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
                 let request = wire::recv_deadline::<Request>(&mut stream, frame_deadline);
                 expire(&mut active, timeout);
                 let reply = match request {
-                    Ok((request, fd)) => match dispatch(p, &mut c, &mut active, &request, fd) {
+                    Ok((request, fd)) => match if matches!(
+                        request.op.as_str(),
+                        "account-link" | "account-link-confirm"
+                    ) && request.version == 1
+                        && fd.is_none()
+                    {
+                        let outcome = link::run(p, &mut c, &mut active, &request);
+                        // rename may succeed even when syncing its parent reports an error.
+                        if outcome.is_err() {
+                            c = link::effective(p)
+                                .and_then(|target| Config::read(&target))
+                                .ok();
+                        }
+                        outcome
+                    } else {
+                        link::effective(p)
+                            .and_then(|target| dispatch(&target, &mut c, &mut active, &request, fd))
+                    } {
                         Ok(r) => r,
                         Err(e) => {
                             eprintln!("{e}");
@@ -285,6 +304,8 @@ fn call_with(p: &Paths, request: &Request, fd: Option<std::os::fd::BorrowedFd>) 
         | "devices"
         | "revoke"
         | "rotate"
+        | "account-link"
+        | "account-link-confirm"
         | "attachment-add"
         | "attachment-get"
         | "resolve-sync-review" => Some(3600),

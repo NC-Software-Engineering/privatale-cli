@@ -180,7 +180,7 @@ pub fn parse_code(code: &str) -> Result<Zeroizing<[u8; 32]>> {
     Ok(out)
 }
 
-fn recovery_context(owner: [u8; 16], envelope: [u8; 16]) -> amk_v1::Context {
+pub(crate) fn recovery_context(owner: [u8; 16], envelope: [u8; 16]) -> amk_v1::Context {
     amk_v1::Context {
         owner_id: owner,
         envelope_id: envelope,
@@ -243,6 +243,20 @@ pub fn create(
     {
         return Err("E_ACCOUNT_EXISTS");
     }
+    create_for_owner(p, headless, password, server, ca, token, owner, device)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_for_owner(
+    p: &Paths,
+    headless: bool,
+    password: &str,
+    server: &str,
+    ca: &str,
+    token: &str,
+    owner: [u8; 16],
+    device: [u8; 16],
+) -> Result<Zeroizing<String>> {
     let keys = crate::profile::create(
         p,
         headless,

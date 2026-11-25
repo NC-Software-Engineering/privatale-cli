@@ -680,6 +680,52 @@ impl SyncStore {
     pub fn is_local(&self) -> bool {
         self.store.local
     }
+    /// Walk the authoritative offline database under its exclusive profile lease.
+    pub fn offline_document_page(
+        &self,
+        after: Option<DocumentId>,
+    ) -> Result<Vec<DocumentId>, Error> {
+        if !self.is_local() {
+            return Err(Error::InvalidSequence);
+        }
+        let mut query = self
+            .store
+            .db
+            .prepare("SELECT id FROM documents WHERE id > ?1 ORDER BY id LIMIT 64")
+            .map_err(|_| Error::Database)?;
+        let lower = after.as_ref().map(|id| id.as_slice()).unwrap_or_default();
+        query
+            .query_map([lower], |r| r.get(0))
+            .map_err(|_| Error::Database)?
+            .collect::<Result<Vec<DocumentId>, _>>()
+            .map_err(|_| Error::InvalidSchema)
+    }
+
+    /// Preserve permanent local deletion markers while preparing an unselected database.
+    pub fn copy_offline_retirements(&mut self, source: &Self) -> Result<(), Error> {
+        if !source.is_local() || self.sync_selected()? {
+            return Err(Error::InvalidSequence);
+        }
+        let tx = self.store.db.transaction().map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        let mut query = source
+            .store
+            .db
+            .prepare("SELECT doc FROM sync_retired")
+            .map_err(|_| Error::Database)?;
+        let rows = query
+            .query_map([], |row| row.get::<_, DocumentId>(0))
+            .map_err(|_| Error::Database)?;
+        for row in rows {
+            tx.execute(
+                "INSERT INTO sync_retired VALUES(?1)",
+                [row.map_err(|_| Error::InvalidSchema)?],
+            )
+            .map_err(|_| Error::Database)?;
+        }
+        tx.commit().map_err(|_| Error::Database)
+    }
+
     /// Local UI discovery, not an account-completeness/sync assertion.
     pub fn document_ids(&self, limit: usize) -> Result<Vec<DocumentId>, Error> {
         self.store.document_ids(limit)
@@ -1135,15 +1181,84 @@ impl SyncStore {
             ciphertext,
         }))
     }
+    /// Import a verified local snapshot into a fresh, paused staging store.
+    /// The sealed initial item and the local record survive the same transaction.
+    pub fn import_offline(
+        &mut self,
+        packet: &Packet,
+        revision: u64,
+        amk: &[u8; 32],
+        version: u32,
+    ) -> Result<(), Error> {
+        Entry::from_snapshot(packet, self.store.replica, self.store.budget)
+            .map_err(|_| Error::InvalidDocument)?;
+        let mut item = [0; 16];
+        getrandom::fill(&mut item).map_err(|_| Error::EntropyUnavailable)?;
+        let context = sync_item_v1::Context {
+            owner_id: self.store.owner,
+            doc_id: packet.doc_id,
+            item_id: item,
+            device_id: self.store.replica.device_id,
+            key_version: version,
+            kind: sync_item_v1::Kind::Snapshot,
+            epoch: packet.epoch,
+            covers_up_to_seq: Some(0),
+        };
+        let ciphertext = Ring::new(amk, version, &self.keys)
+            .in_stream(self.stream)
+            .seal(&context, &packet.bytes)?;
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        if stream_selected(&tx)? || revision == 0 || item == [0; 16] {
+            return Err(Error::InvalidSequence);
+        }
+        tx.execute(
+            "INSERT INTO documents(id,epoch,snapshot,revision) VALUES(?1,?2,?3,?4)",
+            params![
+                packet.doc_id.as_slice(),
+                packet.epoch.to_be_bytes().as_slice(),
+                packet.bytes,
+                revision.to_be_bytes().as_slice()
+            ],
+        )
+        .map_err(|_| Error::Database)?;
+        tx.execute(
+            "INSERT INTO mailbox.snapshot_inflight VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                item.as_slice(),
+                packet.doc_id.as_slice(),
+                context.device_id.as_slice(),
+                version,
+                packet.epoch.to_be_bytes().as_slice(),
+                0u64.to_be_bytes().as_slice(),
+                ciphertext
+            ],
+        )
+        .map_err(|_| Error::Database)?;
+        tx.commit().map_err(|_| Error::Database)
+    }
+
+    pub fn initial_snapshot(&self) -> Result<Option<EncryptedItem>, Error> {
+        Ok(self.read_snapshots(true)?.pop())
+    }
+
     /// Compaction snapshots sent without a seen response (CONF-10): the caller
     /// sends each again (the server answers `duplicate` with its seq if it had
     /// stored it) and then settles it.
     pub fn inflight_snapshots(&self) -> Result<Vec<EncryptedItem>, Error> {
-        let mut s = self
-            .store
-            .db
-            .prepare("SELECT item,doc,device,version,epoch,covers,ciphertext FROM mailbox.snapshot_inflight ORDER BY item")
-            .map_err(|_| Error::Database)?;
+        self.read_snapshots(false)
+    }
+    fn read_snapshots(&self, initial: bool) -> Result<Vec<EncryptedItem>, Error> {
+        let query = if initial {
+            "SELECT item,doc,device,version,epoch,covers,ciphertext FROM mailbox.snapshot_inflight WHERE covers=zeroblob(8) ORDER BY item LIMIT 1"
+        } else {
+            "SELECT item,doc,device,version,epoch,covers,ciphertext FROM mailbox.snapshot_inflight WHERE covers<>zeroblob(8) ORDER BY item"
+        };
+        let mut s = self.store.db.prepare(query).map_err(|_| Error::Database)?;
         let rows = s
             .query_map([], |r| {
                 Ok((

@@ -246,6 +246,28 @@ enum AttachmentAction {
 }
 #[derive(Subcommand)]
 enum AccountAction {
+    /// Подготви свързване на съществуващия офлайн профил. За настроен акаунт въведи неговия recovery код.
+    Link {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        ca: PathBuf,
+        #[arg(long)]
+        token_file: PathBuf,
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        existing: bool,
+        #[arg(long, requires = "existing")]
+        code_stdin: bool,
+    },
+    /// Потвърди recovery кода, провери копието и превключи профила. Избери потоците след отключване.
+    LinkConfirm {
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        code_stdin: bool,
+    },
     Takeover {
         #[arg(long)]
         token_file: PathBuf,
@@ -435,6 +457,42 @@ pub fn run() -> Result<()> {
             emit(request(&p, r)?, true)
         }
         Action::Account {
+            action:
+                AccountAction::Link {
+                    server,
+                    ca,
+                    token_file,
+                    password_stdin,
+                    existing,
+                    code_stdin,
+                },
+        } => {
+            let mut r = account_request("account-link", &server, &ca, &token_file)?;
+            if crate::profile::Config::read(&p)?.headless {
+                r.password = secret(password_stdin, "Парола: ")?.to_string();
+            }
+            if existing {
+                r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
+            }
+            start(&p, 900)?;
+            emit(request(&p, r)?, true)
+        }
+        Action::Account {
+            action:
+                AccountAction::LinkConfirm {
+                    password_stdin,
+                    code_stdin,
+                },
+        } => {
+            let mut r = Request::new("account-link-confirm");
+            if crate::profile::Config::read(&p)?.headless {
+                r.password = secret(password_stdin, "Парола: ")?.to_string();
+            }
+            r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
+            start(&p, 900)?;
+            emit(request(&p, r)?, true)
+        }
+        Action::Account {
             action: AccountAction::Takeover { token_file },
         } => {
             let mut r = Request::new("account-takeover");
@@ -567,8 +625,9 @@ pub fn run() -> Result<()> {
             emit(request(&p, r)?, true)
         }
         Action::Sync => {
+            let target = crate::agent::link::effective(&p)?;
             for &module in privatale_core::stream_v1::TEST_MODULES {
-                if p.root().join("modules").join(module).exists() {
+                if target.root().join("modules").join(module).exists() {
                     warn_test_record(module);
                 }
             }

@@ -778,7 +778,10 @@ impl<E: Exchange> Engine<'_, E> {
             }
             None => remaining.next().is_some() || store_err(self.store.forget_requests())? > 0,
         };
-        if unknown || !store_err(self.store.inflight_snapshots())?.is_empty() {
+        if unknown
+            || store_err(self.store.initial_snapshot())?.is_some()
+            || !store_err(self.store.inflight_snapshots())?.is_empty()
+        {
             return Ok(false);
         }
         if self.store.stream_id() != self.owner {
@@ -878,6 +881,19 @@ impl<E: Exchange> Engine<'_, E> {
         let checked_before_push =
             self.store.stream_id() != self.owner && self.verify_progress(Some(&BTreeSet::new()))?;
         let held = self.upload_media(&mut s)?;
+        while let Some(item) = store_err(self.store.initial_snapshot())? {
+            if held.contains(&item.context.doc_id) {
+                return Err(Failure::Media);
+            }
+            self.upload(&item.ciphertext)?;
+            let (seq, duplicate) = self.client.initial_snapshot(&item)?;
+            store_err(self.store.snapshot_settled(item.context.item_id, Some(seq)))?;
+            if duplicate {
+                s.duplicates += 1;
+            } else {
+                s.pushed += 1;
+            }
+        }
         self.push(&mut s, &held)?;
         let verified = checked_before_push || self.verify_progress(None)?;
         // What waited for a review or for its turn is tried again first.

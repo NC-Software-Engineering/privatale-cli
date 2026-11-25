@@ -196,7 +196,7 @@ impl Keys {
     pub fn new() -> Result<Self> {
         let ownership = KeyOwnership::acquire()?;
         let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if size < 64 {
+        if size < 128 {
             return Err("E_MLOCK");
         }
         let size = size as usize;
@@ -230,6 +230,11 @@ impl Keys {
     }
     pub fn bytes(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.p.as_ptr(), 64) }
+    }
+    /// The second half of this same locked page holds the source SQLCipher
+    /// key and binding marker only while converting an offline profile.
+    pub fn migration_source(&mut self) -> &mut [u8; 64] {
+        unsafe { &mut *self.p.as_ptr().add(64).cast::<[u8; 64]>() }
     }
     pub fn amk(&self) -> &[u8; 32] {
         unsafe { &*self.p.as_ptr().cast::<[u8; 32]>() }
