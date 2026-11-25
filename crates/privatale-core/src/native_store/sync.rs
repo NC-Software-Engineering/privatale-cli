@@ -1186,67 +1186,6 @@ impl SyncStore {
             ciphertext,
         }))
     }
-    /// Import a verified local snapshot into a fresh, paused staging store.
-    /// The sealed initial item and the local record survive the same transaction.
-    pub fn import_offline(
-        &mut self,
-        packet: &Packet,
-        revision: u64,
-        amk: &[u8; 32],
-        version: u32,
-    ) -> Result<(), Error> {
-        Entry::from_snapshot(packet, self.store.replica, self.store.budget)
-            .map_err(|_| Error::InvalidDocument)?;
-        let mut item = [0; 16];
-        getrandom::fill(&mut item).map_err(|_| Error::EntropyUnavailable)?;
-        let context = sync_item_v1::Context {
-            owner_id: self.store.owner,
-            doc_id: packet.doc_id,
-            item_id: item,
-            device_id: self.store.replica.device_id,
-            key_version: version,
-            kind: sync_item_v1::Kind::Snapshot,
-            epoch: packet.epoch,
-            covers_up_to_seq: Some(0),
-        };
-        let ciphertext = Ring::new(amk, version, &self.keys)
-            .in_stream(self.stream)
-            .seal(&context, &packet.bytes)?;
-        let tx = self
-            .store
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| Error::Database)?;
-        fence(&tx, self.store.owner, self.store.replica)?;
-        if stream_selected(&tx)? || revision == 0 || item == [0; 16] {
-            return Err(Error::InvalidSequence);
-        }
-        tx.execute(
-            "INSERT INTO documents(id,epoch,snapshot,revision) VALUES(?1,?2,?3,?4)",
-            params![
-                packet.doc_id.as_slice(),
-                packet.epoch.to_be_bytes().as_slice(),
-                packet.bytes,
-                revision.to_be_bytes().as_slice()
-            ],
-        )
-        .map_err(|_| Error::Database)?;
-        tx.execute(
-            "INSERT INTO mailbox.snapshot_inflight VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                item.as_slice(),
-                packet.doc_id.as_slice(),
-                context.device_id.as_slice(),
-                version,
-                packet.epoch.to_be_bytes().as_slice(),
-                0u64.to_be_bytes().as_slice(),
-                ciphertext
-            ],
-        )
-        .map_err(|_| Error::Database)?;
-        tx.commit().map_err(|_| Error::Database)
-    }
-
     pub fn initial_snapshot(&self) -> Result<Option<EncryptedItem>, Error> {
         Ok(self.read_snapshots(true)?.pop())
     }
