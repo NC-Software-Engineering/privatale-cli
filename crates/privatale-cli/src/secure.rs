@@ -109,7 +109,7 @@ pub fn inspect_memlock() -> &'static str {
     }
 }
 pub struct Lease {
-    _file: File,
+    pub(crate) file: File,
 }
 impl Lease {
     pub fn take(path: &Path) -> Result<Self> {
@@ -126,7 +126,22 @@ impl Lease {
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("E_BUSY");
         }
-        Ok(Self { _file: f })
+        Ok(Self { file: f })
+    }
+}
+impl Lease {
+    pub fn accept(path: &Path, file: File) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        validate(&file)?;
+        let expected = open(path)?.metadata().safe("E_FILE")?;
+        let actual = file.metadata().safe("E_FILE")?;
+        if actual.dev() != expected.dev() || actual.ino() != expected.ino() {
+            return Err("E_PROTOCOL");
+        }
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("E_BUSY");
+        }
+        Ok(Self { file })
     }
 }
 fn authorized_peer(actual: u32) -> bool {

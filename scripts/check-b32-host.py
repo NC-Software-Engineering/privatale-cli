@@ -88,6 +88,11 @@ class Handler(BaseHTTPRequestHandler):
         host = self.server
         path = self.path.partition("?")[0]
         token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+        if getattr(host, "hold_round", None) is not None:
+            arrived, resume = host.hold_round
+            host.hold_round = None
+            arrived.set()
+            require(resume.wait(8))
         host.paths.append(path)
         host.methods.append(self.command)
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -167,6 +172,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
+    timer = legacy == "--schedule"
     doctor = legacy == "--doctor"
     memlock = legacy == "--memlock"
     search = legacy == "--search"
@@ -179,7 +185,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     calendar = legacy == "--calendar"
     link = legacy == "--link"
     replay = legacy == "--confirm-retry"
-    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor:
+    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -198,7 +204,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
     stack.callback(stop, bridge)
-    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts or integration or memlock else Handler))
+    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts or integration or memlock or timer else Handler))
     host.bridge, host.b_token, host.b_pulls, host.failed = bridge, tokens["b"], [], False
     host.expired, host.checkpoints = [], []
     host.paths = []
@@ -468,6 +474,35 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
+
+    if timer:
+        stage("manual and scheduled round share the running agent round")
+        pv("a","lock")
+        before = len(host.paths)
+        require(pv("a","sync","--scheduled").strip()==b"waiting" and len(host.paths)==before)
+        pv("a","unlock","--password-stdin",stdin=password)
+        for first,second in [(["--scheduled"],[]),([],["--scheduled"])]:
+            arrived,resume=threading.Event(),threading.Event()
+            host.hold_round=arrived,resume
+            with subprocess.Popen([*commands["a"],"sync",*first],env=env,stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as child:
+                try:
+                    require(arrived.wait(8))
+                    require(pv("a","sync",*second).strip()==b"running")
+                    child.kill()
+                    child.wait(timeout=5)
+                    require(pv("a","sync",*second).strip()==b"running")
+                finally:
+                    resume.set()
+            pv("a","status")
+        doc=record_id("a","add","--date","2026-11-25",stdin=b"scheduled edit")
+        pv("a","sync","--scheduled")
+        pv("b","sync")
+        pv("a","sync","--scheduled")
+        pv("b","sync")
+        require(pv("b","show",doc).strip()==b"scheduled edit")
+        require(sum(ids.count(doc) for _,ids in host.b_pulls)==1)
+        return
 
     if memlock:
         import random
@@ -1251,6 +1286,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] == ["--schedule"]:
+        print("PASS: locked timer, overlapping rounds, killed caller and one delivery")
+        return 0
     if sys.argv[3:] == ["--doctor"]:
         print("PASS: offline diagnostics and confirmed bounded log export")
         return 0

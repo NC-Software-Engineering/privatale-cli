@@ -69,6 +69,9 @@ impl Paths {
     pub fn config(&self) -> PathBuf {
         self.root().join("profile.json")
     }
+    pub fn sync_lock(&self) -> PathBuf {
+        self.runtime.join(format!("{}.sync.lock", self.profile))
+    }
     pub fn socket(&self) -> PathBuf {
         self.runtime.join(format!("{}.sock", self.profile))
     }

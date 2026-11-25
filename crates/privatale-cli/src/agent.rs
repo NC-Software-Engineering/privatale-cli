@@ -252,6 +252,37 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
                                 .ok();
                         }
                         outcome
+                    } else if matches!(request.op.as_str(), "sync" | "scheduled-sync")
+                        && request.version == 1
+                    {
+                        let scheduled = request.op == "scheduled-sync";
+                        let guard = match fd {
+                            Some(fd) => secure::Lease::accept(&p.sync_lock(), fd.into()),
+                            None => secure::Lease::take(&p.sync_lock()),
+                        };
+                        match guard {
+                            Ok(_guard)
+                                if scheduled
+                                    && active.as_ref().is_none_or(|a| a.store.is_local()) =>
+                            {
+                                Ok(Reply::success("waiting".into()))
+                            }
+                            Ok(_guard) => {
+                                let last = active.as_ref().map(|a| a.last);
+                                let mut request = request;
+                                request.op = "sync".into();
+                                let result = link::effective(p).and_then(|target| {
+                                    dispatch(&target, &mut c, &mut active, &request, None)
+                                });
+                                if scheduled && let (Some(last), Some(a)) = (last, active.as_mut())
+                                {
+                                    a.last = last;
+                                }
+                                result
+                            }
+                            Err("E_BUSY") => Ok(Reply::success("running".into())),
+                            Err(code) => Err(code),
+                        }
                     } else if matches!(request.op.as_str(), "doctor" | "doctor-preview")
                         && request.version == 1
                         && fd.is_none()
@@ -308,6 +339,7 @@ fn call_with(p: &Paths, request: &Request, fd: Option<std::os::fd::BorrowedFd>) 
     let wait = match request.op.as_str() {
         "status" => None,
         "sync"
+        | "scheduled-sync"
         | "devices"
         | "revoke"
         | "rotate"

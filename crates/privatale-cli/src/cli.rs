@@ -170,7 +170,11 @@ enum Action {
         action: AccountAction,
     },
     /// Един sync кръг: изпращане, изтегляне и прилагане (агентът трябва да е отключен).
-    Sync,
+    Sync {
+        /// Timer invocation: wait for the next tick if locked or stopped.
+        #[arg(long)]
+        scheduled: bool,
+    },
     /// Спри обмена на дневника в този профил.
     JournalDisable,
     /// Възобнови обмена на дневника.
@@ -412,7 +416,10 @@ fn paths(a: &Args) -> Result<Paths> {
         runtime,
         profile: a.profile.clone(),
     };
-    if matches!(a.command, Action::Doctor { .. }) {
+    if matches!(
+        a.command,
+        Action::Doctor { .. } | Action::Sync { scheduled: true }
+    ) {
         p.validate_name()?;
     } else {
         p.prepare()?;
@@ -773,7 +780,23 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             r.module = module;
             fmt.emit(request(&p, r)?, true)
         }
-        Action::Sync => {
+        Action::Sync { scheduled } => {
+            use std::os::fd::AsFd;
+            if scheduled {
+                if !p.runtime.try_exists().safe("E_PATH")? {
+                    return output("waiting\n");
+                }
+                privatale_sync::secure::existing_directory(&p.runtime)?;
+                secure::tmpfs(&p.runtime)?;
+                if !p.socket().try_exists().safe("E_PATH")? {
+                    return output("waiting\n");
+                }
+            }
+            let lease = match secure::Lease::take(&p.sync_lock()) {
+                Ok(lease) => lease,
+                Err("E_BUSY") => return fmt.emit(Reply::success("running".into()), true),
+                Err(code) => return Err(code),
+            };
             let target = crate::agent::link::effective(&p)?;
             for module in privatale_core::stream_v1::modules() {
                 if (!contacts_only || module == privatale_core::stream_v1::CONTACTS)
@@ -786,7 +809,10 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             if contacts_only {
                 r.choice = "contacts".into();
             }
-            fmt.emit(request(&p, r)?, true)
+            if scheduled {
+                r.op = "scheduled-sync".into();
+            }
+            fmt.emit(agent::call_with_fd(&p, &r, lease.file.as_fd())?, true)
         }
         Action::Lock => fmt.emit(request(&p, Request::new("lock"))?, true),
         Action::Doctor {
