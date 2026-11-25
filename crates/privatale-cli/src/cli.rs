@@ -151,6 +151,12 @@ enum Action {
     TestRecordBeginRelease,
     /// Запиши разписката и освободи локалните файлове на изключения test-record.
     TestRecordRelease,
+    /// Покажи изключените модули. С имена или --all освободи избраните, които са готови.
+    ModulesRelease {
+        #[arg(long, conflicts_with = "modules")]
+        all: bool,
+        modules: Vec<String>,
+    },
     /// Включи test-record. След освобождаване възстанови записите и файловете от сървъра.
     TestRecordEnable,
     #[command(hide = true)]
@@ -482,6 +488,19 @@ pub fn run() -> Result<()> {
             });
             r.date = date;
             r.body = String::new();
+            emit(request(&p, r)?, true)
+        }
+        Action::ModulesRelease { all, modules } => {
+            let mut r = Request::new("modules-release");
+            r.choice = if all {
+                "all"
+            } else if modules.is_empty() {
+                "list"
+            } else {
+                "selected"
+            }
+            .into();
+            r.body = serde_json::to_string(&modules).safe("E_PROTOCOL")?;
             emit(request(&p, r)?, true)
         }
         Action::TestRecordRelease => emit(request(&p, Request::new("test-record-release"))?, true),

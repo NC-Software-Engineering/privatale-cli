@@ -74,7 +74,11 @@ struct Active {
 const TEST_RECORD: &str = "test-record";
 
 fn test_record_store(p: &Paths, c: &Config, a: &Active, create: bool) -> Result<SyncStore> {
-    let stream = privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, TEST_RECORD);
+    module_store(p, c, a, TEST_RECORD, create)
+}
+
+fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) -> Result<SyncStore> {
+    let stream = privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label);
     if let Some(receipt) = a.store.release_receipt(stream).safe("E_STORE")? {
         return Err(if receipt.remaining_manifest.is_some() {
             "E_RELEASE_IN_PROGRESS"
@@ -86,8 +90,8 @@ fn test_record_store(p: &Paths, c: &Config, a: &Active, create: bool) -> Result<
     if create || modules.try_exists().safe("E_PATH")? {
         privatale_sync::secure::directory(&modules)?;
     }
-    let path = modules.join(TEST_RECORD);
-    let key = c.module_dbkey(&a.keys, TEST_RECORD);
+    let path = modules.join(label);
+    let key = c.module_dbkey(&a.keys, label);
     let raw = if path.try_exists().safe("E_PATH")? {
         let dir = privatale_sync::secure::directory(&path)?;
         Store::open(&dir, &key, c.owner, c.device, *a.keys.marker(), BUDGET).map_err(|err| {
@@ -104,24 +108,25 @@ fn test_record_store(p: &Paths, c: &Config, a: &Active, create: bool) -> Result<
     raw.protect_memory().safe("E_MEMORY")?;
     SyncStore::for_stream(
         raw,
-        privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, TEST_RECORD),
+        privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label),
     )
     .safe("E_STORE")
 }
 
-fn finish_test_record(
+fn finish_module(
+    label: &str,
     p: &Paths,
     c: &Config,
     keys: &PinnedKeys,
     main: &mut SyncStore,
 ) -> Result<release::Outcome> {
     release::Module {
-        dir: &p.root().join("modules").join(TEST_RECORD),
-        key: &c.module_dbkey(keys, TEST_RECORD),
+        dir: &p.root().join("modules").join(label),
+        key: &c.module_dbkey(keys, label),
         owner: c.owner,
         device: c.device,
         marker: *keys.marker(),
-        stream: privatale_core::stream_v1::module_id(keys.amk(), &c.owner, TEST_RECORD),
+        stream: privatale_core::stream_v1::module_id(keys.amk(), &c.owner, label),
     }
     .finish(main, |_| {})
 }
@@ -375,7 +380,7 @@ fn dispatch(
             }
         };
         ring.install(&mut store, keys.amk())?;
-        let status = match finish_test_record(p, c, &keys, &mut store) {
+        let status = match finish_module(TEST_RECORD, p, c, &keys, &mut store) {
             Ok(release::Outcome::Unmarked) => "unlocked",
             Ok(release::Outcome::Released) => "unlocked; test-record released",
             Ok(release::Outcome::Cancelled) => "unlocked; test-record release cancelled",
@@ -738,6 +743,13 @@ fn dispatch(
                 .safe("E_STORE")?;
             Reply::success("saved".into())
         }
+        "modules-release" => release::group(
+            p,
+            config.as_ref().ok_or("E_PROFILE")?,
+            a,
+            &r.choice,
+            &r.body,
+        )?,
         "account-takeover" => {
             crate::account::takeover(p, config.as_ref().ok_or("E_PROFILE")?, &a.keys, &r.token)?;
             Reply::success("confirmed".into())
@@ -765,7 +777,7 @@ fn dispatch(
                 return Ok(Reply::success("enabled".into()));
             }
             if r.op == "test-record-release" {
-                match finish_test_record(p, c, &a.keys, &mut a.store)? {
+                match finish_module(TEST_RECORD, p, c, &a.keys, &mut a.store)? {
                     release::Outcome::Released => return Ok(Reply::success("released".into())),
                     release::Outcome::Cancelled => return Err("E_RELEASE_PENDING"),
                     release::Outcome::Unmarked => {}
@@ -806,7 +818,7 @@ fn dispatch(
                         )?;
                         drop(module);
                         if r.op == "test-record-release" {
-                            if finish_test_record(p, c, &a.keys, &mut a.store)?
+                            if finish_module(TEST_RECORD, p, c, &a.keys, &mut a.store)?
                                 != release::Outcome::Released
                             {
                                 return Err("E_RELEASE_PENDING");

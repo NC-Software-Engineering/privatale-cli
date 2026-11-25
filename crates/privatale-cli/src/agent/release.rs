@@ -176,6 +176,150 @@ fn validate_root(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Only installed module implementations are eligible. A directory name by
+/// itself does not authorize opening or releasing it.
+pub(super) fn group(
+    p: &Paths,
+    c: &Config,
+    a: &mut Active,
+    mode: &str,
+    body: &str,
+) -> Result<Reply> {
+    const MODULES: &[&str] = &[TEST_RECORD];
+    let selected: Vec<String> = serde_json::from_str(body).safe("E_PROTOCOL")?;
+    if !matches!(mode, "list" | "all" | "selected") || (mode == "selected") == selected.is_empty() {
+        return Err("E_PROTOCOL");
+    }
+    if selected
+        .iter()
+        .any(|name| !MODULES.contains(&name.as_str()))
+    {
+        return Err("E_NOT_FOUND");
+    }
+    let mut results = serde_json::Map::new();
+    for &label in MODULES {
+        if mode == "selected" && !selected.iter().any(|name| name == label) {
+            continue;
+        }
+        let result = match group_member(p, c, a, label, mode != "list") {
+            Ok(Some(status)) => serde_json::json!({"status":status}),
+            Ok(None) if mode != "selected" => continue,
+            Ok(None) => serde_json::json!({"status":"skipped","reason":"not_disabled_here"}),
+            Err(reason)
+                if mode == "list"
+                    && !matches!(
+                        reason,
+                        "unsent_changes"
+                            | "E_RELEASE_MEDIA_PENDING"
+                            | "E_RELEASE_PENDING"
+                            | "E_RELEASE_IN_PROGRESS"
+                    ) =>
+            {
+                return Err(reason);
+            }
+            Err(reason) => serde_json::json!({"status":"skipped","reason":reason}),
+        };
+        results.insert(label.into(), result);
+    }
+    Ok(Reply::success(
+        serde_json::Value::Object(results).to_string(),
+    ))
+}
+
+fn group_member(
+    p: &Paths,
+    c: &Config,
+    a: &mut Active,
+    label: &str,
+    execute: bool,
+) -> Result<Option<&'static str>> {
+    let mut store = match module_store(p, c, a, label, false) {
+        Err("E_NOT_FOUND" | "E_MODULE_RELEASED") => return Ok(None),
+        Err("E_RELEASE_IN_PROGRESS") if execute => {
+            return match finish_module(label, p, c, &a.keys, &mut a.store)? {
+                Outcome::Released => Ok(Some("released")),
+                _ => Err("E_RELEASE_PENDING"),
+            };
+        }
+        other => other?,
+    };
+    if store.sync_selected().safe("E_STORE")? {
+        return Ok(None);
+    }
+    if store.has_outgoing().safe("E_STORE")? {
+        return Err("unsent_changes");
+    }
+    let dir = p.root().join("modules").join(label);
+    let media = crate::media::Media::open(&dir)?;
+    if media.release_inventory().safe("E_STORE")?.is_none() {
+        return Err("E_RELEASE_MEDIA_PENDING");
+    }
+    if store
+        .release_position(|| Ok(true))
+        .safe("E_STORE")?
+        .is_none()
+    {
+        return Err("E_RELEASE_PENDING");
+    }
+    if !execute {
+        return Ok(Some("ready"));
+    }
+    let mut account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
+    if account.pending_recovery.is_some() {
+        return Err("E_NOT_CONFIRMED");
+    }
+    let mut client = crate::account::client(
+        &account.server,
+        &account.ca_pem,
+        &account.token,
+        c.device,
+        c.owner,
+    )?;
+    crate::account::ensure_device_key(p, c, &a.keys, &mut account, &mut client)?;
+    a.ring.device_secret = account.device_secret.map(zeroize::Zeroizing::new);
+    client.select_stream(Some(store.stream_id()));
+    if client
+        .stream_progress()
+        .map_err(crate::account::sync_error)?
+        .is_none()
+    {
+        return Err("E_MODULES_UNSUPPORTED");
+    }
+    let round = crate::sync_engine::Engine {
+        dir: &dir,
+        owner: c.owner,
+        store: &mut store,
+        amk: a.keys.amk(),
+        ring: &mut a.ring,
+        client: &mut client,
+        now: now_ms()? / 1000,
+        purge_trash: false,
+        media: Some(&media),
+    }
+    .round();
+    if a.ring.changed {
+        account.keys = a.ring.export();
+        crate::account::save(p, c, &a.keys, &account)?;
+        a.ring.changed = false;
+    }
+    round.map_err(|e| match e {
+        crate::sync_engine::Failure::Sync(e) => crate::account::sync_error(e),
+        crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
+        _ => "E_MODULE_SYNC",
+    })?;
+    crate::sync_engine::begin_release(
+        &mut store,
+        &media,
+        &mut client,
+        &c.module_dbkey(&a.keys, label),
+    )?;
+    drop(store);
+    if finish_module(label, p, c, &a.keys, &mut a.store)? != Outcome::Released {
+        return Err("E_RELEASE_PENDING");
+    }
+    Ok(Some("released"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

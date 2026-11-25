@@ -91,6 +91,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if host.fail_blob_read and self.command == "GET" and path.startswith("/blobs/v2/"):
             status, response = 503, b"{}"
+        elif host.fail_stream_list and path == "/sync/v2/streams":
+            status, response = 503, b"{}"
         elif not host.v2 and path.startswith(("/sync/v2/", "/blobs/v2/")):
             status, response = 404, b"{}"
         else:
@@ -147,6 +149,7 @@ def scenario(root, stack, cli, bridge_path, stage):
     host.paths = []
     host.methods = []
     host.fail_blob_read = False
+    host.fail_stream_list = False
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(root / "leaf.pem", root / "leaf.key")
     host.socket = tls.wrap_socket(host.socket, server_side=True)
@@ -292,6 +295,14 @@ def scenario(root, stack, cli, bridge_path, stage):
     pv("a", "test-record-check-release", error=b"E_RELEASE_PENDING")
     require(pending_state(root, "a") == pending)
 
+    stage("group release skips pending edits before making a request")
+    offset = len(host.paths)
+    blocked = {"test-record": {"status": "skipped", "reason": "unsent_changes"}}
+    require(json.loads(pv("a", "modules-release")) == blocked)
+    require(json.loads(pv("a", "modules-release", "--all")) == blocked)
+    require(json.loads(pv("b", "modules-release")) == {})
+    require(len(host.paths) == offset and pending_state(root, "a") == pending)
+
     stage("paused edits fold into one change after restart")
     for body in (b"intermediate edit", b"final paused edit"):
         pv("a", "test-record-edit", original, "--revision", str(saved("a")["revision"]), stdin=body)
@@ -401,6 +412,19 @@ def scenario(root, stack, cli, bridge_path, stage):
     require(saved("b")["body"] == "after cancellation")
 
     stage("explicit release completes in a single command")
+    pv("b", "test-record-disable")
+    offset = len(host.paths)
+    require(json.loads(pv("a", "modules-release")) == {})
+    require(json.loads(pv("b", "modules-release")) == {"test-record": {"status": "ready"}})
+    require(len(host.paths) == offset)
+    host.fail_stream_list = True
+    refused = json.loads(pv("b", "modules-release", "--all"))["test-record"]
+    require(refused["status"] == "skipped" and refused["reason"])
+    require(saved("b")["body"] == "after cancellation")
+    host.fail_stream_list = False
+    require(json.loads(pv("b", "modules-release", "test-record")) == {"test-record": {"status": "released"}})
+    require(json.loads(pv("b", "modules-release", "--all")) == {})
+    pv("b", "test-record-enable")
     pv("b", "test-record-disable")
     require(pv("b", "test-record-release").strip() == b"released")
     require(not (root / "b/data/b/modules/test-record").exists())

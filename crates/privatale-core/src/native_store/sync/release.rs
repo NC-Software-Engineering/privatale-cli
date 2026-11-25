@@ -96,6 +96,16 @@ fn layouts(tx: &Connection, version: i64) -> Result<(), Error> {
 }
 
 impl SyncStore {
+    /// Local-only group selection reports unsent work before opening the network client.
+    pub fn has_outgoing(&self) -> Result<bool, Error> {
+        self.store
+            .db
+            .query_row("SELECT EXISTS(SELECT 1 FROM mailbox.outbox)", [], |row| {
+                row.get(0)
+            })
+            .map_err(|_| Error::Database)
+    }
+
     pub fn release_position(
         &mut self,
         media_settled: impl FnOnce() -> Result<bool, Error>,
