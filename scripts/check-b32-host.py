@@ -133,15 +133,20 @@ def pending_state(root, profile):
                 db.execute("SELECT floor FROM transport WHERE id=1").fetchone())
 
 
-def scenario(root, stack, cli, bridge_path, stage):
+def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     stage("isolated TLS host and agents")
     tls_files(root)
     tokens = {p: secrets.token_hex(24) for p in ("a", "b")}
     for p, token in tokens.items():
         (root / f"{p}.token").write_text(token)
+    quota_file = root / "test-quota"
+    bridge_env = {}
+    if legacy:
+        quota_file.write_text(str(64 * 1024 * 1024))
+        bridge_env["B32_TEST_QUOTA_FILE"] = str(quota_file)
     bridge = subprocess.Popen([bridge_path, root / "a.token", root / "b.token"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, text=True)
+                              stderr=subprocess.DEVNULL, text=True, env=bridge_env)
     stack.callback(stop, bridge)
     host = stack.enter_context(Host(("127.0.0.1", 0), Handler))
     host.bridge, host.b_token, host.b_pulls, host.failed = bridge, tokens["b"], [], False
@@ -169,7 +174,7 @@ def scenario(root, stack, cli, bridge_path, stage):
         dirs = [root / p / name for name in ("data", "keys", "run")]
         for directory in dirs:
             directory.mkdir(parents=True, mode=0o700)
-        commands[p] = [cli, "--profile", p, "--data-dir", dirs[0], "--key-dir", dirs[1],
+        commands[p] = [legacy if legacy and p == "b" else cli, "--profile", p, "--data-dir", dirs[0], "--key-dir", dirs[1],
                        "--runtime-dir", dirs[2]]
 
     run = partial(subprocess.run, env=env, cwd=root, stdout=subprocess.PIPE,
@@ -225,6 +230,30 @@ def scenario(root, stack, cli, bridge_path, stage):
 
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
+
+    if legacy:
+        stage("historical journal client against shared log quota")
+        host.v2 = True
+        module_doc = record_id("a", "test-record-add", "2026-11-26")
+        mailbox = root / "a/data/a/modules/test-record/mailbox.db"
+        with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
+            item_size, = db.execute("SELECT length(ciphertext) FROM outbox").fetchone()
+        quota_file.write_text(str(item_size))
+        require(json.loads(pv("a", "sync"))["modules"]["test-record"]["pushed"] == 1)
+        offset = len(host.paths)
+        old_doc = record_id("b", "add", "--date", "2026-11-27", stdin=b"legacy queued text")
+        pv("b", "sync", error=b"E_SYNC_QUOTA")
+        require(b"legacy queued text" in pv("b", "show", old_doc))
+        journal("b", [old_doc])
+        quota_file.write_text(str(64 * 1024 * 1024))
+        require(json.loads(pv("b", "sync"))["pushed"] == 1)
+        require(json.loads(pv("b", "sync"))["pushed"] == 0)
+        require(not any("/v2/" in path for path in host.paths[offset:]))
+        require(json.loads(pv("a", "sync"))["main"]["applied"] == 1)
+        require(pv("a", "show", old_doc) == pv("b", "show", old_doc))
+        require(json.loads(pv("a", "test-record-show", module_doc))["body"] == "test-record")
+        require(not host.failed)
+        return
 
     stage("v1 journal delivery and original module ID queued")
     first = record_id("a", "add", "--date", "2026-11-26", stdin=b"Synthetic first journal\n")
@@ -516,7 +545,7 @@ def main():
     try:
         # A short base path avoids Linux Unix socket path-length limits.
         with tempfile.TemporaryDirectory(prefix="pt-b32-", dir="/tmp") as tmp, ExitStack() as stack:
-            scenario(Path(tmp), stack, *sys.argv[1:], stage)
+            scenario(Path(tmp), stack, sys.argv[1], sys.argv[2], stage, *sys.argv[3:])
             stage("fixture cleanup")
     except Exception as exc:
         # Report the failed fixture line, never exception text or subprocess output.
@@ -528,6 +557,9 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if len(sys.argv) == 4:
+        print("PASS: historical CLI journal isolation, shared quota refusal and durable retry")
+        return 0
     print("PASS: TLS CA validation; v1 journal and queued original module ID; "
           "unique v2 B pull by original ID and applied summary; empty queues; "
           "journal isolation; expired cursor and merged edit after checkpoint; disabled stream restart and exactly-once edit delivery; invalid MAC cancellation; durable release, matching-progress file recovery and newer-device-write refusal")

@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{self, BufRead, Write};
 
     let mut server = MemoryServer::new();
+    let quota_file = std::env::var_os("B32_TEST_QUOTA_FILE");
     for token_file in std::env::args_os().skip(1) {
         let token = std::fs::read_to_string(token_file)?;
         server.issue_session([7; 16], &token);
@@ -31,6 +32,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for line in io::stdin().lock().lines() {
         let (method, path, token, body): (String, String, String, Vec<u8>) =
             serde_json::from_str(&line?)?;
+        if let Some(path) = &quota_file {
+            let quota = std::fs::read_to_string(path)?.trim().parse()?;
+            if !server.set_quota([7; 16], quota) {
+                return Err("invalid test quota".into());
+            }
+        }
         let reply = server.handle(&method, &path, Some(&token), &body);
         serde_json::to_writer(&mut output, &(reply.status, reply.body))?;
         writeln!(output)?;
