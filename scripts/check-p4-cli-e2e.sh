@@ -402,6 +402,35 @@ for t in 'B: offline edit' 'SECRET-OLD-4821' 'Y: unsent while offline' 'MEDIA-PL
   done < <(encodings "$t")
 done
 ! grep -qF "$BIGLINE" "$LOG" || fail "journal-in-log"
+# Two independent devices can see an empty owner before either confirms.
+if [[ -n ${PRIVATALE_ENROLLMENT_TEST_OWNER:-} ]]; then
+  for p in left right; do
+    "$PRIVATALE_MINT" --mint "$PRIVATALE_ENROLLMENT_TEST_OWNER" "$W/$p.token"
+    pv "$p" account create --headless --password-stdin "${server[@]}" --token-file "$W/$p.token" <<<"$PASS" >"$W/$p.code"
+    pv "$p" unlock --password-stdin <<<"$PASS" >/dev/null
+    pv "$p" add --date 2026-11-25 <<<"local $p" >"$W/$p.doc"
+  done
+  pids=()
+  for p in left right; do
+    (if pverr "$p" account confirm --code-stdin <"$W/$p.code" >/dev/null 2>"$W/$p.err"; then
+       echo won >"$W/$p.result"
+     else
+       grep -qx E_ACCOUNT_CONFLICT "$W/$p.err" && echo refused >"$W/$p.result"
+     fi) &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do wait "$pid"; done
+  [[ $(sort "$W/left.result" "$W/right.result") == $'refused\nwon' ]] || fail "registration-race"
+  for p in left right; do
+    pv "$p" show "$(cat "$W/$p.doc")" | grep -Fq "local $p"
+    if grep -qx refused "$W/$p.result"; then
+      expect_fail E_NOT_CONFIRMED pverr "$p" sync
+    else
+      pv "$p" sync >/dev/null
+    fi
+  done
+  ok
+fi
 rm -f "$W/big.txt" "$W/file.bin"
 ok
 printf '{"status":"PASS","checks":%d}\n' "$checks" >&3

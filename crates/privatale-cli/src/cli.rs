@@ -862,6 +862,7 @@ fn check(r: &Reply) -> Result<()> {
         "E_DOCUMENT" => "E_DOCUMENT",
         "E_ACCOUNT_EXISTS" => "E_ACCOUNT_EXISTS",
         "E_RECOVERY_CODE" => "E_RECOVERY_CODE",
+        "E_ACCOUNT_CONFLICT" => "E_ACCOUNT_CONFLICT",
         "E_NO_ACCOUNT" => "E_NO_ACCOUNT",
         "E_RELOCK" => "E_RELOCK",
         "E_NOT_CONFIRMED" => "E_NOT_CONFIRMED",
