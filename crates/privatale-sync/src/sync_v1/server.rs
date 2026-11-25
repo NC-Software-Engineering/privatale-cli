@@ -46,6 +46,7 @@ pub struct Response {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Stored {
+    initial: bool,
     item: Item,
     device: [u8; 16],
     doc: [u8; 16],
@@ -501,6 +502,27 @@ impl MemoryServer {
             .ok_or(fail(401, "unauthenticated"))?;
         let (owner, sid) = (session.owner, session.id);
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        if method == "GET" && segments == ["keys", "v1", "enrollment"] {
+            query(q, &[])?;
+            let o = self.owners.get(&owner).expect("session owner");
+            let mut roots = o
+                .envelopes
+                .values()
+                .filter(|e| e.key_version == 1 && e.recipient_type == "recovery");
+            let root = roots.next();
+            if roots.next().is_some()
+                || root.is_none()
+                    && (!o.envelopes.is_empty()
+                        || o.main.next_seq > 1
+                        || o.modules.values().any(|s| s.next_seq > 1))
+            {
+                return Err(fail(409, "vault_conflict"));
+            }
+            return Ok(json(
+                200,
+                &serde_json::json!({"ownerId":uuid_string(&owner),"root":root}),
+            ));
+        }
         if let ["sync", "v2", "streams"] = segments.as_slice()
             && method == "GET"
         {
@@ -595,7 +617,7 @@ impl MemoryServer {
                 let r: SnapshotRequest = parse(body)?;
                 let (device, _) = self.admit_stream(token, owner, sid, stream_id, &r.device_id)?;
                 self.write_stream(owner, stream_id, |s, total, quota, now, crash| {
-                    Self::snapshot(s, total, quota, now, crash, device, r.item)
+                    Self::snapshot(s, total, quota, now, crash, device, r)
                 })
             }
             ("POST", ["sync", "v1", "ack"]) => {
@@ -1196,6 +1218,7 @@ impl MemoryServer {
                 Body::Inline(_) => None,
             };
             let stored = Stored {
+                initial: false,
                 size: v.body.size() as u64,
                 item,
                 device,
@@ -1382,10 +1405,11 @@ impl MemoryServer {
         now: u64,
         crash_once: &mut bool,
         device: [u8; 16],
-        item: Item,
+        req: SnapshotRequest,
     ) -> Result<Response, Fail> {
+        let item = req.item;
         let v = item.validate().map_err(|_| fail(400, "invalid_request"))?;
-        if v.kind != Kind::Snapshot {
+        if v.kind != Kind::Snapshot || (req.create_only && v.covers != Some(0)) {
             return Err(fail(400, "invalid_request"));
         }
         let crash = std::mem::take(crash_once);
@@ -1396,6 +1420,7 @@ impl MemoryServer {
             Body::Inline(_) => None,
         };
         let stored = Stored {
+            initial: req.create_only,
             size: v.body.size() as u64,
             item: item.clone(),
             device,
@@ -1422,16 +1447,12 @@ impl MemoryServer {
                 Err(fail(409, "item_conflict"))
             };
         }
-        let d = o
-            .docs
-            .get(&v.doc_id)
-            .copied()
-            .ok_or(fail(400, "invalid_request"))?;
-        if d.purged.is_some() {
-            return Err(fail(409, "doc_purged"));
-        }
-        if v.epoch != d.epoch {
-            return Err(fail(409, "stale_epoch"));
+        match o.docs.get(&v.doc_id) {
+            Some(_) if req.create_only => return Err(fail(409, "document_exists")),
+            Some(d) if d.purged.is_some() => return Err(fail(409, "doc_purged")),
+            Some(d) if v.epoch != d.epoch => return Err(fail(409, "stale_epoch")),
+            None if !req.create_only => return Err(fail(400, "invalid_request")),
+            _ => {}
         }
         if covers >= o.next_seq {
             return Err(fail(400, "invalid_request"));
@@ -1461,7 +1482,10 @@ impl MemoryServer {
         let p = o.progress.entry(device).or_default();
         p.touch(now);
         p.pushed = seq;
-        let doc = o.docs.get_mut(&v.doc_id).expect("checked");
+        let doc = o.docs.entry(v.doc_id).or_insert(Doc {
+            epoch: v.epoch,
+            ..Doc::default()
+        });
         if doc.latest.is_none_or(|l| covers > l.0) {
             doc.latest = Some((covers, seq));
         }

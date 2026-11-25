@@ -245,6 +245,12 @@ again from its cursor.
 
 Request: `{"deviceId": "uuid", "item": snapshot_item}`.
 
+For the first snapshot of an offline document, the request adds
+`"createOnly": true` and the snapshot covers position zero. The server
+atomically creates the document and stores the snapshot. An existing document
+(including a purged document) returns `409 document_exists`. Repeating the
+same successful initial item returns its original sequence.
+
 Response `200`: `{"itemId": "uuid", "seq": 51, "status": "stored|duplicate", "headSeq": 52}`.
 
 `coversUpToSeq` must be lower than the assigned `seq`. The server writes the

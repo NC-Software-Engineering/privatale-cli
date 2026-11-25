@@ -535,7 +535,20 @@ impl<E: Exchange> Client<E> {
 
     /// Returns `(seq, duplicate)`.
     pub fn snapshot(&mut self, item: &EncryptedItem) -> Result<(u64, bool), SyncError> {
+        self.write_snapshot(item, false)
+    }
+
+    pub fn initial_snapshot(&mut self, item: &EncryptedItem) -> Result<(u64, bool), SyncError> {
+        self.write_snapshot(item, true)
+    }
+
+    fn write_snapshot(
+        &mut self,
+        item: &EncryptedItem,
+        create_only: bool,
+    ) -> Result<(u64, bool), SyncError> {
         let req = SnapshotRequest {
+            create_only,
             device_id: uuid_string(&self.device),
             item: Item::from_encrypted(item),
         };
@@ -554,6 +567,22 @@ impl<E: Exchange> Client<E> {
             return Err(SyncError::Protocol);
         }
         Ok((r.seq, dup))
+    }
+
+    pub fn enrollment(&mut self) -> Result<([u8; 16], Option<Envelope>), SyncError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Probe {
+            owner_id: String,
+            root: Option<Envelope>,
+        }
+        let probe: Probe = self
+            .call("GET", "/keys/v1/enrollment", None::<&()>, 200)?
+            .ok_or(SyncError::Protocol)?;
+        Ok((
+            parse_uuid(&probe.owner_id).map_err(|_| SyncError::Protocol)?,
+            probe.root,
+        ))
     }
 
     /// The authenticated session's owner, used as the AAD `ownerId`.
