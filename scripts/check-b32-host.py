@@ -263,8 +263,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         return result.stdout
 
     # Start the foreground agents ourselves so cleanup can reap exactly those children.
-    def start_agent(p):
-        child = subprocess.Popen([*commands[p], "agent", "run", "--timeout-seconds", "900"],
+    def start_agent(p, timeout=900):
+        child = subprocess.Popen([*commands[p], "agent", "run", "--timeout-seconds", str(timeout)],
                                  env=env, cwd=root, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         stack.callback(stop, child)
@@ -530,6 +530,18 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             before=len(host.paths)
             pv("a","sync","--scheduled")
             require("/sync/v1/pull" in host.paths[before:])
+        stage("scheduled work and passive diagnostics respect the human inactivity timeout")
+        stop(agents["a"])
+        agents["a"]=start_agent("a",4)
+        pv("a","unlock","--password-stdin",stdin=password)
+        deadline=time.monotonic()+12
+        while time.monotonic()<deadline:
+            state=json.loads(pv("a","doctor"))["agent"]
+            if state=="locked":
+                break
+            pv("a","sync","--scheduled")
+            time.sleep(.4)
+        require(state=="locked" and pv("a","sync","--scheduled").strip()==b"waiting")
         return
 
     if memlock:

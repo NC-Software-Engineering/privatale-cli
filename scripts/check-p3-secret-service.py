@@ -15,6 +15,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """Actual encrypted Secret Service on a PRIVATE Unix bus and synthetic keyring."""
+import json
 import os
 from pathlib import Path
 import secrets
@@ -69,6 +70,8 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.Te
                 return result
 
             run("profile", "init")
+            if json.loads(run("doctor").stdout)["keyStore"] != "ok":
+                raise AssertionError("service readiness")
             run("unlock")
             document = run("add", payload=body).stdout.decode().strip()
             if run("show", document).stdout != body:
@@ -89,6 +92,9 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.Te
             provider.wait(timeout=10)
             time.sleep(.1)
             run("unlock", success=False)
+            diagnosis=json.loads(run("doctor").stdout)
+            if diagnosis["keyStore"] != "E_SECRET_SERVICE" or not any("bus" in hint for hint in diagnosis["hints"]):
+                raise AssertionError("missing service readiness")
             run("agent", "stop")
         finally:
             subprocess.run(args + ["agent", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=5)
