@@ -19,6 +19,7 @@
 mod account;
 mod agent;
 mod calendar;
+mod finance;
 pub use privatale_sync::keyring;
 // Key material must not pass through glibc's userspace getrandom cache, which
 // lives in a kernel-droppable mapping the agent cannot mlock (memory_lock.rs).

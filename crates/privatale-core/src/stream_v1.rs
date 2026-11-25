@@ -21,6 +21,12 @@ use zeroize::Zeroizing;
 /// Modules using the synthetic test-record codec, in stable iteration order.
 pub const TEST_MODULES: &[&str] = &["test-record", "test-record-2", "test-record-3"];
 
+pub const FINANCE: &str = "finance";
+
+pub fn modules() -> impl Iterator<Item = &'static str> {
+    TEST_MODULES.iter().copied().chain(std::iter::once(FINANCE))
+}
+
 /// Stable across rotations: always supply version one of the account master key.
 pub fn module_id(first_amk: &[u8; 32], owner: &[u8; 16], label: &str) -> [u8; 16] {
     let info = [

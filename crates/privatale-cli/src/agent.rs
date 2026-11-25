@@ -456,7 +456,7 @@ fn dispatch(
         };
         ring.install(&mut store, keys.amk())?;
         let mut status = String::from("unlocked");
-        for &label in TEST_MODULES {
+        for label in privatale_core::stream_v1::modules() {
             let message = match finish_module(label, p, c, &keys, &mut store) {
                 Ok(release::Outcome::Unmarked) => continue,
                 Ok(release::Outcome::Released) => "released",
@@ -979,7 +979,7 @@ fn dispatch(
                                     | crate::sync_v1::client::SyncError::DeviceMismatch
                             ))
                     ) {
-                        for &label in TEST_MODULES {
+                        for label in privatale_core::stream_v1::modules() {
                             let result = sync_module(label, p, c, a, &mut client, now_ms()? / 1000);
                             match result {
                                 Ok(Some(summary)) => {

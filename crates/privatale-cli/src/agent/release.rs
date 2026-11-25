@@ -185,19 +185,19 @@ pub(super) fn group(
     mode: &str,
     body: &str,
 ) -> Result<Reply> {
-    use privatale_core::stream_v1::TEST_MODULES as MODULES;
+    use privatale_core::stream_v1::modules;
     let selected: Vec<String> = serde_json::from_str(body).safe("E_PROTOCOL")?;
     if !matches!(mode, "list" | "all" | "selected") || (mode == "selected") == selected.is_empty() {
         return Err("E_PROTOCOL");
     }
     if selected
         .iter()
-        .any(|name| !MODULES.contains(&name.as_str()))
+        .any(|name| !modules().any(|label| label == name))
     {
         return Err("E_NOT_FOUND");
     }
     let mut results = serde_json::Map::new();
-    for &label in MODULES {
+    for label in modules() {
         if mode == "selected" && !selected.iter().any(|name| name == label) {
             continue;
         }

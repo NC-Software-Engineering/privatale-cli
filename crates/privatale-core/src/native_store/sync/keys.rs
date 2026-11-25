@@ -154,6 +154,7 @@ pub(crate) fn open_item(
 
 // type, schema, rules, in network byte order
 const TEST_RECORD_HEADER: &[u8; 10] = b"PTT1\x00\x01\x00\x01\x00\x01";
+const FINANCE_HEADER: &[u8; 10] = b"PTT1\x00\x02\x00\x01\x00\x01";
 /// The AMK versions a store can open; new items use `version`.
 pub(crate) struct Ring<'a> {
     stream: Option<[u8; 16]>,
@@ -198,7 +199,13 @@ impl<'a> Ring<'a> {
             &self.stream.unwrap_or(c.owner_id),
         );
         let mut bytes = open_item(&base, c, ciphertext)?;
-        if !bytes.starts_with(b"PTT1") || c.kind == sync_item_v1::Kind::Purge {
+        if c.kind == sync_item_v1::Kind::Purge {
+            return Ok(bytes);
+        }
+        if !bytes.starts_with(b"PTT1") {
+            if self.body_header(c)? == FINANCE_HEADER {
+                return Err(Error::UnsupportedBody);
+            }
             return Ok(bytes);
         }
         if !matches!(
@@ -213,7 +220,8 @@ impl<'a> Ring<'a> {
         if descriptor.0 == 0 || descriptor.1 == 0 || descriptor.2 == 0 {
             return Err(Error::InvalidDocument);
         }
-        if !bytes.starts_with(TEST_RECORD_HEADER) || !self.test_record_stream(&c.owner_id)? {
+        let expected = self.body_header(c)?;
+        if expected.is_empty() || !bytes.starts_with(expected) {
             return Err(Error::UnsupportedBody);
         }
         if !bytes[10..].starts_with(b"loro") {
@@ -222,22 +230,25 @@ impl<'a> Ring<'a> {
         bytes.drain(..10);
         Ok(bytes)
     }
-    fn test_record_stream(&self, owner: &[u8; 16]) -> Result<bool, Error> {
-        let Some(stream) = self.stream.filter(|id| id != owner) else {
-            return Ok(false);
-        };
-        let key = self.get(1)?;
-        Ok(crate::stream_v1::TEST_MODULES
-            .iter()
-            .any(|label| stream == crate::stream_v1::module_id(key, owner, label)))
-    }
     fn body_header(&self, c: &sync_item_v1::Context) -> Result<&'static [u8], Error> {
-        if matches!(
+        if !matches!(
             c.kind,
             sync_item_v1::Kind::Change | sync_item_v1::Kind::Snapshot
-        ) && self.test_record_stream(&c.owner_id)?
-        {
-            return Ok(TEST_RECORD_HEADER);
+        ) {
+            return Ok(&[]);
+        }
+        let Some(stream) = self.stream.filter(|id| id != &c.owner_id) else {
+            return Ok(&[]);
+        };
+        let key = self.get(1)?;
+        for label in crate::stream_v1::modules() {
+            if stream == crate::stream_v1::module_id(key, &c.owner_id, label) {
+                return Ok(if label == crate::stream_v1::FINANCE {
+                    FINANCE_HEADER
+                } else {
+                    TEST_RECORD_HEADER
+                });
+            }
         }
         Ok(&[])
     }

@@ -205,6 +205,27 @@ impl Entry {
         self.register("entryDate")
     }
 
+    /// Module-owned immutable values. Separate keys can arrive in either order.
+    pub fn module_values(&self) -> Result<BTreeMap<String, String>, Error> {
+        let map = self.doc.get_map("moduleValues");
+        map.keys()
+            .map(|key| Ok((key.to_string(), scalar(&map, key.as_str())?)))
+            .collect()
+    }
+
+    pub fn append_module_values(&mut self, fields: &[(&str, &str)]) -> Result<(), Error> {
+        self.edit(|candidate, _| {
+            let map = candidate.doc.get_map("moduleValues");
+            for &(key, value) in fields {
+                if key.is_empty() || map.get(key).is_some() {
+                    return Err(Error::InvalidSchema);
+                }
+                map.insert(key, value).map_err(|_| Error::Crdt)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn tags(&self) -> Result<BTreeMap<String, bool>, Error> {
         let mut tags = BTreeMap::new();
         for key in self.doc.get_map("registers").keys() {
