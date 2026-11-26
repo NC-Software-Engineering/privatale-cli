@@ -123,10 +123,11 @@ impl Config {
         amk_v1::hkdf_key(k.amk(), None, &info)
     }
     pub fn dbkey(&self, k: &Keys) -> Zeroizing<[u8; 32]> {
-        let mut info = b"privatale/linux/sqlcipher/key/v1\0".to_vec();
-        info.extend(self.owner);
-        info.extend(self.store_id);
-        amk_v1::hkdf_key(k.amk(), None, &info)
+        privatale_core::native_store::local_profile::journal_db_key(
+            k.amk(),
+            &self.owner,
+            &self.store_id,
+        )
     }
 }
 #[derive(Serialize, Deserialize)]

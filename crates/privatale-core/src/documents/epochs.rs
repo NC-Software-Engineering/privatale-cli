@@ -154,7 +154,10 @@ impl Entry {
 
     /// Accept an explicitly chosen remote epoch, discarding local work. IDs
     /// still shared across the transition must retain their immutable anchors.
-    #[cfg(all(feature = "native-store", target_os = "linux"))]
+    #[cfg(all(
+        feature = "native-store",
+        any(target_os = "linux", target_os = "android")
+    ))]
     pub(crate) fn accept_sync_epoch(&self, packet: &Packet) -> Result<Self, Error> {
         let replacement = Self::from_snapshot(packet, self.replica, self.budget)?;
         if replacement.id != self.id

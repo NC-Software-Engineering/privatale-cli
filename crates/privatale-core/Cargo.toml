@@ -44,6 +44,9 @@ proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled-sqlcipher"], optional = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"], optional = true }
+
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 getrandom = { version = "=0.4.3", default-features = false }
 

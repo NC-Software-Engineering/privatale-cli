@@ -116,7 +116,10 @@ impl Entry {
     }
     /// Build a fresh record from the visible state, not the source history.
     /// File I/O, fresh blob keys and identities are supplied by the host.
-    #[cfg(all(feature = "native-store", target_os = "linux"))]
+    #[cfg(all(
+        feature = "native-store",
+        any(target_os = "linux", target_os = "android")
+    ))]
     pub(crate) fn copy_for_sync_review(
         &self,
         id: DocumentId,

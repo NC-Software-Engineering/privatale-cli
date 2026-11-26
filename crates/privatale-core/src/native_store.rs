@@ -37,6 +37,7 @@ use std::{
     path::Path,
 };
 use zeroize::Zeroizing;
+pub mod local_profile;
 mod sync;
 pub use sync::*;
 

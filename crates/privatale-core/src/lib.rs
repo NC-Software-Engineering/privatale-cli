@@ -28,7 +28,10 @@ pub mod keys;
 pub mod linux_crypto;
 #[cfg(feature = "documents")]
 pub mod markdown;
-#[cfg(all(feature = "native-store", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-store",
+    any(target_os = "linux", target_os = "android")
+))]
 pub mod native_store;
 #[cfg(feature = "documents")]
 pub mod record;
