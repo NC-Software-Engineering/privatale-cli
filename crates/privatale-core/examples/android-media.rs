@@ -47,6 +47,10 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(feature = "native-store")]
+#[path = "support/android_journal.rs"]
+mod journal;
+
 type Code = &'static str;
 type JObject = *mut c_void;
 /// `JNIEnv*`: a pointer to the JNI function table pointer.
@@ -385,6 +389,16 @@ fn verify(
     name: &str,
     dir: &Path,
 ) -> Result<(u64, [u8; 32]), Code> {
+    verify_bytes(key, context, name, dir, |_| Ok(()))
+}
+
+fn verify_bytes(
+    key: &[u8; 32],
+    context: Context,
+    name: &str,
+    dir: &Path,
+    mut check: impl FnMut(&[u8]) -> Result<(), Code>,
+) -> Result<(u64, [u8; 32]), Code> {
     let path = dir.join(name);
     if !fs::symlink_metadata(&path).map_err(|_| "E_IO")?.is_file() {
         return Err("E_FORMAT");
@@ -418,6 +432,7 @@ fn verify(
         let plain = reader
             .authenticated_prefix(&record[..len])
             .map_err(|_| "E_CRYPTO")?;
+        check(&plain)?;
         sha.update(&plain);
         body += plain.len() as u64;
     }

@@ -263,7 +263,9 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
                         match guard {
                             Ok(_guard)
                                 if scheduled
-                                    && active.as_ref().is_none_or(|a| a.store.is_local()) =>
+                                    && SyncStore::scheduled_waits(
+                                        active.as_ref().map(|a| &a.store),
+                                    ) =>
                             {
                                 Ok(Reply::success("waiting".into()))
                             }

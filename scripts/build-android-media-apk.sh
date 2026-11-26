@@ -32,18 +32,36 @@ host=platforms/android-media-test
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+manifest="$host/AndroidManifest.xml"
+sources=("$host"/src/com/privatale/mediatest/*.java)
+resources="$host/res"
+features=()
+if [[ ${2:-} == --journal ]]; then
+    manifest="$host/journal/AndroidManifest.xml"
+    sources=("$host/src/com/privatale/mediatest/KeyGate.java" "$host/journal/JournalActivity.java")
+    resources="$work/res"
+    cp -r "$host/res" "$resources"
+    cp "$host/journal/res/xml/journal_network.xml" "$resources/xml/"
+    features=(--features native-store)
+    export ANDROID_NDK_ROOT="$ndk" PATH="$bin:$PATH"
+    export CC_aarch64_linux_android="$bin/aarch64-linux-android31-clang"
+    export CXX_aarch64_linux_android="$bin/aarch64-linux-android31-clang++" AR_aarch64_linux_android="$bin/llvm-ar"
+elif [[ $# != 1 ]]; then
+    echo 'usage: build-android-media-apk.sh <out.apk> [--journal]' >&2
+    exit 2
+fi
 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android31-clang" \
-  cargo build --locked --offline --release -p privatale-core --example android-media --target aarch64-linux-android
+  cargo build --locked --offline --release -p privatale-core --example android-media "${features[@]}" --target aarch64-linux-android
 mkdir -p "$work/apk/lib/arm64-v8a" "$work/classes"
 "$bin/llvm-strip" --strip-unneeded -o "$work/apk/lib/arm64-v8a/libandroid_media.so" \
   target/aarch64-linux-android/release/examples/libandroid_media.so
 
 javac -source 8 -target 8 -bootclasspath "$platform:$tools/core-lambda-stubs.jar" -Xlint:all,-options -Werror \
-  -d "$work/classes" "$host"/src/com/privatale/mediatest/*.java
+  -d "$work/classes" "${sources[@]}"
 "$tools/d8" --release --min-api 31 --lib "$platform" --output "$work/apk" $(find "$work/classes" -name '*.class')
-"$tools/aapt2" compile --dir "$host/res" -o "$work/res.zip"
+"$tools/aapt2" compile --dir "$resources" -o "$work/res.zip"
 # --debug-mode: a debuggable test build, so run-as can list the app's files.
-"$tools/aapt2" link -I "$platform" --manifest "$host/AndroidManifest.xml" --min-sdk-version 31 \
+"$tools/aapt2" link -I "$platform" --manifest "$manifest" --min-sdk-version 31 \
   --target-sdk-version 35 --version-code 1 --version-name 0.1 --debug-mode -o "$work/base.apk" "$work/res.zip"
 # Native library stored (uncompressed): the manifest sets extractNativeLibs="false".
 (cd "$work/apk" && zip -q -0 "$work/base.apk" lib/arm64-v8a/libandroid_media.so && zip -q "$work/base.apk" classes.dex)

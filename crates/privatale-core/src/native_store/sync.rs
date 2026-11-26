@@ -680,6 +680,10 @@ impl SyncStore {
     pub fn is_local(&self) -> bool {
         self.store.local
     }
+    /// A scheduled round cannot start before unlock or for an accountless profile.
+    pub fn scheduled_waits(active: Option<&Self>) -> bool {
+        active.is_none_or(Self::is_local)
+    }
     /// Walk the authoritative offline database under its exclusive profile lease.
     pub fn offline_document_page(
         &self,

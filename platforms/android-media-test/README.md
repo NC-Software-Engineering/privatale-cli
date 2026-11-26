@@ -109,3 +109,11 @@ build needs two tools the checks never fetch: the Android NDK (a linker for
     cargo build --locked --offline --release -p privatale-core --example android-media --target aarch64-linux-android
   ```
 - It shows nothing about iOS, background sync or a locked phone's mailbox.
+
+## Offline journal variant
+
+Use `bash scripts/build-android-media-apk.sh <new-unsigned.apk> --journal` for a separate build of the same test package. This build compiles the shared native store with SQLCipher and bundled OpenSSL for arm64. The activity has no camera or microphone access. It uses the test Keystore gate and a synthetic PNG. The media-only build above retains its original manifest and permissions. Populate the locked Cargo cache before the offline build.
+
+On an authorized disposable device installation, start `python3 platforms/android-media-test/journal/observe.py` on the host. Map a free device loopback port with `adb reverse --no-rebind tcp:0 tcp:<printed-host-port>`. Supply the returned device port to `adb shell am start -W -n com.privatale.mediatest/.JournalActivity --ei port <device-port> --ez create true`. Enroll and unlock on the device. Wait for `create-pass` in the activity process's PTJOURNAL log.
+
+Force-stop only this package, launch again with `--ez create false`, and unlock. A fresh process opens the original profile, finds the dated record, compares its Markdown and each authenticated PNG byte, then evaluates the same scheduled-sync gate as the Linux agent. A complete run has `reopen-pass` and exactly four observer lines after the port: /control/create/before, /control/create/after, /control/reopen/before, /control/reopen/after. Any other line fails the zero-request criterion. The controls intentionally reach the same endpoint during both phases. Remove only this port mapping and this run's installation when done.
