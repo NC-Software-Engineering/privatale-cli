@@ -28,6 +28,7 @@ ndk=${ANDROID_NDK:?ANDROID_NDK required}
 platform="$sdk/platforms/android-35/android.jar"
 tools="$sdk/build-tools/35.0.0"
 bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+target_dir=${CARGO_TARGET_DIR:-target}
 host=platforms/android-media-test
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -54,7 +55,7 @@ CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android31-clang" \
   cargo build --locked --offline --release -p privatale-core --example android-media "${features[@]}" --target aarch64-linux-android
 mkdir -p "$work/apk/lib/arm64-v8a" "$work/classes"
 "$bin/llvm-strip" --strip-unneeded -o "$work/apk/lib/arm64-v8a/libandroid_media.so" \
-  target/aarch64-linux-android/release/examples/libandroid_media.so
+  "$target_dir/aarch64-linux-android/release/examples/libandroid_media.so"
 
 javac -source 8 -target 8 -bootclasspath "$platform:$tools/core-lambda-stubs.jar" -Xlint:all,-options -Werror \
   -d "$work/classes" "${sources[@]}"
