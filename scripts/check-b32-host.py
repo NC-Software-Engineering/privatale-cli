@@ -30,11 +30,13 @@ import signal
 import socket
 import sqlite3
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -226,10 +228,14 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(root / "leaf.pem", root / "leaf.key")
     host.socket = tls.wrap_socket(host.socket, server_side=True)
-    thread = threading.Thread(target=host.serve_forever)
-    thread.start()
-    stack.callback(thread.join)
-    stack.callback(host.shutdown)
+    def serve():
+        thread = threading.Thread(target=host.serve_forever)
+        thread.start()
+        stack.callback(thread.join)
+        stack.callback(host.shutdown)
+
+    if not link:
+        serve()
 
     for dirname in ("home", "config", "cache", "tmp"):
         (root / dirname).mkdir(mode=0o700)
@@ -393,9 +399,27 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             pv(p,"profile","init","--headless","--password-stdin",stdin=password)
             pv(p,"unlock","--password-stdin",stdin=password)
         doc = pv("a","add","--date","2026-11-25",stdin=b"offline text").decode().strip()
-        photo = root/"photo.jpg"
-        photo.write_bytes(b"synthetic photo"*9000)
-        aid = pv("a","attachment","add",doc,photo,"--mime","image/jpeg").decode().strip()
+        # A valid synthetic grayscale PNG large enough to exercise the file path.
+        def chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        pixels = (b"\0" + bytes(range(256))) * 512
+        photo = root / "photo.png"
+        photo.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 256, 512, 8, 0, 0, 0, 0))
+                          + chunk(b"IDAT", zlib.compress(pixels, level=0)) + chunk(b"IEND", b""))
+        aid = pv("a","attachment","add",doc,photo,"--mime","image/png").decode().strip()
+        stop(agents["a"])
+        serve()
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        page = json.loads(pv("a", "list", "--json", "--fields", "id,date",
+                             "--since", "2026-11-25", "--until", "2026-11-25"))
+        require(page["items"] == [{"id": doc, "date": "2026-11-25"}])
+        require(pv("a", "show", doc).strip() == b"offline text")
+        recovered = root / "offline.png"
+        pv("a", "attachment", "get", doc, aid, "--out", recovered)
+        require(recovered.read_bytes() == photo.read_bytes())
+        require(pv("a", "sync", "--scheduled").strip() == b"waiting")
+        require(not host.paths)
         before = json.loads(pv("a","list"))[0]
         vault = root / "a" / "keys" / "a.json"
         offline_selector = vault.read_bytes()
@@ -411,8 +435,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         agents["a"] = start_agent("a")
         pv("a","unlock","--password-stdin",stdin=password)
         require(json.loads(pv("a","list"))[0] == before)
-        pv("a","attachment","get",doc,aid,"--out",root/"before.jpg")
-        require((root/"before.jpg").read_bytes()==photo.read_bytes())
+        pv("a","attachment","get",doc,aid,"--out",root/"before.png")
+        require((root/"before.png").read_bytes()==photo.read_bytes())
         require(confirm("a", code).strip()==b"linked")
         # Reconstruct the two durable outcomes of atomic replacement in this synthetic profile.
         agents["a"].kill()
@@ -429,8 +453,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(confirm("a", code).strip()==b"linked")
         pv("a","unlock","--password-stdin",stdin=password)
         require(json.loads(pv("a","list"))[0] == before)
-        pv("a","attachment","get",doc,aid,"--out",root/"after.jpg")
-        require((root/"after.jpg").read_bytes()==photo.read_bytes())
+        pv("a","attachment","get",doc,aid,"--out",root/"after.png")
+        require((root/"after.png").read_bytes()==photo.read_bytes())
         mark = len(host.paths)
         pv("a","sync")
         require(not any(path.startswith(("/sync/","/blobs/")) for path in host.paths[mark:]))
@@ -459,8 +483,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         pv("b","journal-enable")
         pv("b","sync")
         require(b"offline text" in pv("b","show",doc))
-        pv("b","attachment","get",doc,aid,"--out",root/"second.jpg")
-        require((root/"second.jpg").read_bytes()==photo.read_bytes())
+        pv("b","attachment","get",doc,aid,"--out",root/"second.png")
+        require((root/"second.png").read_bytes()==photo.read_bytes())
         pv("a","sync")
         require(b"second text" in pv("a","show",second))
         require(not host.failed)
