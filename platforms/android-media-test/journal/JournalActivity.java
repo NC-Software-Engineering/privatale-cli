@@ -116,7 +116,9 @@ public final class JournalActivity extends Activity {
         try {
             request("/control/" + phase + "/before");
             stage = "store";
-            boolean waits = round(getFilesDir().getAbsolutePath(), key, create);
+            // Resolve the framework-owned alias before appending store paths.
+            // SQLite still rejects symlinks in or below the profile directory.
+            boolean waits = round(getFilesDir().getCanonicalPath(), key, create);
             KeyGate.wipe(key);
             if (!waits) {
                 request("/sync");
