@@ -26,7 +26,7 @@ const native = fileURLToPath(new URL('target/debug/privatale-prototype', root));
 const lines = (await readFile(new URL('test-vectors/padme.csv', root), 'utf8')).trim().split('\n').slice(1);
 for (const line of lines) {
   const [input, expected] = line.split(',');
-  // WebAssembly i64 се връща като signed BigInt; възстановяваме u64.
+  // WebAssembly returns i64 as a signed BigInt. Recover the unsigned value.
   const actual = BigInt.asUintN(64, instance.exports.prototype_padme_len(BigInt(input)));
   assert.equal(actual, expected === 'overflow' ? 0n : BigInt(expected), line);
   if (expected === 'overflow') {
@@ -35,11 +35,11 @@ for (const line of lines) {
     assert.equal(execFileSync(native, ['padme-length', input], { encoding: 'utf8' }).trim(), expected, line);
   }
 }
-console.log(`PASS: ${lines.length} споделени вектора в Linux CLI и реален WASM (Node).`);
+console.log(`PASS: ${lines.length} shared vectors in the Linux CLI and real WASM (Node).`);
 
 const framingBytes = await readFile(new URL('target/wasm32-unknown-unknown/debug/examples/framing_vectors.wasm', root));
 const framingModule = await WebAssembly.compile(framingBytes);
-assert.deepEqual(WebAssembly.Module.imports(framingModule), [], 'Harness-ът не изисква host imports.');
+assert.deepEqual(WebAssembly.Module.imports(framingModule), [], 'The harness requires no host imports.');
 const framingCases = [
   'exact_bytes_and_binary_roundtrip',
   'independent_length_vectors_include_header',
@@ -49,24 +49,24 @@ const framingCases = [
   'framing_is_not_authentication',
 ];
 for (const name of framingCases) {
-  // Отделен instance: всеки тест започва с чиста WASM памет.
+  // Use a separate instance so each test starts with fresh WASM memory.
   const framing = await WebAssembly.instantiate(framingModule, {});
-  assert.equal(typeof framing.exports[name], 'function', `Липсва тест: ${name}`);
+  assert.equal(typeof framing.exports[name], 'function', `Missing test: ${name}`);
   assert.doesNotThrow(() => framing.exports[name](), `WASM framing: ${name}`);
 }
-console.log(`PASS: ${framingCases.length} общи Rust framing теста, реално изпълнени във WASM (Node).`);
+console.log(`PASS: ${framingCases.length} shared Rust framing tests executed in WASM (Node).`);
 const crypto = await WebAssembly.instantiate(framingModule, {});
 assert.equal(typeof crypto.exports.envelope_vectors, 'function');
-assert.doesNotThrow(() => crypto.exports.envelope_vectors(), 'WASM: XChaCha20-Poly1305, AAD и envelope тестове');
-console.log('PASS: 5 общи криптографски теста във WASM, включително публикуван XChaCha20-Poly1305 вектор и 2 независими пълни PTE0 вектора.');
+assert.doesNotThrow(() => crypto.exports.envelope_vectors(), 'WASM: XChaCha20-Poly1305, AAD and envelope tests');
+console.log('PASS: 5 shared WASM cryptography tests, including a published XChaCha20-Poly1305 vector and 2 independent complete PTE0 vectors.');
 const keys = await WebAssembly.instantiate(framingModule, {});
 assert.equal(typeof keys.exports.key_vectors, 'function');
-assert.doesNotThrow(() => keys.exports.key_vectors(), 'WASM: RFC 5869, HKDF fixtures и key isolation');
-console.log('PASS: 3 общи HKDF теста във WASM, включително RFC 5869 и 5 независими prototype вектора.');
+assert.doesNotThrow(() => keys.exports.key_vectors(), 'WASM: RFC 5869, HKDF fixtures and key isolation');
+console.log('PASS: 3 shared WASM HKDF tests, including RFC 5869 and 5 independent prototype vectors.');
 const v1 = await WebAssembly.instantiate(framingModule, {});
 assert.equal(typeof v1.exports.sync_item_v1_vectors, 'function');
 assert.doesNotThrow(() => v1.exports.sync_item_v1_vectors(), 'WASM sync-item v1');
-console.log('PASS: 4 sync-item v1 WASM теста, включително 5 независими пълни вектора.');
+console.log('PASS: 4 sync-item v1 WASM tests, including 5 independent complete vectors.');
 
 for (const name of ['amk_v1_vectors', 'blob_v1_vectors']) {
   const test = await WebAssembly.instantiate(framingModule, {});

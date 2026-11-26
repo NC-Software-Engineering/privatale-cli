@@ -258,7 +258,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         result = run([*commands[profile], *args], input=stdin, timeout=600 if bench else 60)
         if expect_upgrade_warning is not None:
             label = args[args.index("--module") + 1] if "--module" in args else "test-record"
-            warning = f"обновете всички устройства, които използват {label}.".encode()
+            warning = f"update all devices that use {label}.".encode()
             require((warning in result.stderr) == expect_upgrade_warning)
         if error is None:
             if finance and result.returncode:

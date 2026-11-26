@@ -31,13 +31,13 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 None => {
-                    eprintln!("Невалидна дължина или препълване.");
+                    eprintln!("Invalid length or overflow.");
                     ExitCode::from(2)
                 }
             }
         }
         _ => {
-            eprintln!("Прототип: privatale-prototype --version | padme-length <брой-байтове>");
+            eprintln!("Usage: privatale-prototype --version | padme-length <byte-count>");
             ExitCode::from(2)
         }
     }

@@ -35,7 +35,7 @@ pub(crate) enum Field {
 pub(crate) enum Command {
     Enable,
     Disable,
-    /// Създава контакт с име от stdin.
+    /// Create a contact with a name read from standard input.
     Create,
     Show {
         id: String,
@@ -52,7 +52,7 @@ pub(crate) enum Command {
     Delete {
         id: String,
     },
-    /// Нова стойност на поле от stdin.
+    /// Read the new field value from standard input.
     Set {
         id: String,
         field: Field,

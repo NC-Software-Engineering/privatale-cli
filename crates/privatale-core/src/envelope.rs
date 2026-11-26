@@ -14,11 +14,11 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-//! Само синтетичен P1 експеримент, не продуктов formatVersion 1.
+//! P1 envelope experiment for synthetic data using a temporary format.
 //! PTE0 | nonce(24) | AEAD(PTP0 frame) | tag(16).
-//! Модулът приема готов ключ: не извиква HKDF и не управлява ключове/nonce.
-//! Временният HKDF експеримент е отделен в crate::keys.
-//! Подаденият nonce ТРЯБВА да е уникален за ключа; API не налага това.
+//! The caller supplies the key and manages keys and nonces.
+//! The separate experimental HKDF implementation lives in crate::keys.
+//! The caller must supply a nonce unique to the key.
 use crate::{framing, padded_len};
 use chacha20poly1305::{
     XChaCha20Poly1305,
@@ -33,7 +33,7 @@ const TAG: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct Context {
-    /// Непрозрачни bytes, не Unicode нормализация или проверка на акаунт.
+    /// Opaque bytes. The caller handles Unicode normalization and account validation.
     pub owner_id: Vec<u8>,
     pub doc_id: [u8; 16],
     pub item_id: [u8; 16],
@@ -49,8 +49,8 @@ pub enum Error {
     Frame(framing::FrameError),
 }
 
-/// Domain separator + length-prefixed owner + фиксирани IDs и LE версии.
-/// Версия 0 е единствената версия на временния прототип.
+/// Domain separator, length-prefixed owner, fixed-width IDs and little-endian versions.
+/// The temporary prototype supports version 0 only.
 pub fn aad(context: &Context) -> Result<Vec<u8>, Error> {
     if context.owner_id.is_empty() || context.owner_id.len() > 1024 || context.format_version != 0 {
         return Err(Error::InvalidContext);
@@ -65,7 +65,7 @@ pub fn aad(context: &Context) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-/// Само за синтетични вектори с изрично подаден nonce, не клиентски encrypt API.
+/// Seal a synthetic test vector with an explicit nonce.
 pub fn seal_with_nonce(
     key: &[u8; 32],
     nonce: &[u8; 24],
@@ -89,7 +89,7 @@ pub fn seal_with_nonce(
     Ok(output)
 }
 
-/// AEAD проверката е ПРЕДИ plaintext parser-а; при грешка не се връща plaintext.
+/// Authenticate before parsing and discard plaintext if authentication fails.
 pub fn open(key: &[u8; 32], context: &Context, envelope: &[u8]) -> Result<Vec<u8>, Error> {
     let maximum =
         padded_len((12 + framing::MAX_PAYLOAD_LEN) as u64).unwrap() as usize + PREFIX + TAG;
@@ -108,6 +108,6 @@ pub fn open(key: &[u8; 32], context: &Context, envelope: &[u8]) -> Result<Vec<u8
         )
         .map_err(|_| Error::Authentication)?;
     let frame = Zeroizing::new(frame);
-    // Върнатият plaintext и входните key/payload са собственост на caller-а.
+    // The caller owns the returned plaintext and the input key and payload.
     Ok(framing::decode(&frame).map_err(Error::Frame)?.to_vec())
 }

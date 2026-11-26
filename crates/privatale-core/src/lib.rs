@@ -14,8 +14,8 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-//! P1 криптографски профили и експериментални P2 document/Linux storage модули.
-//! Няма готов journal CLI, sync lifecycle или гаранция за стабилен P2 disk формат.
+//! P1 cryptography profiles and experimental P2 document and Linux storage modules.
+//! The P2 disk format is experimental.
 
 pub mod amk_v1;
 pub mod blob_v1;
@@ -39,7 +39,7 @@ pub mod stream_v1;
 pub mod sync_item_v1;
 
 /// Padmé: E = floor(log2(L)), S = floor(log2(E)) + 1;
-/// закръгляне нагоре до кратно на 2^(E-S), минимум 256 байта.
+/// Round up to a multiple of 2^(E-S), with a minimum of 256 bytes.
 /// SHA-256 of public bytes (blob upload integrity, envelope ids). Not a key
 /// derivation or authentication primitive.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -61,7 +61,7 @@ impl Sha256Stream {
     }
 }
 
-/// Само целочислена аритметика; None означава препълване на u64.
+/// Uses integer arithmetic. None indicates u64 overflow.
 pub fn padded_len(length: u64) -> Option<u64> {
     let length = length.max(256);
     let exponent = 63 - length.leading_zeros();
@@ -70,7 +70,7 @@ pub fn padded_len(length: u64) -> Option<u64> {
     length.checked_add(mask).map(|value| value & !mask)
 }
 
-/// Само прототипен WASM ABI. Нула обозначава препълване, никога валидна дължина.
+/// Prototype WASM ABI. Zero indicates overflow.
 #[unsafe(no_mangle)]
 pub extern "C" fn prototype_padme_len(length: u64) -> u64 {
     padded_len(length).unwrap_or(0)
@@ -93,7 +93,7 @@ mod tests {
             } else {
                 Some(expected.parse().unwrap())
             };
-            assert_eq!(padded_len(input), expected, "дължина {input}");
+            assert_eq!(padded_len(input), expected, "length {input}");
         }
     }
 
@@ -116,7 +116,7 @@ mod tests {
             assert_eq!(padded_len(power - 1), Some(power));
             assert!(padded_len(power + 1).unwrap() > power);
         }
-        // Най-голямото представимо подравнено число; следващото препълва.
+        // The largest representable aligned number. The next one overflows.
         let largest = !((1_u64 << 57) - 1);
         assert_eq!(padded_len(largest), Some(largest));
         assert_eq!(padded_len(largest + 1), None);

@@ -14,8 +14,8 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-// Само browser P1 прототип. Използван от временния WASM bridge; няма key storage.
-// Host Web Crypto е доверена граница; не доказваме качеството на неговия RNG.
+// P1 browser prototype for the temporary WASM bridge. It does not store keys.
+// The host Web Crypto implementation is trusted to provide random bytes.
 export function generateNonce() {
   const nonce = new Uint8Array(24);
   try {
@@ -24,11 +24,11 @@ export function generateNonce() {
     if (!crypto || typeof crypto.getRandomValues !== 'function') {
       throw new Error('Web Crypto unavailable');
     }
-    // Извикване като method запазва native receiver-а.
+    // Call the method with its native receiver.
     if (crypto.getRandomValues(nonce) !== nonce) throw new Error('Invalid Web Crypto result');
     return nonce;
   } catch {
-    // Не връщаме частично попълнени данни и не пробваме друг източник.
+    // Discard partially filled data on failure and fail without trying another source.
     nonce.fill(0);
     throw new Error('EntropyUnavailable');
   }

@@ -31,7 +31,7 @@ pub fn exact_bytes_and_binary_roundtrip() {
 
 #[cfg_attr(test, test)]
 pub fn independent_length_vectors_include_header() {
-    // payload bytes, Padmé(header + payload); очакванията не викат helper-а.
+    // Payload bytes and Padmé(header + payload), computed independently of the helper.
     for (length, expected) in [
         (0, 256),
         (1, 256),
@@ -50,7 +50,7 @@ pub fn independent_length_vectors_include_header() {
         let payload = vec![0xa5; length];
         let frame = encode(&payload).unwrap();
         assert_eq!(frame.len(), expected, "payload length {length}");
-        // Независим byte oracle за целия frame, не само roundtrip/дължина.
+        // Independent byte oracle for the entire frame, including its length.
         let mut expected_frame = b"PTP0".to_vec();
         expected_frame.extend_from_slice(&(length as u64).to_le_bytes());
         expected_frame.extend_from_slice(&payload);
@@ -70,7 +70,7 @@ pub fn all_truncations_and_extra_bytes_are_rejected() {
     let mut extra = frame.clone();
     extra.push(0);
     assert_eq!(decode(&extra), Err(FrameError::InvalidLength));
-    // Дори подравнен, но не минимален размер е неканоничен.
+    // An aligned size is canonical only if it is minimal.
     extra.resize(1024, 0);
     assert_eq!(decode(&extra), Err(FrameError::InvalidLength));
 }
@@ -110,7 +110,7 @@ pub fn forged_lengths_and_resource_limits_are_rejected() {
 pub fn framing_is_not_authentication() {
     let mut frame = encode(b"synthetic").unwrap();
     frame[12] ^= 1;
-    // Нарочно показва границата: нужен е AEAD, не само този parser.
+    // This test shows why decoding also requires AEAD.
     assert!(decode(&frame).is_ok());
     assert_ne!(decode(&frame).unwrap(), b"synthetic");
 }

@@ -39,7 +39,7 @@ use zeroize::{Zeroize, Zeroizing};
 #[command(
     name = "privatale",
     version,
-    about = "Експериментален Linux CLI; sync само към изрично подаден тестов сървър, без Google вход."
+    about = "Experimental Linux CLI. Sync requires an explicitly configured test server. Google sign-in is unavailable."
 )]
 struct Args {
     #[arg(long, default_value = "default", global = true)]
@@ -59,12 +59,12 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Контакти и преглед на конкурентни редакции.
+    /// Manage contacts and review concurrent edits.
     Contacts {
         #[command(subcommand)]
         action: crate::agent::contacts::Command,
     },
-    /// Сметки, преводи и преглед на конкурентни поправки.
+    /// Manage accounts and transfers and review concurrent corrections.
     Finance {
         #[command(subcommand)]
         action: crate::finance::Command,
@@ -73,20 +73,24 @@ enum Action {
         #[arg(long)]
         tag: Option<String>,
     },
-    /// Създаване или изрично възстановяване на локален профил.
+    /// Create or explicitly restore a local profile.
     Profile {
         #[command(subcommand)]
         action: ProfileAction,
     },
+    /// Start or stop the local profile agent.
     Agent {
         #[command(subcommand)]
         action: AgentAction,
     },
+    /// Unlock the selected profile.
     Unlock {
         #[arg(long)]
         password_stdin: bool,
     },
+    /// Lock the selected profile.
     Lock,
+    /// Show the local agent status.
     Status,
     /// Offline profile checks. Logging is opt-in for this invocation.
     Doctor {
@@ -99,47 +103,43 @@ enum Action {
         #[arg(long, requires = "export")]
         confirm: Option<String>,
     },
-    /// Добавяне на Markdown от stdin (не от аргумент).
+    /// Add a journal entry from Markdown on standard input.
     Add {
         #[arg(long)]
         date: Option<String>,
         #[arg(long)]
         tag: Option<String>,
     },
-    /// Създаване чрез доверения $VISUAL/$EDITOR.
+    /// Create a journal entry in your trusted $VISUAL or $EDITOR.
     New {
         #[arg(long)]
         date: Option<String>,
         #[arg(long)]
         tag: Option<String>,
     },
-    /// Търсене на фраза от stdin в отключения локален дневник.
+    /// Search the unlocked local journal for a phrase read from standard input.
     Search,
+    /// List journal entries, optionally filtered by date or tag.
     List(crate::calendar::Calendar),
-    Show {
-        id: String,
-    },
-    Edit {
-        id: String,
-    },
-    Rm {
-        id: String,
-    },
-    /// „Забрави историята“ (CONF-08): нова епоха без старата история на записа.
-    /// С акаунт става при следващия sync, след като устройството изтегли
-    /// всичко ново (`forget-pending`); дотогава записът е непроменен.
-    Forget {
-        id: String,
-    },
-    /// Обобщени локални броячи на чакащите записи и причини.
+    /// Print a journal entry by ID.
+    Show { id: String },
+    /// Edit a journal entry in your trusted editor.
+    Edit { id: String },
+    /// Move a journal entry to the trash.
+    Rm { id: String },
+    /// Forget an entry’s history by starting a new epoch (CONF-08).
+    /// For an account profile, the next sync applies it after the device pulls
+    /// all new changes. The entry stays unchanged while `forget-pending`.
+    Forget { id: String },
+    /// Show local counts and reasons for pending sync items.
     SyncWaiting,
-    /// Изрично пропусни чакащите промени на един запис, без да махаш преходите.
+    /// Skip pending changes for one entry while retaining its transitions.
     AbandonWaiting {
         id: String,
         #[arg(long)]
         yes: bool,
     },
-    /// Окончателно изтриване на вече изтрит запис (CONF-06); необратимо, изисква --yes.
+    /// Permanently purge a deleted entry (CONF-06). Requires --yes.
     Purge {
         #[arg(long)]
         discard_unapplied: bool,
@@ -147,12 +147,12 @@ enum Action {
         #[arg(long)]
         yes: bool,
     },
-    /// Известия от синхронизацията (конфликтни копия, изтрити записи).
+    /// Show sync notices for conflict copies and deleted entries.
     Notices,
-    /// Списък на преходите, които чакат решение (запис, seq и ревизия).
+    /// List transitions awaiting review by entry, sequence number and revision.
     SyncReviews,
-    /// Изрично решение на един преглед. Копието синхронизира целия видим
-    /// локален текст, включително текст, забравен на друго устройство.
+    /// Resolve one sync review. Keeping a copy syncs all visible
+    /// local text, including text forgotten on another device.
     ResolveSyncReview {
         id: String,
         #[arg(long)]
@@ -164,28 +164,29 @@ enum Action {
         #[arg(long)]
         yes: bool,
     },
-    /// Свързване на профила с акаунт на sync сървър (код за възстановяване).
+    /// Connect a profile to a sync server account using a recovery code.
     Account {
         #[command(subcommand)]
         action: AccountAction,
     },
-    /// Един sync кръг: изпращане, изтегляне и прилагане (агентът трябва да е отключен).
+    /// Push, pull and apply changes in one sync round. Requires an unlocked agent.
     Sync {
         /// Timer invocation: wait for the next tick if locked or stopped.
         #[arg(long)]
         scheduled: bool,
     },
-    /// Спри обмена на дневника в този профил.
+    /// Pause journal sync for this profile.
     JournalDisable,
-    /// Възобнови обмена на дневника.
+    /// Resume journal sync.
     JournalEnable,
-    /// Създай локален тестов запис за проверка на модулната синхронизация.
+    /// Open the contact linked from a test record.
     #[command(hide = true)]
     TestRecordOpenContact {
         id: String,
         #[arg(long)]
         enable: bool,
     },
+    /// Add a local test record to exercise module sync.
     TestRecordAdd {
         #[arg(long)]
         contact: Option<String>,
@@ -195,18 +196,18 @@ enum Action {
         #[arg(long)]
         with_file: bool,
     },
-    /// Спри синхронизацията на test-record в този профил.
+    /// Pause test-record sync for this profile.
     TestRecordDisable {
         #[arg(long, default_value = "test-record")]
         module: String,
     },
-    /// Провери дали изключеният test-record е готов за освобождаване.
+    /// Check whether the paused test-record module is ready to release local storage.
     TestRecordCheckRelease,
-    /// Маркирай модула за освобождаване. Агентът ще го освободи при следващото отключване.
+    /// Schedule release of local module storage for the next unlock.
     TestRecordBeginRelease,
-    /// Запиши разписката и освободи локалните файлове на изключения test-record.
+    /// Save the receipt and release local files for the paused test-record module.
     TestRecordRelease,
-    /// Покажи изключените модули. С имена или --all освободи избраните, които са готови.
+    /// List paused modules or release eligible modules by name or with --all.
     ModulesRelease {
         #[arg(long, conflicts_with = "modules")]
         all: bool,
@@ -216,7 +217,7 @@ enum Action {
         sizes: bool,
         modules: Vec<String>,
     },
-    /// Включи test-record. След освобождаване възстанови записите и файловете от сървъра.
+    /// Resume test-record sync and restore released entries and files from the server.
     TestRecordEnable {
         #[arg(long, default_value = "test-record")]
         module: String,
@@ -235,17 +236,17 @@ enum Action {
         #[arg(long)]
         revision: u64,
     },
-    /// Устройствата на акаунта; неизползваните 180 дни са отбелязани (SYNC-12).
+    /// List account devices and flag those inactive for 180 days (SYNC-12).
     Devices,
-    /// Премахване на друго устройство и ротация на AMK (CONF-14, KEY-07); изисква --yes.
+    /// Revoke another device and rotate the account master key (CONF-14, KEY-07). Requires --yes.
     Revoke {
         device: String,
         #[arg(long)]
         yes: bool,
     },
-    /// Нова версия на AMK за всички активни устройства (KEY-07, CONF-13).
+    /// Rotate the account master key for all active devices (KEY-07, CONF-13).
     RotateKey,
-    /// Прикачени файлове на запис (CONF-12): криптират се локално, качват се при sync.
+    /// Manage entry attachments, encrypted locally and uploaded during sync (CONF-12).
     Attachment {
         #[arg(long, value_parser=["finance"])]
         module: Option<String>,
@@ -257,29 +258,31 @@ enum Action {
 enum SyncReviewChoice {
     AcceptRemote,
     KeepCopy,
-    /// Запазва копие и отчита липсващите и повредените прикачени файлове, които пропуска.
+    /// Keep a copy and report any missing or damaged attachments it skips.
     KeepCopyWithoutUnreadable,
 }
 
 #[derive(Subcommand)]
 enum AttachmentAction {
-    /// Прикачване на файл (до 5 GB) към запис; извежда id на прикачения файл.
+    /// Attach a file (up to 5 GB) to an entry and print the attachment ID.
     Add {
+        /// Journal entry ID from the list command.
         record: String,
+        /// Path to the file to attach.
         file: PathBuf,
-        /// MIME тип; по подразбиране application/octet-stream.
+        /// MIME type. Defaults to application/octet-stream.
         #[arg(long)]
         mime: Option<String>,
     },
-    /// Прикачените файлове на запис като JSON.
+    /// List an entry’s attachments as JSON.
     List { record: String },
-    /// Нов надпис от stdin (не от аргумент).
+    /// Read the new caption from standard input.
     Caption { record: String, attachment: String },
-    /// Махане; файлът остава, докато записът не бъде окончателно изтрит.
+    /// Remove an attachment. Its file is retained until the entry is purged.
     Remove { record: String, attachment: String },
-    /// Връщане на махнат файл.
+    /// Restore a removed attachment.
     Restore { record: String, attachment: String },
-    /// Решение при едновременно махане и смяна на надписа (CONF-12/CONF-05).
+    /// Resolve a conflict between attachment removal and caption changes (CONF-12/CONF-05).
     Review {
         record: String,
         attachment: String,
@@ -288,7 +291,7 @@ enum AttachmentAction {
         #[arg(long)]
         restore: bool,
     },
-    /// Дешифриране на файла в нов файл --out (не презаписва съществуващ).
+    /// Decrypt an attachment to a new file specified by --out.
     Get {
         record: String,
         attachment: String,
@@ -298,7 +301,7 @@ enum AttachmentAction {
 }
 #[derive(Subcommand)]
 enum AccountAction {
-    /// Подготви свързване на съществуващия офлайн профил. За настроен акаунт въведи неговия recovery код.
+    /// Prepare to link an existing offline profile. Enter the recovery code for an existing account.
     Link {
         #[arg(long)]
         server: String,
@@ -313,24 +316,25 @@ enum AccountAction {
         #[arg(long, requires = "existing")]
         code_stdin: bool,
     },
-    /// Потвърди recovery кода, провери копието и превключи профила. Избери потоците след отключване.
+    /// Confirm the recovery code, verify the copy and switch the profile. Select streams after unlocking.
     LinkConfirm {
         #[arg(long)]
         password_stdin: bool,
         #[arg(long)]
         code_stdin: bool,
     },
+    /// Take over a registered device using its existing key.
     Takeover {
         #[arg(long)]
         token_file: PathBuf,
     },
-    /// Първи профил на акаунта: нов AMK и еднократен код за възстановяване.
+    /// Set up the first account profile with a new account master key and a recovery code shown once.
     Create {
         #[arg(long)]
         server: String,
         #[arg(long)]
         ca: PathBuf,
-        /// Файл (само за собственика) с native access token; никога в аргумент.
+        /// Owner-only file containing the native access token.
         #[arg(long)]
         token_file: PathBuf,
         #[arg(long)]
@@ -338,12 +342,12 @@ enum AccountAction {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// KEY-05: активиране след повторно въвеждане на кода.
+    /// Activate the account by re-entering the recovery code (KEY-05).
     Confirm {
         #[arg(long)]
         code_stdin: bool,
     },
-    /// Нов профил в съществуващ акаунт чрез кода за възстановяване.
+    /// Join an existing account from a new profile using the recovery code.
     Join {
         #[arg(long)]
         server: String,
@@ -361,13 +365,14 @@ enum AccountAction {
 }
 #[derive(Subcommand)]
 enum ProfileAction {
+    /// Create a local profile.
     Init {
         #[arg(long)]
         headless: bool,
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Отказва при отключен агент; създава нов device/peer и OS marker.
+    /// Restore a locked profile with a new device ID, peer ID and OS marker.
     Restore {
         #[arg(long)]
         password_stdin: bool,
@@ -375,6 +380,7 @@ enum ProfileAction {
 }
 #[derive(Subcommand)]
 enum AgentAction {
+    /// Start the local agent in the background.
     Start {
         #[arg(long, default_value_t = 900)]
         timeout_seconds: u64,
@@ -384,6 +390,7 @@ enum AgentAction {
         #[arg(long, default_value_t = 900)]
         timeout_seconds: u64,
     },
+    /// Stop the local agent.
     Stop,
 }
 fn home() -> Result<PathBuf> {
@@ -556,10 +563,10 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
         } => {
             let mut r = account_request("account-link", &server, &ca, &token_file)?;
             if crate::profile::Config::read(&p)?.headless {
-                r.password = secret(password_stdin, "Парола: ")?.to_string();
+                r.password = secret(password_stdin, "Password: ")?.to_string();
             }
             if existing {
-                r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
+                r.code = secret(code_stdin, "Recovery code: ")?.to_string();
             }
             start(&p, 900)?;
             fmt.emit(request(&p, r)?, true)
@@ -573,9 +580,9 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
         } => {
             let mut r = Request::new("account-link-confirm");
             if crate::profile::Config::read(&p)?.headless {
-                r.password = secret(password_stdin, "Парола: ")?.to_string();
+                r.password = secret(password_stdin, "Password: ")?.to_string();
             }
-            r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
+            r.code = secret(code_stdin, "Recovery code: ")?.to_string();
             start(&p, 900)?;
             fmt.emit(request(&p, r)?, true)
         }
@@ -609,7 +616,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             let reply = request(&p, r)?;
             check(&reply)?;
             eprintln!(
-                "Код за възстановяване: запишете го сега, показва се само веднъж. Без него и без устройства данните се губят. Акаунтът се активира с `privatale account confirm`."
+                "Save the recovery code now. It is shown only once. You will lose access to your data if you lose both the code and access to every device. Run `privatale account confirm` to activate the account."
             );
             fmt.emit(reply, true)
         }
@@ -617,7 +624,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             action: AccountAction::Confirm { code_stdin },
         } => {
             let mut r = Request::new("account-confirm");
-            r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
+            r.code = secret(code_stdin, "Recovery code: ")?.to_string();
             fmt.emit(request(&p, r)?, true)
         }
         Action::Account {
@@ -635,7 +642,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             let mut r = account_request("account-join", &server, &ca, &token_file)?;
             r.headless = headless;
             r.password = pass.to_string();
-            r.code = secret(code_stdin, "Код за възстановяване: ")?.to_string();
+            r.code = secret(code_stdin, "Recovery code: ")?.to_string();
             start(&p, 900)?;
             fmt.emit(request(&p, r)?, true)
         }
@@ -1329,7 +1336,7 @@ fn check(r: &Reply) -> Result<()> {
         "E_RELEASE_PULL" => "E_RELEASE_PULL",
         "E_RELEASE_DEVICE_AHEAD" => {
             eprintln!(
-                "Сървърът е приел по-нов запис от същото устройство след освобождаването. Потокът остава изключен."
+                "The server accepted a newer write from this device after release. The stream remains paused."
             );
             "E_RELEASE_DEVICE_AHEAD"
         }
@@ -1379,7 +1386,7 @@ fn warn_test_record(module: &str) {
         return;
     }
     eprintln!(
-        "Преди запис или синхронизация обновете всички устройства, които използват {module}. След първия типизиран запис по-стар клиент може да спре да прилага промените в този поток."
+        "Before writing or syncing, update all devices that use {module}. After the first typed write, older clients may stop applying changes to this stream."
     );
 }
 
@@ -1494,12 +1501,12 @@ impl Format {
                 ))?;
             }
             if let Some(cursor) = page["nextCursor"].as_str() {
-                output(&format!("Следваща страница с --cursor {cursor}\n"))?;
+                output(&format!("Next page with --cursor {cursor}\n"))?;
             }
             return Ok(());
         }
         if self.kind == "write" && std::io::stdout().is_terminal() {
-            output("Запазено на това устройство. ")?;
+            output("Saved on this device. ")?;
         }
         output(&r.body)?;
         if newline {
@@ -1513,11 +1520,11 @@ pub fn diagnostic(code: &str) -> (i32, Option<&'static str>) {
     match code {
         "E_USAGE" => (2, Some("privatale --help")),
         "E_LOCKED" => (3, Some("privatale unlock")),
-        "E_SYNC_UNAVAILABLE" => (4, Some("Проверете връзката и повторете.")),
+        "E_SYNC_UNAVAILABLE" => (4, Some("Check the connection and try again.")),
         "E_ACCOUNT_CONFLICT" | "E_STALE_REVISION" | "E_CONFLICT" => {
-            (5, Some("Прочетете актуалното състояние преди повторение."))
+            (5, Some("Read the current state before retrying."))
         }
-        "E_SYNC_QUOTA" => (6, Some("Проверете квотата на акаунта.")),
+        "E_SYNC_QUOTA" => (6, Some("Check the account quota.")),
         _ => (1, None),
     }
 }
@@ -1534,7 +1541,7 @@ fn start(p: &Paths, timeout: u64) -> Result<()> {
     // The agent inherits this limit and refuses below it; say why here.
     if let Err(code) = secure::memlock_budget() {
         eprintln!(
-            "Агентът заключва паметта си: нужен е memlock лимит поне 64 MiB (виж README, „memlock“)."
+            "The agent needs a memlock limit of at least 64 MiB to lock its memory. See the README section on memlock."
         );
         return Err(code);
     }
@@ -1631,7 +1638,7 @@ fn account_request(
     Ok(r)
 }
 fn password(from_stdin: bool) -> Result<Zeroizing<String>> {
-    secret(from_stdin, "Парола: ")
+    secret(from_stdin, "Password: ")
 }
 fn secret(from_stdin: bool, prompt: &str) -> Result<Zeroizing<String>> {
     let mut tty;
