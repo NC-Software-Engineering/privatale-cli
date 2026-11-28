@@ -31,16 +31,18 @@ Before the P2 script install its test-only official glue generator, matching the
 already locked library version (no production dependency graph change):
 
 ```sh
-cargo install --locked --version 0.2.130 --root .tools wasm-bindgen-cli
+python3 scripts/bootstrap-tools.py
+bash scripts/install-wasm-bindgen-cli.sh
 node scripts/check-p2-runtime.mjs
 ```
 
 The runtime script requires Cargo on PATH. It builds optimized native/WASM
 examples, generates official Node glue under ignored `target/`, and exposes only
 the generated instance to a synthetic raw-pointer test ABI. It does not stub
-entropy or clocks, ship that ABI, or alter the frozen P1 bridge. CI also audits
-the tool's own Cargo.lock; its upstream unmaintained-package warnings are not
-suppressed or turned into advisory exceptions. P1/oracle, actual browser and
+entropy or clocks, ship that ABI, or alter the frozen P1 bridge. The installer
+checksum-verifies the published CLI archive, updates its lockfile to use
+`url 2.5.9` (RUSTSEC-2026-0592), and audits that exact lock before installing it.
+Its upstream unmaintained-package warnings are still reported. P1/oracle, actual browser and
 root audit/deny remain separate mandatory checks.
 
 The Linux local CLI/agent tests require an isolated, pinned Secret Service fixture:

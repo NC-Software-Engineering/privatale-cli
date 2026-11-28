@@ -56,7 +56,7 @@ jobs:
       - name: Native, WASM and independent oracles
         run: bash scripts/check-p1.sh
       - name: Pinned document WASM glue tool
-        run: cargo install --locked --version 0.2.130 --root .tools wasm-bindgen-cli
+        run: bash scripts/install-wasm-bindgen-cli.sh
       - name: P2 dependency, document and durable lifecycle/runtime regressions
         run: bash scripts/check-p2.sh
       - name: Pinned isolated Secret Service test provider
@@ -77,9 +77,6 @@ jobs:
         run: |
           .tools/bin/cargo-audit audit
           .tools/bin/cargo-deny check
-          cli_lock=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -maxdepth 3 -path '*/wasm-bindgen-cli-0.2.130/Cargo.lock' -print -quit)
-          test -n "$cli_lock"
-          .tools/bin/cargo-audit audit --file "$cli_lock"
   entropy-control:
     name: glibc vDSO entropy control
     # glibc 2.41+ and Linux 6.11+ are needed for the libc positive control.
