@@ -190,7 +190,13 @@ anonymous, `dp` AND `dd`, totalling at most one page per live thread. Anything
 else without `lo` still fails closed. Key material never enters that cache: the
 workspace `.cargo/config.toml` selects getrandom's raw-syscall backend on Linux,
 the CLI refuses to compile without that cfg, and an isolated regression proves
-that getrandom/CLI entropy creates no droppable state while libc's wrapper does.
+that getrandom/CLI entropy creates no droppable state on every runner. A
+dedicated CI job builds a small C probe and sets
+`PRIVATALE_LIBC_ENTROPY_PROBE` to its path. The same detector compares a
+baseline process with a separate process that calls libc; using C avoids
+Rust runtime RNG calls that could populate glibc’s pooled state first.
+The control needs glibc 2.41 or newer and Linux 6.11 or newer with vDSO
+getrandom support; older compatibility runners still check the raw path.
 (A `RUSTFLAGS` environment variable replaces config rustflags; keep the cfg.)
 
 The agent limits glibc malloc to one arena (`mallopt(M_ARENA_MAX, 1)` during

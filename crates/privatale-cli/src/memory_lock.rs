@@ -240,8 +240,11 @@ mod tests {
     }
 
     fn droppable_vmas() -> usize {
-        std::fs::read_to_string("/proc/self/smaps")
-            .unwrap()
+        count_droppable_vmas(&std::fs::read_to_string("/proc/self/smaps").unwrap())
+    }
+
+    fn count_droppable_vmas(smaps: &str) -> usize {
+        smaps
             .lines()
             .filter(|l| l.starts_with("VmFlags:") && l.split_whitespace().any(|f| f == "dp"))
             .count()
@@ -249,7 +252,8 @@ mod tests {
 
     /// Key material comes from the raw syscall, never glibc's vDSO cache. A
     /// fresh process/thread proves the getrandom crate (shared by Core) creates
-    /// no droppable state, and the libc control proves the detector works.
+    /// no droppable state on every runner. A dedicated CI job also requires the
+    /// libc control on a runner with vDSO getrandom support.
     #[test]
     fn entropy_bypasses_glibc_droppable_cache() {
         const NAME: &str = "memory_lock::tests::entropy_bypasses_glibc_droppable_cache";
@@ -260,6 +264,24 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success(), "isolated entropy child failed");
+            if let Some(probe) = std::env::var_os("PRIVATALE_LIBC_ENTROPY_PROBE") {
+                // glibc pools multiple threads' RNG states on one page. A
+                // separate C process avoids any early RNG calls by Rust std.
+                let observe = |mode| {
+                    let output = std::process::Command::new(&probe)
+                        .arg(mode)
+                        .output()
+                        .expect("run the libc entropy probe");
+                    assert!(output.status.success(), "libc entropy probe failed");
+                    count_droppable_vmas(std::str::from_utf8(&output.stdout).unwrap())
+                };
+                let before = observe("baseline");
+                assert_eq!(before, 0, "libc probe baseline is not clean");
+                assert!(
+                    observe("libc") > before,
+                    "detector did not observe new libc state"
+                );
+            }
             return;
         }
         std::thread::spawn(|| {
@@ -271,15 +293,6 @@ mod tests {
             }
             b.fill(0);
             assert_eq!(droppable_vmas(), before, "getrandom used glibc's cache");
-            // Control: libc's wrapper does create the state when none exists.
-            // SAFETY: valid buffer, no flags.
-            assert_eq!(unsafe { libc::getrandom(b.as_mut_ptr().cast(), 32, 0) }, 32);
-            b.fill(0);
-            if before == 0 {
-                assert!(droppable_vmas() > 0, "detector did not observe libc state");
-            } else {
-                eprintln!("ENTROPY_CONTROL_SKIPPED_PREEXISTING_STATE");
-            }
         })
         .join()
         .unwrap();

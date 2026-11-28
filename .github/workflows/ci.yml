@@ -78,3 +78,20 @@ jobs:
           cli_lock=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -maxdepth 3 -path '*/wasm-bindgen-cli-0.2.130/Cargo.lock' -print -quit)
           test -n "$cli_lock"
           .tools/bin/cargo-audit audit --file "$cli_lock"
+  entropy-control:
+    name: glibc vDSO entropy control
+    # glibc 2.41+ and Linux 6.11+ are needed for the libc positive control.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify raw entropy and require detectable libc state
+        run: |
+          uname -r
+          getconf GNU_LIBC_VERSION
+          rustup toolchain install 1.99.1 --profile minimal
+          cc -std=c11 -O2 -Wall -Wextra -Werror tests/oracles/libc_entropy_probe.c -o "$RUNNER_TEMP/libc-entropy-probe"
+          PRIVATALE_LIBC_ENTROPY_PROBE="$RUNNER_TEMP/libc-entropy-probe" \
+            cargo test --locked -p privatale-cli --lib memory_lock::tests::entropy_bypasses_glibc_droppable_cache -- --exact --nocapture
