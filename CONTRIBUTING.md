@@ -12,6 +12,59 @@ explicit versioning/security review and cross-runtime negative tests. Do not
 regenerate golden fixtures merely to make a failed implementation pass. Record
 independent provenance and reproduce vectors with the separate Python oracle.
 Dependency updates are separate, deliberate changes to the lockfile and review.
+For document/storage changes also run `bash scripts/check-p2.sh` (including the
+retained dependency probes and all-feature document/storage/crash tests). This
+does not replace the separate P1/oracle, browser, audit and deny checks. See the
+[implemented experimental scope](docs/architecture/p2-local-state.md); passing
+these tests does not establish a production server, UI delivery, physical erase,
+or complete project acceptance. Core epoch, lifecycle and HLC scenarios are in
+`tests/epochs_p2.rs`, `tests/lifecycle_p2.rs` and `tests/hlc_p2.rs` under
+`crates/privatale-core`. The native store's `sync::tests` cover durable inbox/ack,
+complete authenticated-checkpoint installation, copy+notice/quarantine/retirement,
+three clients with the deterministic relay, and real child-process crashes.
+`tests/properties_p2.rs` adds randomized 2/3-replica changes with all six delivery
+orders. The separate runtime harness executes the same synthetic scenarios in
+native Rust and actual WASM/Node and exchanges snapshot/delta/shallow packets
+both ways; a WASM compiler check alone is not runtime parity.
+
+Before the P2 script install its test-only official glue generator, matching the
+already locked library version (no production dependency graph change):
+
+```sh
+python3 scripts/bootstrap-tools.py
+bash scripts/install-wasm-bindgen-cli.sh
+node scripts/check-p2-runtime.mjs
+```
+
+The runtime script requires Cargo on PATH. It builds optimized native/WASM
+examples, generates official Node glue under ignored `target/`, and exposes only
+the generated instance to a synthetic raw-pointer test ABI. It does not stub
+entropy or clocks, ship that ABI, or alter the frozen P1 bridge. The installer
+checksum-verifies the published CLI archive, updates its lockfile to use
+`url 2.5.9` (RUSTSEC-2026-0592), and audits that exact lock before installing it.
+Its upstream unmaintained-package warnings are still reported. P1/oracle, actual browser and
+root audit/deny remain separate mandatory checks.
+
+The Linux local CLI/agent tests require an isolated, pinned Secret Service fixture:
+
+```sh
+cargo install --locked --version 0.7.1 --root .tools --no-default-features --features native_crypto --bin oo7-daemon oo7-daemon
+bash scripts/check-p3.sh
+```
+
+This runs actual agents, anonymous tmpfs editors and a real encrypted Secret
+Service on a private Unix broker with temporary HOME/XDG paths, never the user's
+keyring or real journals. `busd 0.7.0` is a test-only library built against the
+audited workspace lock; the upstream CLI lock's vulnerable bytes package is not
+used. The check also audits the exact installed oo7-daemon tool lock. Missing
+provider/runtime support fails, never silently skips. See the
+[local CLI scope/limits](docs/architecture/p3-linux-cli.md). Root audit/deny,
+P1/P2/actual WASM, oracles and browser remain separate mandatory gates.
+
+Vendored backports require the
+[recorded provenance and integrity checks](vendor/README.md); never regenerate
+vendor hashes or fixture bytes just to make a failing check pass. Preserve
+third-party headers rather than replacing them with the project's header.
 
 All examples use synthetic data. Never commit credentials, actual diary content,
 private service configuration, personal workstation paths, generated binaries or

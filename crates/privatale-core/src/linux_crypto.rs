@@ -14,9 +14,9 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-//! Linux-only P1 експеримент със системен CSPRNG, без storage/реални данни.
-//! Случайните 192-bit nonce имат пренебрежима, но не нулева вероятност за колизия.
-//! Няма persistent nonce registry или browser entropy adapter.
+//! Linux-only P1 experiment using the OS CSPRNG, limited to synthetic data.
+//! Random 192-bit nonces have a negligible but nonzero collision probability.
+//! This prototype has no persistent nonce registry or browser entropy adapter.
 use crate::{envelope, framing};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,8 +25,8 @@ pub enum SealError {
     Envelope(envelope::Error),
 }
 
-/// Генерира нов nonce за всяко извикване; няма fallback при системна грешка.
-/// Това не генерира ключ и не прави временния PTE0 продуктов формат.
+/// Generate a fresh nonce for each call and fail if the OS entropy source fails.
+/// The caller supplies the key. PTE0 is an experimental format.
 pub fn seal(
     key: &[u8; 32],
     context: &envelope::Context,
@@ -37,7 +37,7 @@ pub fn seal(
     })
 }
 
-// Private seam: външен caller не може да подаде предвидим RNG на seal().
+// A private helper keeps callers from supplying a predictable RNG to seal().
 fn seal_from_entropy(
     key: &[u8; 32],
     context: &envelope::Context,

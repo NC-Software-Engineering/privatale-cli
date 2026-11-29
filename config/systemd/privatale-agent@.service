@@ -1,0 +1,7 @@
+[Unit]
+Description=PrivaTale agent for profile %i
+
+[Service]
+Type=exec
+LimitMEMLOCK=64M
+ExecStart=/usr/bin/env privatale --profile %i agent run

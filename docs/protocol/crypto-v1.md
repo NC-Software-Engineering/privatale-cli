@@ -60,11 +60,12 @@ Wrappers do not implement enrollment, key storage, sender trust or rotation.
 | Wrapper | Header and key | Associated data |
 | --- | --- | --- |
 | Device | `PTK1 || encapsulatedKey32`; RFC9180 Base HPKE X25519/HKDF-SHA256/ChaCha20Poly1305, info=`privatale/amk/device/hpke/v1\0 || C || deviceId || recipientPublicKey32` | `privatale/amk/device/aad/v1\0 || C || deviceId || recipientPublicKey32 || header` |
+| Chained device (AMK version ≥ 2) | `PTK2 || encapsulatedKey32`; RFC9180 **PSK-mode** HPKE X25519/HKDF-SHA256/ChaCha20Poly1305, info=`privatale/amk/device-psk/hpke/v1\0 || C || deviceId || recipientPublicKey32`, psk=HKDF-SHA256(IKM=AMK of version `amkVersion - 1`, no supplied salt, info=`privatale/amk/device-psk/key/v1\0 || C`), psk_id=`privatale/amk/previous-version/v1\0 || (amkVersion - 1):LE32` | `privatale/amk/device-psk/aad/v1\0 || C || deviceId || recipientPublicKey32 || header` |
 | Recovery | `PTR1 || nonce24`; HKDF-SHA256(IKM=random recovery secret32, no supplied salt, info=`privatale/amk/recovery/key/v1\0 || C`) | `privatale/amk/recovery/aad/v1\0 || C || header` |
 | Password | `PTW1 || salt16 || mKiB:LE32 || t:LE32 || p:LE32 || nonce24`; Argon2id v19 followed by HKDF-SHA256(no supplied salt, info=`privatale/amk/password/key/v1\0 || C`) | `privatale/amk/password/aad/v1\0 || C || header` |
 
-Encrypted plaintext/tag follow the header. Total lengths are exactly 308, 300
-and 328 bytes respectively. Recovery/password use XChaCha20-Poly1305; HPKE uses
+Encrypted plaintext/tag follow the header. Total lengths are exactly 308, 308,
+300 and 328 bytes respectively. Recovery/password use XChaCha20-Poly1305; HPKE uses
 its standard ChaCha20Poly1305 AEAD (not a home-grown HPKE construction).
 
 Password input is 1–1024 bytes of valid UTF-8, without normalization. Allowed
@@ -73,6 +74,9 @@ t3 is default, t4 is an explicit upgrade. Other tuples are rejected before KDF
 allocation. The caller-owned 64 MiB arena and intermediate output are wiped.
 Rewrapping returns a new envelope; it performs no server replacement and changes
 no recovery/device envelope. Base HPKE does **not** authenticate the sender.
+`PTK2` does, as far as a holder of the previous AMK version: the sync rules
+([sync-v1 §6.1](sync-v1.md#61-device-keys-and-amk-rotation-client-rules-key-01-key-07-conf-13))
+accept a version only from it.
 
 ## Streaming blobs
 

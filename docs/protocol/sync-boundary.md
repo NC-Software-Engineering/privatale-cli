@@ -1,19 +1,16 @@
-# Synchronization boundary (not implemented)
+# Synchronization boundary
 
-The intended service prefix is `/sync/v1`. No HTTP endpoint, request/response
-schema, transport client, durable queue or server is implemented in this import.
-`sync_item_v1` is a cryptographic envelope profile, not a sync implementation.
+The wire contract is [sync-v1.md](sync-v1.md): push/pull/checkpoint/snapshot/ack,
+devices, key envelopes and blobs, with typed errors, limits and retry rules.
+`sync_item_v1` remains the cryptographic envelope profile that every item
+carries; the server stores and orders those envelopes without opening them.
 
-Before implementing transport, publish a versioned wire contract covering:
-
-- Push/pull requests, bounded encrypted items, cursor/sequence representation,
-  retries, idempotency, ordering, cancellation and typed errors.
-- Authenticated ownership and device/key epochs; revocation and stale-client
-  behavior; snapshots and compaction without silently losing offline changes.
-- Inline versus blob references, authenticated metadata and full-stream commit.
-- Public synthetic fixtures and a self-contained mock/conformance runner. Private
-  server tests must consume the same contract, without exporting server code or
-  operational configuration.
+Public parts: the contract, synthetic wire examples
+([sync-v1-wire.json](../../test-vectors/sync-v1-wire.json)), the typed client,
+the in-memory reference server and the conformance scenarios
+(`crates/privatale-sync/src/sync_v1/`). The server implementation stays private
+and must pass the same scenarios; no server code or operational configuration
+is exported.
 
 The client must verify authenticated envelopes before applying content. A blob
 prefix is not a complete file: `Reader::finish` must succeed before a caller

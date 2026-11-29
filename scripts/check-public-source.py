@@ -20,9 +20,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+from vendor_integrity import verified_vendor_files
 
 ROOT = Path(__file__).resolve().parents[1]
 header = (ROOT / "scripts/license-header.txt").read_text()
+# Third-party files keep their own licenses, only after complete byte verification.
+vendor_files = verified_vendor_files(ROOT)
 files = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=ROOT).split(b"\0")
 failures = []
 for raw in sorted(set(files)):
@@ -34,9 +37,14 @@ for raw in sorted(set(files)):
         continue
     if path.is_symlink() or any(p in {".ai", ".pi", "ptapi", "ptapp", "ptweb", "target", "node_modules", "__pycache__"} for p in rel.parts):
         failures.append((str(rel), "forbidden-path")); continue
-    data = path.read_text()
+    try:
+        data = path.read_text()
+    except UnicodeDecodeError:
+        if rel not in vendor_files:
+            failures.append((str(rel), "unexpected-binary"))
+        continue
     source = path.suffix in {".rs", ".mjs", ".js", ".py", ".sh", ".html"}
-    if source:
+    if source and rel not in vendor_files:
         prefix = header
         if path.suffix in {".py", ".sh"}:
             prefix = "\n".join("#" + line[2:] for line in header.splitlines()) + "\n"
@@ -48,11 +56,11 @@ for raw in sorted(set(files)):
     for category, pattern in {
         "private-workstation-path": r"/(?:home|Users)/[A-Za-z][A-Za-z0-9_.-]+",
         "operational-endpoint": r"https?://[a-z0-9.-]+\.(?:azurewebsites\.net|mongo\.cosmos\.azure\.com|blob\.core\.windows\.net|internal)\b",
-        "private-plan-reference": r"\b(?:PLAN[1-5]|PRD[1-5])\b",
+        "private-plan-reference": r"\b(?:PLAN[1-5][A-Z]?|PRD[1-5])\b",
     }.items():
         if re.search(pattern, data, re.I):
             failures.append((str(rel), category))
-    if path.suffix == ".md":
+    if path.suffix == ".md" and rel not in vendor_files:
         for link in re.findall(r"\]\(([^)]+)\)", data):
             if not re.match(r"[a-z]+:|#", link) and not (path.parent / link.split("#")[0]).exists():
                 failures.append((str(rel), "broken-local-link"))

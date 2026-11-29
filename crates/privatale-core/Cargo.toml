@@ -22,7 +22,14 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+documents = ["dep:loro", "dep:pulldown-cmark"]
+native-store = ["documents", "dep:rusqlite"]
+
 [dependencies]
+loro = { version = "=1.17.1", default-features = false, optional = true }
+pulldown-cmark = { version = "=0.13.6", default-features = false, optional = true }
 hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x25519", "chacha"] }
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 rand_core = { version = "=0.10.1", default-features = false }
@@ -31,7 +38,16 @@ sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = { version = "=1.9.1", features = ["alloc"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled-sqlcipher"], optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"], optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 getrandom = { version = "=0.4.3", default-features = false }
 
 [lib]
@@ -50,7 +66,22 @@ crate-type = ["cdylib"]
 test = false
 
 [[example]]
+name = "android-media"
+path = "examples/android-media.rs"
+crate-type = ["cdylib"]
+test = false
+
+[[example]]
 name = "browser-v1"
 path = "examples/browser-v1.rs"
 crate-type = ["cdylib"]
 test = false
+
+[[example]]
+name = "documents-native"
+required-features = ["documents"]
+
+[[example]]
+name = "documents-wasm"
+crate-type = ["cdylib"]
+required-features = ["documents"]

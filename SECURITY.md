@@ -24,17 +24,29 @@ requires revocation/rotation by the owner; deleting a Git commit is insufficient
 
 - Network messages, file contents and host callbacks are untrusted. Crypto
   authenticates bytes; it does not authenticate a compromised UI or OS.
-- Base HPKE does not authenticate a sender. Enrollment/trust, replay/epoch
-  semantics, storage, revocation and sync authorization are not implemented.
+- Base HPKE does not authenticate a sender. Experimental local replay/epoch and
+  encrypted storage prototypes are described in `docs/architecture/p2-local-state.md`;
+  they do not implement production enrollment/trust, device revocation, server
+  sync authorization or complete product key management.
 - Stream prefixes must not be treated as completed files. The caller must wait
   for successful `finish` before committing a complete object.
 - Linux wrappers use fallible OS entropy; browser wrappers use Web Crypto.
   Deterministic fixture APIs are not safe defaults for application encryption.
 - Explicit zeroization does not guarantee erasure of compiler, library, JS GC,
-  OS swap, debugger or caller copies. No locked-memory agent exists yet.
+  OS swap, debugger or caller copies. The experimental Linux agent locks its
+  owned long-lived keys; this does not certify all transient heap copies.
 - CI uses synthetic data only. Raw scanner reports and browser profiles are not
   public artifacts. Dependency advisories are checked separately from vectors.
 
 See [byte profiles](docs/protocol/crypto-v1.md),
 [boundaries](docs/architecture/boundaries.md) and
 [verification](docs/security/verification.md).
+
+
+The experimental Linux `privatale` CLI has an independent local key agent,
+mandatory locked long-lived key pages, current-UID Unix IPC, explicit Secret
+Service/headless Argon2id selection and a separately protected restore marker.
+These do not constitute a hardware enclave, production OS/account enrollment,
+universal clone detection or complete transient-memory/backup erasure. Actual
+isolated backend/CLI tests and the precise limits are documented in
+[the local CLI architecture](docs/architecture/p3-linux-cli.md).

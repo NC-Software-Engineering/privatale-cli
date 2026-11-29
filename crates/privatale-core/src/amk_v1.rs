@@ -14,8 +14,11 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-//! Synthetic P1 AMK envelopes. Base HPKE does NOT authenticate a sender.
-//! No enrollment, persistence, rotation or password policy is implemented here.
+//! Synthetic P1 AMK envelopes. Base HPKE (`PTK1`) does NOT authenticate a
+//! sender. `PTK2` (AMK version 2 and later) is HPKE mode_psk with a PSK
+//! derived from the previous AMK version, so only a holder of that version can
+//! produce one (sync-v1 §6.1). No enrollment, persistence or password policy is
+//! implemented here.
 use crate::sync_item_v1::Error;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
@@ -24,8 +27,8 @@ use chacha20poly1305::{
 };
 use hkdf::Hkdf;
 use hpke::{
-    Deserializable, Kem, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
-    kem::X25519HkdfSha256,
+    Deserializable, Kem, OpModeR, OpModeS, PskBundle, Serializable, aead::ChaCha20Poly1305,
+    kdf::HkdfSha256, kem::X25519HkdfSha256,
 };
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -104,14 +107,16 @@ fn device_data(
     pk: &[u8; 32],
     header: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
-    let mut b = domain(
-        if header.is_some() {
-            "device/aad"
-        } else {
-            "device/hpke"
-        },
-        c,
-    )?;
+    labelled_device_data(("device/aad", "device/hpke"), c, device, pk, header)
+}
+fn labelled_device_data(
+    (aad, hpke): (&str, &str),
+    c: &Context,
+    device: &[u8; 16],
+    pk: &[u8; 32],
+    header: Option<&[u8]>,
+) -> Result<Vec<u8>, Error> {
+    let mut b = domain(if header.is_some() { aad } else { hpke }, c)?;
     b.extend(device);
     b.extend(pk);
     if let Some(h) = header {
@@ -171,6 +176,15 @@ pub fn fixture_device_seal(
     );
     Ok(h)
 }
+/// X25519 public key of a device private key (for envelope recipients).
+pub fn device_public_key(sk: &[u8; 32]) -> Result<[u8; 32], Error> {
+    let sk = <X as Kem>::PrivateKey::from_bytes(sk).map_err(|_| Error::InvalidContext)?;
+    Ok(X::sk_to_pk(&sk)
+        .to_bytes()
+        .as_slice()
+        .try_into()
+        .expect("32-byte X25519 key"))
+}
 pub fn device_open(
     c: &Context,
     device: &[u8; 16],
@@ -189,6 +203,86 @@ pub fn device_open(
     let mut ctx =
         hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, X>(&OpModeR::Base, &sk, &enc, &info)
             .map_err(|_| Error::Authentication)?;
+    let p = Zeroizing::new(
+        ctx.open(&envelope[36..], &aad)
+            .map_err(|_| Error::Authentication)?,
+    );
+    parse(&p)
+}
+const CHAINED: (&str, &str) = ("device-psk/aad", "device-psk/hpke");
+/// PSK and PSK id of a `PTK2` envelope: bound to the envelope context and to
+/// the previous AMK version, which the sender and the recipient both hold.
+fn chained_psk(c: &Context, previous: &[u8; 32]) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), Error> {
+    if c.amk_version < 2 {
+        return Err(Error::InvalidContext);
+    }
+    let psk = hkdf_key(previous, None, &domain("device-psk/key", c)?);
+    let mut id = b"privatale/amk/previous-version/v1\0".to_vec();
+    id.extend((c.amk_version - 1).to_le_bytes());
+    Ok((psk, id))
+}
+/// Deterministic public fixture interface ONLY. Normal callers use
+/// `chained_device_seal`.
+pub fn fixture_chained_device_seal(
+    c: &Context,
+    device: &[u8; 16],
+    pk: &[u8; 32],
+    amk: &[u8; 32],
+    previous: &[u8; 32],
+    ikm: &[u8; 32],
+) -> Result<Vec<u8>, Error> {
+    let info = labelled_device_data(CHAINED, c, device, pk, None)?;
+    let pkx = <X as Kem>::PublicKey::from_bytes(pk).map_err(|_| Error::InvalidContext)?;
+    let (psk, id) = chained_psk(c, previous)?;
+    let bundle = PskBundle::new(&*psk, &id).map_err(|_| Error::InvalidContext)?;
+    let mut rng = Coins {
+        bytes: Zeroizing::new(*ikm),
+        used: false,
+    };
+    let (enc, mut ctx) = hpke::setup_sender_with_rng::<ChaCha20Poly1305, HkdfSha256, X>(
+        &OpModeS::Psk(bundle),
+        &pkx,
+        &info,
+        &mut rng,
+    )
+    .map_err(|_| Error::Authentication)?;
+    let mut h = b"PTK2".to_vec();
+    h.extend(enc.to_bytes());
+    let aad = labelled_device_data(CHAINED, c, device, pk, Some(&h))?;
+    h.extend(
+        ctx.seal(&plaintext(amk), &aad)
+            .map_err(|_| Error::Authentication)?,
+    );
+    Ok(h)
+}
+/// Open a `PTK2` envelope of AMK version `c.amk_version` with this device's
+/// private key and the AMK of the previous version. A forged envelope (one
+/// made without that AMK) fails here.
+pub fn chained_device_open(
+    c: &Context,
+    device: &[u8; 16],
+    sk: &[u8; 32],
+    envelope: &[u8],
+    previous: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, Error> {
+    if envelope.len() != 308 || &envelope[..4] != b"PTK2" {
+        return Err(Error::InvalidEnvelope);
+    }
+    let sk = <X as Kem>::PrivateKey::from_bytes(sk).map_err(|_| Error::InvalidContext)?;
+    let pk: [u8; 32] = X::sk_to_pk(&sk).to_bytes().as_slice().try_into().unwrap();
+    let info = labelled_device_data(CHAINED, c, device, &pk, None)?;
+    let aad = labelled_device_data(CHAINED, c, device, &pk, Some(&envelope[..36]))?;
+    let (psk, id) = chained_psk(c, previous)?;
+    let bundle = PskBundle::new(&*psk, &id).map_err(|_| Error::InvalidContext)?;
+    let enc = <X as Kem>::EncappedKey::from_bytes(&envelope[4..36])
+        .map_err(|_| Error::InvalidEnvelope)?;
+    let mut ctx = hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, X>(
+        &OpModeR::Psk(bundle),
+        &sk,
+        &enc,
+        &info,
+    )
+    .map_err(|_| Error::Authentication)?;
     let p = Zeroizing::new(
         ctx.open(&envelope[36..], &aad)
             .map_err(|_| Error::Authentication)?,
@@ -319,6 +413,18 @@ pub fn device_seal(
     fixture_device_seal(c, device, pk, amk, &coins)
 }
 #[cfg(target_os = "linux")]
+pub fn chained_device_seal(
+    c: &Context,
+    device: &[u8; 16],
+    pk: &[u8; 32],
+    amk: &[u8; 32],
+    previous: &[u8; 32],
+) -> Result<Vec<u8>, Error> {
+    c.bytes()?;
+    let coins = fresh::<32>(&mut os_fill)?;
+    fixture_chained_device_seal(c, device, pk, amk, previous, &coins)
+}
+#[cfg(target_os = "linux")]
 pub fn recovery_seal(c: &Context, secret: &[u8; 32], amk: &[u8; 32]) -> Result<Vec<u8>, Error> {
     recovery_with_entropy(c, secret, amk, &mut os_fill)
 }
@@ -357,6 +463,43 @@ fn password_with_entropy(
     let nonce = fresh::<24>(fill)?;
     fixture_password_seal(c, password, amk, &salt, &nonce, t)
 }
+/// RFC 9180 PTP1 transport; callers construct the canonical context per device-takeover-v1.
+#[cfg(target_os = "linux")]
+pub fn p16_seal(pk: &[u8; 32], context: &[u8], proof: &[u8; 32]) -> Result<Vec<u8>, Error> {
+    let info = [b"privatale/p16/proof/v1\0".as_slice(), context].concat();
+    let pk = <X as Kem>::PublicKey::from_bytes(pk).map_err(|_| Error::InvalidContext)?;
+    let mut rng = Coins {
+        bytes: fresh::<32>(&mut os_fill)?,
+        used: false,
+    };
+    let (enc, mut ctx) = hpke::setup_sender_with_rng::<ChaCha20Poly1305, HkdfSha256, X>(
+        &OpModeS::Base,
+        &pk,
+        &info,
+        &mut rng,
+    )
+    .map_err(|_| Error::Authentication)?;
+    let mut frame = b"PTP1".to_vec();
+    frame.extend(enc.to_bytes());
+    frame.extend(ctx.seal(proof, &frame).map_err(|_| Error::Authentication)?);
+    Ok(frame)
+}
+pub fn p16_open(sk: &[u8; 32], context: &[u8], frame: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if frame.len() != 84 || &frame[..4] != b"PTP1" {
+        return Err(Error::InvalidEnvelope);
+    }
+    let info = [b"privatale/p16/proof/v1\0".as_slice(), context].concat();
+    let sk = <X as Kem>::PrivateKey::from_bytes(sk).map_err(|_| Error::InvalidContext)?;
+    let enc =
+        <X as Kem>::EncappedKey::from_bytes(&frame[4..36]).map_err(|_| Error::InvalidEnvelope)?;
+    let mut ctx =
+        hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, X>(&OpModeR::Base, &sk, &enc, &info)
+            .map_err(|_| Error::Authentication)?;
+    ctx.open(&frame[36..], &frame[..36])
+        .map(Zeroizing::new)
+        .map_err(|_| Error::Authentication)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,5 +534,42 @@ mod tests {
         };
         assert!(password_with_entropy(&c, b"pass", &[2; 32], false, &mut fail_second).is_err());
         assert_eq!(calls, 2);
+    }
+    #[test]
+    fn chained_envelopes_need_the_previous_amk() {
+        let sk = [3u8; 32];
+        let pk = device_public_key(&sk).unwrap();
+        let (dev, amk, previous) = ([4; 16], [5; 32], [6; 32]);
+        let c = Context {
+            owner_id: [1; 16],
+            envelope_id: [2; 16],
+            amk_version: 2,
+            format_version: 1,
+        };
+        let e = fixture_chained_device_seal(&c, &dev, &pk, &amk, &previous, &[7; 32]).unwrap();
+        assert_eq!(e.len(), 308);
+        assert_eq!(
+            *chained_device_open(&c, &dev, &sk, &e, &previous).unwrap(),
+            amk
+        );
+        // Without the previous AMK nothing opens: a wrong one, or a Base-mode
+        // envelope relabelled as PTK2 (what a server can make from public data).
+        assert!(chained_device_open(&c, &dev, &sk, &e, &[9; 32]).is_err());
+        let mut forged = fixture_device_seal(&c, &dev, &pk, &amk, &[7; 32]).unwrap();
+        assert!(chained_device_open(&c, &dev, &sk, &forged, &previous).is_err());
+        forged[..4].copy_from_slice(b"PTK2");
+        assert!(chained_device_open(&c, &dev, &sk, &forged, &previous).is_err());
+        assert!(device_open(&c, &dev, &sk, &e).is_err());
+        // Bound to version, envelope id and recipient.
+        let mut other = c.clone();
+        other.amk_version = 3;
+        assert!(chained_device_open(&other, &dev, &sk, &e, &previous).is_err());
+        other = c.clone();
+        other.envelope_id = [8; 16];
+        assert!(chained_device_open(&other, &dev, &sk, &e, &previous).is_err());
+        assert!(chained_device_open(&c, &[9; 16], &sk, &e, &previous).is_err());
+        let mut v1 = c.clone();
+        v1.amk_version = 1;
+        assert!(fixture_chained_device_seal(&v1, &dev, &pk, &amk, &previous, &[7; 32]).is_err());
     }
 }

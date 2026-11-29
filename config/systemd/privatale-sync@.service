@@ -1,0 +1,6 @@
+[Unit]
+Description=Run scheduled PrivaTale exchange for profile %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env privatale --profile %i sync --scheduled

@@ -14,8 +14,8 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-//! Самостоятелен harness: същите assertions като native интеграционния тест.
-//! Panic във WASM става trap и Node runner-ът отчита провал, не PASS.
+//! Standalone harness with the same assertions as the native integration test.
+//! A WASM panic traps and the Node runner reports a failure.
 
 #[path = "../tests/framing.rs"]
 mod cases;

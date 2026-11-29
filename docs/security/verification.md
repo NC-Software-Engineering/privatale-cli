@@ -1,10 +1,11 @@
 # Verification and reproducibility
 
-The initial workspace preserves the existing cryptographic behavior while
-splitting library and command. The command remains `privatale-prototype`.
-All eight CSV/JSON vector files retain their original bytes. All 42 external
-Cargo.lock package records remain unchanged. Workspace package records and
-imports/fixture paths are the intentional structural changes.
+At the initial split on 2026-11-11, the workspace preserved the existing
+cryptographic behavior while splitting library and command. The command remained
+`privatale-prototype`. All eight CSV/JSON vector files retained their original
+bytes, and all 42 external Cargo.lock package records were unchanged. Workspace
+package records and imports/fixture paths were the intentional structural changes.
+This is a historical split observation, not the current dependency inventory.
 
 Local reference environment: Linux x86_64, Rust/Cargo 1.99.1, Node 25.2.1,
 Python 3.13.7, cryptography 43.0.0, libsodium 1.0.18 (distribution package
@@ -36,7 +37,21 @@ personal data or undisclosed secrets.
 
 Audit/deny tools are pinned in `scripts/tools.json`. Advisory results require
 successful database refresh and are separate from crypto test evidence. A green
-test suite never overrides an advisory failure. CI does not publish packages,
+test suite never overrides an advisory failure.
+
+The optional Linux storage dependency is pinned to `rusqlite 0.42.0`, using
+`libsqlite3-sys 0.40.0` and `sqlcipher-src 420.0.0` (SQLCipher 4.20.0 / SQLite
+3.54.1), replacing the bundle affected by RUSTSEC-2026-0502. The dependency probe
+checks the actual linked cipher and SQLite versions as well as encrypted
+transaction/reopen behavior. Run `bash scripts/check-p2-dependencies.sh` in
+addition to P1/browser and audit/deny checks. These probes do not implement or
+prove a document API, persistent outbox/cursor schema or process-crash recovery.
+The separate `bash scripts/check-p2.sh` now also runs the implemented experimental
+document/store and real child-process crash tests; P1/oracle, browser, audit and
+deny commands remain separate mandatory checks. Their [scope and limitations](../architecture/p2-local-state.md)
+do not amount to full storage/sync conformance or power-loss certification.
+
+CI does not publish packages,
 deploy a service, receive production secrets or upload raw evidence. Required
 checks, branch rules and private vulnerability reporting are repository-admin
 settings to verify before the first approved code push.
@@ -52,3 +67,24 @@ audit and cargo-deny passed after database refresh. Six isolated scanner cases
 covered official-vector acceptance, staged-byte inspection, historical deleted
 credentials and rejection of a modified vector. These observations use only
 synthetic data and do not establish production readiness or hosted CI success.
+
+
+## Local Linux CLI and real OS-backend isolation
+
+`bash scripts/check-p3.sh` adds the new CLI agent's unit tests, actual headless
+frontend/agent CRUD/editor/restore/timeout/slowloris/crash lifecycle and an actual
+Secret Service run. Install the pinned test-only provider as CONTRIBUTING.md
+specifies. Its broker is compiled from `busd 0.7.0` with the workspace Cargo.lock
+(including bytes1.12.1), not the standalone upstream CLI lock with the known
+bytes advisory. The latter was rejected/uninstalled, not ignored or suppressed.
+The root graph and separate provider lock are audited independently.
+
+Tests create/delete only their own synthetic `/tmp/privatale-p3-*` and
+`/dev/shm/privatale-p3-*` profiles/runtime files, start/stop only their own agents,
+and use a private Unix bus, temporary HOME/XDG data and synthetic keyring.
+No sudo, system-service edits, live keyring, network account or real journals are
+required. Credential tests use actual kernel peer UID plus a negative UID policy
+unit seam; they do not claim a real second-user test under elevated privileges.
+Locked key pages' kernel flags, explicit wipe and fail-closed zero-memlock case
+are exercised in isolated test processes. This is not memory-erasure certification.
+Failed/stale/interrupted external edits must not be mislabeled successful commits.

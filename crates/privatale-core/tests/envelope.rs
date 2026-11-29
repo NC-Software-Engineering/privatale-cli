@@ -125,7 +125,7 @@ pub fn envelope_roundtrip_and_context_bytes() {
         .enumerate()
     {
         let payload = vec![0x80; len];
-        let nonce = [i as u8; 24]; // само синтетичен fixture; уникален за всеки случай.
+        let nonce = [i as u8; 24]; // Only a synthetic fixture, unique for each case.
         let sealed = envelope::seal_with_nonce(&[1; 32], &nonce, &ctx, &payload).unwrap();
         assert_eq!(sealed.len(), framing::encode(&payload).unwrap().len() + 44);
         assert_eq!(envelope::open(&[1; 32], &ctx, &sealed).unwrap(), payload);
@@ -196,7 +196,7 @@ pub fn authenticated_invalid_frame_is_rejected() {
         envelope::open(&key, &ctx, &sealed),
         Err(Error::Frame(framing::FrameError::InvalidPadding))
     );
-    // Повреден tag не стига до parser-а, дори plaintext-ът вече е невалиден.
+    // A corrupted tag fails before parsing, even when the plaintext is already invalid.
     *sealed.last_mut().unwrap() ^= 1;
     assert_eq!(
         envelope::open(&key, &ctx, &sealed),

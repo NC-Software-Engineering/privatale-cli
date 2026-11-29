@@ -1,0 +1,1493 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 NC Software Engineering
+#
+# This file is part of privatale-cli.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, version 3.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+"""Synthetic two-profile CLI scenario. Report only fixed stage names."""
+
+from contextlib import ExitStack, closing
+from functools import partial
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+from urllib.parse import parse_qs, urlsplit
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("host check failed")
+
+
+def stop(child):
+    child.terminate()
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+    for stream in (child.stdin, child.stdout):
+        if stream is not None:
+            stream.close()
+
+
+def tls_files(root):
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=root, check=True, timeout=15,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    for name in ("ca", "other"):
+        openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-nodes", "-days", "1", "-subj", f"/CN=B32 fixture {name}",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-keyout", f"{name}.key", "-out", f"{name}.pem")
+    openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+            "-subj", "/CN=127.0.0.1", "-keyout", "leaf.key", "-out", "leaf.csr")
+    (root / "leaf.ext").write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
+    openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-CAcreateserial", "-days", "1", "-extfile", "leaf.ext", "-out", "leaf.pem")
+
+
+class Host(HTTPServer):
+    v2 = False
+    finance = False
+    refuse_media_confirmation = False
+
+    def handle_error(self, request, client_address):
+        self.failed = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def exchange(self):
+        host = self.server
+        path = self.path.partition("?")[0]
+        token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+        if getattr(host, "hold_round", None) is not None:
+            arrived, resume = host.hold_round
+            host.hold_round = None
+            arrived.set()
+            require(resume.wait(8))
+        host.paths.append(path)
+        host.methods.append(self.command)
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if path == "/sync/v1/pull" and getattr(host,"pull_error",0):
+            status, response = host.pull_error, b'{"error":"invalid_request"}'
+        elif host.refuse_media_confirmation and path.startswith("/blobs/v2/") and path.endswith("/commit"):
+            status, response = 503, b'{"error":"contention"}'
+        elif host.fail_blob_read and self.command == "GET" and path.startswith("/blobs/v2/"):
+            status, response = 503, b"{}"
+        elif host.fail_stream_list and path == "/sync/v2/streams":
+            status, response = 503, b"{}"
+        elif not host.v2 and path.startswith(("/sync/v2/", "/blobs/v2/")):
+            status, response = 404, b"{}"
+        else:
+            host.bridge.stdin.write(json.dumps([self.command, self.path, token, list(body)]) + "\n")
+            host.bridge.stdin.flush()
+            status, payload = json.loads(host.bridge.stdout.readline())
+            response = bytes(payload)
+            if (host.crash_before_pull_reply is not None and token == host.b_token
+                    and path.startswith("/sync/v2/") and path.endswith("/pull")
+                    and status == 200 and json.loads(response)["items"]):
+                host.crash_before_pull_reply.kill()
+                host.crash_before_pull_reply = None
+                return
+            if host.finance and status == 200 and path.startswith("/sync/v2/") and path.endswith("/push"):
+                items = json.loads(body)["items"]
+                host.max_wire = max(host.max_wire, *(len(json.dumps(it, separators=(",", ":")).encode()) for it in items))
+                host.fin_results.extend(json.loads(response)["results"])
+                if host.crash_after_push is not None:
+                    host.crash_after_push.kill()
+                    host.crash_after_push = None
+                    return
+            if self.command == "POST" and path == "/sync/v1/snapshot" and status == 200 and host.watch_initial:
+                reply = json.loads(response)
+                host.initial_replies.append((reply["itemId"], reply["seq"], reply["status"]))
+                if len(host.initial_replies) == 1:
+                    status, response = 503, b'{"error":"contention"}'
+            if host.lose_confirm and self.command == "PUT" and path == "/keys/v1/envelopes" and status == 204:
+                host.lose_confirm = False
+                status, response = 503, b'{"error":"contention"}'
+        if status == 200 and self.command == "GET" and path.endswith("/pull") and token == host.b_token:
+            ids = [item["docId"].replace("-", "") for item in json.loads(response)["items"]]
+            host.b_pulls.append((path, ids))
+        if token != host.b_token and path.startswith("/sync/v2/"):
+            if status == 410 and path.endswith("/pull"):
+                since = int(parse_qs(urlsplit(self.path).query)["since"][0])
+                error = json.loads(response)
+                host.expired.append((path, since, error["error"], error["minSeq"]))
+            elif status == 200 and path.endswith("/checkpoint"):
+                page = json.loads(response)
+                ids = [item["docId"].replace("-", "") for item in page["snapshots"]]
+                host.checkpoints.append((path, page["covers"], ids))
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+
+    do_GET = do_POST = do_PUT = do_DELETE = exchange
+
+
+class FinanceHandler(Handler):
+    protocol_version = "HTTP/1.1"
+
+
+def queue(root, profile):
+    mailbox = root / profile / "data" / profile / "modules/test-record/mailbox.db"
+    with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
+        return [doc.hex() for (doc,) in db.execute("SELECT doc FROM outbox")]
+
+
+def pending_state(root, profile):
+    mailbox = root / profile / "data" / profile / "modules/test-record/mailbox.db"
+    with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
+        return (db.execute("SELECT item, doc, ciphertext FROM outbox ORDER BY item").fetchall(),
+                db.execute("SELECT floor FROM transport WHERE id=1").fetchone())
+
+
+def scenario(root, stack, cli, bridge_path, stage, legacy=None):
+    selection = legacy == "--selection"
+    stale_module = legacy == "--stale-module"
+    three = legacy == "--three-modules"
+    throttle = legacy == "--throttle"
+    timer = legacy == "--schedule"
+    doctor = legacy == "--doctor"
+    memlock = legacy == "--memlock"
+    search = legacy == "--search"
+    integration = legacy == "--integration"
+    standalone = legacy == "--privatecon"
+    relations = legacy == "--contact-links" or standalone
+    contacts = legacy == "--contacts" or relations
+    finance = legacy in ("--finance", "--finance-bench")
+    bench = legacy == "--finance-bench"
+    calendar = legacy == "--calendar"
+    link = legacy == "--link"
+    replay = legacy == "--confirm-retry"
+    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
+        legacy = None
+    stage("isolated TLS host and agents")
+    tls_files(root)
+    tokens = {p: secrets.token_hex(24) for p in ("a", "b")}
+    if integration:
+        tokens["work"] = secrets.token_hex(24)
+    for p, token in tokens.items():
+        (root / f"{p}.token").write_text(token)
+    quota_file = root / "test-quota"
+    bridge_env = {}
+    if legacy:
+        quota_file.write_text(str(64 * 1024 * 1024))
+        bridge_env["B32_TEST_QUOTA_FILE"] = str(quota_file)
+    bridge = subprocess.Popen([bridge_path, root / "a.token", root / "b.token",
+                               *(["--other-owner",root/"work.token"] if integration else [])],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, env=bridge_env)
+    stack.callback(stop, bridge)
+    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts or integration or memlock or timer or throttle else Handler))
+    host.bridge, host.b_token, host.b_pulls, host.failed = bridge, tokens["b"], [], False
+    host.expired, host.checkpoints = [], []
+    host.paths = []
+    host.methods = []
+    host.crash_before_pull_reply = None
+    host.finance = finance
+    host.fin_results = []
+    host.max_wire = 0
+    host.crash_after_push = None
+    host.watch_initial = False
+    host.initial_replies = []
+    host.lose_confirm = replay
+    host.fail_blob_read = False
+    host.fail_stream_list = False
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(root / "leaf.pem", root / "leaf.key")
+    host.socket = tls.wrap_socket(host.socket, server_side=True)
+    def serve():
+        thread = threading.Thread(target=host.serve_forever)
+        thread.start()
+        stack.callback(thread.join)
+        stack.callback(host.shutdown)
+
+    if not link:
+        serve()
+
+    for dirname in ("home", "config", "cache", "tmp"):
+        (root / dirname).mkdir(mode=0o700)
+    # Do not inherit production credentials, proxy settings or the user's XDG paths.
+    env = {"PATH": os.defpath, "HOME": str(root / "home"),
+           "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache"),
+           "TMPDIR": str(root / "tmp"), "RUST_MIN_STACK": "262144"}
+    commands = {}
+    for p in tokens:
+        dirs = [root / p / name for name in ("data", "keys", "run")]
+        for directory in dirs:
+            directory.mkdir(parents=True, mode=0o700)
+        commands[p] = [legacy if legacy and p == "b" else cli, "--profile", p, "--data-dir", dirs[0], "--key-dir", dirs[1],
+                       "--runtime-dir", dirs[2]]
+
+    run = partial(subprocess.run, env=env, cwd=root, stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE, timeout=60)
+
+    def pv(profile, *args, stdin=b"", error=None, expect_upgrade_warning=None):
+        result = run([*commands[profile], *args], input=stdin, timeout=600 if bench else 60)
+        if expect_upgrade_warning is not None:
+            label = args[args.index("--module") + 1] if "--module" in args else "test-record"
+            warning = f"update all devices that use {label}.".encode()
+            require((warning in result.stderr) == expect_upgrade_warning)
+        if error is None:
+            if finance and result.returncode:
+                codes = re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)
+                operation = next((arg for arg in args if arg in ("sync","get","add","balance","enable","disable","modules-release","show","account","transfer","resolve","correct")), "cli")
+                stage(f"financial {profile} {operation} " + ",".join(code.decode() for code in codes))
+            require(result.returncode == 0)
+        else:
+            require(result.returncode != 0 and error in result.stderr.splitlines())
+        return result.stdout
+
+    # Start the foreground agents ourselves so cleanup can reap exactly those children.
+    def start_agent(p, timeout=900):
+        child = subprocess.Popen([*commands[p], "agent", "run", "--timeout-seconds", str(timeout)],
+                                 env=env, cwd=root, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stack.callback(stop, child)
+        deadline = time.monotonic() + 5
+        while run([*commands[p], "status"]).returncode:
+            require(child.poll() is None and time.monotonic() < deadline)
+            time.sleep(0.025)
+
+        return child
+
+    agents = {p: start_agent(p) for p in tokens}
+
+    def account(p, action, ca="ca.pem"):
+        return ("account", action, "--headless", "--password-stdin",
+                "--server", f"https://127.0.0.1:{host.server_port}",
+                "--ca", root / ca, "--token-file", root / f"{p}.token")
+
+    password = secrets.token_hex(24).encode() + b"\n"
+    if doctor:
+        stage("offline doctor with absent, locked and open profile")
+        unused = root / "unused"
+        args = [cli, "--profile", "absent", "--data-dir", unused/"data",
+                "--key-dir", unused/"keys", "--runtime-dir", unused/"run", "doctor"]
+        result = run(args)
+        require(result.returncode == 0 and not unused.exists())
+        absent = json.loads(result.stdout)
+        require(absent["profile"] == "E_PATH" and absent["journalQueued"] is None)
+        pv("a","profile","init","--headless","--password-stdin",stdin=password)
+        def report(*args):
+            return json.loads(pv("a","doctor",*args))
+        locked = report("--log")
+        require(locked["agent"]=="locked" and locked["keyStore"]=="headless"
+                and locked["journalQueued"] is None and locked["log"]=="skipped")
+        pv("a","unlock","--password-stdin",stdin=password)
+        row = report()
+        require(row["sqlcipher"]=="ok" and row["schema"]=="ok" and row["journalQueued"]==0)
+        pv("a","doctor","--preview",error=b"E_NOT_FOUND")
+        require(report("--log")["log"]=="saved")
+        raw,digest=pv("a","doctor","--preview").splitlines()
+        require(all(set(phase)=={"phase","durationMs","code"} for phase in json.loads(raw)))
+        export=root/"report.json"
+        pv("a","doctor","--export",export,"--confirm","wrong",error=b"E_STALE_REVISION")
+        require(not export.exists())
+        pv("a","doctor","--export",export,"--confirm",digest.decode())
+        require(export.read_bytes()==raw)
+        pv("a","doctor","--export",export,"--confirm",digest.decode(),error=b"E_EXISTS")
+        pv("a","lock")
+        pv("a","doctor","--preview",error=b"E_LOCKED")
+        os.chmod(root/"a"/"keys",0o755)
+        permissions=report()
+        require(permissions["vaultDirectory"]=="E_PERMISSIONS" and any("0700" in h for h in permissions["hints"]))
+        require(not host.paths)
+        os.chmod(root/"a"/"keys",0o700)
+        vault=root/"a"/"keys"/"a.json"
+        os.chmod(vault,0o644)
+        require(report()["vaultFile"]=="E_PERMISSIONS")
+        os.chmod(vault,0o600)
+        stop(agents["a"])
+        missing_agent=report()
+        require(missing_agent["agent"]=="E_AGENT_UNAVAILABLE" and missing_agent["hints"])
+        return
+    if search:
+        stage("offline FTS5 search with a locked profile, updates and deletion")
+        pv("a","profile","init","--headless","--password-stdin",stdin=password)
+        pv("a","unlock","--password-stdin",stdin=password)
+        doc=pv("a","add","--date","2026-11-25",stdin=b"synthetic old phrase").decode().strip()
+        def hits(text):
+            return json.loads(pv("a","--json","search",stdin=text.encode()))["ids"]
+        require(hits("old phrase")==[doc])
+        agents["a"].kill()
+        agents["a"].wait(timeout=5)
+        agents["a"]=start_agent("a")
+        pv("a","search",stdin=b"old",error=b"E_LOCKED")
+        pv("a","unlock","--password-stdin",stdin=password)
+        require(hits("old")==[doc])
+        editor=root/"write-edit.sh"
+        editor.write_text('printf %s "new term" > "$1"\n')
+        require(run([*commands["a"],"edit",doc],env=dict(env,VISUAL="/bin/sh "+str(editor))).returncode==0)
+        require(hits("old")==[] and hits("new term")==[doc])
+        pv("a","rm",doc)
+        require(hits("new term")==[])
+        pv("a","purge",doc,"--yes")
+        require(hits("new term")==[] and not host.paths)
+        return
+    if calendar:
+        stage("calendar across restart and 10,001 same-day records")
+        pv("a", "profile", "init", "--headless", "--password-stdin", stdin=password)
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        ids = set()
+        for _ in range(10001):
+            row = json.loads(pv("a", "add", "--json", "--tag", "sample", "--date", "2026-11-10", stdin=b"Synthetic"))
+            require(row["saved"] == "local")
+            ids.add(row["id"])
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        args = ["list", "--json", "--fields", "id,date", "--since", "2026-11-10",
+                "--until", "2026-11-10", "--tag", "sample", "--limit", "1000"]
+        seen = []
+        cursor = []
+        while True:
+            page = json.loads(pv("a", *args, *cursor))
+            require(all(set(row) == {"id","date"} and row["date"] == "2026-11-10" for row in page["items"]))
+            seen.extend(row["id"] for row in page["items"])
+            if page["nextCursor"] is None:
+                break
+            require(len(page["items"]) == 1000)
+            cursor = ["--cursor", page["nextCursor"]]
+        require(len(ids) == 10001 and seen == sorted(ids))
+        require(not host.paths)
+        return
+    if link:
+        stage("link offline journal and photo to a new vault")
+        host.v2 = True
+        def enroll(p, existing=False, code=b""):
+            args = list(account(p, "link"))
+            args.remove("--headless")
+            if existing:
+                args.extend(["--existing", "--code-stdin"])
+            return pv(p, *args, stdin=password + code)
+        def confirm(p, code, error=None):
+            return pv(p, "account", "link-confirm", "--password-stdin", "--code-stdin", stdin=password+code, error=error)
+        for p in ("a","b"):
+            pv(p,"profile","init","--headless","--password-stdin",stdin=password)
+            pv(p,"unlock","--password-stdin",stdin=password)
+        doc = pv("a","add","--date","2026-11-25",stdin=b"offline text").decode().strip()
+        # A valid synthetic grayscale PNG large enough to exercise the file path.
+        def chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        pixels = (b"\0" + bytes(range(256))) * 512
+        photo = root / "photo.png"
+        photo.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 256, 512, 8, 0, 0, 0, 0))
+                          + chunk(b"IDAT", zlib.compress(pixels, level=0)) + chunk(b"IEND", b""))
+        aid = pv("a","attachment","add",doc,photo,"--mime","image/png").decode().strip()
+        stop(agents["a"])
+        serve()
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        page = json.loads(pv("a", "list", "--json", "--fields", "id,date",
+                             "--since", "2026-11-25", "--until", "2026-11-25"))
+        require(page["items"] == [{"id": doc, "date": "2026-11-25"}])
+        require(pv("a", "show", doc).strip() == b"offline text")
+        recovered = root / "offline.png"
+        pv("a", "attachment", "get", doc, aid, "--out", recovered)
+        require(recovered.read_bytes() == photo.read_bytes())
+        require(pv("a", "sync", "--scheduled").strip() == b"waiting")
+        require(not host.paths)
+        before = json.loads(pv("a","list"))[0]
+        vault = root / "a" / "keys" / "a.json"
+        offline_selector = vault.read_bytes()
+        mark = len(host.paths)
+        code = enroll("a")
+        require(host.paths[mark:] == ["/keys/v1/enrollment"])
+        wrong = (b"0" if code[:1]!=b"0" else b"1")+code[1:]
+        confirm("a", wrong, error=b"E_RECOVERY_CODE")
+        host.lose_confirm = True
+        confirm("a", code, error=b"E_SYNC_UNAVAILABLE")
+        require(not host.lose_confirm)
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a","unlock","--password-stdin",stdin=password)
+        require(json.loads(pv("a","list"))[0] == before)
+        pv("a","attachment","get",doc,aid,"--out",root/"before.png")
+        require((root/"before.png").read_bytes()==photo.read_bytes())
+        require(confirm("a", code).strip()==b"linked")
+        # Reconstruct the two durable outcomes of atomic replacement in this synthetic profile.
+        agents["a"].kill()
+        agents["a"].wait(timeout=5)
+        require("activeGeneration" in json.loads(vault.read_bytes()))
+        vault.write_bytes(offline_selector)
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        require(json.loads(pv("a","list"))[0] == before)
+        require(confirm("a", code).strip()==b"linked")
+        agents["a"].kill()
+        agents["a"].wait(timeout=5)
+        agents["a"] = start_agent("a")
+        require(confirm("a", code).strip()==b"linked")
+        pv("a","unlock","--password-stdin",stdin=password)
+        require(json.loads(pv("a","list"))[0] == before)
+        pv("a","attachment","get",doc,aid,"--out",root/"after.png")
+        require((root/"after.png").read_bytes()==photo.read_bytes())
+        mark = len(host.paths)
+        pv("a","sync")
+        require(not any(path.startswith(("/sync/","/blobs/")) for path in host.paths[mark:]))
+        stage("select journal and send one initial snapshot")
+        pv("a","journal-enable")
+        host.watch_initial = True
+        pv("a", "sync", error=b"E_SYNC_UNAVAILABLE")
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "sync")
+        host.watch_initial = False
+        first, retried = host.initial_replies
+        require(first[:2] == retried[:2] and first[2] == "stored" and retried[2] == "duplicate")
+        require(host.paths[mark:].count("/sync/v1/snapshot") == 2 and "/sync/v1/push" not in host.paths[mark:])
+        stage("link another offline profile to the initialized vault")
+        second = pv("b","add","--date","2026-11-26",stdin=b"second text").decode().strip()
+        args = list(account("b","link"))
+        args.remove("--headless")
+        mark=len(host.paths)
+        pv("b",*args,"--existing","--code-stdin",stdin=password+wrong,error=b"E_RECOVERY_CODE")
+        require(host.paths[mark:]==["/keys/v1/enrollment"])
+        require(enroll("b", True, code).strip()==b"prepared")
+        confirm("b",code)
+        pv("b","unlock","--password-stdin",stdin=password)
+        pv("b","journal-enable")
+        pv("b","sync")
+        require(b"offline text" in pv("b","show",doc))
+        pv("b","attachment","get",doc,aid,"--out",root/"second.png")
+        require((root/"second.png").read_bytes()==photo.read_bytes())
+        pv("a","sync")
+        require(b"second text" in pv("a","show",second))
+        require(not host.failed)
+        return
+    stage("profile A enrollment and confirmation")
+    code = pv("a", *account("a", "create"), stdin=password)
+    pv("a", "unlock", "--password-stdin", stdin=password)
+    if replay:
+        pv("a", "account", "confirm", "--code-stdin", stdin=code, error=b"E_SYNC_UNAVAILABLE")
+        require(not host.lose_confirm)
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+    pv("a", "account", "confirm", "--code-stdin", stdin=code)
+    stage("CA validation with unrelated root")
+    pv("b", *account("b", "join", "other.pem"), "--code-stdin",
+       stdin=password + code, error=b"E_SYNC_TLS")
+    stage("profile B enrollment with trusted root")
+    pv("b", *account("b", "join"), "--code-stdin", stdin=password + code)
+    pv("b", "unlock", "--password-stdin", stdin=password)
+
+    def record_id(p, *args, **kwargs):
+        result = pv(p, *args, **kwargs).decode().strip()
+        require(re.fullmatch(r"[0-9a-f]{32}", result) is not None)
+        return result
+
+    def journal(p, ids):
+        require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
+
+    if throttle:
+        stage("bounded scheduled retry after controlled HTTP 429")
+        records = {}
+        for i in range(24):
+            body = f"synthetic throttle {i}".encode()
+            records[record_id("a", "add", "--date", "2026-01-01", stdin=body)] = body
+        require(len(records) == 24)
+        pv("a", "sync")
+        host.b_pulls.clear()
+        start = time.monotonic()
+        mark = len(host.paths)
+        host.pull_error = 429
+        pv("b", "sync", "--scheduled", error=b"E_SYNC_UNAVAILABLE")
+        attempts = host.paths[mark:].count("/sync/v1/pull")
+        require(attempts == 1)
+        journal("b", [])
+        host.pull_error = 0
+        mark = len(host.paths)
+        pv("b", "sync", "--scheduled")
+        require("/sync/v1/pull" not in host.paths[mark:])
+        while not host.b_pulls:
+            require(time.monotonic() - start < 100)
+            time.sleep(2)
+            pv("b", "sync", "--scheduled")
+        elapsed = time.monotonic() - start
+        recovery_paths = host.paths[mark:]
+        require(recovery_paths.count("/sync/v1/pull") == 1)
+        require(sorted(i for _, ids in host.b_pulls for i in ids) == sorted(records))
+        journal("b", records)
+        for doc, body in records.items():
+            require(pv("b", "show", doc).rstrip(b"\n") == body)
+        pv("b", "sync")
+        require(sum(len(ids) for _, ids in host.b_pulls) == len(records))
+        print(json.dumps(dict(records=len(records), throttledPulls=attempts,
+                              recoveryHttpRequests=len(recovery_paths),
+                              recoveryPulls=recovery_paths.count("/sync/v1/pull"), catchupSeconds=round(elapsed,2))))
+        return
+
+    if timer:
+        stage("manual and scheduled round share the running agent round")
+        pv("a","lock")
+        before = len(host.paths)
+        require(pv("a","sync","--scheduled").strip()==b"waiting" and len(host.paths)==before)
+        pv("a","unlock","--password-stdin",stdin=password)
+        for first,second in [(["--scheduled"],[]),([],["--scheduled"])]:
+            arrived,resume=threading.Event(),threading.Event()
+            host.hold_round=arrived,resume
+            with subprocess.Popen([*commands["a"],"sync",*first],env=env,stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as child:
+                try:
+                    require(arrived.wait(8))
+                    require(pv("a","sync",*second).strip()==b"running")
+                    child.kill()
+                    child.wait(timeout=5)
+                    require(pv("a","sync",*second).strip()==b"running")
+                finally:
+                    resume.set()
+            pv("a","status")
+        doc=record_id("a","add","--date","2026-11-25",stdin=b"scheduled edit")
+        pv("a","sync","--scheduled")
+        pv("b","sync")
+        pv("a","sync","--scheduled")
+        pv("b","sync")
+        require(pv("b","show",doc).strip()==b"scheduled edit")
+        require(sum(ids.count(doc) for _,ids in host.b_pulls)==1)
+        stage("transient and persistent journal failures survive restart and manual retry")
+        for status,code in [(503,b"E_SYNC_UNAVAILABLE"),(400,b"E_SYNC_PROTOCOL")]:
+            host.pull_error=status
+            pv("a","sync","--scheduled",error=code)
+            host.pull_error=0
+            stop(agents["a"])
+            agents["a"]=start_agent("a")
+            pv("a","unlock","--password-stdin",stdin=password)
+            before=len(host.paths)
+            pv("a","sync","--scheduled")
+            require("/sync/v1/pull" not in host.paths[before:])
+            pv("a","sync")
+            before=len(host.paths)
+            pv("a","sync","--scheduled")
+            require("/sync/v1/pull" in host.paths[before:])
+        stage("scheduled work and passive diagnostics respect the human inactivity timeout")
+        stop(agents["a"])
+        agents["a"]=start_agent("a",4)
+        pv("a","unlock","--password-stdin",stdin=password)
+        deadline=time.monotonic()+12
+        while time.monotonic()<deadline:
+            state=json.loads(pv("a","doctor"))["agent"]
+            if state=="locked":
+                break
+            pv("a","sync","--scheduled")
+            time.sleep(.4)
+        require(state=="locked" and pv("a","sync","--scheduled").strip()==b"waiting")
+        return
+
+    if memlock:
+        import random
+        stage("effective agent limits and locked pages during full record exchange")
+        status_paths = [Path(f"/proc/{child.pid}/status") for child in agents.values()]
+        for status_path in status_paths:
+            limits = status_path.with_name("limits").read_text()
+            require(re.search(r"^Max locked memory\s+67108864\s+67108864\s+bytes", limits, re.M))
+        samples = []
+        done = threading.Event()
+        def sample_locked():
+            while not done.is_set():
+                for path in status_paths:
+                    samples.append(int(re.search(r"^VmLck:\s+(\d+) kB", path.read_text(), re.M)[1]))
+                done.wait(.005)
+        monitor = threading.Thread(target=sample_locked)
+        monitor.start()
+        try:
+            body = random.Random(6).randbytes(512*1024).hex().encode()
+            doc = record_id("a", "add", "--date", "2026-11-25", stdin=body)
+            pv("a", "sync")
+            pv("b", "sync")
+            require(pv("b", "show", doc).strip() == body)
+        finally:
+            done.set()
+            monitor.join()
+        require(0 < max(samples) <= 65536)
+        print(f"agent limits 67108864/67108864 bytes; 1048576 bytes delivered; peak VmLck {max(samples)} KiB")
+        return
+
+    if replay:
+        stage("independent device reads the record after confirmation retry")
+        doc = record_id("a", "add", "--date", "2026-11-26", stdin=b"confirmed once")
+        pv("a", "sync")
+        require(json.loads(pv("b", "sync"))["applied"] == 1)
+        require(b"confirmed once" in pv("b", "show", doc))
+        require(not host.failed)
+        return
+
+    if integration:
+        host.v2 = True
+        def contact(device,*args,value=None):
+            return json.loads(pv(device,"--json","contacts",*args,stdin=value.encode() if value else b""))
+        def follow(device, source, *args):
+            return json.loads(pv(device,"test-record-open-contact",source,*args))
+        def sync(*devices):
+            for device in devices:
+                pv(device,"sync")
+        stage("different owners and local selection")
+        work_code = pv("work",*account("work","create"),stdin=password)
+        pv("work","unlock","--password-stdin",stdin=password)
+        pv("work","account","confirm","--code-stdin",stdin=work_code)
+        for device in tokens:
+            pv(device,"test-record-enable")
+        contact("a","enable")
+        person=contact("a","create",value="Private Example")["id"]
+        task=record_id("a","test-record-add","2026-11-25","--contact",person)
+        missing=record_id("a","test-record-add","2026-11-25","--contact","ab"*16)
+        sync("a","b","work")
+        pv("work","test-record-open-contact",task,error=b"E_NOT_FOUND")
+        mark=len(host.paths)
+        require(follow("b",task)=={"status":"not-enabled"})
+        require(follow("b",task)=={"status":"not-enabled"} and mark==len(host.paths))
+        require(follow("b",task,"--enable")["contact"]["id"]==person)
+        require(follow("b",missing)=={"status":"missing"})
+        pv("b","lock")
+        pv("b","test-record-open-contact",task,error=b"E_LOCKED")
+        require(follow("a",task)["status"]=="available")
+        pv("b","unlock","--password-stdin",stdin=password)
+        contact("b","disable")
+        mark=len(host.paths)
+        require(follow("b",task)=={"status":"disabled"} and len(host.paths)==mark)
+        require(follow("b",task,"--enable")["status"]=="available")
+        stage("late financial selection and group release")
+        def fin(device,*args):
+            return json.loads(pv(device,"--json","finance",*args))
+        fin("a","enable")
+        acct=fin("a","account","Cash","--currency","EUR","--scale","2")["id"]
+        summary=json.loads(pv("a","sync"))
+        require(set(summary["modules"])=={"finance","contacts","test-record"})
+        mark=len(host.paths)
+        require(set(json.loads(pv("b","sync"))["modules"])=={"contacts","test-record"})
+        fin("b","enable")
+        sync("b")
+        require(fin("b","show",acct)["value"]=="Cash")
+        fin("b","disable")
+        fin("b","expense",acct,"1")
+        contact("b","disable")
+        group=json.loads(pv("b","modules-release","--all"))
+        require(group=={"contacts":{"status":"released"},"finance":{"status":"skipped","reason":"unsent_changes"}})
+        require(json.loads(pv("work","modules-release"))=={})
+        require(follow("b",task,"--enable")["status"]=="available")
+        stage("offline contact edits survive restart and expired cursor")
+        other=contact("b","create",value="Another Example")["id"]
+        sync("b","a")
+        contact("a","set",person,"phone",value="+1 202 555 0101")
+        contact("a","set",person,"email",value="first@example.invalid")
+        contact("b","set",person,"email",value="second@example.invalid")
+        contact("a","disable")
+        agents["a"].kill()
+        agents["a"].wait(timeout=5)
+        agents["a"]=start_agent("a")
+        pv("a","unlock","--password-stdin",stdin=password)
+        # Every live contact must have a snapshot before covers can advance.
+        for document in (person,other):
+            for n in range(203):
+                contact("b","set",document,"name",value=f"Example {n}")
+            outcome=json.loads(pv("b","sync"))["modules"]["contacts"]
+            require(outcome["compacted"]>0)
+            sync("b")
+        mark=len(host.paths)
+        require("contacts" not in json.loads(pv("a","sync"))["modules"])
+        disabled_count=len(host.paths)-mark
+        host.expired.clear()
+        host.checkpoints.clear()
+        contact("a","enable")
+        sync("a","b")
+        require(any(other in ids for _,_,ids in host.checkpoints) and host.expired)
+        contact_path=host.checkpoints[-1][0].rsplit("/",1)[0]
+        require(not any(path.startswith(contact_path) for path in host.paths[mark:mark+disabled_count]))
+        for device in ("a","b"):
+            require(list(contact(device,"show",other)["fields"]["name"].values())==["Example 202"])
+            require(list(contact(device,"show",person)["fields"]["phone"].values())==["+1 202 555 0101"])
+        stage("concurrent resolutions after checkpoint preserve both review choices")
+        sync("a","b","a")
+        def email_heads(device):
+            return contact(device,"show",person)["fields"]["email"]
+        heads=email_heads("a")
+        require(email_heads("b")==heads and set(heads.values())=={"first@example.invalid","second@example.invalid"})
+        for device,choice in zip(("a","b"),sorted(heads)):
+            contact(device,"resolve",person,"email","--choose",choice,"--heads",",".join(heads))
+        sync("b","a","b")
+        resolved=email_heads("a")
+        require(email_heads("b")==resolved and set(resolved.values())==set(heads.values()) and set(resolved).isdisjoint(heads))
+        contact("a","resolve",person,"email","--choose",min(resolved),"--heads",",".join(resolved))
+        sync("a","b")
+        require(email_heads("a")==email_heads("b") and len(email_heads("b"))==1)
+        contact("a","delete",person)
+        sync("a","b")
+        require(follow("b",task)=={"status":"deleted"})
+        require(json.loads(pv("b","test-record-show",task))["body"]=="test-record")
+        require(not host.failed)
+        return
+
+    if contacts:
+        host.v2 = True
+
+        def contact(device, *args, value=None, error=None):
+            output = pv(device, "--json", "contacts", *args,
+                        stdin=value.encode() if value is not None else b"", error=error)
+            return json.loads(output) if output else None
+
+        def restart(device):
+            agents[device].wait(timeout=5)
+            agents[device] = start_agent(device)
+            pv(device, "unlock", "--password-stdin", stdin=password)
+
+        if relations:
+            stage("contact relationships across two profiles")
+            for device in tokens:
+                if not standalone:
+                    pv(device,"journal-disable")
+                contact(device,"enable")
+            person, other = [contact("a","create",value=name)["id"] for name in ("Casey Example","Riley Example")]
+            def exchange(sender, receiver):
+                pv(sender,"sync")
+                pv(receiver,"sync")
+            contact("a","link",person,other)
+            exchange("a","b")
+            require(contact("b","show",person)["links"]=={other:"available"})
+            contact("b","unlink",person,other)
+            exchange("b","a")
+            require(contact("a","show",person)["links"]=={})
+            contact("a","link",person,other)
+            exchange("a","b")
+            contact("b","delete",other)
+            exchange("b","a")
+            for device in tokens:
+                row=contact(device,"show",person)
+                require(row["links"]=={other:"deleted"} and not row["deleted"])
+                require(contact(device,"show",other)["deleted"])
+            if standalone:
+                require(run([*commands["a"],"add"]).returncode != 0)
+                require(not any(path.startswith(("/sync/v1/","/blobs/v1/")) and path!="/sync/v1/account" for path in host.paths))
+            require(not host.failed)
+            return
+
+        stage("contact initialization and independent fields")
+        for device in tokens:
+            pv(device, "journal-disable")
+            contact(device, "enable")
+        person = contact("a", "create", value="Casey Example")["id"]
+        pv("a", "sync")
+        pv("b", "sync")
+        email, phone = "casey@example.invalid", "+1 202 555 0100"
+        before = len(host.paths)
+        contact("a", "set", person, "email", value=email)
+        contact("b", "set", person, "phone", value=phone)
+        require(len(host.paths) == before)
+        for device in ("a", "b", "a"):
+            pv(device, "sync")
+        merged = contact("a", "show", person)
+        require(merged == contact("b", "show", person) and not merged["needsReview"])
+        require(list(merged["fields"]["email"].values()) == [email]
+                and list(merged["fields"]["phone"].values()) == [phone])
+
+        stage("concurrent email choices across interrupted pull and restart")
+        emails = {"a":"left@example.invalid", "b":"right@example.invalid"}
+        before = len(host.paths)
+        for device, value in emails.items():
+            contact(device, "set", person, "email", value=value)
+        require(len(host.paths) == before)
+        pv("a", "sync")
+        host.crash_before_pull_reply = agents["b"]
+        require(run([*commands["b"], "sync"]).returncode != 0 and host.crash_before_pull_reply is None)
+        restart("b")
+        for device in ("b", "a", "b"):
+            pv(device, "sync")
+        conflict = contact("a", "show", person)
+        for device in tokens:
+            agents[device].kill()
+            restart(device)
+            before = len(host.paths)
+            row = contact(device, "show", person)
+            require(row == conflict and row["needsReview"])
+            require(set(row["fields"]["email"].values()) == set(emails.values())
+                    and list(row["fields"]["phone"].values()) == [phone])
+            require([(r["id"],r["needsReview"]) for r in contact(device,"list")["items"]] == [(person,True)])
+            require(len(host.paths) == before)
+        stage("explicit choice with stale review rejected")
+        choices = conflict["fields"]["email"]
+        selected = next(key for key,value in choices.items() if value == emails["b"])
+        contact("a","set",person,"email",value="stale@example.invalid",error=b"E_CONFLICT")
+        contact("a","resolve",person,"email","--choose",selected,"--heads",selected,error=b"E_CONFLICT")
+        contact("a","resolve",person,"email","--choose",selected,"--heads",",".join(choices))
+        for device in tokens:
+            pv(device,"sync")
+            row = contact(device,"show",person)
+            require(not row["needsReview"] and list(row["fields"]["email"].values()) == [emails["b"]]
+                    and list(row["fields"]["phone"].values()) == [phone])
+        require(not host.failed)
+        return
+
+    if finance:
+        stage("financial accounts and exact transfer")
+        host.v2 = True
+        def fin(p, *args, **kw):
+            data = pv(p, "--json", "finance", *args, **kw)
+            return json.loads(data) if data else None
+
+        for device in tokens:
+            fin(device, "enable")
+        def new_account(name, currency):
+            return fin("a", "account", name, "--currency", currency, "--scale", "2")["id"]
+        left, right = new_account("A", "EUR"), new_account("B", "EUR")
+        usd = new_account("C", "USD")
+        fin("a", "transfer", left, usd, "10", error=b"E_CURRENCY")
+        if not bench:
+            pv("a","sync")
+            pv("b","sync")
+            host.fin_results.clear()
+        transfer = fin("a", "transfer", left, right, "10")["id"]
+        if bench:
+            stage("3,000 small financial postings and peer catch-up")
+            for _ in range(3000):
+                fin("a", "income", left, "0.01")
+            pv("a", "sync")
+            sampled = []
+            done = threading.Event()
+            def sample():
+                while not done.is_set():
+                    for child in agents.values():
+                        status = Path(f"/proc/{child.pid}/status").read_text()
+                        sampled.append(int(re.search(r"^VmLck:\s+(\d+) kB", status, re.M)[1]))
+                    done.wait(.025)
+            monitor = threading.Thread(target=sample)
+            monitor.start()
+            try:
+                began = time.monotonic()
+                result = json.loads(pv("b", "sync"))
+                elapsed = time.monotonic() - began
+            finally:
+                done.set()
+                monitor.join()
+            applied = result["modules"]["finance"]["applied"]
+            print(f"records={applied} round_seconds={elapsed:.3f} ms_per_record={1000*elapsed/applied:.3f} "
+                  f"max_wire_bytes={host.max_wire} peak_sampled_locked_KiB={max(sampled)}", flush=True)
+            require(applied == 3004 and elapsed/applied <= .1 and 0 < host.max_wire <= 65536
+                    and 0 < max(sampled) <= 65536)
+            require(fin("b", "balance", left)["balance"] == "20.00")
+            return
+
+        stage("agent death after remote commit and duplicate on retry")
+        host.crash_after_push = agents["a"]
+        require(run([*commands["a"], "sync"]).returncode != 0 and host.crash_after_push is None)
+        agents["a"].wait(timeout=5)
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "sync")
+        stored = {(r["itemId"],r["seq"]) for r in host.fin_results if r["status"]=="stored"}
+        duplicate = {(r["itemId"],r["seq"]) for r in host.fin_results if r["status"]=="duplicate"}
+        require(len(stored)==1 and duplicate == stored)
+        pv("b", "sync")
+        def balances(p, amount):
+            require(fin(p,"balance",left)["balance"] == "-" + amount)
+            require(fin(p,"balance",right)["balance"] == amount)
+        for device in tokens:
+            balances(device,"10.00")
+        stage("opposite local arrival order and explicit selection")
+        mark = len(host.paths)
+        tips = [fin(device,"correct",transfer,value,"--base",transfer)["agreedVersion"]
+                for device,value in (("a","12"),("b","15"))]
+        require(len(host.paths)==mark)
+        for device in ("b","a","b"):
+            pv(device,"sync")
+        for device in tokens:
+            row = fin(device,"show",transfer)
+            require(row["needsReview"] and row["agreedVersion"]==transfer
+                    and {h["value"] for h in row["heads"]}=={"12.00","15.00"})
+            balances(device,"10.00")
+        fin("a","resolve",transfer,"--choose",tips[0],"--heads",tips[0],error=b"E_CONFLICT")
+        fin("a","resolve",transfer,"--choose",tips[0],"--heads",",".join(tips))
+        for device in tokens:
+            pv(device,"sync")
+            balances(device,"12.00")
+            require(not fin(device,"show",transfer)["needsReview"])
+        stage("financial expense with an encrypted receipt and local release")
+        expense = fin("a","--tag","receipt","--date","2026-01-04","expense",left,"0.01")["id"]
+        items = fin("a","list","--tag","receipt","--since","2026-01-04","--until","2026-01-04")["items"]
+        require([row["id"] for row in items]==[expense])
+        receipt = root/"synthetic-receipt"
+        receipt.write_bytes(b"synthetic receipt\x00\xff")
+        def attach(device, *args):
+            return pv(device,"attachment","--module","finance",*args)
+        aid = attach("a","add",expense,receipt).decode().strip()
+        fin("a","disable")
+        require(json.loads(pv("a","modules-release","finance"))["finance"]["reason"]=="unsent_changes")
+        preview=json.loads(pv("a","modules-release","--sizes"))
+        require(set(preview)=={"finance"} and preview["finance"]["localBytes"]>receipt.stat().st_size)
+        # Stop just this fixture's listening socket. Keep the same bridge state
+        # and restore the same TLS endpoint after the offline attempt.
+        host.shutdown()
+        thread.join()
+        host.server_close()
+        try:
+            unavailable=json.loads(pv("a","modules-release","--sync","finance"))["finance"]
+            require(unavailable["status"]=="skipped" and fin("a","show",expense)["value"]=="0.01")
+        finally:
+            listener=socket.socket(host.address_family,host.socket_type)
+            host.socket=tls.wrap_socket(listener,server_side=True)
+            host.server_bind()
+            host.server_activate()
+            thread=threading.Thread(target=host.serve_forever)
+            thread.start()
+            stack.callback(thread.join)
+            stack.callback(host.shutdown)
+        host.fail_stream_list=True
+        refused=json.loads(pv("a","modules-release","--sync","finance"))["finance"]
+        require(refused["status"]=="skipped" and fin("a","show",expense)["value"]=="0.01")
+        host.fail_stream_list=False
+        host.refuse_media_confirmation = True
+        refused=json.loads(pv("a","modules-release","--sync","finance"))["finance"]
+        require(refused["status"]=="skipped")
+        require(fin("a","show",expense)["value"]=="0.01")
+        attach("a","get",expense,aid,"--out",root/"retained")
+        require((root/"retained").read_bytes()==receipt.read_bytes())
+        host.refuse_media_confirmation = False
+        result=json.loads(pv("a","modules-release","--sync","finance"))["finance"]
+        stage("financial release " + result.get("reason",result["status"]))
+        require(result["status"]=="released")
+        require("finance" not in json.loads(pv("a","sync")).get("modules",{}))
+        pv("b","sync")
+        require(fin("b","balance",left)["balance"]=="-12.01")
+        attach("b","get",expense,aid,"--out",root/"receipt-b")
+        require((root/"receipt-b").read_bytes()==receipt.read_bytes())
+        fin("a","enable")
+        attach("a","get",expense,aid,"--out",root/"receipt-a")
+        require((root/"receipt-a").read_bytes()==receipt.read_bytes())
+        fin("a","disable")
+        host.refuse_media_confirmation=True
+        reconfirm=json.loads(pv("a","modules-release","--sync","finance"))["finance"]
+        require(reconfirm=={"status":"skipped","reason":"E_RELEASE_FILE"})
+        require(fin("a","show",expense)["value"]=="0.01")
+        require(not host.failed)
+        return
+
+    if three:
+        stage("three independent selections and mixed group release")
+        host.v2 = True
+        labels = ["test-record", "test-record-2", "test-record-3"]
+        docs = {label: record_id("a", "test-record-add", "2026-11-26", "--module", label, expect_upgrade_warning=True)
+                for label in labels}
+        require(set(json.loads(pv("a", "sync"))["modules"]) == set(labels))
+        for label in labels[:2]:
+            pv("b", "test-record-enable", "--module", label)
+        offset = len(host.paths)
+        result = json.loads(pv("b", "sync"))["modules"]
+        require(set(result) == set(labels[:2]))
+        require(all(row["applied"] == 1 and row["parked"] == 0 for row in result.values()))
+        early = host.paths[offset:]
+        require(not (root / "b/data/b/modules" / labels[2]).exists())
+        pv("b", "test-record-enable", "--module", labels[2])
+        result = json.loads(pv("b", "sync"))["modules"]
+        require(result[labels[2]]["applied"] == 1 and result[labels[2]]["parked"] == 0)
+        third_pull, = [path for path, ids in host.b_pulls if docs[labels[2]] in ids]
+        require(not any(third_pull.rsplit("/", 1)[0] in path for path in early))
+        for label in labels:
+            require(json.loads(pv("b", "test-record-show", docs[label], "--module", label))["body"] == "test-record")
+        for label in labels[:2]:
+            pv("a", "test-record-disable", "--module", label)
+        doc = docs[labels[1]]
+        revision = json.loads(pv("a", "test-record-show", doc, "--module", labels[1]))["revision"]
+        pv("a", "test-record-edit", doc, "--revision", str(revision), "--module", labels[1], stdin=b"held")
+        offset = len(host.paths)
+        require(set(json.loads(pv("a", "modules-release"))) == set(labels[:2]))
+        require(json.loads(pv("b", "modules-release")) == {})
+        require(len(host.paths) == offset)
+        result = json.loads(pv("a", "modules-release", "--all"))
+        require(result == {labels[0]: {"status": "released"},
+                           labels[1]: {"status": "skipped", "reason": "unsent_changes"}})
+        second_pull, = [path for path, ids in host.b_pulls if doc in ids]
+        require(not any(second_pull.rsplit("/", 1)[0] in path for path in host.paths[offset:]))
+        require(json.loads(pv("a", "test-record-show", doc, "--module", labels[1]))["body"] == "held")
+        stage("release of a clean paused module with the HTTPS listener stopped")
+        pv("a", "test-record-disable", "--module", labels[2])
+        host.shutdown()
+        host.server_close()
+        offline = json.loads(pv("a", "modules-release", labels[2]))[labels[2]]
+        require(offline["status"] == "skipped" and offline["reason"])
+        require(json.loads(pv("a", "test-record-show", docs[labels[2]], "--module", labels[2]))["body"] == "test-record")
+        require(not host.failed)
+        return
+
+    if stale_module:
+        stage("restored module directory with an unattempted edit")
+        host.v2 = True
+        doc = record_id("a", "test-record-add", "2026-11-26", "--with-file")
+        stop(agents["a"])
+        directory = root / "a/data/a/modules/test-record"
+        backup = root / "old-module"
+        shutil.copytree(directory, backup)
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "sync")
+        revision = json.loads(pv("a", "test-record-show", doc))["revision"]
+        pv("a", "test-record-edit", doc, "--revision", str(revision), stdin=b"later revision")
+        pv("a", "sync")
+        record_id("b", "test-record-add", "2026-11-27")
+        pv("b", "sync")
+        require(json.loads(pv("b", "test-record-show", doc))["body"] == "later revision")
+        stop(agents["a"])
+        directory.rename(root / "current-module")
+        backup.rename(directory)
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        offset = len(host.paths)
+        pv("a", "sync", error=b"E_RESTORE_REQUIRED")
+        require("/sync/v2/streams" in host.paths[offset:])
+        require(all(method == "GET" for method, path in zip(host.methods[offset:], host.paths[offset:])
+                    if "/v2/" in path))
+        require(queue(root, "a") == [doc])
+        require(json.loads(pv("b", "test-record-show", doc))["body"] == "later revision")
+        require(not host.failed)
+        return
+
+    if selection:
+        stage("paused journal after restart and independent profile locks")
+        host.v2 = True
+        pv("a", "journal-disable")
+        doc = record_id("a", "add", "--date", "2026-11-26", stdin=b"queued journal")
+        module = record_id("a", "test-record-add", "2026-11-26")
+        pv("a", "lock")
+        pv("a", "show", doc, error=b"E_LOCKED")
+        journal("b", [])
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        offset = len(host.paths)
+        summary = json.loads(pv("a", "sync"))
+        paths = host.paths[offset:]
+        require(summary["main"]["pushed"] == 0 and summary["modules"]["test-record"]["pushed"] == 1)
+        require(not any(path.startswith(("/sync/v1/", "/blobs/v1/")) for path in paths))
+        require("/keys/v1/envelopes" in paths and "/devices/v1/binding" in paths)
+        for agent in agents.values():
+            status = Path(f"/proc/{agent.pid}/status").read_text()
+            locked = int(re.search(r"^VmLck:\s+(\d+) kB", status, re.M).group(1))
+            require(0 < locked <= 65536)
+        pv("b", "sync")
+        journal("b", [])
+        require(b"queued journal" in pv("a", "show", doc))
+        pv("a", "journal-enable")
+        require(json.loads(pv("a", "sync"))["main"]["pushed"] == 1)
+        require(json.loads(pv("a", "sync"))["main"]["pushed"] == 0)
+        require(json.loads(pv("b", "sync"))["applied"] == 1)
+        require(pv("b", "show", doc) == pv("a", "show", doc))
+        require(json.loads(pv("a", "test-record-show", module))["body"] == "test-record")
+        require(not host.failed)
+        return
+
+    if legacy:
+        stage("historical journal client against shared log quota")
+        host.v2 = True
+        module_doc = record_id("a", "test-record-add", "2026-11-26")
+        mailbox = root / "a/data/a/modules/test-record/mailbox.db"
+        with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
+            item_size, = db.execute("SELECT length(ciphertext) FROM outbox").fetchone()
+        quota_file.write_text(str(item_size))
+        require(json.loads(pv("a", "sync"))["modules"]["test-record"]["pushed"] == 1)
+        offset = len(host.paths)
+        old_doc = record_id("b", "add", "--date", "2026-11-27", stdin=b"legacy queued text")
+        pv("b", "sync", error=b"E_SYNC_QUOTA")
+        require(b"legacy queued text" in pv("b", "show", old_doc))
+        journal("b", [old_doc])
+        quota_file.write_text(str(64 * 1024 * 1024))
+        require(json.loads(pv("b", "sync"))["pushed"] == 1)
+        require(json.loads(pv("b", "sync"))["pushed"] == 0)
+        require(not any("/v2/" in path for path in host.paths[offset:]))
+        require(json.loads(pv("a", "sync"))["main"]["applied"] == 1)
+        require(pv("a", "show", old_doc) == pv("b", "show", old_doc))
+        require(json.loads(pv("a", "test-record-show", module_doc))["body"] == "test-record")
+        require(not host.failed)
+        return
+
+    stage("v1 journal delivery and original module ID queued")
+    first = record_id("a", "add", "--date", "2026-11-26", stdin=b"Synthetic first journal\n")
+    original = record_id("a", "test-record-add", "2026-11-26", expect_upgrade_warning=True)
+    pv("a", "sync", error=b"E_MODULES_UNSUPPORTED", expect_upgrade_warning=True)
+    require(queue(root, "a") == [original])
+    require(json.loads(pv("b", "sync", expect_upgrade_warning=False))["applied"] == 1)
+    require([(path, ids) for path, ids in host.b_pulls if ids] == [("/sync/v1/pull", [first])])
+    journal("a", [first])
+    journal("b", [first])
+    require(pv("a", "show", first) == pv("b", "show", first))
+
+    stage("v2 delivery by original ID and empty queues")
+    # The CLI only syncs existing module databases. B's distinct local seed
+    # creates that database; it must not be mistaken for A's incoming record.
+    seed = record_id("b", "test-record-add", "2026-11-27")
+    require(seed != original and queue(root, "b") == [seed])
+    host.v2 = True  # Keep the same HTTPS listener and the same MemoryServer state.
+    require(json.loads(pv("a", "sync"))["modules"]["test-record"]["pushed"] == 1)
+    require(queue(root, "a") == [])
+    offset = len(host.b_pulls)
+    result = json.loads(pv("b", "sync"))
+    pulls = [(path, ids) for path, ids in host.b_pulls[offset:] if ids]
+    require(len(pulls) == 1 and re.fullmatch(r"/sync/v2/[0-9a-f-]{36}/pull", pulls[0][0])
+            and pulls[0][1] == [original, seed])
+    module = result["modules"]["test-record"]
+    require(module["received"] == module["applied"] == 2 and module["quarantined"] == 0)
+    require(result["main"]["applied"] == 0)
+    require(queue(root, "b") == [])
+    journal("a", [first])
+    journal("b", [first])
+
+    stage("another isolated v1 journal sync with v2 enabled")
+    second = record_id("a", "add", "--date", "2026-11-27", stdin=b"Synthetic next journal\n")
+    require(json.loads(pv("a", "sync"))["main"]["pushed"] == 1)
+    offset = len(host.b_pulls)
+    result = json.loads(pv("b", "sync"))
+    require(result["main"]["applied"] == 1 and result["modules"]["test-record"]["applied"] == 0)
+    require([(path, ids) for path, ids in host.b_pulls[offset:] if ids] == [("/sync/v1/pull", [second])])
+    for p in tokens:
+        journal(p, [first, second])
+    require(pv("a", "show", second) == pv("b", "show", second) and not host.failed)
+
+    stage("disabled module survives agent restart with an unsent edit")
+    def saved(p):
+        return json.loads(pv(p, "test-record-show", original))
+
+    before = saved("b")
+    pv("a", "test-record-edit", original, "--revision", str(saved("a")["revision"]),
+       stdin=b"Unsent module edit")
+    require(queue(root, "a") == [original])
+    pending = pending_state(root, "a")
+    offset = len(host.paths)
+    pv("a", "test-record-disable")
+    stop(agents["a"])
+    agents["a"] = start_agent("a")
+    pv("a", "unlock", "--password-stdin", stdin=password)
+    third = record_id("a", "add", "--date", "2026-11-28", stdin=b"Journal while disabled")
+    require(json.loads(pv("a", "sync"))["pushed"] == 1)
+    require(json.loads(pv("a", "sync"))["pushed"] == 0)
+    paths = host.paths[offset:]
+    require("/sync/v1/push" in paths and not any("/v2/" in path for path in paths))
+    require(pending_state(root, "a") == pending)
+    result = json.loads(pv("b", "sync"))
+    require(result["main"]["applied"] == 1 and result["modules"]["test-record"]["received"] == 0)
+    require(pv("a", "show", third) == pv("b", "show", third) and saved("b") == before)
+
+    pv("a", "test-record-check-release", error=b"E_RELEASE_PENDING")
+    require(pending_state(root, "a") == pending)
+
+    stage("group release skips pending edits before making a request")
+    offset = len(host.paths)
+    blocked = {"test-record": {"status": "skipped", "reason": "unsent_changes"}}
+    require(json.loads(pv("a", "modules-release")) == blocked)
+    require(json.loads(pv("a", "modules-release", "--all")) == blocked)
+    require(json.loads(pv("b", "modules-release")) == {})
+    require(len(host.paths) == offset and pending_state(root, "a") == pending)
+
+    stage("paused edits fold into one change after restart")
+    for body in (b"intermediate edit", b"final paused edit"):
+        pv("a", "test-record-edit", original, "--revision", str(saved("a")["revision"]), stdin=body)
+        require(queue(root, "a") == [original])
+    stage("re-enabled module delivers exactly one edit")
+    offset = len(host.b_pulls)
+    pv("a", "test-record-enable")
+    require(json.loads(pv("a", "sync"))["modules"]["test-record"]["pushed"] == 1)
+    module = json.loads(pv("b", "sync"))["modules"]["test-record"]
+    require(module["received"] == module["applied"] == 1 and queue(root, "a") == [])
+    after = saved("b")
+    require(after["body"] == "final paused edit" and after["revision"] == before["revision"] + 1)
+    require(json.loads(pv("a", "sync"))["modules"]["test-record"]["pushed"] == 0)
+    module = json.loads(pv("b", "sync"))["modules"]["test-record"]
+    require(module["received"] == module["applied"] == 0 and saved("b") == after)
+    require([(path, ids) for path, ids in host.b_pulls[offset:] if ids] == [(pulls[0][0], [original])])
+    stage("paused changes survive restart and the other device's compaction")
+    baseline = after["body"]
+    cursor = json.loads(pv("a", "sync"))["modules"]["test-record"]["cursor"]
+    pv("a", "test-record-disable")
+    for prefix in ("local ", "local merged "):
+        pv("a", "test-record-edit", original, "--revision", str(saved("a")["revision"]),
+           stdin=(prefix + baseline).encode())
+    pending = pending_state(root, "a")
+    require(queue(root, "a") == [original])
+    stop(agents["a"])
+
+    # Compact both live documents so no early Change pins the stream's covers.
+    # Use the ordinary 200-change threshold and bounded push batches.
+    compacted = 0
+    stems = {doc: json.loads(pv("b", "test-record-show", doc))["body"] for doc in (seed, original)}
+    for start in range(1, 202, 32):
+        for doc, stem in stems.items():
+            revision = json.loads(pv("b", "test-record-show", doc))["revision"]
+            for n in range(start, min(start + 32, 202)):
+                pv("b", "test-record-edit", doc, "--revision", str(revision),
+                   stdin=f"{stem} remote {n}".encode())
+                revision += 1
+        compacted += json.loads(pv("b", "sync"))["modules"]["test-record"]["compacted"]
+    # Pull the first snapshot before the second document can cover its sequence.
+    compacted += json.loads(pv("b", "sync"))["modules"]["test-record"]["compacted"]
+    suffix = " remote 201"
+    require(compacted == 2 and saved("b")["body"] == baseline + suffix)
+
+    agents["a"] = start_agent("a")
+    pv("a", "unlock", "--password-stdin", stdin=password)
+    require(pending_state(root, "a") == pending and saved("a")["body"] == "local merged " + baseline)
+    offset = len(host.paths)
+    pv("a", "sync")
+    require(not any("/v2/" in path for path in host.paths[offset:]))
+    host.expired.clear()
+    host.checkpoints.clear()
+    pv("a", "test-record-enable")
+    resumed = json.loads(pv("a", "sync"))["modules"]["test-record"]
+    require(resumed["pushed"] == resumed["resets"] == 1 and resumed["quarantined"] == 0)
+    module_pull = pulls[0][0]
+    checkpoint_path = module_pull.removesuffix("/pull") + "/checkpoint"
+    require(len(host.checkpoints) == 1)
+    path, covers, ids = host.checkpoints[0]
+    require(path == checkpoint_path and original in ids and cursor < covers <= resumed["cursor"])
+    require(host.expired == [(module_pull, cursor, "cursor_expired", covers)])
+    expected = "local merged " + baseline + suffix
+    require(saved("a")["body"] == expected and queue(root, "a") == [])
+    pv("b", "sync")
+    require(saved("b")["body"] == expected)
+    for profile_id in ("a", "b"):
+        steady = json.loads(pv(profile_id, "sync"))["modules"]["test-record"]
+        require(steady["pushed"] == steady["received"] == steady["resets"] == 0)
+    pv("a", "test-record-disable")
+    require(pv("a", "test-record-check-release").strip() == b"ready")
+    require(saved("a")["body"] == expected)
+    stage("durable release marker and recovery")
+    revision = str(saved("a")["revision"])
+    require(pv("a", "test-record-begin-release").strip() == b"releasing")
+    pv("a", "test-record-edit", original, "--revision", revision, stdin=b"too late",
+       error=b"E_RELEASE_IN_PROGRESS")
+    agents["a"].kill()
+    agents["a"].wait(timeout=5)
+    stage("invalid release MAC cancels without deleting the record")
+    mailbox = root / "a/data/a/modules/test-record/mailbox.db"
+    with closing(sqlite3.connect(mailbox)) as db:
+        require(db.execute("UPDATE module_release SET mac=zeroblob(32)").rowcount == 1)
+        db.commit()
+    agents["a"] = start_agent("a")
+    require(b"release cancelled" in pv("a", "unlock", "--password-stdin", stdin=password))
+    require(saved("a")["body"] == expected)
+    pv("a", "test-record-edit", original, "--revision", revision, stdin=b"after cancellation")
+    require(queue(root, "a") == [original])
+    stage("unlock completes a valid marked release")
+    pv("a", "test-record-enable")
+    pv("a", "sync")
+    pv("b", "sync")
+    require(saved("b")["body"] == "after cancellation")
+    pv("a", "test-record-disable")
+    pv("a", "test-record-begin-release")
+    agents["a"].kill()
+    agents["a"].wait(timeout=5)
+    agents["a"] = start_agent("a")
+    require(b"test-record released" in pv("a", "unlock", "--password-stdin", stdin=password))
+    require(not mailbox.parent.exists())
+    require(pv("a", "test-record-release").strip() == b"released")
+    pv("a", "test-record-add", "2026-11-25", error=b"E_MODULE_RELEASED")
+    offset = len(host.paths)
+    pv("a", "sync")
+    require(not any("/v2/" in path for path in host.paths[offset:]))
+    require(pv("a", "show", third) == pv("b", "show", third))
+    require(saved("b")["body"] == "after cancellation")
+
+    stage("explicit release completes in a single command")
+    pv("b", "test-record-disable")
+    offset = len(host.paths)
+    require(json.loads(pv("a", "modules-release")) == {})
+    require(json.loads(pv("b", "modules-release")) == {"test-record": {"status": "ready"}})
+    require(len(host.paths) == offset)
+    host.fail_stream_list = True
+    refused = json.loads(pv("b", "modules-release", "--all"))["test-record"]
+    require(refused["status"] == "skipped" and refused["reason"])
+    require(saved("b")["body"] == "after cancellation")
+    host.fail_stream_list = False
+    require(json.loads(pv("b", "modules-release", "test-record")) == {"test-record": {"status": "released"}})
+    require(json.loads(pv("b", "modules-release", "--all")) == {})
+    pv("b", "test-record-enable")
+    pv("b", "test-record-disable")
+    require(pv("b", "test-record-release").strip() == b"released")
+    require(not (root / "b/data/b/modules/test-record").exists())
+    stage("matching release progress restores the record and its file")
+    pv("a", "test-record-enable")
+    require(saved("a")["body"] == "after cancellation")
+    attached = record_id("a", "test-record-add", "2026-11-25", "--with-file")
+    pv("a", "sync")
+    module_dir = mailbox.parent
+    blob, = (module_dir / "media" / attached).iterdir()
+    ciphertext = blob.read_bytes()
+    def pair_id():
+        with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute("SELECT pair_id FROM identity").fetchone()[0]
+
+    old_pair = pair_id()
+    pv("a", "test-record-disable")
+    pv("a", "test-record-release")
+    require(not module_dir.exists())
+    # Save the released profile of this device. Its later successful push
+    # will make this exact receipt stale, with the same real HTTPS server.
+    stop(agents["a"])
+    profile = root / "a/data/a"
+    released_copy = root / "released-profile"
+    shutil.copytree(profile / "store", released_copy)
+    agents["a"] = start_agent("a")
+    pv("a", "unlock", "--password-stdin", stdin=password)
+    host.fail_blob_read = True
+    pv("a", "test-record-enable", error=b"E_RELEASE_FILE")
+    host.fail_blob_read = False
+    require(not module_dir.exists())
+    pv("a", "test-record-add", "2026-11-25", error=b"E_MODULE_RELEASED")
+    offset = len(host.paths)
+    pv("a", "test-record-enable")
+    paths = host.paths[offset:]
+    require(any(p.startswith("/blobs/v2/") and "/chunks/" in p for p in paths))
+    require(not any(p.endswith(("/push", "/commit", "/ack")) for p in paths))
+    require(set(host.methods[offset:]) == {"GET"})
+    require(pair_id() != old_pair and blob.read_bytes() == ciphertext)
+    record = json.loads(pv("a", "test-record-show", attached))
+    require(record["body"] == "test-record")
+    # Replay a crash after directory publication and before receipt consumption.
+    # Keep the published database and reinstate only the saved receipt-bearing journal.
+    new_pair = pair_id()
+    stop(agents["a"])
+    def restore_journal():
+        # The vault binds the inode of state.db. Restore the bytes in place
+        # while the agent is down, preserving this profile's actual binding.
+        journal_dir = profile / "store"
+        require(set(p.name for p in journal_dir.iterdir()) == set(p.name for p in released_copy.iterdir()))
+        for backup in released_copy.iterdir():
+            shutil.copyfile(backup, journal_dir / backup.name)
+
+    restore_journal()
+    agents["a"] = start_agent("a")
+    pv("a", "unlock", "--password-stdin", stdin=password)
+    pv("a", "test-record-enable")
+    require(pair_id() == new_pair and blob.read_bytes() == ciphertext)
+    pv("a", "test-record-edit", attached, "--revision", str(record["revision"]), stdin=b"later write")
+    require(json.loads(pv("a", "sync"))["modules"]["test-record"]["pushed"] == 1)
+
+    stage("a newer own-device push stops enable before the first write")
+    stop(agents["a"])
+    module_dir.rename(root / "advanced-module")
+    restore_journal()
+    agents["a"] = start_agent("a")
+    pv("a", "unlock", "--password-stdin", stdin=password)
+    offset = len(host.paths)
+    pv("a", "test-record-enable", error=b"E_RELEASE_DEVICE_AHEAD")
+    require(host.paths[offset:] == ["/sync/v2/streams"] and host.methods[offset:] == ["GET"])
+    require(not module_dir.exists() and not list(module_dir.parent.glob(".rebuild-*")))
+    pv("a", "test-record-add", "2026-11-25", error=b"E_MODULE_RELEASED")
+    require(not host.failed)
+
+
+def main():
+    def interrupted(_signum, _frame):
+        raise InterruptedError
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+    os.umask(0o077)
+    current = "temporary fixture setup"
+
+    def stage(label):
+        nonlocal current
+        current = label
+
+    try:
+        # A short base path avoids Linux Unix socket path-length limits.
+        with tempfile.TemporaryDirectory(prefix="pt-b32-", dir="/tmp") as tmp, ExitStack() as stack:
+            scenario(Path(tmp), stack, sys.argv[1], sys.argv[2], stage, *sys.argv[3:])
+            stage("fixture cleanup")
+    except Exception as exc:
+        # Report the failed fixture line, never exception text or subprocess output.
+        trace = exc.__traceback__
+        line = trace.tb_lineno
+        while trace is not None:
+            if trace.tb_frame.f_code.co_filename == __file__ and trace.tb_frame.f_code.co_name != "require":
+                line = trace.tb_lineno
+            trace = trace.tb_next
+        print(f"FAIL: {current} (line {line})", file=sys.stderr)
+        return 1
+    if sys.argv[3:] == ["--throttle"]:
+        print("PASS: controlled HTTP 429 and scheduled catch-up")
+        return 0
+    if sys.argv[3:] == ["--schedule"]:
+        print("PASS: locked timer, overlapping rounds, killed caller and one delivery")
+        return 0
+    if sys.argv[3:] == ["--doctor"]:
+        print("PASS: offline diagnostics and confirmed bounded log export")
+        return 0
+    if sys.argv[3:] == ["--memlock"]:
+        print("PASS: service memory budget on both agents")
+        return
+    if sys.argv[3:] == ["--search"]:
+        print("PASS: encrypted local FTS5, restart, lock and deletion with zero network")
+        return 0
+    if sys.argv[3:] == ["--integration"]:
+        print("PASS: module selection, scoped contact links, owner isolation, group release and checkpoint catch-up")
+        return 0
+    if sys.argv[3:] == ["--privatecon"]:
+        print("PASS: standalone contacts on two profiles without journal traffic")
+        return 0
+    if sys.argv[3:] == ["--contact-links"]:
+        print("PASS: contact link, unlink and deleted target on two profiles")
+        return 0
+    if sys.argv[3:] == ["--contacts"]:
+        print("PASS: independent contact fields, durable competing edits, interrupted pull and synchronized choice")
+        return 0
+    if sys.argv[3:] in (["--finance"], ["--finance-bench"]):
+        print("PASS: " + sys.argv[3])
+        return 0
+    if sys.argv[3:] == ["--calendar"]:
+        print("PASS: 10,001 offline calendar entries, keyset pages, tag, explicit fields, restart, zero network")
+        return 0
+    if sys.argv[3:] == ["--link"]:
+        print("PASS: offline owner migration, restart before and after publication, selected initial snapshots and photos")
+        return 0
+    if sys.argv[3:] == ["--confirm-retry"]:
+        print("PASS: persisted recovery key authenticated after lost confirmation and agent restart")
+        return 0
+    if sys.argv[3:] == ["--three-modules"]:
+        print("PASS: three streams, complete late selection and mixed group release")
+        return 0
+    if sys.argv[3:] == ["--stale-module"]:
+        print("PASS: restored module refused before upload, remote record preserved")
+        return 0
+    if sys.argv[3:] == ["--selection"]:
+        print("PASS: paused journal restart, account key exchange, module delivery and profile isolation")
+        return 0
+    if len(sys.argv) == 4:
+        print("PASS: historical CLI journal isolation, shared quota refusal and durable retry")
+        return 0
+    print("PASS: TLS CA validation; v1 journal and queued original module ID; "
+          "unique v2 B pull by original ID and applied summary; empty queues; "
+          "journal isolation; expired cursor and merged edit after checkpoint; disabled stream restart and exactly-once edit delivery; invalid MAC cancellation; durable release, matching-progress file recovery and newer-device-write refusal")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

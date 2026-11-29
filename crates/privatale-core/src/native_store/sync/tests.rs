@@ -1,0 +1,3976 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 NC Software Engineering
+//
+// This file is part of privatale-cli.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+use super::*;
+use std::{
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+const O: [u8; 16] = [1; 16];
+const D: [u8; 16] = [2; 16];
+const M: [u8; 32] = [3; 32];
+const K: [u8; 32] = [4; 32];
+const A: [u8; 32] = [5; 32];
+const ID: [u8; 16] = [6; 16];
+fn budget() -> Budget {
+    Budget {
+        encoded_bytes: 1_000_000,
+        text_bytes: 100_000,
+    }
+}
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let mut n = [0; 16];
+        getrandom::fill(&mut n).unwrap();
+        let p = std::env::temp_dir().join(format!("privatale-sync-{:x}", u128::from_be_bytes(n)));
+        fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> PathBuf {
+        self.0.join("db")
+    }
+    fn create(&self) -> SyncStore {
+        SyncStore::new(Store::create(&self.path(), &K, O, D, M, budget()).unwrap()).unwrap()
+    }
+    fn open(&self) -> SyncStore {
+        SyncStore::new(Store::open(&self.path(), &K, O, D, M, budget()).unwrap()).unwrap()
+    }
+    fn transport(&self) -> MailboxTransport {
+        MailboxTransport::open(&self.path(), O).unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+fn doc(s: &SyncStore) -> Entry {
+    Entry::create(ID, 1, s.replica(), budget(), 1, "2026-11-12", "SECRET").unwrap()
+}
+fn remote(e: &Entry) -> Entry {
+    Entry::from_snapshot(
+        &e.snapshot().unwrap(),
+        Replica {
+            device_id: [8; 16],
+            peer_id: 777,
+        },
+        budget(),
+    )
+    .unwrap()
+}
+fn delivery(p: &Packet, seq: u64) -> Delivery {
+    let c = sync_item_v1::Context {
+        owner_id: O,
+        doc_id: p.doc_id,
+        item_id: [seq as u8; 16],
+        device_id: [8; 16],
+        key_version: 1,
+        kind: sync_item_v1::Kind::Change,
+        epoch: p.epoch,
+        covers_up_to_seq: None,
+    };
+    Delivery {
+        seq,
+        item: EncryptedItem {
+            ciphertext: sync_item_v1::seal(&A, &c, &p.bytes).unwrap(),
+            context: c,
+        },
+    }
+}
+fn bootstrap(f: &Fixture, s: &mut SyncStore) -> Entry {
+    let e = doc(s);
+    let c = s.local_commit(&e, None, &A, 1).unwrap();
+    let i = LockedMailbox::open(&f.path(), O)
+        .unwrap()
+        .outbox()
+        .unwrap()
+        .remove(0);
+    f.transport()
+        .receive(&Delivery { seq: 1, item: i })
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    s.acknowledge(c.item_id, 1).unwrap();
+    s.load(ID).unwrap().unwrap().entry
+}
+#[test]
+fn locked_inbox_gap_replay_authentication_and_contiguous_cursor_survive_reopen() {
+    let f = Fixture::new();
+    let s = f.create();
+    let e = doc(&s);
+    drop(s);
+    let mut r = remote(&e);
+    r.splice(0, 0, "R").unwrap();
+    let first = delivery(&e.snapshot().unwrap(), 1);
+    let second = delivery(&r.snapshot().unwrap(), 2);
+    let mut t = f.transport();
+    assert!(t.receive(&second).unwrap());
+    assert!(!t.receive(&second).unwrap());
+    drop(t);
+    let mut s = f.open();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
+    assert_eq!(s.cursor().unwrap(), 0);
+    f.transport().receive(&first).unwrap();
+    // KEY-03 (P4.5): an item that does not authenticate (here: opened with the
+    // wrong key) is kept whole in the unverified quarantine, with a notice, and
+    // the queue moves on instead of stopping every later item.
+    assert_eq!(
+        s.apply_next(&[0; 32], 1).unwrap(),
+        ApplyResult::Quarantined(1)
+    );
+    assert_eq!(f.transport().pending().unwrap(), 1);
+    assert_eq!(s.cursor().unwrap(), 1);
+    let kept = s.unverified().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        fingerprint(&kept[0]).unwrap(),
+        fingerprint(&first.item).unwrap()
+    );
+    assert_eq!(
+        s.notices().unwrap().last().unwrap().reason,
+        Some(RecoveryReason::Unverified)
+    );
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(s.unverified().unwrap().len(), 1, "kept across reopen");
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), r.markdown());
+    assert!(!f.transport().receive(&first).unwrap());
+    let mut bad = first.clone();
+    bad.item.context.doc_id = [99; 16];
+    assert!(f.transport().receive(&bad).is_err());
+    assert_eq!(s.cursor().unwrap(), 2);
+    let mailbox = fs::read(f.path().join("mailbox.db")).unwrap();
+    assert!(!mailbox.windows(b"SECRET".len()).any(|w| w == b"SECRET"));
+}
+#[test]
+fn causal_dependency_arriving_at_later_seq_does_not_deadlock_or_skip_other_docs() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = doc(&s);
+    let first = e.snapshot().unwrap();
+    let v = e.version();
+    e.splice(0, 0, "later").unwrap();
+    let delta = e.changes_since(&v).unwrap();
+    f.transport().receive(&delivery(&delta, 1)).unwrap();
+    // The change is kept apart and the cursor passes it.
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(1));
+    assert_eq!((s.cursor().unwrap(), s.waiting_items().unwrap()), (1, 1));
+    assert!(s.load(ID).unwrap().is_none());
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
+    // Another document is applied while it waits.
+    let other =
+        Entry::create([42; 16], 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
+    f.transport()
+        .receive(&delivery(&other.snapshot().unwrap(), 2))
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
+    assert!(s.load([42; 16]).unwrap().is_some());
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    // What it depends on arrives later: both are in.
+    f.transport().receive(&delivery(&first, 3)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+    assert_eq!((s.cursor().unwrap(), s.waiting_items().unwrap()), (3, 0));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), e.markdown());
+    drop(s);
+    assert_eq!(f.open().waiting_items().unwrap(), 0);
+}
+#[test]
+fn ack_order_never_manufactures_a_checkpoint_or_loses_local_edits() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = doc(&s);
+    let first = s.local_commit(&e, None, &A, 1).unwrap();
+    let mut r = remote(&e);
+    r.splice(0, 6, "safe").unwrap();
+    let packet = r.forget_history().unwrap();
+    e.splice(0, 0, "unacked").unwrap();
+    let second = s.local_commit(&e, Some(first.revision), &A, 1).unwrap();
+    s.acknowledge(second.item_id, 2).unwrap();
+    let c = Checkpoint {
+        owner: O,
+        covers: 2,
+        snapshots: vec![packet],
+        purged: vec![],
+    };
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::NeedsReview
+    );
+    assert_eq!(s.cursor().unwrap(), 0);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), e.markdown());
+    s.acknowledge(first.item_id, 1).unwrap();
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::Installed
+    );
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "safe");
+    assert_eq!(s.verify_device_progress(2), Ok(()));
+    assert_eq!(s.verify_device_progress(3), Err(Error::RestoreRequired));
+}
+#[test]
+fn epoch_reset_copy_notice_quarantine_cursor_and_retirement_are_durable() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = bootstrap(&f, &mut s);
+    let mut r = remote(&e);
+    let old_packet = e.snapshot().unwrap();
+    e.splice(0, 0, "left").unwrap();
+    e.splice(e.markdown().chars().count(), 0, "right").unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.local_commit(&e, Some(rev), &A, 1).unwrap();
+    r.splice(0, 6, "safe").unwrap();
+    let c = Checkpoint {
+        owner: O,
+        covers: 4,
+        snapshots: vec![r.forget_history().unwrap()],
+        purged: vec![],
+    };
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::Installed
+    );
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(s.cursor().unwrap(), 4);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "safe");
+    let n = s.notices().unwrap();
+    assert_eq!(n.len(), 1);
+    let copy = n[0].copy.unwrap();
+    assert_eq!(s.load(copy).unwrap().unwrap().entry.markdown(), "leftright");
+    assert!(!format!("{:?}", n).contains("SECRET"));
+    assert_eq!(f.transport().quarantine_count().unwrap(), 1);
+    // CONF-08: the superseded item keeps its routing only.
+    assert!(
+        f.transport()
+            .quarantined()
+            .unwrap()
+            .iter()
+            .all(|q| q.ciphertext.is_empty())
+    );
+    let before = LockedMailbox::open(&f.path(), O)
+        .unwrap()
+        .outbox()
+        .unwrap()
+        .len();
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::Installed
+    );
+    assert_eq!(s.notices().unwrap().len(), 1);
+    assert_eq!(
+        LockedMailbox::open(&f.path(), O)
+            .unwrap()
+            .outbox()
+            .unwrap()
+            .len(),
+        before
+    );
+    f.transport().receive(&delivery(&old_packet, 5)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Quarantined(5));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "safe");
+    s.acknowledge_notice(n[0].token).unwrap();
+    assert!(s.load(copy).unwrap().is_some());
+    // Trusted purged checkpoint with no local differences retires the old id.
+    let c = Checkpoint {
+        owner: O,
+        covers: 5,
+        snapshots: vec![],
+        purged: vec![ID],
+    };
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::Installed
+    );
+    assert!(s.load(ID).unwrap().is_none());
+    drop(s);
+    let mut raw = Store::open(&f.path(), &K, O, D, M, budget()).unwrap();
+    let current = Entry::from_snapshot(&old_packet, raw.replica(), budget()).unwrap();
+    assert!(matches!(
+        raw.commit(&current, None, &A, 1, 5),
+        Err(Error::WrongEpoch)
+    ));
+    assert!(raw.load(ID).unwrap().is_none());
+}
+#[test]
+fn checkpoint_omission_keeps_known_docs_and_raw_store_cannot_jump_cursor() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let old = s.load(ID).unwrap().unwrap().revision;
+    // sync-v1 §5.3: an omitted document has no current-epoch snapshot, so all
+    // of its retained items follow `covers`. Its local state is kept, not lost.
+    assert_eq!(
+        s.install_checkpoint(
+            &Checkpoint {
+                owner: O,
+                covers: 99,
+                snapshots: vec![],
+                purged: vec![]
+            },
+            &A,
+            1,
+            1
+        )
+        .unwrap(),
+        ResetResult::Installed
+    );
+    assert_eq!(s.cursor().unwrap(), 99);
+    let kept = s.load(ID).unwrap().unwrap();
+    assert_eq!(kept.entry.markdown(), e.markdown());
+    assert_eq!(kept.revision, old);
+    let mut raw = Store::open(&f.path(), &K, O, D, M, budget()).unwrap();
+    assert!(matches!(
+        raw.commit(&e, Some(old), &A, 1, 199),
+        Err(Error::InvalidSequence)
+    ));
+    let mut restored =
+        SyncStore::new(Store::restore(&f.path(), &K, O, D, [55; 32], budget()).unwrap()).unwrap();
+    assert_ne!(restored.replica().peer_id, s.replica().peer_id);
+    assert!(matches!(
+        s.acknowledge([9; 16], 1),
+        Err(Error::RestoreRequired)
+    ));
+    let mut d = restored.load(ID).unwrap().unwrap().entry;
+    d.splice(0, 0, "new peer").unwrap();
+    restored.local_commit(&d, Some(old), &A, 1).unwrap();
+}
+#[test]
+fn relay_retry_snapshot_coverage_and_cursor_expired_are_deterministic() {
+    let f = Fixture::new();
+    let s = f.create();
+    let e = doc(&s);
+    let item = delivery(&e.snapshot().unwrap(), 1).item;
+    let mut r = MemoryRelay::new(O);
+    assert_eq!(r.push(item.clone()).unwrap(), 1);
+    assert_eq!(r.push(item.clone()).unwrap(), 1);
+    let mut wrong = item.clone();
+    wrong.ciphertext[40] ^= 1;
+    assert!(r.push(wrong).is_err());
+    for (id, covers) in [(2, 1), (3, 0), (4, 1)] {
+        let mut c = item.context.clone();
+        c.item_id = [id; 16];
+        c.kind = sync_item_v1::Kind::Snapshot;
+        c.covers_up_to_seq = Some(covers);
+        let ciphertext = sync_item_v1::seal(&A, &c, &e.snapshot().unwrap().bytes).unwrap();
+        r.push(EncryptedItem {
+            context: c,
+            ciphertext,
+        })
+        .unwrap();
+    }
+    assert_eq!(r.latest_snapshot_seq(ID), Some(2));
+    assert_eq!(r.pull(0).unwrap().len(), 4);
+    r.compact_through(2).unwrap();
+    assert!(r.pull(1).is_err());
+    assert_eq!(r.pull(2).unwrap().len(), 2);
+}
+#[test]
+fn crash_child_helper() {
+    let Ok(root) = std::env::var("PT_SYNC_CRASH") else {
+        return;
+    };
+    let phase: u8 = std::env::var("PT_SYNC_PHASE").unwrap().parse().unwrap();
+    let mode = std::env::var("PT_SYNC_MODE").unwrap();
+    let root = PathBuf::from(root);
+    let mut s =
+        SyncStore::new(Store::open(&root.join("db"), &K, O, D, M, budget()).unwrap()).unwrap();
+    let hook = |stage| {
+        if stage == phase {
+            fs::write(root.join("ready"), b"ready").unwrap();
+            loop {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    if mode == "apply" {
+        s.apply_hook(&A, 1, None, hook).unwrap();
+    } else if mode == "refuse" {
+        let mailbox = LockedMailbox::open(&root.join("db"), O).unwrap();
+        let item = mailbox.queued().unwrap()[0].item.context.item_id;
+        s.refused_hook(item, Refusal::StaleEpoch, hook).unwrap();
+    } else if mode == "review-accept" || mode == "review-copy" {
+        let review = s.sync_review(ID).unwrap().unwrap();
+        let choice = if mode == "review-copy" {
+            SyncReviewChoice::KeepCopy(
+                s.prepare_review_copy(review, 10, |_, _| panic!("no media"))
+                    .unwrap(),
+            )
+        } else {
+            SyncReviewChoice::AcceptRemote
+        };
+        s.resolve_review_hook(review, choice, (&A, 1), 10, hook)
+            .unwrap();
+    } else if matches!(mode.as_str(), "checkpoint-snapshot" | "checkpoint-purge") {
+        let d = (mode == "checkpoint-snapshot").then(|| checkpoint_review_snapshot(&s));
+        s.begin_checkpoint().unwrap();
+        s.checkpoint_document_hook(3, d.as_ref(), ID, (&A, 1), 9, hook)
+            .unwrap();
+    } else if mode == "forget" {
+        let revision = s.load(ID).unwrap().unwrap().revision;
+        s.forget_hook(ID, revision, &A, 1, hook).unwrap();
+    } else {
+        let mut r = remote(&s.load(ID).unwrap().unwrap().entry);
+        r.splice(0, r.markdown().chars().count(), "safe").unwrap();
+        let p = r.forget_history().unwrap();
+        s.reset_hook(
+            &Checkpoint {
+                owner: O,
+                covers: 4,
+                snapshots: vec![p],
+                purged: vec![],
+            },
+            &A,
+            1,
+            9,
+            hook,
+        )
+        .unwrap();
+    }
+    panic!("parent should kill child")
+}
+#[test]
+fn actual_child_kills_leave_atomic_inbox_and_reset_outcomes() {
+    for mode in ["apply", "reset", "forget"] {
+        for phase in 1..=4 {
+            let f = Fixture::new();
+            let mut s = f.create();
+            let mut e = bootstrap(&f, &mut s);
+            if mode == "apply" {
+                let mut r = remote(&e);
+                r.splice(0, 6, "remote").unwrap();
+                f.transport()
+                    .receive(&delivery(&r.snapshot().unwrap(), 2))
+                    .unwrap();
+            } else {
+                e.splice(6, 0, "LOCAL").unwrap();
+                let rev = s.load(ID).unwrap().unwrap().revision;
+                s.local_commit(&e, Some(rev), &A, 1).unwrap();
+            }
+            let covered = if mode == "reset" {
+                Some(delivery(&e.snapshot().unwrap(), 2))
+            } else {
+                None
+            };
+            if let Some(ref d) = covered {
+                f.transport().receive(d).unwrap();
+            }
+            drop(s);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native_store::sync::tests::crash_child_helper",
+                    "--nocapture",
+                ])
+                .env("PT_SYNC_CRASH", &f.0)
+                .env("PT_SYNC_PHASE", phase.to_string())
+                .env("PT_SYNC_MODE", mode)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while !f.0.join("ready").exists() {
+                if let Some(exit) = child.try_wait().unwrap() {
+                    panic!("child ended early {mode} {phase}: {exit}")
+                }
+                if start.elapsed() >= Duration::from_secs(20) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("child timed out {mode} {phase}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let s = f.open();
+            if let Some(ref d) = covered {
+                let mut transport = f.transport();
+                assert!(!transport.receive(d).unwrap());
+                let mut bad = d.clone();
+                let end = bad.item.ciphertext.len() - 1;
+                bad.item.ciphertext[end] ^= 1;
+                assert_eq!(transport.receive(&bad), Err(Error::InvalidSequence));
+                assert_eq!(transport.pending().unwrap(), if phase < 4 { 1 } else { 0 });
+            }
+            let entry = s.load(ID).unwrap().unwrap().entry;
+            if phase < 4 {
+                assert_eq!(s.cursor().unwrap(), 1);
+                assert_eq!(entry.epoch(), 1);
+                assert!(s.notices().unwrap().is_empty());
+                assert_eq!(entry.markdown(), e.markdown());
+            } else if mode == "apply" {
+                assert_eq!(s.cursor().unwrap(), 2);
+                assert_eq!(entry.markdown(), "remote");
+                assert_eq!(f.transport().pending().unwrap(), 0);
+            } else if mode == "forget" {
+                assert_eq!(s.cursor().unwrap(), 1);
+                assert_eq!(entry.epoch(), 2);
+                assert_eq!(entry.markdown(), e.markdown());
+                assert!(s.notices().unwrap().is_empty());
+                assert_eq!(f.transport().quarantine_count().unwrap(), 1);
+                // CONF-08: the superseded item keeps its routing only.
+                assert!(
+                    f.transport()
+                        .quarantined()
+                        .unwrap()
+                        .iter()
+                        .all(|q| q.ciphertext.is_empty())
+                );
+                let pending = LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].context.kind, sync_item_v1::Kind::Epoch);
+            } else {
+                assert_eq!(s.cursor().unwrap(), 4);
+                assert_eq!(entry.epoch(), 2);
+                assert_eq!(entry.markdown(), "safe");
+                assert_eq!(s.notices().unwrap().len(), 1);
+                assert_eq!(f.transport().quarantine_count().unwrap(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn epoch_outbox_and_quarantine_keep_authentic_routing_and_survive_retry() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = bootstrap(&f, &mut s);
+    let mut r = remote(&e);
+    e.splice(0, 0, "local").unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.local_commit(&e, Some(rev), &A, 1).unwrap();
+    let original = LockedMailbox::open(&f.path(), O)
+        .unwrap()
+        .outbox()
+        .unwrap()
+        .remove(0);
+    r.splice(0, 6, "safe").unwrap();
+    s.install_checkpoint(
+        &Checkpoint {
+            owner: O,
+            covers: 3,
+            snapshots: vec![r.forget_history().unwrap()],
+            purged: vec![],
+        },
+        &A,
+        1,
+        8,
+    )
+    .unwrap();
+    let q = f.transport().quarantined().unwrap();
+    assert_eq!(q.len(), 1);
+    // CONF-08 (P4.5): superseded work keeps its authentic routing, not its text.
+    assert_eq!(
+        format!("{:?}", q[0].context),
+        format!("{:?}", original.context)
+    );
+    assert!(q[0].ciphertext.is_empty());
+    let recovered = LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap();
+    assert!(
+        recovered
+            .iter()
+            .all(|x| x.context.kind == sync_item_v1::Kind::Change)
+    );
+    let revision = s.load(ID).unwrap().unwrap().revision;
+    s.forget_history(ID, revision, &A, 1).unwrap();
+    let pending = LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|x| x.context.kind == sync_item_v1::Kind::Epoch)
+    );
+    for item in pending {
+        assert!(sync_item_v1::open(&A, &item.context, &item.ciphertext).is_ok());
+    }
+}
+#[test]
+fn suspicion_is_durable_and_cannot_be_ignored_by_raw_or_sync_writers() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    assert_eq!(s.verify_device_progress(2), Err(Error::RestoreRequired));
+    assert!(matches!(
+        s.local_commit(&e, Some(rev), &A, 1),
+        Err(Error::RestoreRequired)
+    ));
+    drop(s);
+    assert!(matches!(
+        SyncStore::new(Store::open(&f.path(), &K, O, D, M, budget()).unwrap()),
+        Err(Error::RestoreRequired)
+    ));
+    let mut raw = Store::open(&f.path(), &K, O, D, M, budget()).unwrap();
+    assert!(matches!(
+        raw.commit(&e, Some(rev), &A, 1, 1),
+        Err(Error::RestoreRequired)
+    ));
+    drop(raw);
+    let mut restored =
+        SyncStore::new(Store::restore(&f.path(), &K, O, D, [11; 32], budget()).unwrap()).unwrap();
+    let p = e.snapshot().unwrap();
+    restored
+        .install_checkpoint(
+            &Checkpoint {
+                owner: O,
+                covers: 2,
+                snapshots: vec![p],
+                purged: vec![],
+            },
+            &A,
+            1,
+            9,
+        )
+        .unwrap();
+    assert_eq!(restored.verify_device_progress(2), Ok(()));
+    let d = restored.load(ID).unwrap().unwrap();
+    restored
+        .local_commit(&d.entry, Some(d.revision), &A, 1)
+        .unwrap();
+}
+#[test]
+fn legacy_pending_work_fails_closed_and_queued_checkpoint_omissions_are_quarantined() {
+    let f = Fixture::new();
+    let mut raw = Store::create(&f.path(), &K, O, D, M, budget()).unwrap();
+    let e = Entry::create(ID, 1, raw.replica(), budget(), 1, "2026-11-12", "legacy").unwrap();
+    raw.commit(&e, None, &A, 1, 0).unwrap();
+    assert!(matches!(SyncStore::new(raw), Err(Error::RestoreRequired)));
+    assert_eq!(
+        LockedMailbox::open(&f.path(), O)
+            .unwrap()
+            .outbox()
+            .unwrap()
+            .len(),
+        1
+    );
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    f.transport()
+        .receive(&delivery(&e.snapshot().unwrap(), 1))
+        .unwrap();
+    // A queued item at or below `covers` of an omitted document was removed by
+    // the server (e.g. an older epoch): it is quarantined, never applied.
+    assert_eq!(
+        s.install_checkpoint(
+            &Checkpoint {
+                owner: O,
+                covers: 1,
+                snapshots: vec![],
+                purged: vec![]
+            },
+            &A,
+            1,
+            9
+        )
+        .unwrap(),
+        ResetResult::Installed
+    );
+    assert_eq!(s.cursor().unwrap(), 1);
+    assert_eq!(f.transport().pending().unwrap(), 0);
+    assert_eq!(f.transport().quarantine_count().unwrap(), 1);
+    // CONF-08: the superseded item keeps its routing only.
+    assert!(
+        f.transport()
+            .quarantined()
+            .unwrap()
+            .iter()
+            .all(|q| q.ciphertext.is_empty())
+    );
+    assert!(s.load(ID).unwrap().is_none());
+}
+
+fn push_outbox(f: &Fixture, s: &mut SyncStore, relay: &mut MemoryRelay) -> Vec<Delivery> {
+    let mut out = Vec::new();
+    for item in LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap() {
+        let seq = relay.push(item.clone()).unwrap();
+        assert_eq!(relay.push(item.clone()).unwrap(), seq);
+        s.acknowledge(item.context.item_id, seq).unwrap();
+        out.push(Delivery { seq, item });
+    }
+    out
+}
+#[test]
+fn server_attested_empty_numbers_are_skipped_only_up_to_received_items() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let mut a = fa.create();
+    let mut b =
+        SyncStore::new(Store::create(&fb.path(), &K, O, [7; 16], M, budget()).unwrap()).unwrap();
+    let mut relay = MemoryRelay::new(O);
+    let e = doc(&a);
+    a.local_commit(&e, None, &A, 1).unwrap();
+    let mut items = push_outbox(&fa, &mut a, &mut relay);
+    for n in 0..2 {
+        let mut d = a.load(ID).unwrap().unwrap();
+        d.entry.splice(0, 0, &n.to_string()).unwrap();
+        a.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+        items.extend(push_outbox(&fa, &mut a, &mut relay));
+    }
+    assert_eq!(items.iter().map(|d| d.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    // The server compacts 2..3 under a snapshot at seq 4 that covers 3.
+    let current = a.load(ID).unwrap().unwrap().entry;
+    let packet = current.snapshot().unwrap();
+    let context = sync_item_v1::Context {
+        owner_id: O,
+        doc_id: ID,
+        item_id: [44; 16],
+        device_id: D,
+        key_version: 1,
+        kind: sync_item_v1::Kind::Snapshot,
+        epoch: packet.epoch,
+        covers_up_to_seq: Some(3),
+    };
+    let snapshot = Delivery {
+        seq: 4,
+        item: EncryptedItem {
+            ciphertext: sync_item_v1::seal(&A, &context, &packet.bytes).unwrap(),
+            context,
+        },
+    };
+    // Page (0, 6]: 1 and the snapshot are visible; 2..3 removed; 5..6 never assigned.
+    fb.transport().receive(&items[0]).unwrap();
+    fb.transport().receive(&snapshot).unwrap();
+    assert_eq!(b.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    assert_eq!(b.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
+    assert_eq!(
+        b.skip_empty(6).unwrap(),
+        3,
+        "must stop before the received item"
+    );
+    assert_eq!(b.apply_next(&A, 1).unwrap(), ApplyResult::Applied(4));
+    assert_eq!(b.skip_empty(1).unwrap(), 4, "never moves backward");
+    assert_eq!(b.skip_empty(6).unwrap(), 6);
+    assert_eq!(b.cursor().unwrap(), 6);
+    assert_eq!(
+        b.load(ID).unwrap().unwrap().entry.markdown(),
+        current.markdown()
+    );
+    assert_eq!(
+        fb.transport().receive(&items[1]),
+        Err(Error::InvalidSequence)
+    );
+    let late = Delivery {
+        seq: 5,
+        item: items[2].item.clone(),
+    };
+    assert_eq!(fb.transport().receive(&late), Err(Error::InvalidSequence));
+    assert_eq!(
+        fb.transport().receive(&snapshot),
+        Ok(false),
+        "retried handled item is idempotent"
+    );
+    assert_eq!(
+        b.skip_empty(i64::MAX as u64 + 1),
+        Err(Error::InvalidSequence)
+    );
+}
+#[test]
+fn three_durable_clients_relay_retry_reorder_restart_epoch_and_offline_copy_converge() {
+    let fixtures = [Fixture::new(), Fixture::new(), Fixture::new()];
+    let mut clients: Vec<_> = fixtures
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            SyncStore::new(Store::create(&f.path(), &K, O, [2 + i as u8; 16], M, budget()).unwrap())
+                .unwrap()
+        })
+        .collect();
+    let mut relay = MemoryRelay::new(O);
+    let e = doc(&clients[0]);
+    clients[0].local_commit(&e, None, &A, 1).unwrap();
+    let first = push_outbox(&fixtures[0], &mut clients[0], &mut relay);
+    for (f, s) in fixtures.iter().zip(clients.iter_mut()) {
+        for d in &first {
+            f.transport().receive(d).unwrap();
+        }
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    }
+    let mut deliveries = Vec::new();
+    for (i, s) in clients.iter_mut().enumerate() {
+        let mut d = s.load(ID).unwrap().unwrap();
+        d.entry
+            .edit_at(if i == 0 { 9_000_000_000_000 } else { 0 }, |e| {
+                e.splice(0, 0, ["A🦀", "B e\u{301}", "C💡"][i])?;
+                e.set_tag("same", i == 2)
+            })
+            .unwrap();
+        s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    }
+    for i in [2, 0, 1] {
+        deliveries.extend(push_outbox(&fixtures[i], &mut clients[i], &mut relay));
+    }
+    for (f, s) in fixtures.iter().zip(clients.iter_mut()) {
+        for d in deliveries.iter().rev() {
+            f.transport().receive(d).unwrap();
+            assert!(!f.transport().receive(d).unwrap());
+        }
+        for seq in 2..=4 {
+            assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(seq));
+        }
+    }
+    let expected = clients[0].load(ID).unwrap().unwrap().entry.markdown();
+    for s in &clients {
+        assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), expected);
+        assert!(s.load(ID).unwrap().unwrap().entry.tags().unwrap()["same"]);
+    }
+    drop(clients.remove(1));
+    clients.insert(
+        1,
+        SyncStore::new(Store::open(&fixtures[1].path(), &K, O, [3; 16], M, budget()).unwrap())
+            .unwrap(),
+    );
+    let mut b = clients[1].load(ID).unwrap().unwrap();
+    b.entry.edit_at(0, |e| e.splice(0, 0, "offline-B")).unwrap();
+    clients[1]
+        .local_commit(&b.entry, Some(b.revision), &A, 1)
+        .unwrap();
+    let mut a = clients[0].load(ID).unwrap().unwrap();
+    let text = a.entry.markdown();
+    let position = text[..text.find("SECRET").unwrap()].chars().count();
+    a.entry.splice(position, 6, "[removed]").unwrap();
+    clients[0]
+        .local_commit(&a.entry, Some(a.revision), &A, 1)
+        .unwrap();
+    let revision = clients[0].load(ID).unwrap().unwrap().revision;
+    let packet = clients[0].forget_history(ID, revision, &A, 1).unwrap();
+    assert_eq!(packet.epoch, 2);
+    let epochs = push_outbox(&fixtures[0], &mut clients[0], &mut relay);
+    assert_eq!(epochs.len(), 1);
+    assert_eq!(epochs[0].seq, 5);
+    assert_eq!(epochs[0].item.context.kind, sync_item_v1::Kind::Epoch);
+    let mut context = epochs[0].item.context.clone();
+    context.kind = sync_item_v1::Kind::Snapshot;
+    context.item_id = [90; 16];
+    context.covers_up_to_seq = Some(5);
+    let snapshot = EncryptedItem {
+        ciphertext: sync_item_v1::seal(&A, &context, &packet.bytes).unwrap(),
+        context,
+    };
+    let snapshot_seq = relay.push(snapshot.clone()).unwrap();
+    assert_eq!(snapshot_seq, 6);
+    assert_eq!(relay.latest_snapshot_seq(ID), Some(6));
+    let checkpoint =
+        Checkpoint::open(O, 5, std::slice::from_ref(&snapshot), &A, 1, vec![]).unwrap();
+    for s in &mut clients {
+        assert_eq!(
+            s.install_checkpoint(&checkpoint, &A, 1, 999).unwrap(),
+            ResetResult::Installed
+        );
+        assert!(
+            !s.load(ID)
+                .unwrap()
+                .unwrap()
+                .entry
+                .markdown()
+                .contains("SECRET")
+        );
+    }
+    for (f, s) in fixtures.iter().zip(clients.iter_mut()) {
+        f.transport()
+            .receive(&Delivery {
+                seq: snapshot_seq,
+                item: snapshot.clone(),
+            })
+            .unwrap();
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(6));
+    }
+    let notice = clients[1].notices().unwrap();
+    assert_eq!(notice.len(), 1);
+    let copy = notice[0].copy.unwrap();
+    assert_eq!(
+        clients[1].load(copy).unwrap().unwrap().entry.markdown(),
+        "offline-B"
+    );
+    let copies = push_outbox(&fixtures[1], &mut clients[1], &mut relay);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].seq, 7);
+    for (f, s) in fixtures.iter().zip(clients.iter_mut()) {
+        f.transport().receive(&copies[0]).unwrap();
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(7));
+        assert_eq!(s.load(copy).unwrap().unwrap().entry.markdown(), "offline-B");
+        assert_eq!(s.cursor().unwrap(), 7);
+    }
+}
+#[test]
+fn pending_review_notices_are_deduplicated_and_stale_ack_cannot_remove_a_new_one() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = doc(&s);
+    s.local_commit(&e, None, &A, 1).unwrap();
+    let mut r = remote(&e);
+    r.splice(0, 0, "remote").unwrap();
+    let c = Checkpoint {
+        owner: O,
+        covers: 1,
+        snapshots: vec![r.forget_history().unwrap()],
+        purged: vec![],
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+            ResetResult::NeedsReview
+        );
+    }
+    let n = s.notices().unwrap();
+    assert_eq!(n.len(), 1);
+    s.acknowledge_notice(n[0].token).unwrap();
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::NeedsReview
+    );
+    let newer = s.notices().unwrap();
+    assert_eq!(newer.len(), 1);
+    assert_ne!(newer[0].token, n[0].token);
+    s.acknowledge_notice(n[0].token).unwrap();
+    assert_eq!(s.notices().unwrap().len(), 1);
+    assert_eq!(s.cursor().unwrap(), 0);
+    e.splice(0, 0, "not dropped").unwrap();
+}
+#[test]
+fn durable_notice_token_is_bound_to_the_store_generation() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    s.local_commit(&e, None, &A, 1).unwrap();
+    let mut r = remote(&e);
+    r.splice(0, 0, "remote").unwrap();
+    let c = Checkpoint {
+        owner: O,
+        covers: 1,
+        snapshots: vec![r.forget_history().unwrap()],
+        purged: vec![],
+    };
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::NeedsReview
+    );
+    let old = s.notices().unwrap()[0].token;
+    drop(s);
+    let mut restored =
+        SyncStore::new(Store::restore(&f.path(), &K, O, D, [12; 32], budget()).unwrap()).unwrap();
+    assert_eq!(
+        restored.acknowledge_notice(old),
+        Err(Error::RestoreRequired)
+    );
+    let current = restored.notices().unwrap();
+    assert_eq!(current.len(), 1);
+    assert_ne!(current[0].token, old);
+    restored.acknowledge_notice(current[0].token).unwrap();
+    assert!(restored.notices().unwrap().is_empty());
+}
+#[test]
+fn locked_queue_has_a_real_byte_cap_before_any_plaintext_apply() {
+    let f = Fixture::new();
+    let s = f.create();
+    let e = doc(&s);
+    let mut t = f.transport();
+    let mut d = delivery(&e.snapshot().unwrap(), 1);
+    d.item.ciphertext = vec![0; sync_item_v1::MAX_INLINE];
+    d.item.ciphertext[..4].copy_from_slice(b"PTI1");
+    let mut accepted = 0;
+    for seq in 1..=(QUEUE_LIMIT as u64 + 1) {
+        d.seq = seq;
+        d.item.context.item_id = [0; 16];
+        d.item.context.item_id[..8].copy_from_slice(&seq.to_be_bytes());
+        match t.receive(&d) {
+            Ok(true) => accepted += 1,
+            Err(Error::QueueFull) => break,
+            other => panic!("unexpected queue result {other:?}"),
+        }
+    }
+    assert!(accepted > 0 && accepted <= QUEUE_LIMIT);
+    assert!((accepted as usize) * sync_item_v1::MAX_INLINE <= QUEUE_BYTES as usize);
+    assert_eq!(t.pending().unwrap(), accepted);
+    assert_eq!(s.cursor().unwrap(), 0);
+    assert!(s.load(ID).unwrap().is_none());
+}
+#[test]
+fn checkpoint_coverage_and_owner_are_aead_bound_not_unverified_cursor_hints() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    let p = e.snapshot().unwrap();
+    let mut item = delivery(&p, 1).item;
+    item.context.kind = sync_item_v1::Kind::Snapshot;
+    item.context.covers_up_to_seq = Some(3);
+    item.ciphertext = sync_item_v1::seal(&A, &item.context, &p.bytes).unwrap();
+    assert!(matches!(
+        Checkpoint::open(O, 4, &[item.clone()], &A, 1, vec![]),
+        Err(Error::InvalidSequence)
+    ));
+    assert!(matches!(
+        Checkpoint::open([99; 16], 3, &[item.clone()], &A, 1, vec![]),
+        Err(Error::WrongOwner)
+    ));
+    let mut bad = item.clone();
+    bad.context.covers_up_to_seq = Some(4);
+    assert!(matches!(
+        Checkpoint::open(O, 4, &[bad], &A, 1, vec![]),
+        Err(Error::Crypto)
+    ));
+    let c = Checkpoint::open(O, 3, &[item], &A, 1, vec![]).unwrap();
+    assert_eq!(c.covers(), 3);
+    assert_eq!(
+        s.install_checkpoint(&c, &A, 1, 9).unwrap(),
+        ResetResult::Installed
+    );
+    assert_eq!(s.cursor().unwrap(), 3);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET");
+}
+
+#[test]
+fn a_waiting_change_applies_when_the_snapshot_it_needs_arrives() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = doc(&s);
+    let initial = e.snapshot().unwrap();
+    let v = e.version();
+    e.splice(0, 0, "later").unwrap();
+    let delta = e.changes_since(&v).unwrap();
+    f.transport().receive(&delivery(&delta, 1)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(1));
+    let mut snapshot = delivery(&initial, 3);
+    snapshot.item.context.kind = sync_item_v1::Kind::Snapshot;
+    snapshot.item.context.covers_up_to_seq = Some(0);
+    snapshot.item.ciphertext =
+        sync_item_v1::seal(&A, &snapshot.item.context, &initial.bytes).unwrap();
+    f.transport().receive(&snapshot).unwrap();
+    // The snapshot is not applied out of turn; the cursor is where it was.
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
+    assert_eq!(s.cursor().unwrap(), 1);
+    assert_eq!(f.transport().pending().unwrap(), 1);
+    let other =
+        Entry::create([42; 16], 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
+    f.transport()
+        .receive(&delivery(&other.snapshot().unwrap(), 2))
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), e.markdown());
+    assert_eq!(s.waiting_items().unwrap(), 0);
+}
+#[test]
+fn review_checkpoint_keeps_observed_replay_fingerprints() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    let p = e.snapshot().unwrap();
+    let d = delivery(&p, 1);
+    f.transport().receive(&d).unwrap();
+    s.install_checkpoint(
+        &Checkpoint {
+            owner: O,
+            covers: 2,
+            snapshots: vec![p],
+            purged: vec![],
+        },
+        &A,
+        1,
+        9,
+    )
+    .unwrap();
+    drop(s);
+    let s = f.open();
+    let mut t = f.transport();
+    assert!(!t.receive(&d).unwrap());
+    let mut bad = d.clone();
+    let end = bad.item.ciphertext.len() - 1;
+    bad.item.ciphertext[end] ^= 1;
+    assert_eq!(t.receive(&bad), Err(Error::InvalidSequence));
+    bad = d.clone();
+    bad.item.context.device_id = [99; 16];
+    assert_eq!(t.receive(&bad), Err(Error::InvalidSequence));
+    assert_eq!(s.cursor().unwrap(), 2);
+    assert_eq!(t.pending().unwrap(), 0);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET");
+}
+#[test]
+fn review_unobserved_checkpoint_covered_delivery_is_not_a_proven_duplicate() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    let p = e.snapshot().unwrap();
+    let d = delivery(&p, 1);
+    s.install_checkpoint(
+        &Checkpoint {
+            owner: O,
+            covers: 2,
+            snapshots: vec![p],
+            purged: vec![],
+        },
+        &A,
+        1,
+        9,
+    )
+    .unwrap();
+    assert_eq!(f.transport().receive(&d), Err(Error::InvalidSequence));
+    assert_eq!(s.cursor().unwrap(), 2);
+}
+#[test]
+fn review_purge_success_keeps_none_reason_and_real_deleted_target_stays_distinct() {
+    for local in [false, true] {
+        let f = Fixture::new();
+        let mut s = f.create();
+        let mut e = bootstrap(&f, &mut s);
+        if local {
+            e.splice(0, 0, "LOCAL").unwrap();
+            let rev = s.load(ID).unwrap().unwrap().revision;
+            s.local_commit(&e, Some(rev), &A, 1).unwrap();
+        }
+        assert_eq!(
+            s.install_checkpoint(
+                &Checkpoint {
+                    owner: O,
+                    covers: 1,
+                    snapshots: vec![],
+                    purged: vec![ID]
+                },
+                &A,
+                1,
+                9
+            )
+            .unwrap(),
+            ResetResult::Installed
+        );
+        drop(s);
+        let s = f.open();
+        let n = s.notices().unwrap();
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].reason, None);
+        assert!(s.load(ID).unwrap().is_none());
+        if local {
+            assert_eq!(
+                s.load(n[0].copy.unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .entry
+                    .markdown(),
+                "LOCAL"
+            );
+        } else {
+            assert!(n[0].copy.is_none());
+        }
+    }
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = bootstrap(&f, &mut s);
+    let mut r = remote(&e);
+    e.splice(0, 0, "LOCAL").unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.local_commit(&e, Some(rev), &A, 1).unwrap();
+    r.mark_deleted(100).unwrap();
+    let p = r.forget_history().unwrap();
+    s.install_checkpoint(
+        &Checkpoint {
+            owner: O,
+            covers: 2,
+            snapshots: vec![p],
+            purged: vec![],
+        },
+        &A,
+        1,
+        9,
+    )
+    .unwrap();
+    let n = s.notices().unwrap();
+    assert_eq!(n[0].reason, Some(RecoveryReason::DeletedTarget));
+    assert_eq!(
+        s.load(n[0].copy.unwrap())
+            .unwrap()
+            .unwrap()
+            .entry
+            .markdown(),
+        "LOCAL"
+    );
+}
+/// Receive every relay item after the cursor; the page is attested complete
+/// through `through` (missing numbers were removed by the server).
+fn pull_from(f: &Fixture, s: &mut SyncStore, items: &[Delivery], through: u64) -> Vec<ApplyResult> {
+    pull_keys(f, s, items, through, &A, 1).unwrap()
+}
+fn pull_keys(
+    f: &Fixture,
+    s: &mut SyncStore,
+    items: &[Delivery],
+    through: u64,
+    amk: &[u8; 32],
+    version: u32,
+) -> Result<Vec<ApplyResult>, Error> {
+    let mut t = f.transport();
+    for d in items.iter().filter(|d| d.seq > s.cursor().unwrap()) {
+        t.receive(d).unwrap();
+    }
+    drop(t);
+    let mut out = Vec::new();
+    loop {
+        match s.apply_next_at(amk, version, 1_000)? {
+            ApplyResult::Gap => {
+                let before = s.cursor().unwrap();
+                if s.skip_empty(through).unwrap() == before {
+                    break;
+                }
+            }
+            r @ (ApplyResult::PendingDependencies | ApplyResult::NeedsReview(_)) => {
+                out.push(r);
+                break;
+            }
+            r => out.push(r),
+        }
+    }
+    Ok(out)
+}
+fn second(fb: &Fixture) -> SyncStore {
+    SyncStore::new(Store::create(&fb.path(), &K, O, [7; 16], M, budget()).unwrap()).unwrap()
+}
+fn outbox(f: &Fixture) -> Vec<EncryptedItem> {
+    LockedMailbox::open(&f.path(), O).unwrap().outbox().unwrap()
+}
+fn edit(s: &mut SyncStore, id: DocumentId, at: usize, text: &str) {
+    let mut d = s.load(id).unwrap().unwrap();
+    d.entry.splice(at, 0, text).unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+}
+#[test]
+fn pulled_epoch_rebases_clean_offline_work_and_replaces_old_history() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    assert_eq!(pull_from(&fb, &mut b, &log, 1), [ApplyResult::Applied(1)]);
+    edit(&mut b, ID, 6, " offline-B");
+    let revision = a.load(ID).unwrap().unwrap().revision;
+    a.forget_history(ID, revision, &A, 1).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    fb.transport().receive(&log[1]).unwrap();
+    // Without a clock the transition is refused and nothing moves.
+    assert_eq!(b.apply_next(&A, 1), Err(Error::WrongEpoch));
+    assert_eq!(b.cursor().unwrap(), 1);
+    assert_eq!(pull_from(&fb, &mut b, &log, 2), [ApplyResult::Applied(2)]);
+    let got = b.load(ID).unwrap().unwrap().entry;
+    assert_eq!(got.epoch(), 2);
+    assert_eq!(got.markdown(), "SECRET offline-B");
+    assert!(b.notices().unwrap().is_empty());
+    let queued = outbox(&fb);
+    assert_eq!(queued.len(), 1, "old-epoch edit replaced by a rebased one");
+    assert_eq!(queued[0].context.epoch, 2);
+    assert_eq!(fb.transport().quarantine_count().unwrap(), 1);
+    log.extend(push_outbox(&fb, &mut b, &mut relay));
+    assert_eq!(pull_from(&fa, &mut a, &log, 3).len(), 3);
+    assert_eq!(
+        a.load(ID).unwrap().unwrap().entry.markdown(),
+        "SECRET offline-B"
+    );
+}
+#[test]
+fn pulled_epoch_with_changed_text_moves_offline_work_into_a_notified_copy() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    pull_from(&fb, &mut b, &log, 1);
+    edit(&mut b, ID, 6, " offline-B");
+    let mut d = a.load(ID).unwrap().unwrap();
+    d.entry.splice(0, 6, "[removed]").unwrap();
+    a.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    let revision = a.load(ID).unwrap().unwrap().revision;
+    a.forget_history(ID, revision, &A, 1).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    assert_eq!(log.len(), 3);
+    // The server removed the old-epoch change (seq 2); the page is (1, 3].
+    let visible: Vec<_> = log.iter().filter(|d| d.seq != 2).cloned().collect();
+    assert_eq!(
+        pull_from(&fb, &mut b, &visible, 3),
+        [ApplyResult::Applied(3)]
+    );
+    assert_eq!(b.load(ID).unwrap().unwrap().entry.markdown(), "[removed]");
+    let n = b.notices().unwrap();
+    assert_eq!(n.len(), 1);
+    let copy = n[0].copy.expect("conflict copy");
+    let copied = b.load(copy).unwrap().unwrap().entry.markdown();
+    assert!(copied.contains("offline-B") && !copied.contains("SECRET"));
+    let queued = outbox(&fb);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].context.doc_id, copy);
+}
+#[test]
+fn newer_epoch_change_waits_for_the_snapshot_that_compacted_its_epoch_item() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    pull_from(&fb, &mut b, &log, 1);
+    let revision = a.load(ID).unwrap().unwrap().revision;
+    let start = a.forget_history(ID, revision, &A, 1).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    edit(&mut a, ID, 0, "new ");
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    let context = sync_item_v1::Context {
+        owner_id: O,
+        doc_id: ID,
+        item_id: [91; 16],
+        device_id: D,
+        key_version: 1,
+        kind: sync_item_v1::Kind::Snapshot,
+        epoch: 2,
+        covers_up_to_seq: Some(2),
+    };
+    let snapshot = EncryptedItem {
+        ciphertext: sync_item_v1::seal(&A, &context, &start.bytes).unwrap(),
+        context,
+    };
+    let seq = relay.push(snapshot.clone()).unwrap();
+    assert_eq!(seq, 4);
+    // The epoch item (2) was compacted; the change (3) of epoch 2 comes first.
+    let change: Vec<_> = log.iter().filter(|d| d.seq == 3).cloned().collect();
+    assert_eq!(
+        pull_from(&fb, &mut b, &change, 3),
+        [ApplyResult::Waiting(3)]
+    );
+    assert_eq!(b.cursor().unwrap(), 3);
+    assert_eq!(waiting_reasons(&b), [4]);
+    assert_eq!(b.load(ID).unwrap().unwrap().entry.epoch(), 1);
+    let both = [
+        change[0].clone(),
+        Delivery {
+            seq,
+            item: snapshot,
+        },
+    ];
+    assert_eq!(pull_from(&fb, &mut b, &both, 4), [ApplyResult::Applied(4)]);
+    assert_eq!(b.waiting_items().unwrap(), 0);
+    let got = b.load(ID).unwrap().unwrap().entry;
+    assert_eq!(got.epoch(), 2);
+    assert_eq!(
+        got.markdown(),
+        a.load(ID).unwrap().unwrap().entry.markdown()
+    );
+}
+#[test]
+fn local_purge_is_final_and_a_pulled_marker_rescues_unsent_edits_into_a_copy() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    pull_from(&fb, &mut b, &log, 1);
+    pull_from(&fa, &mut a, &log, 1);
+    edit(&mut b, ID, 6, " offline-B");
+    let d = a.load(ID).unwrap().unwrap();
+    assert_eq!(
+        a.purge(ID, d.revision, &A, 1, 5),
+        Err(Error::InvalidDocument),
+        "only a trashed document can be purged"
+    );
+    let mut e = d.entry;
+    e.edit_at(5_000, |x| x.mark_deleted(5)).unwrap();
+    a.local_commit(&e, Some(d.revision), &A, 1).unwrap();
+    let revision = a.load(ID).unwrap().unwrap().revision;
+    assert_eq!(
+        a.purge(ID, revision - 1, &A, 1, 5),
+        Err(Error::StaleRevision)
+    );
+    a.purge(ID, revision, &A, 1, 5).unwrap();
+    assert!(a.load(ID).unwrap().is_none());
+    let queued = outbox(&fa);
+    assert_eq!(queued.len(), 1, "unsent delete is superseded by the marker");
+    assert_eq!(queued[0].context.kind, sync_item_v1::Kind::Purge);
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    assert!(
+        outbox(&fa).is_empty(),
+        "acknowledged marker leaves the outbox"
+    );
+    assert_eq!(a.purge(ID, revision, &A, 1, 5), Err(Error::WrongEpoch));
+    assert_eq!(pull_from(&fa, &mut a, &log, 2), [ApplyResult::Applied(2)]);
+    assert!(a.notices().unwrap().is_empty());
+    assert_eq!(pull_from(&fb, &mut b, &log, 2), [ApplyResult::Applied(2)]);
+    assert!(b.load(ID).unwrap().is_none());
+    let n = b.notices().unwrap();
+    assert_eq!(n.len(), 1);
+    let copy = n[0].copy.expect("copy of unsent work");
+    assert!(
+        b.load(copy)
+            .unwrap()
+            .unwrap()
+            .entry
+            .markdown()
+            .contains("offline-B")
+    );
+    let queued = outbox(&fb);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].context.doc_id, copy);
+    // A late item of the purged document never resurrects it.
+    fb.transport()
+        .receive(&delivery(&doc(&b).snapshot().unwrap(), 3))
+        .unwrap();
+    assert_eq!(
+        b.apply_next_at(&A, 1, 1).unwrap(),
+        ApplyResult::Quarantined(3)
+    );
+    assert!(b.load(ID).unwrap().is_none());
+}
+#[test]
+fn compaction_snapshot_is_offered_only_for_an_exactly_applied_log() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut relay = MemoryRelay::new(O);
+    s.local_commit(&doc(&s), None, &A, 1).unwrap();
+    let mut log = push_outbox(&f, &mut s, &mut relay);
+    for n in 0..3 {
+        edit(&mut s, ID, 0, &n.to_string());
+        log.extend(push_outbox(&f, &mut s, &mut relay));
+    }
+    assert!(
+        s.compaction_due(0, 0).unwrap().is_empty(),
+        "counts applied items"
+    );
+    assert_eq!(
+        s.compaction_snapshot(ID, &A, 1).unwrap().map(|_| ()),
+        None,
+        "own acknowledged items not pulled back yet"
+    );
+    assert_eq!(pull_from(&f, &mut s, &log, 4).len(), 4);
+    assert_eq!(s.compaction_due(3, u64::MAX).unwrap(), [ID]);
+    assert!(s.compaction_due(4, u64::MAX).unwrap().is_empty());
+    assert_eq!(s.compaction_due(u64::MAX, 1).unwrap(), [ID]);
+    edit(&mut s, ID, 0, "x");
+    assert!(
+        s.compaction_snapshot(ID, &A, 1).unwrap().is_none(),
+        "unsent edit"
+    );
+    log.extend(push_outbox(&f, &mut s, &mut relay));
+    pull_from(&f, &mut s, &log, 5);
+    let item = s.compaction_snapshot(ID, &A, 1).unwrap().expect("eligible");
+    assert_eq!(item.context.kind, sync_item_v1::Kind::Snapshot);
+    assert_eq!(item.context.covers_up_to_seq, Some(5));
+    let state = sync_item_v1::open(&A, &item.context, &item.ciphertext).unwrap();
+    let restored = Entry::from_snapshot(
+        &Packet {
+            doc_id: ID,
+            epoch: 1,
+            bytes: state.to_vec(),
+        },
+        s.replica(),
+        budget(),
+    )
+    .unwrap();
+    assert_eq!(
+        restored.markdown(),
+        s.load(ID).unwrap().unwrap().entry.markdown()
+    );
+    let seq = relay.push(item.clone()).unwrap();
+    log.push(Delivery { seq, item });
+    assert_eq!(
+        pull_from(&f, &mut s, &log, seq),
+        [ApplyResult::Applied(seq)]
+    );
+    assert!(
+        s.compaction_due(0, 0).unwrap().is_empty(),
+        "snapshot restarts the count"
+    );
+}
+#[test]
+fn rotated_key_waits_for_the_new_version_and_older_items_still_apply_conf13() {
+    const A2: [u8; 32] = [9; 32];
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    assert_eq!(pull_from(&fb, &mut b, &log, 1), [ApplyResult::Applied(1)]);
+    // A rotates: new items use version 2, version 1 stays for older items.
+    a.add_key(1, &A).unwrap();
+    let mut d = a.load(ID).unwrap().unwrap();
+    d.entry.splice(0, 0, "new ").unwrap();
+    a.local_commit(&d.entry, Some(d.revision), &A2, 2).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    assert_eq!(log[1].item.context.key_version, 2);
+    // B was offline: it edits and sends with version 1 (accepted, CONF-13).
+    edit(&mut b, ID, 6, " old-key");
+    log.extend(push_outbox(&fb, &mut b, &mut relay));
+    assert_eq!(log[2].item.context.key_version, 1);
+    // Without version 2, B stops before the item and moves nothing.
+    assert_eq!(
+        pull_keys(&fb, &mut b, &log, 3, &A, 1),
+        Err(Error::MissingKey)
+    );
+    assert_eq!(b.cursor().unwrap(), 1);
+    // B receives the envelope: it switches to 2 and keeps 1.
+    b.add_key(1, &A).unwrap();
+    assert_eq!(
+        pull_keys(&fb, &mut b, &log, 3, &A2, 2).unwrap(),
+        [ApplyResult::Applied(2), ApplyResult::Applied(3)]
+    );
+    assert_eq!(pull_keys(&fa, &mut a, &log, 3, &A2, 2).unwrap().len(), 3);
+    let text = |s: &SyncStore| s.load(ID).unwrap().unwrap().entry.markdown();
+    assert_eq!(text(&a), "new SECRET old-key");
+    assert_eq!(text(&b), text(&a));
+    // A store that never got version 2 cannot open it (a revoked device).
+    let fc = Fixture::new();
+    let mut c =
+        SyncStore::new(Store::create(&fc.path(), &K, O, [8; 16], M, budget()).unwrap()).unwrap();
+    assert_eq!(
+        pull_keys(&fc, &mut c, &log, 3, &A, 1),
+        Err(Error::MissingKey)
+    );
+    assert_eq!(c.cursor().unwrap(), 1);
+    assert_eq!(text(&c), "SECRET");
+}
+#[test]
+fn large_document_travels_as_a_blob_backed_item_sto06() {
+    let big = Budget {
+        encoded_bytes: 8 * 1024 * 1024,
+        text_bytes: 4 * 1024 * 1024,
+    };
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let mut a = SyncStore::new(Store::create(&fa.path(), &K, O, D, M, big).unwrap()).unwrap();
+    let mut b = SyncStore::new(Store::create(&fb.path(), &K, O, [7; 16], M, big).unwrap()).unwrap();
+    let mut x: u32 = 1;
+    let text: String = (0..3 * 1024 * 1024)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (b'a' + (x >> 16) as u8 % 26) as char
+        })
+        .collect();
+    let e = Entry::create(ID, 1, a.replica(), big, 1, "2026-11-14", &text).unwrap();
+    a.local_commit(&e, None, &A, 1).unwrap();
+    let queued = outbox(&fa);
+    assert_eq!(queued.len(), 1);
+    let (blob, stream) = large_parts(&queued[0].ciphertext).expect("blob-backed");
+    assert!(queued[0].ciphertext.len() > sync_item_v1::MAX_INLINE);
+    assert!(!stream.windows(16).any(|w| w == &text.as_bytes()[..16]));
+    let mut relay = MemoryRelay::new(O);
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    // The receiver rebuilds the same local bytes from the downloaded blob.
+    log[0].item.ciphertext = large_join(blob, stream);
+    assert_eq!(pull_from(&fb, &mut b, &log, 1), [ApplyResult::Applied(1)]);
+    assert_eq!(b.load(ID).unwrap().unwrap().entry.markdown(), text);
+    // A snapshot of a large document is also blob-backed instead of skipped.
+    pull_from(&fa, &mut a, &log, 1);
+    let snap = a.compaction_snapshot(ID, &A, 1).unwrap().expect("eligible");
+    assert!(large_parts(&snap.ciphertext).is_some());
+    let seq = relay.push(snap.clone()).unwrap();
+    log.push(Delivery { seq, item: snap });
+    assert_eq!(
+        pull_from(&fb, &mut b, &log, seq),
+        [ApplyResult::Applied(seq)]
+    );
+    // A corrupted stream is refused before anything is applied.
+    let fc = Fixture::new();
+    let mut c = SyncStore::new(Store::create(&fc.path(), &K, O, [8; 16], M, big).unwrap()).unwrap();
+    let mut bad = log[0].clone();
+    let n = bad.item.ciphertext.len();
+    bad.item.ciphertext[n - 100] ^= 1;
+    fc.transport().receive(&bad).unwrap();
+    assert_eq!(c.apply_next(&A, 1), Ok(ApplyResult::Quarantined(1)));
+    assert!(c.load(ID).unwrap().is_none());
+    assert_eq!(c.unverified().unwrap().len(), 1, "KEY-03 keeps it whole");
+}
+
+#[test]
+fn key03_unverified_item_is_quarantined_and_later_items_still_apply() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = doc(&s);
+    let mut r = remote(&e);
+    let base = r.version();
+    r.splice(0, 0, "R1 ").unwrap();
+    let one = r.changes_since(&base).unwrap();
+    let after_one = r.version();
+    r.splice(0, 0, "R2 ").unwrap();
+    let two = r.changes_since(&after_one).unwrap();
+    // A well-formed item that does not authenticate (bit rot, a buggy or
+    // hostile writer), a later change that depends on it, and another record.
+    let mut bad = delivery(&one, 2);
+    bad.item.ciphertext[40] ^= 1;
+    let other = Entry::create([7; 16], 1, s.replica(), budget(), 1, "2026-11-12", "OTHER").unwrap();
+    let mut t = f.transport();
+    for d in [
+        delivery(&e.snapshot().unwrap(), 1),
+        bad.clone(),
+        delivery(&two, 3),
+        delivery(&other.snapshot().unwrap(), 4),
+    ] {
+        t.receive(&d).unwrap();
+    }
+    let got: Vec<_> = (0..4).map(|_| s.apply_next(&A, 1).unwrap()).collect();
+    assert_eq!(
+        got,
+        [
+            ApplyResult::Applied(1),
+            ApplyResult::Quarantined(2),
+            ApplyResult::Quarantined(3),
+            ApplyResult::Applied(4)
+        ]
+    );
+    assert_eq!(s.cursor().unwrap(), 4);
+    assert_eq!(s.load([7; 16]).unwrap().unwrap().entry.markdown(), "OTHER");
+    let kept = s.unverified().unwrap();
+    assert_eq!(kept.len(), 2, "kept whole, never applied or deleted");
+    assert_eq!(
+        fingerprint(&kept[0]).unwrap(),
+        fingerprint(&bad.item).unwrap()
+    );
+    let unverified = s
+        .notices()
+        .unwrap()
+        .iter()
+        .filter(|n| n.reason == Some(RecoveryReason::Unverified))
+        .count();
+    assert_eq!(unverified, 1, "one notice for the document");
+    // A later full snapshot of the document restores what was missed.
+    t.receive(&delivery(&r.snapshot().unwrap(), 5)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(5));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), r.markdown());
+    // An item whose AMK version cannot be obtained authentically is put aside
+    // on request (the caller found its envelope forged).
+    let mut v2 = delivery(&r.snapshot().unwrap(), 6);
+    v2.item.context.key_version = 2;
+    v2.item.ciphertext = sync_item_v1::seal(&[9; 32], &v2.item.context, b"x").unwrap();
+    t.receive(&v2).unwrap();
+    assert_eq!(s.apply_next(&A, 1), Err(Error::MissingKey));
+    assert_eq!(s.cursor().unwrap(), 5, "a missing key moves nothing");
+    assert_eq!(s.quarantine_next().unwrap(), Some(6));
+    assert_eq!(s.cursor().unwrap(), 6);
+    assert_eq!(s.unverified().unwrap().len(), 3);
+    assert_eq!(s.quarantine_next().unwrap(), None);
+}
+
+/// A pulled own forget can require review when later work cannot be carried.
+/// Make the saved frontiers unusable for carrying, then exercise both explicit
+/// choices as well as the normal automatic retry.
+#[test]
+fn a_pulled_own_epoch_that_cannot_carry_waits_apart_for_its_review() {
+    for keep in [None, Some(false), Some(true)] {
+        review_pulled_own_epoch(keep);
+    }
+}
+
+fn review_pulled_own_epoch(keep: Option<bool>) {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.request_forget(ID, rev).unwrap();
+    assert_eq!(s.prepare_forgets(&A, 1).unwrap(), 1);
+    let epoch = LockedMailbox::open(&f.path(), O)
+        .unwrap()
+        .outbox()
+        .unwrap()
+        .remove(0);
+    assert_eq!(epoch.context.kind, sync_item_v1::Kind::Epoch);
+    let mut d = s.load(ID).unwrap().unwrap();
+    d.entry.splice(0, 0, "later ").unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    s.store
+        .db
+        .execute(
+            "UPDATE sync_forget SET frontiers=?1",
+            [loro::Frontiers::default().encode()],
+        )
+        .unwrap();
+    f.transport()
+        .receive(&Delivery {
+            seq: 2,
+            item: epoch,
+        })
+        .unwrap();
+    assert_eq!(
+        s.apply_next_at(&A, 1, 9).unwrap(),
+        ApplyResult::NeedsReview(2)
+    );
+    // It is kept apart and the cursor passes it: only this record waits.
+    assert_eq!(s.cursor().unwrap(), 2);
+    assert_eq!(waiting_reasons(&s), [2]);
+    assert_eq!(s.waiting_reviews().unwrap(), 1);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 1);
+    assert!(
+        s.notices()
+            .unwrap()
+            .iter()
+            .any(|n| n.reason == Some(RecoveryReason::MetadataNeedsReview))
+    );
+    assert!(!s.forget_requested(ID).unwrap());
+    let expected = if let Some(keep) = keep {
+        let review = s.sync_review(ID).unwrap().unwrap();
+        let choice = if keep {
+            SyncReviewChoice::KeepCopy(
+                s.prepare_review_copy(review, 9, |_, _| panic!("no media"))
+                    .unwrap(),
+            )
+        } else {
+            SyncReviewChoice::AcceptRemote
+        };
+        let result = s.resolve_sync_review(review, choice, &A, 1, 9).unwrap();
+        assert_eq!(result.copy.is_some(), keep);
+        if let Some(copy) = result.copy {
+            assert_eq!(
+                s.load(copy).unwrap().unwrap().entry.markdown(),
+                "later SECRET"
+            );
+        }
+        assert!(!s.forget_requested(ID).unwrap());
+        assert!(s.sync_review(ID).unwrap().is_none());
+        assert_eq!(s.cursor().unwrap(), 2);
+        assert!(outbox(&f).iter().all(|item| item.context.doc_id != ID));
+        "SECRET"
+    } else {
+        // Asked again, the epoch installs with the later edit rebased (CONF-08).
+        s.retry_waiting(&A, 1, 9).unwrap();
+        "later SECRET"
+    };
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    let e = s.load(ID).unwrap().unwrap().entry;
+    assert_eq!((e.epoch(), e.markdown().as_str()), (2, expected));
+}
+
+/// Н17 (sync-v1 §5.7): a purge deletes the record for every device, so it waits
+/// while a received item of it is not applied yet (it may be a restore).
+#[test]
+fn a_purge_waits_for_a_received_item_not_yet_applied() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    // A remote change whose dependency has not arrived: it is kept apart.
+    let mut r = remote(&e);
+    r.splice(0, 0, "first ").unwrap();
+    let first = r.version();
+    r.splice(0, 0, "second ").unwrap();
+    f.transport()
+        .receive(&delivery(&r.changes_since(&first).unwrap(), 2))
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    let mut d = s.load(ID).unwrap().unwrap();
+    d.entry.mark_deleted(5).unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    assert_eq!(s.purge(ID, rev, &A, 1, 9), Err(Error::Unseen));
+    assert!(!s.is_retired(ID).unwrap());
+}
+
+/// The on-disk layout of both databases, as SQLite records it. A refactor
+/// that is meant to leave the disk format alone must leave this text alone.
+fn schema(s: &SyncStore) -> String {
+    let mut out = String::new();
+    for name in ["main", "mailbox"] {
+        let version: i64 = s
+            .store
+            .db
+            .query_row(&format!("PRAGMA {name}.user_version"), [], |r| r.get(0))
+            .unwrap();
+        out.push_str(&format!("{name} user_version={version}\n"));
+        let mut q = s
+            .store
+            .db
+            .prepare(&format!(
+                "SELECT type,name,tbl_name,coalesce(sql,'') FROM {name}.sqlite_master ORDER BY type,name"
+            ))
+            .unwrap();
+        let rows = q
+            .query_map([], |r| {
+                Ok(format!(
+                    "{}|{}|{}|{}\n",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?
+                ))
+            })
+            .unwrap();
+        for row in rows {
+            out.push_str(&row.unwrap());
+        }
+    }
+    out
+}
+#[test]
+fn the_disk_schema_is_the_recorded_one() {
+    const RECORDED: &str = "b1eb66be5086aad1ac31df7857a77991736361e79c3c60a9d6f6bc41285c19d5";
+    let f = Fixture::new();
+    let mut s = f.create();
+    let fresh = schema(&s);
+    bootstrap(&f, &mut s);
+    assert_eq!(schema(&s), fresh, "use added to the schema");
+    drop(s);
+    assert_eq!(schema(&f.open()), fresh, "reopening changed the schema");
+    let digest: String = Sha256::digest(fresh.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(digest, RECORDED, "schema text:\n{fresh}");
+}
+/// What storing the first waiting item does to the files: one row, and both
+/// layout versions moved to 2 in the same transaction.
+fn store_waiting_row(s: &SyncStore) {
+    s.store
+        .db
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+            INSERT INTO mailbox.waiting(doc,seq,reason,kind,epoch,ciphertext) VALUES(X'06060606060606060606060606060606',X'0000000000000009',1,1,X'0000000000000001',X'00');
+            PRAGMA main.user_version=2; PRAGMA mailbox.user_version=2;
+            COMMIT;",
+        )
+        .unwrap();
+}
+#[test]
+fn a_store_without_waiting_items_keeps_the_first_layout_version() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    assert!(schema(&s).starts_with("main user_version=1\n"));
+    assert!(schema(&s).contains("mailbox user_version=1\n"));
+}
+#[test]
+fn a_store_with_a_waiting_item_opens_at_the_second_layout_version() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    // A handle that was open before the row was stored keeps working.
+    let mut open_before = f.open();
+    store_waiting_row(&s);
+    drop(s);
+    edit(&mut open_before, ID, 0, "x");
+    assert_eq!(open_before.waiting_items().unwrap(), 1);
+    drop(open_before);
+    let mut s = f.open();
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    assert!(schema(&s).starts_with("main user_version=2\n"));
+    assert!(schema(&s).contains("mailbox user_version=2\n"));
+    edit(&mut s, ID, 0, "y");
+    assert_eq!(
+        LockedMailbox::open(&f.path(), O)
+            .unwrap()
+            .outbox()
+            .unwrap()
+            .len(),
+        2
+    );
+    f.transport();
+}
+fn delivery_as(p: &Packet, seq: u64, kind: sync_item_v1::Kind, covers: Option<u64>) -> Delivery {
+    let mut d = delivery(p, seq);
+    d.item.context.kind = kind;
+    d.item.context.covers_up_to_seq = covers;
+    d.item.ciphertext = sync_item_v1::seal(&A, &d.item.context, &p.bytes).unwrap();
+    d
+}
+/// Three changes of another device, each depending on the one before, and
+/// that device's document after each.
+fn chain(e: &Entry) -> (Vec<Packet>, Vec<Entry>) {
+    let mut r = remote(e);
+    let (mut changes, mut states) = (Vec::new(), Vec::new());
+    for word in ["first ", "second ", "third "] {
+        let v = r.version();
+        r.splice(0, 0, word).unwrap();
+        changes.push(r.changes_since(&v).unwrap());
+        states.push(remote(&r));
+    }
+    (changes, states)
+}
+fn waiting_reasons(s: &SyncStore) -> Vec<u8> {
+    let mut q = s
+        .store
+        .db
+        .prepare("SELECT reason FROM mailbox.waiting ORDER BY n")
+        .unwrap();
+    q.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+fn versions(s: &SyncStore) -> (i64, i64) {
+    let v = |name: &str| -> i64 {
+        s.store
+            .db
+            .query_row(&format!("PRAGMA {name}.user_version"), [], |r| r.get(0))
+            .unwrap()
+    };
+    (v("main"), v("mailbox"))
+}
+#[test]
+fn an_independent_change_and_an_own_item_apply_while_another_waits() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (c, states) = chain(&e);
+    assert_eq!(versions(&s), (1, 1));
+    f.transport().receive(&delivery(&c[1], 2)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    assert_eq!(versions(&s), (2, 2), "the first kept item moves both");
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET");
+    // A third device's change does not depend on the waiting one.
+    let mut other = Entry::from_snapshot(
+        &e.snapshot().unwrap(),
+        Replica {
+            device_id: [9; 16],
+            peer_id: 888,
+        },
+        budget(),
+    )
+    .unwrap();
+    let v = other.version();
+    other.splice(6, 0, " tail").unwrap();
+    f.transport()
+        .receive(&delivery(&other.changes_since(&v).unwrap(), 3))
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET tail");
+    // Neither does this device's own edit, pulled back.
+    edit(&mut s, ID, 0, "own ");
+    let own = outbox(&f).remove(0);
+    f.transport()
+        .receive(&Delivery { seq: 4, item: own })
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(4));
+    assert_eq!(waiting_reasons(&s), [1]);
+    // What the waiting change needs arrives: it is applied with it.
+    f.transport().receive(&delivery(&c[0], 5)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(5));
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    let text = s.load(ID).unwrap().unwrap().entry.markdown();
+    for part in ["own ", "first ", "second ", "SECRET tail"] {
+        assert!(text.contains(part), "{text}");
+    }
+    let mut all = remote(&s.load(ID).unwrap().unwrap().entry);
+    all.apply(&states[1].snapshot().unwrap()).unwrap();
+    assert_eq!(
+        all.markdown(),
+        text,
+        "nothing of the other device is missing"
+    );
+    assert_eq!(versions(&s), (2, 2), "never lowered");
+}
+#[test]
+fn waiting_changes_that_depend_on_each_other_apply_in_one_go() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (c, states) = chain(&e);
+    f.transport().receive(&delivery(&c[2], 2)).unwrap();
+    f.transport().receive(&delivery(&c[1], 3)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(3));
+    assert_eq!(s.cursor().unwrap(), 3);
+    f.transport().receive(&delivery(&c[0], 4)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(4));
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    assert_eq!(
+        s.load(ID).unwrap().unwrap().entry.markdown(),
+        states[2].markdown()
+    );
+    // The applied waiting items count toward compaction like any other.
+    assert_eq!(s.compaction_due(2, u64::MAX).unwrap(), [ID]);
+}
+#[test]
+fn an_epoch_of_another_device_replaces_what_waited_for_the_old_one() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (c, _) = chain(&e);
+    f.transport().receive(&delivery(&c[1], 2)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    let mut r = remote(&e);
+    let epoch = r.forget_history().unwrap();
+    f.transport()
+        .receive(&delivery_as(&epoch, 3, sync_item_v1::Kind::Epoch, None))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 2);
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    let kept = f.transport().quarantined().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].ciphertext.is_empty(), "routing only");
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Gap);
+}
+#[test]
+fn a_covering_snapshot_applies_or_replaces_what_waited() {
+    // The snapshot brings what the waiting change needed: it is applied.
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (c, states) = chain(&e);
+    f.transport().receive(&delivery(&c[1], 2)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    let snapshot = states[0].snapshot().unwrap();
+    f.transport()
+        .receive(&delivery_as(
+            &snapshot,
+            3,
+            sync_item_v1::Kind::Snapshot,
+            Some(2),
+        ))
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    assert_eq!(
+        s.load(ID).unwrap().unwrap().entry.markdown(),
+        states[1].markdown(),
+        "the snapshot did not hold the change; it is not lost"
+    );
+    assert_eq!(f.transport().quarantine_count().unwrap(), 0);
+    // It does not, and what the change needs is not here either: the change
+    // stays. Whether its dependency is on this page or the next must not
+    // decide what the document ends up holding.
+    for same_page in [false, true] {
+        let g = Fixture::new();
+        let mut t = g.create();
+        let e = bootstrap(&g, &mut t);
+        let (c, states) = chain(&e);
+        g.transport().receive(&delivery(&c[2], 2)).unwrap();
+        assert_eq!(t.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+        let snapshot = states[0].snapshot().unwrap();
+        g.transport()
+            .receive(&delivery_as(
+                &snapshot,
+                3,
+                sync_item_v1::Kind::Snapshot,
+                Some(2),
+            ))
+            .unwrap();
+        if same_page {
+            g.transport().receive(&delivery(&c[1], 4)).unwrap();
+        }
+        assert_eq!(t.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+        if !same_page {
+            assert_eq!(waiting_reasons(&t), [1], "kept, not replaced");
+            assert!(t.compaction_snapshot(ID, &A, 1).unwrap().is_none());
+            g.transport().receive(&delivery(&c[1], 4)).unwrap();
+        }
+        assert_eq!(t.apply_next(&A, 1).unwrap(), ApplyResult::Applied(4));
+        assert_eq!(t.waiting_items().unwrap(), 0);
+        assert_eq!(
+            t.load(ID).unwrap().unwrap().entry.markdown(),
+            states[2].markdown(),
+            "same page: {same_page}"
+        );
+        assert_eq!(g.transport().quarantine_count().unwrap(), 0);
+    }
+}
+#[test]
+fn an_item_whose_content_is_refused_is_kept_and_stops_nothing() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let bad = Packet {
+        doc_id: ID,
+        epoch: 1,
+        bytes: vec![1, 2, 3],
+    };
+    f.transport().receive(&delivery(&bad, 2)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    assert_eq!(waiting_reasons(&s), [6]);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), e.markdown());
+    let notices = s.notices().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].reason, Some(RecoveryReason::Unapplied));
+    // The document keeps syncing, and so do the others.
+    let (c, states) = chain(&e);
+    f.transport().receive(&delivery(&c[0], 3)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(waiting_reasons(&s), [6], "not tried again");
+    assert!(s.compaction_snapshot(ID, &A, 1).unwrap().is_none());
+    // A snapshot that covers it takes its place.
+    let snapshot = states[0].snapshot().unwrap();
+    f.transport()
+        .receive(&delivery_as(
+            &snapshot,
+            4,
+            sync_item_v1::Kind::Snapshot,
+            Some(3),
+        ))
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(4));
+    assert_eq!(s.waiting_items().unwrap(), 0);
+}
+#[test]
+fn a_change_that_would_wait_stays_in_the_inbox_when_there_is_no_room() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    s.store
+        .db
+        .execute_batch(
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<1024)
+            INSERT INTO mailbox.waiting(doc,seq,reason,kind,epoch,ciphertext)
+            SELECT X'2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a',CAST(printf('%08d',i) AS BLOB),1,1,X'0000000000000001',X'00' FROM c;",
+        )
+        .unwrap();
+    let (c, _) = chain(&e);
+    f.transport().receive(&delivery(&c[1], 2)).unwrap();
+    assert_eq!(
+        s.apply_next(&A, 1).unwrap(),
+        ApplyResult::PendingDependencies
+    );
+    assert_eq!((s.cursor().unwrap(), s.waiting_items().unwrap()), (1, 1024));
+    assert_eq!(f.transport().pending().unwrap(), 1, "nothing is dropped");
+    let missing = delivery(&c[0], 3);
+    f.transport().receive(&missing).unwrap();
+    assert!(s.relieve_waiting(&A, 1, 10, 3).unwrap());
+    assert_eq!(s.cursor().unwrap(), 1);
+    drop(s);
+    let mut s = f.open();
+    assert!(!f.transport().receive(&missing).unwrap());
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
+    assert_eq!(s.skip_empty(3).unwrap(), 3);
+}
+#[test]
+fn a_purge_of_another_device_removes_what_waited() {
+    let (fa, fb) = (Fixture::new(), Fixture::new());
+    let (mut a, mut b) = (fa.create(), second(&fb));
+    let mut relay = MemoryRelay::new(O);
+    a.local_commit(&doc(&a), None, &A, 1).unwrap();
+    let mut log = push_outbox(&fa, &mut a, &mut relay);
+    pull_from(&fb, &mut b, &log, 1);
+    pull_from(&fa, &mut a, &log, 1);
+    let (c, _) = chain(&a.load(ID).unwrap().unwrap().entry);
+    let item = delivery(&c[1], 2).item;
+    let seq = relay.push(item.clone()).unwrap();
+    log.push(Delivery { seq, item });
+    assert_eq!(pull_from(&fb, &mut b, &log, 2), [ApplyResult::Waiting(2)]);
+    let d = a.load(ID).unwrap().unwrap();
+    let mut e = d.entry;
+    e.edit_at(5_000, |x| x.mark_deleted(5)).unwrap();
+    a.local_commit(&e, Some(d.revision), &A, 1).unwrap();
+    let revision = a.load(ID).unwrap().unwrap().revision;
+    a.purge(ID, revision, &A, 1, 5).unwrap();
+    log.extend(push_outbox(&fa, &mut a, &mut relay));
+    assert_eq!(pull_from(&fb, &mut b, &log, 3), [ApplyResult::Applied(3)]);
+    assert!(b.is_retired(ID).unwrap());
+    assert_eq!(b.waiting_items().unwrap(), 0);
+}
+#[test]
+fn a_kill_while_an_item_is_kept_apart_leaves_it_in_one_place() {
+    for phase in 1..=4 {
+        let f = Fixture::new();
+        let mut s = f.create();
+        let e = bootstrap(&f, &mut s);
+        let (c, _) = chain(&e);
+        f.transport().receive(&delivery(&c[1], 2)).unwrap();
+        drop(s);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_store::sync::tests::crash_child_helper",
+                "--nocapture",
+            ])
+            .env("PT_SYNC_CRASH", &f.0)
+            .env("PT_SYNC_PHASE", phase.to_string())
+            .env("PT_SYNC_MODE", "apply")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !f.0.join("ready").exists() {
+            if let Some(exit) = child.try_wait().unwrap() {
+                panic!("child ended early {phase}: {exit}")
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "timed out {phase}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // The mailbox alone, before the main store, sees a whole state.
+        LockedMailbox::open(&f.path(), O).unwrap();
+        let pending = f.transport().pending().unwrap();
+        let mut s = f.open();
+        let kept = s.waiting_items().unwrap();
+        assert_eq!(pending as u64 + kept, 1, "phase {phase}");
+        if phase < 4 {
+            assert_eq!((kept, s.cursor().unwrap(), versions(&s)), (0, 1, (1, 1)));
+            assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+        } else {
+            assert_eq!((kept, s.cursor().unwrap(), versions(&s)), (1, 2, (2, 2)));
+            assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Gap);
+        }
+        f.transport().receive(&delivery(&c[0], 3)).unwrap();
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+        assert_eq!(s.waiting_items().unwrap(), 0);
+    }
+}
+fn checkpoint_review_snapshot(s: &SyncStore) -> Delivery {
+    let mut r = remote(&s.load(ID).unwrap().unwrap().entry);
+    r.forget_history().unwrap();
+    let start = r.forget_history().unwrap();
+    delivery_as(&start, 6, sync_item_v1::Kind::Snapshot, Some(4))
+}
+
+#[test]
+fn checkpoint_kill_and_changed_coverage_discard_only_provisional_review_and_receipt() {
+    use std::os::unix::process::ExitStatusExt;
+    for mode in ["checkpoint-snapshot", "checkpoint-purge"] {
+        for phase in [1, 2, 3] {
+            let f = Fixture::new();
+            let mut s = f.create();
+            under_review(&f, &mut s);
+            let old = s.sync_review(ID).unwrap().unwrap();
+            let notice_token = s.notices().unwrap()[0].token;
+            // A separate, successfully installed snapshot already has a receipt
+            // above the cursor. The failed attempt must not remove it.
+            const OTHER: DocumentId = [42; 16];
+            let e =
+                Entry::create(OTHER, 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
+            let live = delivery_as(
+                &e.snapshot().unwrap(),
+                8,
+                sync_item_v1::Kind::Snapshot,
+                Some(4),
+            );
+            s.begin_checkpoint().unwrap();
+            assert_eq!(
+                s.checkpoint_document(2, Some(&live), OTHER, &A, 1, 9)
+                    .unwrap(),
+                DocumentReset::Installed
+            );
+            let revision = s.load(OTHER).unwrap().unwrap().revision;
+            s.finish_checkpoint(2).unwrap();
+            drop(s);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "native_store::sync::tests::crash_child_helper"])
+                .env("PT_SYNC_CRASH", &f.0)
+                .env("PT_SYNC_PHASE", phase.to_string())
+                .env("PT_SYNC_MODE", mode)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while !f.0.join("ready").exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "checkpoint child failed"
+                );
+                if start.elapsed() > Duration::from_secs(15) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("checkpoint child timed out");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            assert_eq!(child.wait().unwrap().signal(), Some(9));
+            // Recover the attached transaction even when opening the mailbox first.
+            assert!(!f.transport().receive(&live).unwrap());
+            let mut s = f.open();
+            assert_eq!(s.cursor().unwrap(), 2);
+            assert_eq!(s.waiting_items().unwrap(), if phase == 3 { 2 } else { 1 });
+            assert_eq!(s.sync_review(ID).unwrap(), Some(old));
+            let rejected = queued_row(&s.store.db, "mailbox.waiting", 6, O).unwrap();
+            let staged: Option<Vec<u8>> = s
+                .store
+                .db
+                .query_row(
+                    "SELECT digest FROM mailbox.handled WHERE seq=?1",
+                    [6u64.to_be_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(
+                staged.is_some(),
+                mode == "checkpoint-snapshot" && phase == 3
+            );
+            // The new cut omits the record. The old pull review and its
+            // receipt survive, but the abandoned heads and notices do not.
+            s.begin_checkpoint().unwrap();
+            s.finish_checkpoint(4).unwrap();
+            assert_eq!(s.cursor().unwrap(), 4);
+            assert_eq!(s.sync_review(ID).unwrap(), Some(old));
+            assert_eq!(s.waiting_items().unwrap(), 1);
+            assert_eq!(s.notices().unwrap()[0].token, notice_token);
+            assert_eq!(s.notices().unwrap().len(), 1);
+            assert_eq!(s.load(OTHER).unwrap().unwrap().revision, revision);
+            let d = rejected.map_or_else(
+                || checkpoint_review_snapshot(&s),
+                |item| Delivery { seq: 6, item },
+            );
+            assert!(!f.transport().receive(&live).unwrap());
+            assert!(f.transport().receive(&d).unwrap());
+        }
+    }
+}
+
+#[test]
+fn nonempty_authenticated_marker_replaces_itemless_review_and_resolves() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    under_review(&f, &mut s);
+    s.begin_checkpoint().unwrap();
+    s.checkpoint_document(3, None, ID, &A, 1, 9).unwrap();
+    s.finish_checkpoint(3).unwrap();
+    let marker = delivery_as(
+        &Packet {
+            doc_id: ID,
+            epoch: 2,
+            bytes: vec![42],
+        },
+        4,
+        sync_item_v1::Kind::Purge,
+        None,
+    );
+    assert!(f.transport().receive(&marker).unwrap());
+    s.apply_next_at(&A, 1, 10).unwrap();
+    let review = s.sync_review(ID).unwrap().unwrap();
+    assert_eq!(review.sequence, 4);
+    s.resolve_sync_review(review, SyncReviewChoice::AcceptRemote, &A, 1, 10)
+        .unwrap();
+    assert!(s.is_retired(ID).unwrap());
+    assert_eq!(s.waiting_items().unwrap(), 0);
+}
+
+#[test]
+fn itemless_checkpoint_purge_can_be_resolved_before_its_marker() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    under_review(&f, &mut s);
+    s.begin_checkpoint().unwrap();
+    assert_eq!(
+        s.checkpoint_document(3, None, ID, &A, 1, 9).unwrap(),
+        DocumentReset::NeedsReview
+    );
+    s.finish_checkpoint(3).unwrap();
+    drop(s);
+    let mut s = f.open();
+    s.begin_checkpoint().unwrap();
+    let review = s.sync_review(ID).unwrap().unwrap();
+    assert!(review.purge && review.sequence > i64::MAX as u64);
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    assert_eq!(s.notices().unwrap().len(), 1);
+    let prepared = s
+        .prepare_review_copy(review, 10, |_, _| panic!("no attachments"))
+        .unwrap();
+    let copy = s
+        .resolve_sync_review(review, SyncReviewChoice::KeepCopy(prepared), &A, 1, 10)
+        .unwrap()
+        .copy
+        .unwrap();
+    let purge = delivery_as(
+        &Packet {
+            doc_id: ID,
+            epoch: 2,
+            bytes: vec![],
+        },
+        4,
+        sync_item_v1::Kind::Purge,
+        None,
+    );
+    assert!(f.transport().receive(&purge).unwrap());
+    assert_eq!(s.apply_next_at(&A, 1, 10).unwrap(), ApplyResult::Applied(4));
+    assert!(!f.transport().receive(&purge).unwrap());
+    assert!(s.is_retired(ID).unwrap());
+    assert_eq!(s.document_ids(10).unwrap(), [copy]);
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    assert_eq!(s.notices().unwrap().len(), 1);
+}
+
+#[test]
+fn a_completed_checkpoint_replaces_the_review_but_keeps_the_old_replay_receipt() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    under_review(&f, &mut s);
+    let old = s.sync_review(ID).unwrap().unwrap();
+    let n = s.notices().unwrap()[0].token;
+    let d = checkpoint_review_snapshot(&s);
+    // This snapshot was already received but pull has not yet reached it.
+    assert!(f.transport().receive(&d).unwrap());
+    s.begin_checkpoint().unwrap();
+    assert_eq!(
+        s.checkpoint_document(3, Some(&d), ID, &A, 1, 9).unwrap(),
+        DocumentReset::NeedsReview
+    );
+    assert_eq!(s.sync_review(ID).unwrap(), Some(old));
+    s.finish_checkpoint(3).unwrap();
+    drop(s);
+    let mut s = f.open();
+    s.begin_checkpoint().unwrap();
+    s.finish_checkpoint(4).unwrap(); // This later attempt omitted ID.
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    assert_eq!(f.transport().pending().unwrap(), 0);
+    let review = s.sync_review(ID).unwrap().unwrap();
+    assert_eq!(review.sequence, d.seq);
+    assert_eq!(s.notices().unwrap().len(), 1);
+    assert_ne!(s.notices().unwrap()[0].token, n);
+    assert!(!f.transport().receive(&d).unwrap());
+    assert!(matches!(
+        s.resolve_sync_review(old, SyncReviewChoice::AcceptRemote, &A, 1, 9),
+        Err(Error::StaleRevision)
+    ));
+    s.resolve_sync_review(review, SyncReviewChoice::AcceptRemote, &A, 1, 9)
+        .unwrap();
+    assert!(!f.transport().receive(&d).unwrap());
+    assert_eq!(s.skip_empty(6).unwrap(), 6);
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 3);
+}
+
+#[test]
+fn checkpoint_install_settles_only_its_snapshot_and_retired_records() {
+    use sync_item_v1::Kind;
+    const RETIRED: DocumentId = [41; 16];
+    const OMITTED: DocumentId = [42; 16];
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (changes, states) = chain(&e);
+    let late = delivery(&changes[1], 2);
+    f.transport().receive(&late).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    for (id, seq) in [(ID, 3), (RETIRED, 4), (OMITTED, 5)] {
+        let bad = delivery(
+            &Packet {
+                doc_id: id,
+                epoch: 1,
+                bytes: vec![1, 2, 3],
+            },
+            seq,
+        );
+        f.transport().receive(&bad).unwrap();
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(seq));
+    }
+    let mut damaged = delivery(
+        &Packet {
+            doc_id: RETIRED,
+            epoch: 1,
+            bytes: vec![1, 2, 3],
+        },
+        6,
+    );
+    *damaged.item.ciphertext.last_mut().unwrap() ^= 1;
+    f.transport().receive(&damaged).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Quarantined(6));
+    assert_eq!(s.unverified().unwrap().len(), 1);
+    // Seed two unapplied rows above the transport cursor to distinguish
+    // the snapshot's own watermark from the checkpoint's owner-wide cut.
+    for seq in [7, 8] {
+        let item = delivery(
+            &Packet {
+                doc_id: ID,
+                epoch: 1,
+                bytes: vec![1, 2, 3],
+            },
+            seq,
+        )
+        .item;
+        let tx = s.store.db.transaction().unwrap();
+        insert_waiting(&tx, seq, &item, WAIT_UNAPPLIED, 0).unwrap();
+        tx.execute(
+            "INSERT INTO mailbox.handled VALUES(?1,?2)",
+            params![seq.to_be_bytes().as_slice(), fingerprint(&item).unwrap()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let snap = delivery_as(&states[0].snapshot().unwrap(), 9, Kind::Snapshot, Some(7));
+    s.begin_checkpoint().unwrap();
+    assert_eq!(
+        s.checkpoint_document(6, Some(&snap), ID, &A, 1, 9).unwrap(),
+        DocumentReset::Installed
+    );
+    assert_eq!(
+        s.load(ID).unwrap().unwrap().entry.markdown(),
+        states[1].markdown()
+    );
+    assert_eq!(
+        s.checkpoint_document(6, None, RETIRED, &A, 1, 9).unwrap(),
+        DocumentReset::Installed
+    );
+    assert!(s.is_retired(RETIRED).unwrap());
+    assert!(s.unverified().unwrap().is_empty());
+    assert_eq!(waiting_seqs(&s.store.db, OMITTED, "1").unwrap(), [5]);
+    assert_eq!(waiting_seqs(&s.store.db, ID, "1").unwrap(), [8]);
+    assert_eq!(s.waiting_items().unwrap(), 2);
+    s.finish_checkpoint(6).unwrap();
+    assert!(!f.transport().receive(&late).unwrap());
+    assert!(!f.transport().receive(&damaged).unwrap());
+    assert!(!f.transport().receive(&snap).unwrap());
+    assert_eq!(s.waiting_items().unwrap(), 2);
+}
+
+/// A store with an unsent edit and no recovery base receives another
+/// device's epoch (seq 2): it cannot carry the edit and waits for review,
+/// every time it is tried. Returns what the other device holds after that
+/// epoch; [`give_base_back`] lets the next try carry the edit.
+fn under_review(f: &Fixture, s: &mut SyncStore) -> Entry {
+    let e = bootstrap(f, s);
+    edit(s, ID, 0, "later ");
+    s.store
+        .db
+        .execute_batch(
+            "CREATE TEMP TABLE kept_base AS SELECT * FROM sync_bases; DELETE FROM sync_bases;",
+        )
+        .unwrap();
+    let mut r = remote(&e);
+    let start = r.forget_history().unwrap();
+    f.transport()
+        .receive(&delivery_as(&start, 2, sync_item_v1::Kind::Epoch, None))
+        .unwrap();
+    assert_eq!(
+        s.apply_next_at(&A, 1, 9).unwrap(),
+        ApplyResult::NeedsReview(2)
+    );
+    r
+}
+#[test]
+fn outgoing_holds_require_a_transition_head_and_a_definitive_outcome() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    under_review(&f, &mut s);
+    let id = outbox(&f)[0].context.item_id;
+    let other =
+        Entry::create([42; 16], 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
+    s.local_commit(&other, None, &A, 1).unwrap();
+    let change_reason = |s: &SyncStore, reason: u8| {
+        s.store
+            .db
+            .execute("UPDATE mailbox.waiting SET reason=?1", [reason])
+            .unwrap();
+    };
+    for reason in [WAIT_DEPENDENCIES, WAIT_UNAPPLIED, WAIT_BEHIND] {
+        change_reason(&s, reason);
+        assert!(s.transition_holds().unwrap().is_empty(), "reason {reason}");
+    }
+    change_reason(&s, WAIT_START);
+    assert_eq!(s.transition_holds().unwrap(), BTreeSet::from([id]));
+    s.mark_sent(&[id]).unwrap();
+    assert!(s.transition_holds().unwrap().is_empty());
+    assert!(!s.refused(id, Refusal::BlobMissing).unwrap());
+    assert!(s.transition_holds().unwrap().is_empty());
+    assert!(!s.refused(id, Refusal::DocPurged).unwrap());
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(s.transition_holds().unwrap(), BTreeSet::from([id]));
+    change_reason(&s, WAIT_BEHIND);
+    assert!(s.transition_holds().unwrap().is_empty());
+    s.mark_sent(&[id]).unwrap();
+    change_reason(&s, WAIT_REVIEW);
+    assert!(
+        s.transition_holds().unwrap().is_empty(),
+        "new attempt unanswered"
+    );
+}
+
+#[test]
+fn a_never_sent_purge_is_not_a_transition_hold() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let mut d = s.load(ID).unwrap().unwrap();
+    d.entry.edit_at(5_000, |e| e.mark_deleted(5)).unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    let revision = s.load(ID).unwrap().unwrap().revision;
+    s.purge(ID, revision, &A, 1, 5).unwrap();
+    let queue = LockedMailbox::open(&f.path(), O).unwrap().queued().unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].item.context.kind, sync_item_v1::Kind::Purge);
+    assert!(!queue[0].sent);
+
+    // Seed the overlap directly: the public purge operation itself refuses
+    // records that already have waiting items.
+    let mut newer = remote(&e);
+    newer.forget_history().unwrap();
+    let later = delivery(&newer.snapshot().unwrap(), 2);
+    let tx = s.store.db.transaction().unwrap();
+    assert!(keep_waiting(&tx, later.seq, &later.item, WAIT_START, false).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    assert!(s.transition_holds().unwrap().is_empty());
+}
+
+#[test]
+fn killing_refusal_writer_keeps_hold_and_unsettled_marker_atomic() {
+    for phase in 1..=3 {
+        let f = Fixture::new();
+        let mut s = f.create();
+        under_review(&f, &mut s);
+        let id = outbox(&f)[0].context.item_id;
+        s.mark_sent(&[id]).unwrap();
+        s.mark_sent(&[id]).unwrap();
+        drop(s);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native_store::sync::tests::crash_child_helper"])
+            .env("PT_SYNC_CRASH", &f.0)
+            .env("PT_SYNC_PHASE", phase.to_string())
+            .env("PT_SYNC_MODE", "refuse")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !f.0.join("ready").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child exited in phase {phase}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "timed out in phase {phase}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let mut s = f.open();
+        let suspect: Option<Vec<u8>> = s
+            .store
+            .db
+            .query_row("SELECT suspect FROM sync_control WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(s.transition_holds().unwrap().contains(&id), phase == 3);
+        assert_eq!(suspect.is_some(), phase == 3);
+        assert_eq!(outbox(&f)[0].context.item_id, id);
+        if phase < 3 {
+            assert!(!s.refused(id, Refusal::StaleEpoch).unwrap());
+        }
+        assert_eq!(s.verify_device_progress(10), Ok(()));
+        assert_eq!(s.verify_device_progress(11), Err(Error::RestoreRequired));
+    }
+}
+
+fn give_base_back(s: &SyncStore) {
+    s.store
+        .db
+        .execute_batch("INSERT INTO sync_bases SELECT * FROM kept_base;")
+        .unwrap();
+}
+#[test]
+fn a_review_holds_only_its_document_and_what_follows_queues_behind_it() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = under_review(&f, &mut s);
+    assert_eq!((s.cursor().unwrap(), s.waiting_reviews().unwrap()), (2, 1));
+    // A later change of the document queues behind the epoch, in order.
+    let v = r.version();
+    r.splice(0, 0, "remote ").unwrap();
+    f.transport()
+        .receive(&delivery(&r.changes_since(&v).unwrap(), 3))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Waiting(3));
+    // Another document is applied and can be compacted.
+    let other =
+        Entry::create([42; 16], 1, s.replica(), budget(), 1, "2026-11-12", "other").unwrap();
+    f.transport()
+        .receive(&delivery(&other.snapshot().unwrap(), 4))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Applied(4));
+    assert_eq!(s.load([42; 16]).unwrap().unwrap().entry.markdown(), "other");
+    assert!(s.compaction_snapshot(ID, &A, 1).unwrap().is_none());
+    // Later snapshots of the new epoch are starts too: each takes the place
+    // of the start that waited, so one waits, not one per compaction.
+    for seq in [5, 6] {
+        f.transport()
+            .receive(&delivery_as(
+                &r.snapshot().unwrap(),
+                seq,
+                sync_item_v1::Kind::Snapshot,
+                Some(seq - 1),
+            ))
+            .unwrap();
+        assert_eq!(
+            s.apply_next_at(&A, 1, 9).unwrap(),
+            ApplyResult::NeedsReview(seq)
+        );
+    }
+    assert_eq!(waiting_reasons(&s), [3, 2]);
+    assert_eq!(s.waiting_reviews().unwrap(), 1);
+    assert_eq!(s.cursor().unwrap(), 6);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 1);
+    // Tried again it still needs the review, and nothing behind it moves.
+    s.retry_waiting(&A, 1, 9).unwrap();
+    assert_eq!(waiting_reasons(&s), [3, 2]);
+    assert_eq!(
+        s.load(ID).unwrap().unwrap().entry.markdown(),
+        "later SECRET"
+    );
+    // Once it can carry the edit, it installs and what queued follows.
+    give_base_back(&s);
+    s.retry_waiting(&A, 1, 9).unwrap();
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    let e = s.load(ID).unwrap().unwrap().entry;
+    assert_eq!(e.epoch(), 2);
+    assert_eq!(e.markdown(), "remote SECRET");
+    // The unsent edit is not lost: it went into a copy the notice points at.
+    let copy = s
+        .notices()
+        .unwrap()
+        .iter()
+        .find_map(|n| n.copy)
+        .expect("a copy of the unsent edit");
+    assert!(
+        s.load(copy)
+            .unwrap()
+            .unwrap()
+            .entry
+            .markdown()
+            .contains("later")
+    );
+    drop(s);
+    assert_eq!(f.open().waiting_items().unwrap(), 0);
+}
+#[test]
+fn a_newer_epoch_takes_the_place_of_one_that_waited_for_review() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = under_review(&f, &mut s);
+    let next = r.forget_history().unwrap();
+    assert_eq!(next.epoch, 3);
+    f.transport()
+        .receive(&delivery_as(&next, 3, sync_item_v1::Kind::Epoch, None))
+        .unwrap();
+    let step = s.apply_next_at(&A, 1, 9).unwrap();
+    assert_eq!(s.cursor().unwrap(), 3);
+    let epochs: Vec<Vec<u8>> = {
+        let mut q = s
+            .store
+            .db
+            .prepare("SELECT epoch FROM mailbox.waiting")
+            .unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    match step {
+        // It needs the review itself: it alone waits.
+        ApplyResult::NeedsReview(3) => assert_eq!(epochs, [3u64.to_be_bytes().to_vec()]),
+        // It carried the local work: nothing waits.
+        ApplyResult::Applied(3) => {
+            assert!(epochs.is_empty());
+            assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 3);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+#[test]
+fn a_change_that_waits_for_its_epoch_is_not_refused_by_an_older_document() {
+    // A change of epoch 2 arrives for a document this store does not have.
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = remote(&doc(&s));
+    let first = r.snapshot().unwrap();
+    let start = r.forget_history().unwrap();
+    let v = r.version();
+    r.splice(0, 0, "new ").unwrap();
+    f.transport()
+        .receive(&delivery(&r.changes_since(&v).unwrap(), 1))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Waiting(1));
+    // The document arrives in epoch 1: the change is left alone.
+    f.transport().receive(&delivery(&first, 2)).unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Applied(2));
+    assert_eq!(waiting_reasons(&s), [1]);
+    assert!(s.notices().unwrap().is_empty());
+    // Its epoch starts: now it applies.
+    f.transport()
+        .receive(&delivery_as(&start, 3, sync_item_v1::Kind::Epoch, None))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Applied(3));
+    assert_eq!(s.waiting_items().unwrap(), 0);
+    let e = s.load(ID).unwrap().unwrap().entry;
+    assert_eq!((e.epoch(), e.markdown()), (2, r.markdown()));
+}
+#[test]
+fn a_fault_of_this_store_does_not_mark_a_sound_item_as_refused() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let e = bootstrap(&f, &mut s);
+    let (c, states) = chain(&e);
+    let good: Vec<u8> = s
+        .store
+        .db
+        .query_row("SELECT snapshot FROM documents", [], |r| r.get(0))
+        .unwrap();
+    s.store
+        .db
+        .execute("UPDATE documents SET snapshot=X'010203'", [])
+        .unwrap();
+    f.transport().receive(&delivery(&c[0], 2)).unwrap();
+    assert_eq!(s.apply_next(&A, 1), Err(Error::InvalidDocument));
+    assert_eq!((s.cursor().unwrap(), s.waiting_items().unwrap()), (1, 0));
+    assert!(s.notices().unwrap().is_empty());
+    // The same fault while a row is tried again leaves the row as it was.
+    s.store
+        .db
+        .execute("UPDATE documents SET snapshot=?1", [&good])
+        .unwrap();
+    f.transport().receive(&delivery(&c[2], 3)).unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(2));
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(3));
+    s.store
+        .db
+        .execute("UPDATE sync_bases SET snapshot=X'010203'", [])
+        .unwrap();
+    f.transport().receive(&delivery(&c[1], 4)).unwrap();
+    let _ = s.apply_next(&A, 1);
+    assert!(!waiting_reasons(&s).contains(&6));
+    assert!(s.notices().unwrap().is_empty());
+    let _ = states;
+}
+#[test]
+fn a_refused_item_stays_in_the_inbox_when_there_is_no_room() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    // One waiting item of the whole byte allowance.
+    s.store
+        .db
+        .execute_batch(
+            "INSERT INTO mailbox.waiting(doc,seq,reason,kind,epoch,ciphertext)
+            VALUES(X'2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a',X'00',1,1,X'0000000000000001',zeroblob(67108864));",
+        )
+        .unwrap();
+    let bad = Packet {
+        doc_id: ID,
+        epoch: 1,
+        bytes: vec![1, 2, 3],
+    };
+    f.transport().receive(&delivery(&bad, 2)).unwrap();
+    assert_eq!(
+        s.apply_next(&A, 1).unwrap(),
+        ApplyResult::PendingDependencies
+    );
+    assert_eq!((s.cursor().unwrap(), s.waiting_items().unwrap()), (1, 1));
+    assert!(s.notices().unwrap().is_empty());
+    s.store
+        .db
+        .execute("DELETE FROM mailbox.waiting", [])
+        .unwrap();
+    assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+    assert_eq!(waiting_reasons(&s), [6]);
+}
+#[test]
+fn a_kill_while_a_waiting_item_is_applied_leaves_both_or_neither() {
+    for phase in 1..=4 {
+        let f = Fixture::new();
+        let mut s = f.create();
+        let e = bootstrap(&f, &mut s);
+        let (c, states) = chain(&e);
+        f.transport().receive(&delivery(&c[1], 2)).unwrap();
+        assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Waiting(2));
+        f.transport().receive(&delivery(&c[0], 3)).unwrap();
+        drop(s);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_store::sync::tests::crash_child_helper",
+                "--nocapture",
+            ])
+            .env("PT_SYNC_CRASH", &f.0)
+            .env("PT_SYNC_PHASE", phase.to_string())
+            .env("PT_SYNC_MODE", "apply")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !f.0.join("ready").exists() {
+            if let Some(exit) = child.try_wait().unwrap() {
+                panic!("child ended early {phase}: {exit}")
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "timed out {phase}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let mut s = f.open();
+        let text = s.load(ID).unwrap().unwrap().entry.markdown();
+        let state = (s.cursor().unwrap(), s.waiting_items().unwrap(), text);
+        if phase < 4 {
+            assert_eq!(state, (2, 1, e.markdown()), "phase {phase}");
+            assert_eq!(s.apply_next(&A, 1).unwrap(), ApplyResult::Applied(3));
+        } else {
+            assert_eq!(state, (3, 0, states[1].markdown()), "phase {phase}");
+        }
+        assert_eq!(s.waiting_items().unwrap(), 0);
+        assert_eq!(
+            s.load(ID).unwrap().unwrap().entry.markdown(),
+            states[1].markdown()
+        );
+    }
+}
+/// Another connection moves the layout version of one file or both.
+fn set_versions(f: &Fixture, main: i64, mailbox: i64) {
+    let db = keyed(&f.path(), &K).unwrap();
+    attach(&db, &f.path()).unwrap();
+    db.execute_batch(&format!(
+        "BEGIN IMMEDIATE; PRAGMA main.user_version={main}; PRAGMA mailbox.user_version={mailbox}; COMMIT;"
+    ))
+    .unwrap();
+}
+#[test]
+fn an_open_store_stops_writing_when_the_layout_versions_stop_agreeing() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    let mut transport = f.transport();
+    let item = outbox_item(&f, &mut s);
+    let state = |s: &SyncStore| {
+        (
+            s.load(ID).unwrap().unwrap().revision,
+            queue_text(&f),
+            queued(s),
+        )
+    };
+    let before = state(&s);
+    for (main, mailbox) in [(1, 2), (2, 1), (3, 3)] {
+        set_versions(&f, main, mailbox);
+        let mut d = s.load(ID).unwrap().unwrap();
+        d.entry.splice(0, 0, "x").unwrap();
+        assert_eq!(
+            s.local_commit(&d.entry, Some(d.revision), &A, 1)
+                .map(|_| ()),
+            Err(Error::InvalidSchema),
+            "{main}/{mailbox}"
+        );
+        assert_eq!(
+            s.request_forget(ID, d.revision),
+            Err(Error::InvalidSchema),
+            "{main}/{mailbox}"
+        );
+        set_versions(&f, 1, 1);
+        assert_eq!(state(&s), before, "{main}/{mailbox}");
+    }
+    // The transport sees only the mailbox file; an unknown layout stops it.
+    set_versions(&f, 3, 3);
+    assert_eq!(
+        transport.receive(&Delivery {
+            seq: 2,
+            item: item.clone()
+        }),
+        Err(Error::InvalidSchema)
+    );
+    set_versions(&f, 2, 2);
+    assert_eq!(transport.receive(&Delivery { seq: 2, item }), Ok(true));
+    edit(&mut s, ID, 0, "y");
+}
+/// An item of this store, taken out of its queue to be delivered back.
+fn outbox_item(f: &Fixture, s: &mut SyncStore) -> EncryptedItem {
+    edit(s, ID, 0, "q");
+    let item = outbox(f).remove(0);
+    drop_queue(s);
+    item
+}
+fn drop_queue(s: &SyncStore) {
+    s.store
+        .db
+        .execute_batch(
+            "DELETE FROM mailbox.outbox_kind; DELETE FROM mailbox.outbox_order;
+            DELETE FROM mailbox.outbox; DELETE FROM sync_pending;",
+        )
+        .unwrap();
+}
+/// The queued items, as bytes that compare.
+fn queue_text(f: &Fixture) -> Vec<Vec<u8>> {
+    outbox(f).into_iter().map(|i| i.ciphertext).collect()
+}
+fn fenced(s: &SyncStore) -> i64 {
+    s.store
+        .db
+        .query_row("SELECT count(*) FROM mailbox.quarantine", [], |r| r.get(0))
+        .unwrap()
+}
+fn drop_waiting_rows(s: &SyncStore) {
+    s.store
+        .db
+        .execute("DELETE FROM mailbox.waiting", [])
+        .unwrap();
+}
+#[test]
+fn a_document_with_a_waiting_item_is_not_compacted_forgotten_or_purged() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    assert!(s.compaction_snapshot(ID, &A, 1).unwrap().is_some());
+    store_waiting_row(&s);
+    assert!(
+        s.compaction_snapshot(ID, &A, 1).unwrap().is_none(),
+        "its snapshot would cover the item it has not applied"
+    );
+    // A new forget request is refused and leaves the store as it was: the
+    // queued edit stays queued, nothing is fenced and no request is kept.
+    edit(&mut s, ID, 0, "x");
+    let before = (queue_text(&f), queued(&s), fenced(&s));
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    assert_eq!(s.request_forget(ID, rev), Err(Error::Unseen));
+    assert!(!s.forget_requested(ID).unwrap());
+    assert_eq!(s.forget_requests().unwrap(), 0);
+    assert_eq!((queue_text(&f), queued(&s), fenced(&s)), before);
+    assert_eq!(before.0.len(), 1);
+    // Neither is the immediate forget of a store that has synced.
+    let kept = s.load(ID).unwrap().unwrap();
+    assert_eq!(
+        s.forget_history(ID, rev, &A, 1).map(|_| ()),
+        Err(Error::Unseen)
+    );
+    let now = s.load(ID).unwrap().unwrap();
+    assert_eq!(
+        (now.revision, now.entry.snapshot().unwrap().bytes),
+        (kept.revision, kept.entry.snapshot().unwrap().bytes)
+    );
+    assert_eq!((queue_text(&f), queued(&s), fenced(&s)), before);
+    // A request made before the item arrived makes no epoch while it waits.
+    drop_waiting_rows(&s);
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.request_forget(ID, rev).unwrap();
+    store_waiting_row(&s);
+    assert_eq!(s.prepare_forgets(&A, 1).unwrap(), 0);
+    assert_eq!(s.forget_requests().unwrap(), 1);
+    assert!(outbox(&f).is_empty(), "no epoch item was queued");
+    drop_waiting_rows(&s);
+    assert_eq!(s.prepare_forgets(&A, 1).unwrap(), 1);
+}
+#[test]
+fn a_document_with_a_waiting_item_is_not_purged_and_the_store_is_not_local() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    let mut d = s.load(ID).unwrap().unwrap();
+    d.entry.mark_deleted(5).unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    store_waiting_row(&s);
+    assert_eq!(s.purge(ID, rev, &A, 1, 9), Err(Error::Unseen));
+    assert!(!s.is_retired(ID).unwrap());
+    assert_eq!(s.waiting_items().unwrap(), 1);
+    // Thirty days in the trash: due, and still refused, so a round skips it.
+    let late = 5 + 31 * 24 * 60 * 60;
+    assert!(s.purge_due(ID, late).unwrap().is_some());
+    assert_eq!(s.purge(ID, rev, &A, 1, late), Err(Error::Unseen));
+    assert!(!s.is_retired(ID).unwrap());
+    drop_waiting_rows(&s);
+    s.purge(ID, rev, &A, 1, 9).unwrap();
+    assert!(s.is_retired(ID).unwrap());
+    // A waiting item is a sign of a server: such a store never turns local.
+    let g = Fixture::new();
+    let mut t = g.create();
+    t.local_commit(&doc(&t), None, &A, 1).unwrap();
+    store_waiting_row(&t);
+    assert!(!t.keep_local().unwrap());
+    drop_waiting_rows(&t);
+    assert!(t.keep_local().unwrap());
+}
+fn queued(s: &SyncStore) -> (i64, i64) {
+    let n = |sql: &str| -> i64 { s.store.db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    (
+        n("SELECT count(*) FROM mailbox.outbox")
+            + n("SELECT count(*) FROM mailbox.outbox_kind")
+            + n("SELECT count(*) FROM mailbox.outbox_order"),
+        n("SELECT count(*) FROM sync_pending"),
+    )
+}
+#[test]
+fn paused_edits_fold_existing_queue_and_pending_snapshots_across_reopen() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut entry = doc(&s);
+    let first = s.local_commit(&entry, None, &A, 1).unwrap();
+    entry.splice(0, 0, "B").unwrap();
+    let second = s.local_commit(&entry, Some(first.revision), &A, 1).unwrap();
+    s.set_sync_selected(false).unwrap();
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(queued(&s), (4, 2));
+    entry.splice(0, 0, "C").unwrap();
+    let last = s
+        .local_commit(&entry, Some(second.revision), &A, 1)
+        .unwrap();
+    // A sender that read the queue before this commit must re-read the batch.
+    assert_eq!(
+        s.mark_sent(&[last.item_id, first.item_id]),
+        Err(Error::StaleRevision)
+    );
+    drop(s);
+    let s = f.open();
+    assert_eq!(queued(&s), (2, 1));
+    let queue = LockedMailbox::open(&f.path(), O).unwrap().queued().unwrap();
+    assert!(!queue[0].sent);
+    assert_eq!(queue[0].item.context.item_id, last.item_id);
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "CBSECRET");
+}
+
+fn numbered(n: u32) -> DocumentId {
+    let mut id = [7; 16];
+    id[..4].copy_from_slice(&n.to_be_bytes());
+    id
+}
+#[test]
+fn enrolled_without_any_round_preserves_unattempted_work_after_reopen() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    s.mark_account().unwrap();
+    s.local_commit(&doc(&s), None, &A, 1).unwrap();
+    let before = queued(&s);
+    drop(s);
+    let mut s = f.open();
+    assert!(!s.keep_local().unwrap());
+    assert!(!s.is_local());
+    assert_eq!(before, queued(&s));
+    assert!(before.1 > 0);
+}
+
+#[test]
+fn a_store_without_an_account_queues_nothing_and_has_no_record_limit() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    assert!(s.keep_local().unwrap());
+    for n in 0..=QUEUE_LIMIT as u32 {
+        let e = Entry::create(numbered(n), 1, s.replica(), budget(), 1, "2026-11-12", "x").unwrap();
+        s.local_commit(&e, None, &A, 1).unwrap();
+    }
+    assert_eq!(queued(&s), (0, 0));
+    let mut first = s.load(numbered(0)).unwrap().unwrap();
+    first.entry.splice(0, 0, "y").unwrap();
+    let c = s
+        .local_commit(&first.entry, Some(first.revision), &A, 1)
+        .unwrap();
+    assert_eq!(c.revision, 2);
+    assert!(s.is_local());
+    assert_eq!(
+        s.request_forget(numbered(0), c.revision),
+        Err(Error::InvalidSequence),
+        "nothing would ever make its epoch item"
+    );
+    drop(s);
+    let mut s = f.open();
+    assert!(!s.is_local(), "the mode is not stored");
+    assert!(s.keep_local().unwrap());
+    assert_eq!(s.load(numbered(0)).unwrap().unwrap().entry.markdown(), "yx");
+    assert_eq!(
+        s.load(numbered(QUEUE_LIMIT as u32))
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
+    assert_eq!(queued(&s), (0, 0));
+}
+#[test]
+fn keeping_local_drops_what_an_older_version_queued_and_keeps_the_records() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = doc(&s);
+    let first = s.local_commit(&e, None, &A, 1).unwrap();
+    e.splice(0, 0, "more ").unwrap();
+    let second = s.local_commit(&e, Some(first.revision), &A, 1).unwrap();
+    assert_eq!(queued(&s), (4, 2));
+    drop(s);
+    let mut s = f.open();
+    assert!(s.keep_local().unwrap());
+    assert_eq!(queued(&s), (0, 0));
+    let kept = s.load(ID).unwrap().unwrap();
+    assert_eq!(
+        (kept.revision, kept.entry.markdown()),
+        (second.revision, "more SECRET".into())
+    );
+    // History and deletion work at once and queue nothing either.
+    s.forget_history(ID, kept.revision, &A, 1).unwrap();
+    let mut e = s.load(ID).unwrap().unwrap();
+    assert_eq!(
+        (e.entry.epoch(), e.entry.markdown()),
+        (2, "more SECRET".into())
+    );
+    e.entry.splice(0, 5, "").unwrap();
+    s.local_commit(&e.entry, Some(e.revision), &A, 1).unwrap();
+    assert_eq!(queued(&s), (0, 0));
+    let mut e = s.load(ID).unwrap().unwrap();
+    e.entry.edit_at(5_000, |x| x.mark_deleted(5)).unwrap();
+    let c = s.local_commit(&e.entry, Some(e.revision), &A, 1).unwrap();
+    s.purge(ID, c.revision, &A, 1, 5).unwrap();
+    assert!(s.load(ID).unwrap().is_none() && s.is_retired(ID).unwrap());
+    assert_eq!(queued(&s), (0, 0));
+}
+#[test]
+fn a_store_that_has_synced_is_never_kept_local() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut e = bootstrap(&f, &mut s);
+    e.splice(0, 0, "unsent ").unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    s.local_commit(&e, Some(rev), &A, 1).unwrap();
+    let before = queued(&s);
+    assert_eq!(before, (2, 1));
+    assert!(!s.keep_local().unwrap());
+    assert_eq!(queued(&s), before);
+    e.splice(0, 0, "again ").unwrap();
+    s.local_commit(&e, Some(rev + 1), &A, 1).unwrap();
+    assert_eq!(queued(&s), (4, 2));
+    // So is one queued item that was handed to a transport, ...
+    let h = Fixture::new();
+    let mut u = h.create();
+    let c = u.local_commit(&doc(&u), None, &A, 1).unwrap();
+    u.mark_sent(&[c.item_id]).unwrap();
+    assert!(!u.keep_local().unwrap());
+    assert_eq!(queued(&u), (2, 1));
+    // ... and a forget request that waits for a server.
+    let i = Fixture::new();
+    let mut v = i.create();
+    let c = v.local_commit(&doc(&v), None, &A, 1).unwrap();
+    v.request_forget(ID, c.revision).unwrap();
+    assert!(!v.keep_local().unwrap());
+    // A received item that is not applied yet is evidence too.
+    let g = Fixture::new();
+    let mut t = g.create();
+    g.transport()
+        .receive(&delivery(&remote(&doc(&t)).snapshot().unwrap(), 1))
+        .unwrap();
+    assert!(!t.keep_local().unwrap());
+}
+
+#[test]
+fn latest_snapshot_review_installs_its_head_and_shelves_only_covered_refusals() {
+    use sync_item_v1::Kind;
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = under_review(&f, &mut s);
+    let old_review = s.sync_review(ID).unwrap().unwrap();
+    let invalid = Packet {
+        doc_id: ID,
+        epoch: r.epoch(),
+        bytes: vec![1, 2, 3],
+    };
+    for seq in [3, 4] {
+        f.transport().receive(&delivery(&invalid, seq)).unwrap();
+        assert_eq!(
+            s.apply_next_at(&A, 1, 9).unwrap(),
+            ApplyResult::Waiting(seq)
+        );
+    }
+    // While this start is waiting, incoming changes of its epoch are put
+    // behind it, not tried. Seed same-epoch refusals to exercise the coverage
+    // filter independently of the later old-epoch cleanup.
+    s.store
+        .db
+        .execute(
+            "UPDATE mailbox.waiting SET reason=?1 WHERE reason=?2",
+            params![WAIT_UNAPPLIED, WAIT_BEHIND],
+        )
+        .unwrap();
+    r.splice(0, 0, "snapshot head ").unwrap();
+    let snapshot = r.snapshot().unwrap();
+    f.transport()
+        .receive(&delivery_as(&snapshot, 5, Kind::Snapshot, Some(3)))
+        .unwrap();
+    assert_eq!(
+        s.apply_next_at(&A, 1, 9).unwrap(),
+        ApplyResult::NeedsReview(5)
+    );
+    let selected = s.sync_review(ID).unwrap().unwrap();
+    assert_eq!(selected.sequence, 5);
+    assert!(matches!(
+        s.resolve_sync_review(old_review, SyncReviewChoice::AcceptRemote, &A, 1, 10),
+        Err(Error::StaleRevision)
+    ));
+    assert_eq!(s.sync_review(ID).unwrap(), Some(selected));
+    assert_eq!(
+        waiting_reasons(&s),
+        [WAIT_UNAPPLIED, WAIT_UNAPPLIED, WAIT_REVIEW]
+    );
+    let result = s
+        .resolve_sync_review(selected, SyncReviewChoice::AcceptRemote, &A, 1, 10)
+        .unwrap();
+    assert!(!result.followers_deferred);
+    assert_eq!(s.cursor().unwrap(), 5);
+    assert!(s.sync_review(ID).unwrap().is_none());
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), r.markdown());
+    assert_eq!(waiting_seqs(&s.store.db, ID, "1").unwrap(), [4]);
+    assert!(
+        f.transport()
+            .quarantined()
+            .unwrap()
+            .iter()
+            .any(|i| { i.context.item_id == [3; 16] && i.ciphertext.is_empty() })
+    );
+}
+
+#[test]
+fn full_notice_queue_defers_followers_but_bad_content_gets_its_own_notice() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = under_review(&f, &mut s);
+    let v = r.version();
+    r.splice(0, 0, "valid follower ").unwrap();
+    let invalid = Packet {
+        doc_id: ID,
+        epoch: r.epoch(),
+        bytes: vec![1, 2, 3],
+    };
+    for (seq, packet) in [(3, r.changes_since(&v).unwrap()), (4, invalid)] {
+        f.transport().receive(&delivery(&packet, seq)).unwrap();
+        assert_eq!(
+            s.apply_next_at(&A, 1, 9).unwrap(),
+            ApplyResult::Waiting(seq)
+        );
+    }
+    // Leave just enough space for the decision's notice (which replaces its
+    // old review notice), but no space for the invalid follower's notice.
+    const FILLER: DocumentId = [42; 16];
+    s.store
+        .db
+        .execute(
+            "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i+1<?1)
+         INSERT INTO sync_notices(source, old_epoch, new_epoch, reason, edits)
+         SELECT ?2, X'0000000000000001', X'0000000000000001', 8, X'' FROM c",
+            params![QUEUE_LIMIT, FILLER.as_slice()],
+        )
+        .unwrap();
+    let review = s.sync_review(ID).unwrap().unwrap();
+    let result = s
+        .resolve_sync_review(review, SyncReviewChoice::AcceptRemote, &A, 1, 10)
+        .unwrap();
+    assert!(result.followers_deferred);
+    drop(s);
+    let mut s = f.open();
+    assert!(s.sync_review(ID).unwrap().is_none());
+    let head = s.load(ID).unwrap().unwrap().entry;
+    assert_eq!((head.epoch(), head.markdown().as_str()), (2, "SECRET"));
+    assert_eq!(waiting_reasons(&s), [WAIT_BEHIND, WAIT_BEHIND]);
+    assert_eq!(s.cursor().unwrap(), 4);
+    s.store
+        .db
+        .execute(
+            "DELETE FROM sync_notices WHERE source=?1",
+            [FILLER.as_slice()],
+        )
+        .unwrap();
+    s.retry_waiting(&A, 1, 10).unwrap();
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), r.markdown());
+    assert_eq!(waiting_reasons(&s), [WAIT_UNAPPLIED]);
+    let notices = s.notices().unwrap();
+    assert_eq!(notices.len(), 2);
+    assert!(notices.iter().any(|n| n.reason.is_none()));
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.reason == Some(RecoveryReason::Unapplied))
+    );
+    s.retry_waiting(&A, 1, 10).unwrap();
+    assert_eq!(waiting_reasons(&s), [WAIT_UNAPPLIED]);
+}
+
+#[test]
+fn hard_follower_store_error_does_not_report_the_committed_choice_as_failed() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    let mut r = under_review(&f, &mut s);
+    let v = r.version();
+    r.splice(0, 0, "follower ").unwrap();
+    f.transport()
+        .receive(&delivery(&r.changes_since(&v).unwrap(), 3))
+        .unwrap();
+    assert_eq!(s.apply_next_at(&A, 1, 9).unwrap(), ApplyResult::Waiting(3));
+    // Invalid persisted routing cannot be classified as bad item content.
+    s.store
+        .db
+        .execute(
+            "UPDATE mailbox.waiting SET kind=255 WHERE reason=?1",
+            [WAIT_BEHIND],
+        )
+        .unwrap();
+    let review = s.sync_review(ID).unwrap().unwrap();
+    let result = s
+        .resolve_sync_review(review, SyncReviewChoice::AcceptRemote, &A, 1, 10)
+        .unwrap();
+    assert!(result.followers_deferred);
+    drop(s);
+    let mut s = f.open();
+    assert!(s.sync_review(ID).unwrap().is_none());
+    assert_eq!(s.load(ID).unwrap().unwrap().entry.epoch(), 2);
+    assert_eq!(s.retry_waiting(&A, 1, 10), Err(Error::InvalidSchema));
+    assert_eq!(waiting_reasons(&s), [WAIT_BEHIND]);
+}
+
+#[test]
+fn review_kills_leave_only_the_selected_record_atomic_and_restart_followers_in_order() {
+    use std::os::unix::process::ExitStatusExt;
+    use sync_item_v1::Kind;
+    const OTHER: DocumentId = [42; 16];
+    for keep in [false, true] {
+        for purge in [false, true] {
+            for phase in [1, 2] {
+                let f = Fixture::new();
+                let mut s = f.create();
+                let mut r = if purge {
+                    let e = bootstrap(&f, &mut s);
+                    edit(&mut s, ID, 0, "later ");
+                    s.store.db.execute("DELETE FROM sync_bases", []).unwrap();
+                    let marker = Packet {
+                        doc_id: ID,
+                        epoch: 1,
+                        bytes: Vec::new(),
+                    };
+                    f.transport()
+                        .receive(&delivery_as(&marker, 2, Kind::Purge, None))
+                        .unwrap();
+                    assert_eq!(
+                        s.apply_next_at(&A, 1, 9).unwrap(),
+                        ApplyResult::NeedsReview(2)
+                    );
+                    remote(&e)
+                } else {
+                    under_review(&f, &mut s)
+                };
+                let mut followers = Vec::new();
+                for (seq, text) in [(3, " one"), (4, " two")] {
+                    let v = r.version();
+                    r.splice(r.markdown().chars().count(), 0, text).unwrap();
+                    f.transport()
+                        .receive(&delivery(&r.changes_since(&v).unwrap(), seq))
+                        .unwrap();
+                    assert_eq!(
+                        s.apply_next_at(&A, 1, 9).unwrap(),
+                        ApplyResult::Waiting(seq)
+                    );
+                    followers.push(r.markdown());
+                }
+                let other = Entry::create(
+                    OTHER,
+                    1,
+                    s.replica(),
+                    budget(),
+                    1,
+                    "2026-11-12",
+                    "another local record",
+                )
+                .unwrap();
+                let mut remote_other = remote(&other);
+                let other_start = remote_other.forget_history().unwrap();
+                s.local_commit(&other, None, &A, 1).unwrap();
+                f.transport()
+                    .receive(&delivery_as(&other_start, 5, Kind::Epoch, None))
+                    .unwrap();
+                assert_eq!(
+                    s.apply_next_at(&A, 1, 9).unwrap(),
+                    ApplyResult::NeedsReview(5)
+                );
+                let other_review = s.sync_review(OTHER).unwrap().unwrap();
+                let old_review = s.sync_review(ID).unwrap().unwrap();
+                let before: Vec<_> = outbox(&f).iter().map(|i| i.context.item_id).collect();
+                let other_item = outbox(&f)
+                    .into_iter()
+                    .find(|i| i.context.doc_id == OTHER)
+                    .unwrap()
+                    .context
+                    .item_id;
+                assert_eq!(s.sync_reviews().unwrap().len(), 2);
+                drop(s);
+
+                let child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "native_store::sync::tests::crash_child_helper"])
+                    .env("PT_SYNC_CRASH", &f.0)
+                    .env("PT_SYNC_PHASE", phase.to_string())
+                    .env(
+                        "PT_SYNC_MODE",
+                        if keep { "review-copy" } else { "review-accept" },
+                    )
+                    .spawn()
+                    .unwrap();
+                let mut child = child;
+                let start = Instant::now();
+                while !f.0.join("ready").exists() {
+                    assert!(
+                        child.try_wait().unwrap().is_none(),
+                        "child failed for keep={keep} purge={purge} phase={phase}"
+                    );
+                    if start.elapsed() > Duration::from_secs(20) {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        panic!("review child timed out");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                child.kill().unwrap();
+                assert_eq!(child.wait().unwrap().signal(), Some(9));
+
+                let mut s = f.open();
+                assert_eq!(s.cursor().unwrap(), 5);
+                assert_eq!(s.sync_review(OTHER).unwrap(), Some(other_review));
+                assert_eq!(
+                    s.load(OTHER).unwrap().unwrap().entry.markdown(),
+                    "another local record"
+                );
+                if phase == 1 {
+                    assert_eq!(s.sync_review(ID).unwrap(), Some(old_review));
+                    assert_eq!(s.waiting_items().unwrap(), 4);
+                    assert_eq!(
+                        s.load(ID).unwrap().unwrap().entry.markdown(),
+                        "later SECRET"
+                    );
+                    assert_eq!(s.document_ids(10).unwrap().len(), 2);
+                    assert_eq!(
+                        outbox(&f)
+                            .iter()
+                            .map(|i| i.context.item_id)
+                            .collect::<Vec<_>>(),
+                        before
+                    );
+                    assert!(
+                        s.notices()
+                            .unwrap()
+                            .iter()
+                            .all(|n| n.copy.is_none() && n.reason.is_some())
+                    );
+                    // A changed local head invalidates an already prepared copy.
+                    let prepared = s
+                        .prepare_review_copy(old_review, 10, |_, _| panic!("no media"))
+                        .unwrap();
+                    edit(&mut s, ID, 0, "new ");
+                    assert!(matches!(
+                        s.resolve_sync_review(
+                            old_review,
+                            SyncReviewChoice::KeepCopy(prepared),
+                            &A,
+                            1,
+                            10
+                        ),
+                        Err(Error::StaleRevision)
+                    ));
+                    assert_eq!(
+                        s.sync_review(ID).unwrap().unwrap().sequence,
+                        old_review.sequence
+                    );
+                    assert_eq!(s.document_ids(10).unwrap().len(), 2);
+                    continue;
+                }
+
+                assert!(s.sync_review(ID).unwrap().is_none());
+                assert_eq!(s.waiting_items().unwrap(), if purge { 1 } else { 3 });
+                let notices = s.notices().unwrap();
+                let related: Vec<_> = notices.iter().filter(|n| n.source == ID).collect();
+                assert_eq!(related.len(), 1);
+                assert!(related[0].reason.is_none());
+                assert_eq!(related[0].copy.is_some(), keep);
+                let queue = outbox(&f);
+                assert_eq!(queue.len(), if keep { 2 } else { 1 });
+                assert!(queue.iter().any(|i| i.context.item_id == other_item));
+                if let Some(copy) = related[0].copy {
+                    assert_eq!(
+                        s.load(copy).unwrap().unwrap().entry.markdown(),
+                        "later SECRET"
+                    );
+                    assert!(queue.iter().any(|i| i.context.doc_id == copy));
+                }
+                if purge {
+                    assert!(s.is_retired(ID).unwrap());
+                    assert!(s.load(ID).unwrap().is_none());
+                } else {
+                    assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET");
+                    // Capture each actual intermediate save, not only CRDT convergence.
+                    s.store.db.execute_batch("CREATE TEMP TABLE applied(epoch, snapshot); CREATE TEMP TRIGGER capture AFTER UPDATE ON documents BEGIN INSERT INTO applied VALUES(new.epoch,new.snapshot); END;").unwrap();
+                    let v = r.version();
+                    r.splice(r.markdown().chars().count(), 0, " three").unwrap();
+                    followers.push(r.markdown());
+                    f.transport()
+                        .receive(&delivery(&r.changes_since(&v).unwrap(), 6))
+                        .unwrap();
+                    assert_eq!(s.apply_next_at(&A, 1, 10).unwrap(), ApplyResult::Applied(6));
+                    let actual: Vec<_> = s
+                        .store
+                        .db
+                        .prepare("SELECT epoch,snapshot FROM applied ORDER BY rowid")
+                        .unwrap()
+                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .unwrap()
+                        .map(|x| {
+                            let (epoch, bytes) = x.unwrap();
+                            Entry::from_snapshot(
+                                &Packet {
+                                    doc_id: ID,
+                                    epoch: number(epoch).unwrap(),
+                                    bytes,
+                                },
+                                s.replica(),
+                                budget(),
+                            )
+                            .unwrap()
+                            .markdown()
+                        })
+                        .collect();
+                    assert_eq!(actual, followers);
+                }
+                assert_eq!(s.waiting_items().unwrap(), 1);
+                assert_eq!(s.sync_review(OTHER).unwrap(), Some(other_review));
+                assert!(matches!(
+                    s.resolve_sync_review(old_review, SyncReviewChoice::AcceptRemote, &A, 1, 10),
+                    Err(Error::StaleRevision)
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn abandon_and_confirmed_purge_preserve_transition_and_rollback_on_veto() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    bootstrap(&f, &mut s);
+    let mut d = s.load(ID).unwrap().unwrap();
+    d.entry.mark_deleted(5).unwrap();
+    s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+    let rev = s.load(ID).unwrap().unwrap().revision;
+    for (seq, reason, kind, epoch) in [
+        (10u64, 1, 1, 1u64),
+        (11, 6, 1, 1),
+        (12, 2, 3, 2),
+        (13, 3, 1, 1),
+        (14, 4, 1, 2),
+    ] {
+        s.store.db.execute("INSERT INTO mailbox.waiting(doc,seq,reason,kind,epoch,ciphertext) VALUES(?1,?2,?3,?4,?5,X'FF')",params![ID.as_slice(),seq.to_be_bytes().as_slice(),reason,kind,epoch.to_be_bytes().as_slice()]).unwrap();
+    }
+    s.abandon_waiting(ID).unwrap();
+    s.abandon_waiting(ID).unwrap();
+    let (docs, counts) = s.waiting_counts().unwrap();
+    assert_eq!(docs, 1);
+    assert_eq!(counts.into_iter().collect::<Vec<_>>(), [(2, 1), (7, 1)]);
+    let marker: (Vec<u8>, Vec<u8>) = s
+        .store
+        .db
+        .query_row(
+            "SELECT seq,epoch FROM mailbox.waiting WHERE reason=7",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        marker,
+        (14u64.to_be_bytes().to_vec(), 2u64.to_be_bytes().to_vec())
+    );
+    assert_eq!(
+        s.purge_confirmed(ID, rev, &A, 1, 9, true),
+        Err(Error::Unseen)
+    );
+    assert_eq!(s.waiting_items().unwrap(), 2);
+    s.store
+        .db
+        .execute("DELETE FROM mailbox.waiting WHERE reason=2", [])
+        .unwrap();
+    assert!(!s.transition_holds().unwrap().is_empty());
+    s.store
+        .db
+        .execute(
+            "UPDATE mailbox.waiting SET epoch=?1",
+            [1u64.to_be_bytes().as_slice()],
+        )
+        .unwrap();
+    assert!(s.transition_holds().unwrap().is_empty());
+    assert_eq!(s.purge(ID, rev, &A, 1, 9), Err(Error::Unseen));
+    s.purge_confirmed(ID, rev, &A, 1, 9, true).unwrap();
+    assert!(s.is_retired(ID).unwrap());
+}
+
+#[test]
+fn module_reader_parks_across_restart_applies_other_record_and_purges() {
+    use sync_item_v1::Kind;
+    let f = Fixture::new();
+    let stream = crate::stream_v1::module_id(&A, &O, "test-record");
+    let key = crate::stream_v1::item_base(&A, &O, &stream);
+    let raw = Store::create(&f.path(), &K, O, D, M, budget()).unwrap();
+    let mut store = SyncStore::for_stream(raw, stream).unwrap();
+    let other_id = [42; 16];
+    let other = Entry::create(
+        other_id,
+        1,
+        store.replica(),
+        budget(),
+        1,
+        "2026-11-12",
+        "other",
+    )
+    .unwrap();
+    let make = |seq: u64, id, kind, covers, bytes: &[u8]| {
+        let context = sync_item_v1::Context {
+            owner_id: O,
+            doc_id: id,
+            item_id: [seq as u8; 16],
+            device_id: [8; 16],
+            key_version: 1,
+            kind,
+            epoch: 1,
+            covers_up_to_seq: covers,
+        };
+        let ciphertext = sync_item_v1::seal(&key, &context, bytes).unwrap();
+        Delivery {
+            seq,
+            item: EncryptedItem {
+                context,
+                ciphertext,
+            },
+        }
+    };
+    let mut known = b"PTT1\x00\x01\x00\x01\x00\x01".to_vec();
+    known.extend(other.snapshot().unwrap().bytes);
+    let unknown = make(
+        1,
+        ID,
+        Kind::Change,
+        None,
+        b"PTT1\x00\x01\x00\x01\x00\x02future",
+    );
+    f.transport().receive(&unknown).unwrap();
+    assert_eq!(
+        store.apply_next_at(&A, 1, 10).unwrap(),
+        ApplyResult::Waiting(1)
+    );
+    drop(store);
+    let raw = Store::open(&f.path(), &K, O, D, M, budget()).unwrap();
+    let mut store = SyncStore::for_stream(raw, stream).unwrap();
+    assert_eq!(store.waiting_counts().unwrap().1[&WAIT_PARKED], 1);
+    assert_eq!(
+        queued_row(&store.store.db, "mailbox.waiting", 1, O)
+            .unwrap()
+            .unwrap()
+            .ciphertext,
+        unknown.item.ciphertext
+    );
+    assert!(!f.transport().receive(&unknown).unwrap());
+    let behind = doc(&store).snapshot().unwrap();
+    f.transport()
+        .receive(&make(2, ID, Kind::Change, None, &behind.bytes))
+        .unwrap();
+    assert_eq!(
+        store.apply_next_at(&A, 1, 10).unwrap(),
+        ApplyResult::Waiting(2)
+    );
+    f.transport()
+        .receive(&make(3, other_id, Kind::Change, None, &known))
+        .unwrap();
+    assert_eq!(
+        store.apply_next_at(&A, 1, 10).unwrap(),
+        ApplyResult::Applied(3)
+    );
+    assert_eq!(
+        store.load(other_id).unwrap().unwrap().entry.markdown(),
+        "other"
+    );
+    assert!(store.load(ID).unwrap().is_none());
+    let snapshot = make(
+        4,
+        ID,
+        Kind::Snapshot,
+        Some(3),
+        b"PTT1\x00\x02\x00\x01\x00\x01future",
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .checkpoint_document(3, Some(&snapshot), ID, &A, 1, 10)
+                .unwrap(),
+            DocumentReset::Parked
+        );
+    }
+    store.finish_checkpoint(3).unwrap();
+    f.transport().receive(&snapshot).unwrap();
+    f.transport()
+        .receive(&make(5, ID, Kind::Purge, None, &[]))
+        .unwrap();
+    // Replayed checkpoint snapshot already has a durable receipt.
+    assert_eq!(store.skip_empty(5).unwrap(), 4);
+    assert_eq!(
+        store.apply_next_at(&A, 1, 10).unwrap(),
+        ApplyResult::Applied(5)
+    );
+    assert_eq!(store.waiting_items().unwrap(), 0);
+    assert!(is_retired(&store.store.db, ID).unwrap());
+    assert!(store.load(other_id).unwrap().is_some());
+}
+
+#[test]
+fn registered_reader_retries_a_previously_parked_body_once() {
+    let f = Fixture::new();
+    let raw = Store::create(&f.path(), &K, O, D, M, budget()).unwrap();
+    let stream = crate::stream_v1::module_id(&A, &O, "test-record");
+    let mut s = SyncStore::for_stream(raw, stream).unwrap();
+    let packet = doc(&s).snapshot().unwrap();
+    let mut d = delivery(&packet, 1);
+    let body = [b"PTT1\x00\x01\x00\x01\x00\x01".as_slice(), &packet.bytes].concat();
+    let key = crate::stream_v1::item_base(&A, &O, &stream);
+    d.item.ciphertext = sync_item_v1::seal(&key, &d.item.context, &body).unwrap();
+    f.transport().receive(&d).unwrap();
+    // State left by a reader that did not register this schema yet.
+    let tx = s.store.db.transaction().unwrap();
+    assert!(keep_waiting(&tx, 1, &d.item, WAIT_PARKED, false).unwrap());
+    finish(tx, 1, &d.item, Step::Waiting, &mut |_| {}).unwrap();
+    for _ in 0..2 {
+        s.retry_waiting(&A, 1, 10).unwrap();
+        assert_eq!(s.cursor().unwrap(), 1);
+        assert_eq!(s.waiting_items().unwrap(), 0);
+        assert_eq!(s.load(ID).unwrap().unwrap().entry.markdown(), "SECRET");
+        assert!(!f.transport().receive(&d).unwrap());
+    }
+}
+
+#[test]
+fn parked_limit_keeps_ciphertext_in_inbox_until_a_purge_releases_room() {
+    use sync_item_v1::Kind;
+    let f = Fixture::new();
+    let mut s = f.create();
+    // Fill the existing shared waiting budget for one synthetic document.
+    for seq in 0..WAITING_ROWS {
+        s.store.db.execute(
+            "INSERT INTO mailbox.waiting(doc,reason,kind,epoch,ciphertext) VALUES(?1,?2,1,?3,?4)",
+            params![ID.as_slice(),WAIT_PARKED,1u64.to_be_bytes().as_slice(),seq.to_be_bytes().as_slice()],
+        ).unwrap();
+    }
+    let other = [42; 16];
+    let future = delivery(
+        &Packet {
+            doc_id: other,
+            epoch: 1,
+            bytes: b"PTT1\0\x01\0\x01\0\x02future".to_vec(),
+        },
+        1,
+    );
+    f.transport().receive(&future).unwrap();
+    assert_eq!(
+        s.apply_next_at(&A, 1, 10).unwrap(),
+        ApplyResult::PendingDependencies
+    );
+    assert_eq!(s.cursor().unwrap(), 0);
+    assert_eq!(
+        inbox_row(&s.store.db, 1, O).unwrap().unwrap().ciphertext,
+        future.item.ciphertext
+    );
+    let purge = delivery_as(
+        &Packet {
+            doc_id: ID,
+            epoch: 1,
+            bytes: Vec::new(),
+        },
+        2,
+        Kind::Purge,
+        None,
+    );
+    f.transport().receive(&purge).unwrap();
+    assert!(s.relieve_waiting(&A, 1, 10, 2).unwrap());
+    assert_eq!(s.apply_next_at(&A, 1, 10).unwrap(), ApplyResult::Waiting(1));
+    assert_eq!(s.parked_items().unwrap(), 1);
+    let malformed = delivery(
+        &Packet {
+            doc_id: [43; 16],
+            epoch: 1,
+            bytes: b"PTX1\0\x01\0\x01\0\x01future".to_vec(),
+        },
+        3,
+    );
+    f.transport().receive(&malformed).unwrap();
+    assert_eq!(s.skip_empty(3).unwrap(), 2);
+    assert_eq!(s.apply_next_at(&A, 1, 10).unwrap(), ApplyResult::Waiting(3));
+    assert_eq!(s.waiting_counts().unwrap().1[&WAIT_UNAPPLIED], 1);
+    assert_eq!(s.parked_items().unwrap(), 1);
+}
+
+#[test]
+fn stream_retries_survive_reopen_and_ignore_missing_connectivity() {
+    let fixture = Fixture::new();
+    let store = fixture.create();
+    let now = 1200;
+    store
+        .record_retry("main", now, Some("E_SYNC_OFFLINE"))
+        .unwrap();
+    assert!(store.retry_due("main", now).unwrap());
+    for attempt in 0..15 {
+        store
+            .record_retry("main", now, Some("E_SYNC_UNAVAILABLE"))
+            .unwrap();
+        let base = (60u64 << attempt).min(21600);
+        assert!(!store.retry_due("main", now + base * 80 / 100 - 1).unwrap());
+        assert!(
+            store
+                .retry_due("main", now + (base * 120 / 100).min(21600))
+                .unwrap()
+        );
+    }
+    assert!(store.retry_due("contacts", now).unwrap());
+    store
+        .record_retry("contacts", now, Some("E_SYNC_TLS"))
+        .unwrap();
+    drop(store);
+    let store = fixture.open();
+    assert!(!store.retry_due("contacts", now + 99999).unwrap());
+    store.record_retry("contacts", now, None).unwrap();
+    assert!(store.retry_due("contacts", now).unwrap());
+}
+
+#[test]
+fn diagnostics_report_disabled_protections_and_unreadable_queues() {
+    let fixture = Fixture::new();
+    let store = fixture.create();
+    assert_eq!(store.diagnostic_checks(), (true, true, Some(0)));
+    for (off, on) in [
+        ("PRAGMA temp_store=FILE", "PRAGMA temp_store=MEMORY"),
+        (
+            "PRAGMA main.secure_delete=OFF",
+            "PRAGMA main.secure_delete=ON",
+        ),
+        (
+            "PRAGMA mailbox.secure_delete=OFF",
+            "PRAGMA mailbox.secure_delete=ON",
+        ),
+    ] {
+        store.store.db.execute_batch(off).unwrap();
+        assert!(!store.diagnostic_checks().0);
+        store.store.db.execute_batch(on).unwrap();
+        assert!(store.diagnostic_checks().0);
+    }
+    store
+        .store
+        .db
+        .execute_batch("DROP TABLE mailbox.outbox")
+        .unwrap();
+    assert_eq!(store.diagnostic_checks(), (true, true, None));
+    store
+        .store
+        .db
+        .execute_batch("PRAGMA mailbox.user_version=99")
+        .unwrap();
+    assert_eq!(store.diagnostic_checks(), (true, false, None));
+}
+
+#[test]
+fn journal_search_rebuilds_early_projection_and_respects_privacy_after_vacuum() {
+    let fixture = Fixture::new();
+    let mut store = fixture.create();
+    let mut entry = doc(&store);
+    store.local_commit(&entry, None, &A, 1).unwrap();
+    store
+        .store
+        .db
+        .execute_batch(
+            "CREATE TABLE journal_search_ids(id BLOB NOT NULL UNIQUE);
+        INSERT INTO journal_search_ids VALUES(zeroblob(16))",
+        )
+        .unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), vec![ID]);
+    store.store.db.execute_batch("VACUUM main").unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), vec![ID]);
+    let revision = store.load(ID).unwrap().unwrap().revision;
+    entry
+        .set_privacy(crate::documents::PrivacyFlag::EncryptedOnly, true)
+        .unwrap();
+    store.local_commit(&entry, Some(revision), &A, 1).unwrap();
+    assert!(store.search_journal("SECRET").unwrap().is_empty());
+}

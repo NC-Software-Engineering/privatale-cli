@@ -4,11 +4,16 @@ Public shared Rust core and Linux CLI for Privatale. The goal is to make the
 cryptography, synchronization, conflict resolution and file policies auditable
 and reusable by web, Android, iOS and future desktop clients.
 
-**Current status: synthetic cryptography prototype, not a production journal.**
-The command currently supports only `--version` and `padme-length`. There is no
-persistent journal, login, sync transport, CRDT, key agent or file mirror yet.
-The other clients are intended to consume this core; this import does not claim
-that they are already integrated. Public source is not a security certification.
+**Current status: experimental P1 cryptography, P2 local core/storage/sync and
+P3 Linux CLI/agent prototypes, not a production journal.** The preserved
+`privatale-prototype` command/default Cargo target supports the original version
+and Padme measurement. The separate `privatale` binary now provides local profile
+init/restore, unlock/lock/timeout, CRUD, external editor and an independent key
+agent with Secret Service or explicit headless Argon2id. There is **no remote
+login/enrollment, HTTP sync transport or file mirror**. See the exact
+[local CLI/agent commands, security boundaries and limits](docs/architecture/p3-linux-cli.md)
+and [shared local core/store](docs/architecture/p2-local-state.md). Other clients
+are not claimed as integrated. Public source is not a security certification.
 
 ## Build and verify
 
@@ -23,6 +28,7 @@ See [verification](docs/security/verification.md) for the environment and limits
 ```sh
 cargo fetch --locked
 bash scripts/check-p1.sh
+bash scripts/check-p2.sh
 node scripts/check-browser.mjs
 ```
 
@@ -50,19 +56,60 @@ there is no vulnerability suppression list. Pre-commit users can run
 ## Layout and design
 
 - `crates/privatale-core`: shared byte profiles, unit/integration tests and
-  temporary WASM test bridges; `crates/privatale-cli`: the current command.
+  temporary WASM test bridges; `crates/privatale-sync`: the Linux sync runtime
+  (protocol client, reference server, keys, media and the sync cycle), which
+  names no record model outside its tests (`scripts/check-sync-boundary.py`);
+  `crates/privatale-cli`: the current command.
 - `test-vectors`: immutable synthetic/official vectors shared across runtimes.
+- `vendor`: two narrowly maintained dependency backports; see the exact source
+  [provenance, integrity checks and removal policy](vendor/README.md).
 - `tests/web` and `tests/oracles`: browser/Node checks and independent encoders.
 - [Architecture and adapter boundaries](docs/architecture/boundaries.md).
+- [Experimental document/Markdown and Linux storage APIs](docs/architecture/p2-local-state.md).
+- [Local Linux CLI, independent key agent and verification](docs/architecture/p3-linux-cli.md).
 - [Prototype API and limitations](docs/architecture/prototype.md).
 - [Version 1 byte profiles](docs/protocol/crypto-v1.md) and
   [future sync contract boundary](docs/protocol/sync-boundary.md).
 - [Security policy](SECURITY.md), [contributing](CONTRIBUTING.md),
   [third-party notices](THIRD_PARTY_NOTICES.md).
 
-Configuration examples are documentation only: the current command does not
-load config. Future local settings belong outside the checkout, with secrets
-in OS secret storage. No live credentials or personal journals belong in tests.
+The new local command keeps profiles and its separately protected OS key vault
+outside the checkout; the P1 command does not load profiles. No live credentials
+or personal journals belong in tests. Optional example service configuration
+does not configure an implemented remote service.
+
+## Agent memory limit (memlock)
+
+The `privatale` agent locks every page it maps, so its `RLIMIT_MEMLOCK` must
+have a hard limit of at least 64 MiB. At startup the launcher and agent raise a lower soft limit to 64 MiB without sudo. If the hard limit is too low the agent refuses to start (`E_MEMLOCK_LIMIT`)
+instead of aborting halfway through a large record or attachment. Check the launcher's inherited limits with `ulimit -Sl` and `ulimit -Hl`
+(KiB). With a sufficient hard limit, manually run
+`privatale --profile demo agent run` in the foreground.
+
+For a per-profile user service, install the release binary on the service's
+PATH and copy `config/systemd/privatale-agent@.service` into
+`~/.config/systemd/user/`. Run `systemctl --user daemon-reload`, then
+`systemctl --user start privatale-agent@demo.service`. This sets 64 MiB for
+that service. Inspect `journalctl --user -u privatale-agent@demo.service`:
+`205/LIMITS` means systemd failed to apply a resource limit before executing
+the agent. A user manager with an 8 MiB hard ceiling cannot grant 64 MiB.
+For that case an administrator can launch just the agent as the logged-in
+user in a dedicated system service. For example, from that user's Linux login
+with its standard runtime directory and session bus:
+
+```sh
+sudo systemd-run --unit=privatale-agent-demo --uid="$(id -un)" \
+  --property=LimitMEMLOCK=64M --setenv="HOME=$HOME" \
+  --setenv="XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" \
+  --setenv="DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus" \
+  /usr/local/bin/privatale --profile demo agent run
+```
+
+Use the actual installed executable and the same profile directories as the CLI.
+The synthetic two-agent measurement is `bash scripts/check-b32-host.sh --memlock`;
+run it in an isolated scope with soft and hard memlock set to exactly 64 MiB.
+It reads each agent's effective limits, samples locked pages and compares the
+full 1 MiB journal record on the second device.
 
 ## License
 
@@ -70,7 +117,11 @@ Copyright (C) 2026 NC Software Engineering
 
 This project is licensed under the **GNU Affero General Public License v3.0 only** (AGPL-3.0-only). See [LICENSE](LICENSE) for the full text, also available at <https://www.gnu.org/licenses/agpl-3.0.html>.
 
-Every source file starts with this header:
+Every project-authored source file starts with this header. Verified third-party
+sources under `vendor/` retain their original licenses and notices, not this
+header; see [third-party material](THIRD_PARTY_NOTICES.md).
+
+Project source header:
 
 ```
 // SPDX-License-Identifier: AGPL-3.0-only

@@ -172,7 +172,7 @@ pub fn seal_with_nonce(
     Ok(result)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn seal(amk: &[u8; 32], context: &Context, body: &[u8]) -> Result<Vec<u8>, Error> {
     validate(context)?;
     inline_size(body.len() as u64)?;

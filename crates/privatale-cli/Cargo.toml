@@ -21,10 +21,39 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+default-run = "privatale-prototype"
 
 [dependencies]
 privatale-core = { path = "../privatale-core", version = "=0.1.0" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+privatale-core = { path = "../privatale-core", version = "=0.1.0", features = ["native-store"] }
+privatale-sync = { path = "../privatale-sync", version = "=0.1.0" }
+clap = { version = "=4.6.7", features = ["derive"] }
+getrandom = "=0.4.3"
+libc = "=0.2.191"
+# Reuse Core's pinned SQLite ABI for agent-only allocator configuration.
+rusqlite = { version = "=0.42.0", default-features = false }
+oo7 = { version = "=0.7.1", default-features = false, features = ["async-std", "native_crypto"] }
+futures-lite = "=2.6.1"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+shlex = "=2.0.1"
+zeroize = "=1.9.1"
+# HTTPS /sync/v1 transport: rustls + ring only, trusting an explicitly supplied CA
+# (no bundled webpki-roots). Approved together with the ISC license.
+ureq = { version = "=3.5.0", default-features = false, features = ["rustls-no-provider", "_ring"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+busd = { version = "=0.7.0", default-features = false }
+
 [[bin]]
 name = "privatale-prototype"
 path = "src/main.rs"
+
+[[bin]]
+name = "privatale"
+path = "src/bin/privatale.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(getrandom_backend, values("linux_raw"))'] }

@@ -14,15 +14,15 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-//! Временен P1 формат за синтетични данни, НЕ продуктов formatVersion 1.
-//! `PTP0` | u64 little-endian дължина | payload | нулев Padmé padding.
-//! Няма удостоверяване: бъдещият AEAD слой трябва да проверява tag ПРЕДИ decode.
+//! Temporary P1 format for synthetic data.
+//! `PTP0` | u64 little-endian length | payload | zero-filled Padmé padding.
+//! The AEAD layer must verify the tag before decoding.
 
 use crate::padded_len;
 
 const MAGIC: &[u8; 4] = b"PTP0";
 const HEADER_LEN: usize = 12;
-/// Само ресурсен лимит на прототипа; не продуктова квота или лимит за медия.
+/// Prototype resource limit. Product and media quotas are separate.
 pub const MAX_PAYLOAD_LEN: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,13 +33,13 @@ pub enum FrameError {
     InvalidPadding,
 }
 
-/// Сериализира байтове; включва header-а в подравняваната дължина.
-/// Не криптира и не е подходящо за записване на реални дневници.
+/// Serialize bytes, including the header in the padded length.
+/// Use this unencrypted format only with synthetic journal data.
 pub fn encode(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     if payload.len() > MAX_PAYLOAD_LEN {
         return Err(FrameError::TooLarge);
     }
-    // Лимитът по-горе гарантира представимост на двете поддържани цели.
+    // The limit above keeps the length representable on both supported targets.
     let end = HEADER_LEN + payload.len();
     let size = padded_len(end as u64).ok_or(FrameError::TooLarge)? as usize;
     let mut frame = vec![0; size];
@@ -49,8 +49,8 @@ pub fn encode(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     Ok(frame)
 }
 
-/// Строго декодиране без алокация; връща зает slice само след всички проверки.
-/// Структурната валидност НЕ доказва целостта или автентичността на payload-а.
+/// Decode without allocation and return a borrowed slice after all checks pass.
+/// Payload integrity and authenticity require a separate authentication step.
 pub fn decode(frame: &[u8]) -> Result<&[u8], FrameError> {
     let max_frame = padded_len((HEADER_LEN + MAX_PAYLOAD_LEN) as u64).unwrap() as usize;
     if frame.len() > max_frame {
@@ -60,7 +60,7 @@ pub fn decode(frame: &[u8]) -> Result<&[u8], FrameError> {
         return Err(FrameError::InvalidHeader);
     }
     let length = u64::from_le_bytes(frame[4..HEADER_LEN].try_into().unwrap());
-    // Проверка преди преобразуване към usize, включително за 32-bit WASM.
+    // Check the length before converting to usize, including on 32-bit WASM.
     if length > MAX_PAYLOAD_LEN as u64 {
         return Err(FrameError::TooLarge);
     }

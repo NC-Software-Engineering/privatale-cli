@@ -14,15 +14,15 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-//! Временен HKDF профил, одобрен само за синтетичния P1 прототип.
-//! Не е продуктов key schedule, password KDF или управление на ключове.
-//! AMK е 32 случайни байта в бъдещ клиент; тук се подава от caller-а.
+//! Temporary HKDF profile for the synthetic P1 prototype.
+//! This helper derives prototype keys from a caller-provided AMK.
+//! The planned client uses a random 32-byte AMK. The caller supplies it here.
 use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-/// Точни info bytes: ASCII domain с NUL + docId (16 bytes) + keyVersion (u32 LE).
-/// Няма неявна Unicode нормализация, salt, ownerId или itemId.
+/// Exact info bytes: NUL-terminated ASCII domain, docId (16 bytes) and keyVersion (u32 LE).
+/// Derivation uses the inputs as supplied, without normalization, salt, ownerId or itemId.
 pub fn document_key_info(doc_id: &[u8; 16], key_version: u32) -> Vec<u8> {
     let mut info = b"privatale-prototype/document-key/HKDF-SHA256/v0\0".to_vec();
     info.extend_from_slice(doc_id);
@@ -30,10 +30,10 @@ pub fn document_key_info(doc_id: &[u8; 16], key_version: u32) -> Vec<u8> {
     info
 }
 
-/// HKDF-SHA-256 extract-and-expand (не expand-only), без salt, изход 32 bytes.
-/// Version обозначава подадения AMK, не извлича стар/нов AMK от хранилище.
-/// Изходът се изчиства при Drop; входният AMK е caller-owned. Това не доказва
-/// изчистване на всички временни HKDF/HMAC копия, регистри или WASM памет.
+/// HKDF-SHA-256 extract and expand with no salt and a 32-byte output.
+/// The version labels the supplied AMK. The caller loads the appropriate key.
+/// Drop clears the output. The caller owns the input AMK. This does not establish
+/// erasure of temporary HKDF/HMAC copies, registers or WASM memory.
 pub fn derive_document_key(
     amk: &[u8; 32],
     doc_id: &[u8; 16],
