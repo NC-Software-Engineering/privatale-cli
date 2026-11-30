@@ -189,7 +189,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     finance = legacy in ("--finance", "--finance-bench")
     bench = legacy == "--finance-bench"
     calendar = legacy == "--calendar"
-    link = legacy == "--link"
+    link_modules = legacy == "--link-modules"
+    link = legacy == "--link" or link_modules
     replay = legacy == "--confirm-retry"
     if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
         legacy = None
@@ -233,9 +234,10 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         thread.start()
         stack.callback(thread.join)
         stack.callback(host.shutdown)
+        return thread
 
     if not link:
-        serve()
+        thread = serve()
 
     for dirname in ("home", "config", "cache", "tmp"):
         (root / dirname).mkdir(mode=0o700)
@@ -254,8 +256,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     run = partial(subprocess.run, env=env, cwd=root, stdout=subprocess.PIPE,
                   stderr=subprocess.PIPE, timeout=60)
 
-    def pv(profile, *args, stdin=b"", error=None, expect_upgrade_warning=None):
-        result = run([*commands[profile], *args], input=stdin, timeout=600 if bench else 60)
+    def pv(profile, *args, stdin=b"", error=None, expect_upgrade_warning=None, pass_fds=()):
+        result = run([*commands[profile], *args], input=stdin, pass_fds=pass_fds, timeout=600 if bench else 60)
         if expect_upgrade_warning is not None:
             label = args[args.index("--module") + 1] if "--module" in args else "test-record"
             warning = f"update all devices that use {label}.".encode()
@@ -291,6 +293,13 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                 "--ca", root / ca, "--token-file", root / f"{p}.token")
 
     password = secrets.token_hex(24).encode() + b"\n"
+    def offline(p):
+        rd,wr=os.pipe()
+        try:
+            pv(p,"profile","init","--headless","--password-stdin","--recovery-code-fd",str(wr),stdin=password,pass_fds=(wr,))
+            return os.read(rd,256)
+        finally:
+            os.close(rd); os.close(wr)
     if doctor:
         stage("offline doctor with absent, locked and open profile")
         unused = root / "unused"
@@ -300,13 +309,14 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(result.returncode == 0 and not unused.exists())
         absent = json.loads(result.stdout)
         require(absent["profile"] == "E_PATH" and absent["journalQueued"] is None)
-        pv("a","profile","init","--headless","--password-stdin",stdin=password)
+        recovery=offline("a")
         def report(*args):
             return json.loads(pv("a","doctor",*args))
         locked = report("--log")
         require(locked["agent"]=="locked" and locked["keyStore"]=="headless"
                 and locked["journalQueued"] is None and locked["log"]=="skipped")
         pv("a","unlock","--password-stdin",stdin=password)
+        pv("a","profile","confirm","--code-stdin",stdin=recovery)
         row = report()
         require(row["sqlcipher"]=="ok" and row["schema"]=="ok" and row["journalQueued"]==0)
         pv("a","doctor","--preview",error=b"E_NOT_FOUND")
@@ -336,8 +346,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         return
     if search:
         stage("offline FTS5 search with a locked profile, updates and deletion")
-        pv("a","profile","init","--headless","--password-stdin",stdin=password)
+        recovery=offline("a")
         pv("a","unlock","--password-stdin",stdin=password)
+        pv("a","profile","confirm","--code-stdin",stdin=recovery)
         doc=pv("a","add","--date","2026-11-25",stdin=b"synthetic old phrase").decode().strip()
         def hits(text):
             return json.loads(pv("a","--json","search",stdin=text.encode()))["ids"]
@@ -359,8 +370,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         return
     if calendar:
         stage("calendar across restart and 10,001 same-day records")
-        pv("a", "profile", "init", "--headless", "--password-stdin", stdin=password)
+        recovery=offline("a")
         pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a","profile","confirm","--code-stdin",stdin=recovery)
         ids = set()
         for _ in range(10001):
             row = json.loads(pv("a", "add", "--json", "--tag", "sample", "--date", "2026-11-10", stdin=b"Synthetic"))
@@ -395,9 +407,18 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             return pv(p, *args, stdin=password + code)
         def confirm(p, code, error=None):
             return pv(p, "account", "link-confirm", "--password-stdin", "--code-stdin", stdin=password+code, error=error)
+        offline_codes = {}
         for p in ("a","b"):
-            pv(p,"profile","init","--headless","--password-stdin",stdin=password)
+            recovery=offline(p)
+            offline_codes[p] = recovery
             pv(p,"unlock","--password-stdin",stdin=password)
+            pv(p,"profile","confirm","--code-stdin",stdin=recovery)
+        if link_modules:
+            pv("a", "finance", "enable")
+            pv("a", "contacts", "enable")
+            account_id = json.loads(pv("a", "--json", "finance", "account", "Cash", "--currency", "EUR", "--scale", "2"))["id"]
+            posting = json.loads(pv("a", "--json", "finance", "income", account_id, "1.25"))["id"]
+            person = json.loads(pv("a", "--json", "contacts", "create", stdin=b"Offline Example"))["id"]
         doc = pv("a","add","--date","2026-11-25",stdin=b"offline text").decode().strip()
         # A valid synthetic grayscale PNG large enough to exercise the file path.
         def chunk(kind, body):
@@ -452,6 +473,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         agents["a"] = start_agent("a")
         require(confirm("a", code).strip()==b"linked")
         pv("a","unlock","--password-stdin",stdin=password)
+        pv("a", "profile", "verify-recovery", "--code-stdin", stdin=offline_codes["a"], error=b"E_RECOVERY_CODE")
+        pv("a", "profile", "verify-recovery", "--code-stdin", stdin=code)
+        require(not json.loads(pv("a", "--json", "status"))["recoveryMissing"])
         require(json.loads(pv("a","list"))[0] == before)
         pv("a","attachment","get",doc,aid,"--out",root/"after.png")
         require((root/"after.png").read_bytes()==photo.read_bytes())
@@ -480,6 +504,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(enroll("b", True, code).strip()==b"prepared")
         confirm("b",code)
         pv("b","unlock","--password-stdin",stdin=password)
+        pv("b", "profile", "verify-recovery", "--code-stdin", stdin=offline_codes["b"], error=b"E_RECOVERY_CODE")
+        pv("b", "profile", "verify-recovery", "--code-stdin", stdin=code)
         pv("b","journal-enable")
         pv("b","sync")
         require(b"offline text" in pv("b","show",doc))
@@ -487,11 +513,31 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require((root/"second.png").read_bytes()==photo.read_bytes())
         pv("a","sync")
         require(b"second text" in pv("a","show",second))
+        if link_modules:
+            stage("linked modules retain their documents across retry and replication")
+            for device in ("a", "b"):
+                pv(device, "finance", "enable")
+                pv(device, "contacts", "enable")
+            for device in ("a", "b", "a", "b"):
+                pv(device, "sync")
+            for device in ("a", "b"):
+                people = json.loads(pv(device, "--json", "contacts", "list"))["items"]
+                require([row["id"] for row in people] == [person])
+                contact = json.loads(pv(device, "--json", "contacts", "show", person))
+                require(list(contact["fields"]["name"].values()) == ["Offline Example"])
+                balance = json.loads(pv(device, "--json", "finance", "balance", account_id))
+                require(balance["account"] == account_id and balance["currency"] == "EUR"
+                        and balance["balance"] == "1.25")
+                financial = json.loads(pv(device, "--json", "finance", "show", posting))
+                require(financial["id"] == posting and financial["value"] == "1.25")
         require(not host.failed)
         return
     stage("profile A enrollment and confirmation")
     code = pv("a", *account("a", "create"), stdin=password)
     pv("a", "unlock", "--password-stdin", stdin=password)
+    if not standalone:
+        pv("a", "profile", "verify-recovery", "--code-stdin", stdin=code)
+        require(not json.loads(pv("a", "--json", "status"))["recoveryMissing"])
     if replay:
         pv("a", "account", "confirm", "--code-stdin", stdin=code, error=b"E_SYNC_UNAVAILABLE")
         require(not host.lose_confirm)
@@ -505,6 +551,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     stage("profile B enrollment with trusted root")
     pv("b", *account("b", "join"), "--code-stdin", stdin=password + code)
     pv("b", "unlock", "--password-stdin", stdin=password)
+    if not legacy and not standalone:
+        pv("b", "profile", "verify-recovery", "--code-stdin", stdin=code)
+        require(not json.loads(pv("b", "--json", "status"))["recoveryMissing"])
 
     def record_id(p, *args, **kwargs):
         result = pv(p, *args, **kwargs).decode().strip()
@@ -747,7 +796,26 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         contact("a","delete",person)
         sync("a","b")
         require(follow("b",task)=={"status":"deleted"})
+        contact("a", "restore", person)
+        sync("a", "b")
+        require(follow("b", task)["status"] == "available")
         require(json.loads(pv("b","test-record-show",task))["body"]=="test-record")
+        stage("journal trash restore propagates to the peer")
+        deleted = record_id("a", "add", "--date", "2026-11-26", stdin=b"synthetic journal restore")
+        sync("a", "b")
+        before = int(time.time())
+        pv("a", "rm", deleted)
+        after = int(time.time())
+        sync("a", "b")
+        row, = json.loads(pv("b", "trash", "list", "--json"))["items"]
+        retention = 30 * 24 * 60 * 60
+        require(row["id"] == deleted and row["deleted"]
+                and before + retention <= row["purgeEligibleAt"] <= after + retention)
+        pv("a", "trash", "restore", deleted)
+        sync("a", "b", "a", "b")
+        require(b"synthetic journal restore" in pv("b", "show", deleted))
+        require(json.loads(pv("b", "trash", "list", "--json"))["items"] == [])
+        require(not next(row for row in json.loads(pv("b", "list")) if row["id"] == deleted)["deleted"])
         require(not host.failed)
         return
 
@@ -847,6 +915,19 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             row = contact(device,"show",person)
             require(not row["needsReview"] and list(row["fields"]["email"].values()) == [emails["b"]]
                     and list(row["fields"]["phone"].values()) == [phone])
+        stage("contact restore preserves fields and outgoing links")
+        related = contact("a", "create", value="Related Example")["id"]
+        contact("a", "link", person, related)
+        expected = contact("a", "show", person)
+        contact("a", "delete", person)
+        pv("a", "sync")
+        pv("b", "sync")
+        require(contact("b", "show", person)["deleted"])
+        contact("b", "restore", person)
+        contact("b", "restore", person)
+        pv("b", "sync")
+        pv("a", "sync")
+        require(contact("a", "show", person) == expected == contact("b", "show", person))
         require(not host.failed)
         return
 
@@ -1464,6 +1545,9 @@ def main():
         return 0
     if sys.argv[3:] == ["--calendar"]:
         print("PASS: 10,001 offline calendar entries, keyset pages, tag, explicit fields, restart, zero network")
+        return 0
+    if sys.argv[3:] == ["--link-modules"]:
+        print("PASS: linked offline finance and contacts after interrupted publication and peer sync")
         return 0
     if sys.argv[3:] == ["--link"]:
         print("PASS: offline owner migration, restart before and after publication, selected initial snapshots and photos")

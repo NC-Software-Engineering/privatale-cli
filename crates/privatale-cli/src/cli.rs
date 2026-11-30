@@ -127,6 +127,11 @@ enum Action {
     Edit { id: String },
     /// Move a journal entry to the trash.
     Rm { id: String },
+    /// List or restore journal entries in the trash.
+    Trash {
+        #[command(subcommand)]
+        action: TrashAction,
+    },
     /// Forget an entry’s history by starting a new epoch (CONF-08).
     /// For an account profile, the next sync applies it after the device pulls
     /// all new changes. The entry stays unchanged while `forget-pending`.
@@ -364,6 +369,14 @@ enum AccountAction {
     },
 }
 #[derive(Subcommand)]
+enum TrashAction {
+    /// List trashed entries and account purge deadlines (Unix seconds).
+    List(crate::calendar::Calendar),
+    /// Restore a journal entry by ID.
+    Restore { id: String },
+}
+
+#[derive(Subcommand)]
 enum ProfileAction {
     /// Create a local profile.
     Init {
@@ -371,11 +384,32 @@ enum ProfileAction {
         headless: bool,
         #[arg(long)]
         password_stdin: bool,
+        #[arg(long)]
+        recovery_code_fd: Option<i32>,
+    },
+    /// Confirm the recovery code after unlocking the profile.
+    Confirm {
+        #[arg(long)]
+        code_stdin: bool,
     },
     /// Restore a locked profile with a new device ID, peer ID and OS marker.
     Restore {
         #[arg(long)]
         password_stdin: bool,
+        #[arg(long)]
+        code_stdin: bool,
+    },
+    /// Verify the recovery code for an unlocked profile without changing it.
+    VerifyRecovery {
+        #[arg(long)]
+        code_stdin: bool,
+    },
+    /// Add local recovery to an unlocked profile or replace a lost offline code.
+    AddRecovery {
+        #[arg(long)]
+        code_stdin: bool,
+        #[arg(long, conflicts_with = "code_stdin")]
+        recovery_code_fd: Option<i32>,
     },
 }
 #[derive(Subcommand)]
@@ -488,8 +522,10 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 ProfileAction::Init {
                     headless,
                     password_stdin,
+                    recovery_code_fd,
                 },
         } => {
+            let mut sink = recovery_sink(recovery_code_fd)?;
             let pass = if headless {
                 password(password_stdin)?
             } else {
@@ -508,13 +544,79 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             let mut r = Request::new("init");
             r.headless = headless;
             r.password = pass.to_string();
+            let reply = request(&p, r)?;
+            check(&reply)?;
+            let warning = "Save the recovery code now. Losing the code and access to all devices means losing your data. Unlock and run `privatale profile confirm`.";
+            if recovery_code_fd.is_none() {
+                writeln!(sink, "{warning}").safe("E_OUTPUT")?;
+            } else {
+                eprintln!("{warning}");
+            }
+            writeln!(sink, "{}", reply.body).safe("E_OUTPUT")?;
+            fmt.emit(Reply::success("created".into()), true)
+        }
+        Action::Profile {
+            action: ProfileAction::Confirm { code_stdin },
+        } => {
+            let mut r = Request::new("profile-confirm");
+            r.code = secret(code_stdin, "Recovery code: ")?.to_string();
             fmt.emit(request(&p, r)?, true)
         }
         Action::Profile {
-            action: ProfileAction::Restore { password_stdin },
+            action: ProfileAction::VerifyRecovery { code_stdin },
+        } => {
+            let mut r = Request::new("profile-verify-recovery");
+            r.code = secret(code_stdin, "Recovery code: ")?.to_string();
+            fmt.emit(request(&p, r)?, true)
+        }
+        Action::Profile {
+            action:
+                ProfileAction::AddRecovery {
+                    code_stdin,
+                    recovery_code_fd,
+                },
+        } => {
+            let account = agent::link::effective(&p)?
+                .root()
+                .join("account.pte")
+                .try_exists()
+                .safe("E_FILE")?;
+            let mut r = Request::new("profile-add-recovery");
+            if account {
+                if recovery_code_fd.is_some() {
+                    return Err("E_BACKEND");
+                }
+                r.code = secret(code_stdin, "Account recovery code: ")?.to_string();
+            } else {
+                if code_stdin {
+                    return Err("E_BACKEND");
+                }
+                let mut sink = recovery_sink(recovery_code_fd)?;
+                let raw = Zeroizing::new(crate::random::<32>()?);
+                let code = crate::account::format_code(&raw);
+                let warning = "Save the new recovery code now. It takes effect after the command succeeds. Old backups still require their original code.";
+                if recovery_code_fd.is_some() {
+                    eprintln!("{warning}");
+                } else {
+                    writeln!(sink, "{warning}").safe("E_OUTPUT")?;
+                }
+                writeln!(sink, "{}", code.as_str()).safe("E_OUTPUT")?;
+                sink.flush().safe("E_OUTPUT")?;
+                r.code = code.to_string();
+            }
+            fmt.emit(request(&p, r)?, true)
+        }
+        Action::Profile {
+            action:
+                ProfileAction::Restore {
+                    password_stdin,
+                    code_stdin,
+                },
         } => {
             let c = Config::read(&p)?;
-            let pass = if c.headless {
+            let pass = if code_stdin {
+                new_password(c.headless, password_stdin)?
+            } else if c.headless {
                 password(password_stdin)?
             } else {
                 if password_stdin {
@@ -522,9 +624,16 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 }
                 Zeroizing::new(String::new())
             };
-            start(&p, 900)?;
-            let mut r = Request::new("restore");
+            let mut r = Request::new(if code_stdin {
+                "restore-with-code"
+            } else {
+                "restore"
+            });
             r.password = pass.to_string();
+            if code_stdin {
+                r.code = secret(true, "Recovery code: ")?.to_string();
+            }
+            start(&p, 900)?;
             fmt.emit(request(&p, r)?, true)
         }
         Action::Agent {
@@ -584,7 +693,13 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             r.code = secret(code_stdin, "Recovery code: ")?.to_string();
             start(&p, 900)?;
-            fmt.emit(request(&p, r)?, true)
+            let reply = request(&p, r)?;
+            if check(&reply).is_ok() {
+                eprintln!(
+                    "The account recovery code now protects this profile. Old backups still require their original code."
+                );
+            }
+            fmt.emit(reply, true)
         }
         Action::Account {
             action: AccountAction::Takeover { token_file },
@@ -657,6 +772,14 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             r.date = today()?;
             r.choice = serde_json::to_string(&action).safe("E_PROTOCOL")?;
+            if let Command::Restore { id } = &action {
+                crate::id(id)?;
+                let mut show = Request::new("contacts-restore-revision");
+                show.choice = r.choice.clone();
+                let current = request(&p, show)?;
+                check(&current)?;
+                r.revision = current.revision;
+            }
             fmt.emit(request(&p, r)?, true)
         }
         Action::Finance { action, date, tag } => {
@@ -942,7 +1065,13 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             report["hints"] = serde_json::json!(hints);
             output(&format!("{report}\n"))
         }
-        Action::Status => fmt.emit(request(&p, Request::new("status"))?, true),
+        Action::Status => fmt.emit(
+            request(
+                &p,
+                Request::new(if fmt.json { "status-json" } else { "status" }),
+            )?,
+            true,
+        ),
         Action::Search => {
             let mut r = Request::new("search");
             r.body = input()?.trim().to_owned();
@@ -1011,11 +1140,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             add(&fmt, &p, &body, date, tag)
         }
         Action::New { date, tag } => {
-            let state = request(&p, Request::new("status"))?;
-            check(&state)?;
-            if state.body != "unlocked" {
-                return Err("E_LOCKED");
-            }
+            check(&request(&p, Request::new("begin-new"))?)?;
             let body = editor(&p, "")?;
             add(&fmt, &p, &body, date, tag)
         }
@@ -1033,6 +1158,16 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             fmt.emit(request(&p, update)?, true)
         }
         Action::Rm { id } => revised(&fmt, &p, "rm", id),
+        Action::Trash {
+            action: TrashAction::List(query),
+        } => {
+            let mut r = Request::new("trash-list");
+            r.body = serde_json::to_string(&query).safe("E_PROTOCOL")?;
+            fmt.emit(request(&p, r)?, true)
+        }
+        Action::Trash {
+            action: TrashAction::Restore { id },
+        } => revised(&fmt, &p, "trash-restore", id),
         Action::Forget { id } => revised(&fmt, &p, "forget", id),
         Action::SyncWaiting => fmt.emit(request(&p, Request::new("sync-waiting"))?, true),
         Action::AbandonWaiting { id, yes } => {
@@ -1262,7 +1397,9 @@ fn revised_with(
     fill: impl FnOnce(&mut Request),
 ) -> Result<()> {
     crate::id(&id)?;
-    let mut show = Request::new(if module.is_empty() {
+    let mut show = Request::new(if op == "trash-restore" {
+        "trash-revision"
+    } else if module.is_empty() {
         "revision"
     } else {
         "attachment-revision"
@@ -1315,10 +1452,15 @@ fn check(r: &Reply) -> Result<()> {
         "E_STALE_REVISION" => "E_STALE_REVISION",
         "E_DELETED" => "E_DELETED",
         "E_NOT_FOUND" => "E_NOT_FOUND",
+        "E_PURGED" => "E_PURGED",
         "E_ENCRYPTED_ONLY" => "E_ENCRYPTED_ONLY",
         "E_MLOCK" => "E_MLOCK",
         "E_DOCUMENT" => "E_DOCUMENT",
         "E_ACCOUNT_EXISTS" => "E_ACCOUNT_EXISTS",
+        "E_PROFILE_CONFIRM_REQUIRED" => {
+            eprintln!("Unlock and run `privatale profile confirm` before writing.");
+            "E_PROFILE_CONFIRM_REQUIRED"
+        }
         "E_RECOVERY_CODE" => "E_RECOVERY_CODE",
         "E_CONFLICT" => "E_CONFLICT",
         "E_ACCOUNT_CONFLICT" => "E_ACCOUNT_CONFLICT",
@@ -1368,6 +1510,8 @@ fn check(r: &Reply) -> Result<()> {
         "E_MEDIA_MISSING" => "E_MEDIA_MISSING",
         "E_REVIEW" => "E_REVIEW",
         "E_REVIEW_REQUIRED" => "E_REVIEW_REQUIRED",
+        "E_TRASH_REVIEW_REQUIRED" => "E_TRASH_REVIEW_REQUIRED",
+        "E_TRASH_ENTRY_REVIEW_REQUIRED" => "E_TRASH_ENTRY_REVIEW_REQUIRED",
         "E_PURGE_UNSEEN" => "E_PURGE_UNSEEN",
         "E_FORGET_UNSEEN" => "E_FORGET_UNSEEN",
         "E_FILE" => "E_FILE",
@@ -1404,6 +1548,19 @@ impl Format {
                 "list",
                 &["id", "date", "revision", "deleted", "needsReview"],
             ),
+            Action::Trash {
+                action: TrashAction::List(_),
+            } => (
+                "trash",
+                &[
+                    "id",
+                    "date",
+                    "revision",
+                    "deleted",
+                    "needsReview",
+                    "purgeEligibleAt",
+                ],
+            ),
             Action::Show { .. } => (
                 "record",
                 &["id", "date", "revision", "deleted", "needsReview", "text"],
@@ -1413,6 +1570,7 @@ impl Format {
                     "list",
                     &["id", "date", "revision", "needsReview", "deleted"],
                 ),
+                crate::agent::contacts::Command::Restore { .. } => ("record", &["id", "deleted"]),
                 crate::agent::contacts::Command::Enable
                 | crate::agent::contacts::Command::Disable => ("record", &["enabled"]),
                 _ => (
@@ -1446,7 +1604,7 @@ impl Format {
                 ),
             },
             Action::Search => ("record", &["ids"]),
-            Action::Status => ("status", &["status"]),
+            Action::Status => ("status", &["status", "recoveryMissing"]),
             _ => ("result", &["result"]),
         };
         if args.fields.iter().any(|f| !allowed.contains(&f.as_str())) {
@@ -1470,9 +1628,9 @@ impl Format {
         if self.json {
             use serde_json::{Value, json};
             let mut value = match self.kind {
-                "list" | "record" => serde_json::from_str(&r.body).safe("E_PROTOCOL")?,
+                "list" | "trash" | "record" => serde_json::from_str(&r.body).safe("E_PROTOCOL")?,
                 "write" => json!({"id":r.body,"saved":"local"}),
-                "status" => json!({"status":r.body}),
+                "status" => serde_json::from_str(&r.body).safe("E_PROTOCOL")?,
                 _ => {
                     let result = if r.body.starts_with(['{', '[']) {
                         serde_json::from_str(&r.body).safe("E_PROTOCOL")?
@@ -1482,7 +1640,7 @@ impl Format {
                     json!({"result":result})
                 }
             };
-            if self.kind == "list" {
+            if matches!(self.kind, "list" | "trash") {
                 for row in value["items"].as_array_mut().ok_or("E_PROTOCOL")? {
                     self.project(row);
                 }
@@ -1491,13 +1649,20 @@ impl Format {
             }
             return output(&format!("{value}\n"));
         }
-        if self.kind == "list" && std::io::stdout().is_terminal() {
+        if matches!(self.kind, "list" | "trash") && std::io::stdout().is_terminal() {
             let page: serde_json::Value = serde_json::from_str(&r.body).safe("E_PROTOCOL")?;
             for row in page["items"].as_array().ok_or("E_PROTOCOL")? {
+                let deadline = row["purgeEligibleAt"]
+                    .as_u64()
+                    .filter(|_| self.kind == "trash")
+                    .map_or_else(String::new, |time| {
+                        format!("  Purge eligible at Unix time {time}")
+                    });
                 output(&format!(
-                    "{}  {}\n",
+                    "{}  {}{}\n",
                     row["date"].as_str().ok_or("E_PROTOCOL")?,
-                    row["id"].as_str().ok_or("E_PROTOCOL")?
+                    row["id"].as_str().ok_or("E_PROTOCOL")?,
+                    deadline,
                 ))?;
             }
             if let Some(cursor) = page["nextCursor"].as_str() {
@@ -1521,6 +1686,13 @@ pub fn diagnostic(code: &str) -> (i32, Option<&'static str>) {
         "E_USAGE" => (2, Some("privatale --help")),
         "E_LOCKED" => (3, Some("privatale unlock")),
         "E_SYNC_UNAVAILABLE" => (4, Some("Check the connection and try again.")),
+        "E_TRASH_REVIEW_REQUIRED" => (1, Some("privatale resolve-sync-review --help")),
+        "E_TRASH_ENTRY_REVIEW_REQUIRED" => (
+            1,
+            Some(
+                "A concurrent deletion or edit needs review. Use `privatale resolve-sync-review` when `privatale sync-reviews` lists the entry.",
+            ),
+        ),
         "E_ACCOUNT_CONFLICT" | "E_STALE_REVISION" | "E_CONFLICT" => {
             (5, Some("Read the current state before retrying."))
         }
@@ -1636,6 +1808,32 @@ fn account_request(
     r.ca = String::from_utf8(ca_pem).safe("E_CA")?;
     r.token = token.into();
     Ok(r)
+}
+fn recovery_sink(fd: Option<i32>) -> Result<File> {
+    let Some(fd) = fd else {
+        return OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open("/dev/tty")
+            .safe("E_RECOVERY_OUTPUT");
+    };
+    if fd < 3 {
+        return Err("E_RECOVERY_OUTPUT");
+    };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_ACCMODE == libc::O_RDONLY {
+        return Err("E_RECOVERY_OUTPUT");
+    };
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if dup < 0 {
+        return Err("E_RECOVERY_OUTPUT");
+    };
+    let file = unsafe { File::from_raw_fd(dup) };
+    // An inherited pipe writer in the background agent would prevent EOF.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err("E_RECOVERY_OUTPUT");
+    };
+    Ok(file)
 }
 fn password(from_stdin: bool) -> Result<Zeroizing<String>> {
     secret(from_stdin, "Password: ")

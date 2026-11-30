@@ -93,9 +93,6 @@ fn balance(store: &SyncStore, account: &str) -> Result<Value> {
 }
 
 pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Result<Reply> {
-    if a.store.is_local() {
-        return Err("E_NO_ACCOUNT");
-    }
     let cmd: Command = serde_json::from_str(&r.body).safe("E_USAGE")?;
     if matches!(cmd, Command::Enable) {
         rebuild::enable(FINANCE, p, c, a)?;

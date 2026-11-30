@@ -241,6 +241,21 @@ pub struct Media {
     dir: PathBuf,
 }
 
+fn existing_media_file(path: &Path) -> Result<Option<File>> {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => {
+            secure::validate(&file)?;
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("E_MEDIA"),
+    }
+}
+
 impl Media {
     /// `<profile root>/media`, created owner-only.
     pub fn open(root: &Path) -> Result<Self> {
@@ -265,6 +280,42 @@ impl Media {
     /// Whether the complete stream is stored here.
     pub fn has(&self, doc: DocumentId, blob: [u8; 16]) -> bool {
         fs::symlink_metadata(self.path(doc, blob, "")).is_ok_and(|m| m.is_file())
+    }
+
+    /// Open only the completed local ciphertext for a logical backup. Only
+    /// absence means a missing attachment; malformed paths and I/O failures
+    /// abort the backup even when missing attachments are allowed.
+    pub fn open_backup_blob(
+        &self,
+        doc: DocumentId,
+        blob: [u8; 16],
+    ) -> Result<Option<privatale_core::native_store::BackupBlobFile>> {
+        secure::existing_directory(&self.dir)?;
+        let dir = self.doc_dir(doc);
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("E_MEDIA"),
+            Ok(_) => {
+                secure::existing_directory(&dir)?;
+            }
+        }
+        let Some(file) = existing_media_file(&self.path(doc, blob, ""))? else {
+            return Ok(None);
+        };
+        let sha256 = if let Some(mut marker) = existing_media_file(&self.path(doc, blob, "up"))? {
+            if marker.metadata().safe("E_MEDIA")?.len() != 32 {
+                return Err("E_MEDIA");
+            }
+            let mut digest = [0; 32];
+            marker.read_exact(&mut digest).safe("E_MEDIA")?;
+            Some(digest)
+        } else {
+            None
+        };
+        Ok(Some(privatale_core::native_store::BackupBlobFile {
+            file,
+            sha256,
+        }))
     }
 
     /// Seal `size` bytes of `input` for record `doc` with a fresh blob id and
@@ -832,6 +883,37 @@ mod tests {
             .unwrap();
             assert_eq!(actual, photo);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_opener_distinguishes_absence_from_unsafe_media() {
+        let root = std::env::temp_dir().join(crate::hex(&crate::uuid().unwrap()));
+        let media = Media::open(&root).unwrap();
+        let doc = [13; 16];
+        assert!(media.open_backup_blob(doc, [2; 16]).unwrap().is_none());
+        let sealed = media
+            .seal([4; 16], doc, &mut b"sample".as_slice(), 6)
+            .unwrap();
+        let mut opened = media
+            .open_backup_blob(doc, sealed.blob_id)
+            .unwrap()
+            .unwrap();
+        let mut bytes = vec![];
+        opened.file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(opened.sha256, Some(privatale_core::sha256(&bytes)));
+        fs::remove_file(media.path(doc, sealed.blob_id, "up")).unwrap();
+        assert!(
+            media
+                .open_backup_blob(doc, sealed.blob_id)
+                .unwrap()
+                .unwrap()
+                .sha256
+                .is_none()
+        );
+        let dangling = media.path(doc, [2; 16], "");
+        std::os::unix::fs::symlink(media.dir.join("absent"), dangling).unwrap();
+        assert!(media.open_backup_blob(doc, [2; 16]).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

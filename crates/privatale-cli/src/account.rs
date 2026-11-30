@@ -81,9 +81,68 @@ impl Account {
     }
 }
 
-fn recovery_public(secret: &[u8; 32], owner: [u8; 16], recovery_id: [u8; 16]) -> Result<[u8; 32]> {
+pub(crate) fn recovery_public(
+    secret: &[u8; 32],
+    owner: [u8; 16],
+    recovery_id: [u8; 16],
+) -> Result<[u8; 32]> {
     amk_v1::device_public_key(&keyring::recovery_secret_key(secret, owner, recovery_id))
         .safe("E_KEY_WRAP")
+}
+
+pub(crate) fn verify_recovery_code(
+    c: &Config,
+    k: &Keys,
+    account: &Account,
+    code: &[u8; 32],
+) -> Result<()> {
+    if let Some(public) = account.recovery_public {
+        let actual = recovery_public(code, c.owner, account.recovery_envelope)?;
+        return if public == actual {
+            Ok(())
+        } else {
+            Err("E_RECOVERY_CODE")
+        };
+    }
+    if let Some(pending) = account.pending_recovery.as_ref() {
+        return if subtle_eq(pending, code) == 1 {
+            Ok(())
+        } else {
+            Err("E_RECOVERY_CODE")
+        };
+    }
+    // Profiles written before recovery_public was persisted can authenticate
+    // the same code against the existing account recovery envelope.
+    let mut remote = client(
+        &account.server,
+        &account.ca_pem,
+        &account.token,
+        c.device,
+        c.owner,
+    )?;
+    let id = uuid_string(&account.recovery_envelope);
+    let envelopes = remote.envelopes(1).map_err(sync_error)?;
+    let row = envelopes
+        .iter()
+        .find(|row| {
+            row.envelope_id == id
+                && row.recipient_id == id
+                && row.recipient_type == "recovery"
+                && row.key_version == 1
+        })
+        .ok_or("E_RECOVERY_CODE")?;
+    let bytes = b64_decode(&row.ciphertext).safe("E_SYNC_PROTOCOL")?;
+    let recovered = amk_v1::recovery_open(
+        &recovery_context(c.owner, account.recovery_envelope),
+        code,
+        &bytes,
+    )
+    .safe("E_RECOVERY_CODE")?;
+    if subtle_eq(&recovered, k.amk()) == 1 {
+        Ok(())
+    } else {
+        Err("E_RECOVERY_CODE")
+    }
 }
 
 /// The device id is bound to the session by the first server request, so a
@@ -259,25 +318,28 @@ pub(crate) fn create_for_owner(
     owner: [u8; 16],
     device: [u8; 16],
 ) -> Result<Zeroizing<String>> {
+    let secret = Zeroizing::new(crate::random::<32>()?);
+    let code = format_code(&secret);
+    let recovery_envelope = crate::uuid()?;
     let keys = crate::profile::create(
         p,
         headless,
         password,
         owner,
         device,
-        crate::profile::Origin::NewAccount,
+        crate::profile::Origin::NewAccount {
+            code: &secret,
+            id: recovery_envelope,
+        },
     )?;
     let c = Config::read(p)?;
-    let secret: [u8; 32] = crate::random()?;
-    let code = format_code(&secret);
-    let recovery_envelope = crate::uuid()?;
     let a = Account {
         version: 1,
         server: server.into(),
         ca_pem: ca.into(),
         token: token.into(),
         recovery_envelope,
-        pending_recovery: Some(secret),
+        pending_recovery: Some(*secret),
         keys: Vec::new(),
         device_secret: None,
         device_proof_version: None,
@@ -415,7 +477,11 @@ pub fn join(
         password,
         owner,
         device,
-        crate::profile::Origin::Joined(&amk),
+        crate::profile::Origin::Joined {
+            amk: &amk,
+            code: &secret,
+            id: envelope_id,
+        },
     )?;
     let c = Config::read(p)?;
     let a = Account {

@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use crate::{Result, Safe};
+use privatale_core::documents::PurgeEligibility;
 use privatale_core::native_store::SyncStore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -36,6 +37,14 @@ pub(crate) struct Calendar {
 
 impl Calendar {
     pub fn page(&self, store: &SyncStore) -> Result<String> {
+        self.metadata_page(store, false, false)
+    }
+
+    pub fn trash_page(&self, store: &SyncStore, account: bool) -> Result<String> {
+        self.metadata_page(store, true, account)
+    }
+
+    fn metadata_page(&self, store: &SyncStore, trash: bool, account: bool) -> Result<String> {
         let valid = privatale_core::documents::valid_date;
         let limit = usize::from(self.limit.unwrap_or(100));
         if !(1..=1000).contains(&limit)
@@ -76,7 +85,27 @@ impl Calendar {
                 {
                     continue;
                 }
-                selected.insert(key, serde_json::json!({"id":id,"date":date,"revision":saved.revision,"deleted":saved.entry.is_deleted().safe("E_DOCUMENT")?,"needsReview":saved.entry.review().safe("E_DOCUMENT")?.is_some()}));
+                let deleted = saved.entry.is_deleted().safe("E_DOCUMENT")?;
+                if trash && !deleted {
+                    continue;
+                }
+                let needs_review = if trash {
+                    crate::agent::trash_review_error(store, &saved.entry)?.is_some()
+                } else {
+                    saved.entry.review().safe("E_DOCUMENT")?.is_some()
+                };
+                let mut row = serde_json::json!({"id":id,"date":date,"revision":saved.revision,"deleted":deleted,"needsReview":needs_review});
+                // Compare at the Unix epoch so an already elapsed deadline
+                // remains visible until synchronization actually purges it.
+                if account
+                    && !needs_review
+                    && let PurgeEligibility::Waiting {
+                        eligible_at_unix_seconds,
+                    } = saved.entry.purge_eligibility(0, false).safe("E_DOCUMENT")?
+                {
+                    row["purgeEligibleAt"] = eligible_at_unix_seconds.into();
+                }
+                selected.insert(key, row);
                 if selected.len() > limit + 1 {
                     selected.pop_last();
                 }

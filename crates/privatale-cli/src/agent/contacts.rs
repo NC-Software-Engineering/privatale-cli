@@ -52,6 +52,10 @@ pub(crate) enum Command {
     Delete {
         id: String,
     },
+    /// Restore a deleted contact.
+    Restore {
+        id: String,
+    },
     /// Read the new field value from standard input.
     Set {
         id: String,
@@ -160,10 +164,10 @@ pub(super) fn view(store: &SyncStore, id: &str, entry: &Entry) -> Result<Value> 
 }
 
 pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Result<Reply> {
-    if a.store.is_local() {
-        return Err("E_NO_ACCOUNT");
-    }
     let cmd: Command = serde_json::from_str(&r.choice).safe("E_USAGE")?;
+    if r.op == "contacts-restore-revision" && !matches!(cmd, Command::Restore { .. }) {
+        return Err("E_PROTOCOL");
+    }
     if matches!(cmd, Command::Enable) {
         rebuild::enable(CONTACTS, p, c, a)?;
         return Ok(Reply::success(json!({"enabled":true}).to_string()));
@@ -211,6 +215,14 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                 .safe("E_STORE")?
                 .ok_or("E_NOT_FOUND")?;
             view(&store, &id, &saved.entry)?
+        }
+        Command::Restore { id } => {
+            let mut saved = super::recoverable_entry(&store, crate::id(&id)?)?;
+            if r.op == "contacts-restore-revision" {
+                return Ok(super::restore_revision(&saved));
+            }
+            super::restore_entry(&mut store, &mut saved, r.revision, (amk, v))?;
+            json!({"id":id,"deleted":false})
         }
         Command::Link { ref id, .. }
         | Command::Unlink { ref id, .. }

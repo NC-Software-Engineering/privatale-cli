@@ -117,6 +117,9 @@ pub(super) fn run(
             {
                 return Err("E_ACCOUNT_CONFLICT");
             }
+            if !p.root().join("recovery.pte").try_exists().safe("E_FILE")? {
+                profile::add_recovery(&p, c, &keys, &r.code)?;
+            }
             return Ok(Reply::success("linked".into()));
         }
         return Err("E_ACCOUNT_EXISTS");
@@ -198,24 +201,15 @@ pub(super) fn run(
     let bytes = secure::read(&draft(base))?;
     let stage = scoped(base, std::str::from_utf8(&bytes).safe("E_PROFILE")?)?;
     let sc = Config::read(&stage)?;
-    let dbkey = c.dbkey(&keys);
-    let marker = Zeroizing::new(*keys.marker());
-    keys.migration_source()[..32].copy_from_slice(&*dbkey);
-    keys.migration_source()[32..].copy_from_slice(&*marker);
-    drop(dbkey);
-    drop(marker);
+    keys.preserve_link_source();
     profile::unlock_into(&stage, &sc, &r.password, &mut keys)?;
-    let mut sk = PinnedKeys::new(keys)?;
-    let (dbkey, marker) = sk.migration_source().split_at(32);
-    let raw = Store::open(
-        &p.store(),
-        dbkey.try_into().map_err(|_| "E_STORE")?,
-        c.owner,
-        c.device,
-        marker.try_into().map_err(|_| "E_STORE")?,
-        BUDGET,
-    )
-    .safe("E_RESTORE_REQUIRED")?;
+    let sk = PinnedKeys::new(keys)?;
+    let (old_amk, marker) = sk.link_source();
+    let dbkey =
+        privatale_core::native_store::local_profile::journal_db_key(old_amk, &c.owner, &c.store_id);
+    let raw = Store::open(&p.store(), &dbkey, c.owner, c.device, *marker, BUDGET)
+        .safe("E_RESTORE_REQUIRED")?;
+    drop(dbkey);
     raw.protect_memory().safe("E_MEMORY")?;
     let mut source = SyncStore::new(raw).safe("E_STORE")?;
     if !source.keep_local().safe("E_STORE")? {
@@ -246,6 +240,14 @@ pub(super) fn run(
     if pending.pending_recovery.is_some() {
         account::confirm(&stage, &sc, &sk, &r.code)?;
     }
+    if !stage
+        .root()
+        .join("recovery.pte")
+        .try_exists()
+        .safe("E_FILE")?
+    {
+        profile::add_recovery(&stage, &sc, &sk, &r.code)?;
+    }
     let account = account::load(&stage, &sc, &sk)?.ok_or("E_ACCOUNT")?;
     let (id, target) = fresh(base)?;
     let tc = sc;
@@ -261,44 +263,80 @@ pub(super) fn run(
     raw.protect_memory().safe("E_MEMORY")?;
     let mut dest = SyncStore::new(raw).safe("E_STORE")?;
     dest.mark_account().safe("E_STORE")?;
-    profile::bind_candidate(&stage, &target, &tc)?;
+    profile::bind_candidate(&stage, &target, &tc, &sk)?;
     account::save(&target, &tc, &sk, &account)?;
     let ring = account.ring();
     ring.install(&mut dest, sk.amk())?;
     dest.set_sync_selected(false).safe("E_STORE")?;
-    let old_media = crate::media::Media::open(&p.root())?;
-    let new_media = crate::media::Media::open(&target.root())?;
-    let (amk, version) = ring.current(sk.amk());
-    dest.copy_offline_retirements(&source).safe("E_STORE")?;
-    let mut after = None;
-    loop {
-        let page = source.offline_document_page(after).safe("E_STORE")?;
-        let Some(last) = page.last().copied() else {
-            break;
-        };
-        after = Some(last);
-        for doc in page {
-            let saved = source.load(doc).safe("E_STORE")?.ok_or("E_STORE")?;
-            for (_, file) in saved.entry.attachments().safe("E_DOCUMENT")? {
-                if !file.deleted || old_media.has(doc, file.blob_id) {
-                    old_media.copy_for_owner(&new_media, c.owner, owner, doc, &file)?;
-                }
-            }
-            let snapshot = saved.entry.snapshot().safe("E_DOCUMENT")?;
-            dest.import_offline(&snapshot, saved.revision, amk, version)
-                .safe("E_STORE")?;
-            let copied = dest.load(doc).safe("E_STORE")?.ok_or("E_STORE")?;
-            if copied.entry.markdown() != saved.entry.markdown()
-                || copied.entry.entry_date().safe("E_DOCUMENT")?
-                    != saved.entry.entry_date().safe("E_DOCUMENT")?
-                || copied.entry.version() != saved.entry.version()
-            {
-                return Err("E_STORE");
-            }
-        }
-    }
+    let owners = (c.owner, owner);
+    copy_documents(
+        &source,
+        &mut dest,
+        &p.root(),
+        &target.root(),
+        owners,
+        ring.current(sk.amk()),
+    )?;
     drop(dest);
     drop(source);
+    for label in privatale_core::stream_v1::modules() {
+        let old_dir = p.root().join("modules").join(label);
+        match old_dir.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_dir() => (),
+            _ => return Err("E_PATH"),
+        }
+        let old_dir = privatale_sync::secure::existing_directory(&old_dir)?;
+        let old_stream = privatale_core::stream_v1::module_id(old_amk, &c.owner, label);
+        let raw = Store::open(
+            &old_dir,
+            &c.module_dbkey_for_amk(old_amk, label),
+            c.owner,
+            c.device,
+            *marker,
+            BUDGET,
+        )
+        .safe("E_RESTORE_REQUIRED")?;
+        raw.protect_memory().safe("E_MEMORY")?;
+        let mut source = SyncStore::for_stream(raw, old_stream).safe("E_STORE")?;
+        if !source.keep_local().safe("E_STORE")? {
+            return Err("E_ACCOUNT_CONFLICT");
+        }
+        let new_dir =
+            privatale_sync::secure::directory(&target.root().join("modules"))?.join(label);
+        let raw = Store::create(
+            &new_dir,
+            &tc.module_dbkey(&sk, label),
+            owner,
+            tc.device,
+            *sk.marker(),
+            BUDGET,
+        )
+        .safe("E_STORE")?;
+        raw.protect_memory().safe("E_MEMORY")?;
+        let stream = privatale_core::stream_v1::module_id(sk.amk(), &owner, label);
+        let mut dest = SyncStore::for_stream(raw, stream).safe("E_STORE")?;
+        dest.mark_account().safe("E_STORE")?;
+        ring.install(&mut dest, sk.amk())?;
+        dest.set_sync_selected(false).safe("E_STORE")?;
+        copy_documents(
+            &source,
+            &mut dest,
+            &old_dir,
+            &new_dir,
+            owners,
+            ring.current(sk.amk()),
+        )?;
+        fs::File::open(&new_dir)
+            .and_then(|dir| dir.sync_all())
+            .safe("E_FILE")?;
+    }
+    let module_root = target.root().join("modules");
+    if module_root.try_exists().safe("E_PATH")? {
+        fs::File::open(module_root)
+            .and_then(|dir| dir.sync_all())
+            .safe("E_FILE")?;
+    }
     drop(pending);
     drop(remote);
     drop(ring);
@@ -328,4 +366,47 @@ pub(super) fn run(
     )?;
     *cfg = Some(tc);
     Ok(Reply::success("linked".into()))
+}
+
+fn copy_documents(
+    source: &SyncStore,
+    dest: &mut SyncStore,
+    old_dir: &std::path::Path,
+    new_dir: &std::path::Path,
+    owners: ([u8; 16], [u8; 16]),
+    key: (&[u8; 32], u32),
+) -> Result<()> {
+    let (source_owner, target_owner) = owners;
+    let (amk, version) = key;
+    let old_media = crate::media::Media::open(old_dir)?;
+    let new_media = crate::media::Media::open(new_dir)?;
+    dest.copy_offline_retirements(source).safe("E_STORE")?;
+    let mut after = None;
+    loop {
+        let page = source.offline_document_page(after).safe("E_STORE")?;
+        let Some(last) = page.last().copied() else {
+            break;
+        };
+        after = Some(last);
+        for doc in page {
+            let saved = source.load(doc).safe("E_STORE")?.ok_or("E_STORE")?;
+            for (_, file) in saved.entry.attachments().safe("E_DOCUMENT")? {
+                if !file.deleted || old_media.has(doc, file.blob_id) {
+                    old_media.copy_for_owner(&new_media, source_owner, target_owner, doc, &file)?;
+                }
+            }
+            let snapshot = saved.entry.snapshot().safe("E_DOCUMENT")?;
+            dest.import_offline(&snapshot, saved.revision, amk, version)
+                .safe("E_STORE")?;
+            let copied = dest.load(doc).safe("E_STORE")?.ok_or("E_STORE")?;
+            if copied.entry.markdown() != saved.entry.markdown()
+                || copied.entry.entry_date().safe("E_DOCUMENT")?
+                    != saved.entry.entry_date().safe("E_DOCUMENT")?
+                || copied.entry.version() != saved.entry.version()
+            {
+                return Err("E_STORE");
+            }
+        }
+    }
+    Ok(())
 }

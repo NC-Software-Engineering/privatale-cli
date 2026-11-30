@@ -25,7 +25,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target/release/privatale"
+BINARY = Path(os.environ.get("P3_TEST_BINARY", ROOT / "target/release/privatale"))
 BROKER = ROOT / "target/release/examples/p3-test-bus"
 DAEMON = ROOT / ".tools/bin/oo7-daemon"
 if not DAEMON.is_file():
@@ -59,8 +59,8 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.Te
                     break
                 time.sleep(.05)
 
-            def run(*command, payload=None, success=True):
-                result = subprocess.run(args + list(command), input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=120)
+            def run(*command, payload=None, success=True, pass_fds=()):
+                result = subprocess.run(args + list(command), input=payload, pass_fds=pass_fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=120)
                 if (result.returncode == 0) != success:
                     agent_log.flush()
                     for line in (base / "agent.log").read_text().splitlines():
@@ -69,10 +69,23 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.Te
                     raise AssertionError("isolated Secret Service command: " + command[0])
                 return result
 
-            run("profile", "init")
+            rd, wr = os.pipe()
+            try:
+                created = run("profile", "init", "--recovery-code-fd", str(wr), pass_fds=(wr,))
+                code = os.read(rd, 256).strip()
+            finally:
+                os.close(rd)
+                os.close(wr)
+            assert code and created.stdout == b"created\n" and code not in created.stderr
+            assert b"Losing the code" in created.stderr
+            assert (base / "app/default/recovery.pte").stat().st_mode & 0o777 == 0o600
             if json.loads(run("doctor").stdout)["keyStore"] != "ok":
                 raise AssertionError("service readiness")
             run("unlock")
+            blocked = run("add", payload=body, success=False)
+            assert b"E_PROFILE_CONFIRM_REQUIRED" in blocked.stderr
+            run("profile", "confirm", "--code-stdin", payload=b"wrong\n", success=False)
+            run("profile", "confirm", "--code-stdin", payload=code + b"\n")
             document = run("add", payload=body).stdout.decode().strip()
             if run("show", document).stdout != body:
                 raise AssertionError("isolated provider content")
@@ -87,6 +100,8 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.Te
             if run("show", document).stdout != body:
                 raise AssertionError("isolated provider agent restart")
             run("agent", "stop")
+            agent_log.flush()
+            assert code not in (base / "agent.log").read_bytes()
             # Stop the provider: the selected backend must NOT become headless.
             provider.terminate()
             provider.wait(timeout=10)
@@ -95,6 +110,23 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.Te
             diagnosis=json.loads(run("doctor").stdout)
             if diagnosis["keyStore"] != "E_SECRET_SERVICE" or not any("bus" in hint for hint in diagnosis["hints"]):
                 raise AssertionError("missing service readiness")
+            # A fresh provider home has no original keyring item.
+            empty_home = base / "empty-keyring"
+            empty_home.mkdir(mode=0o700)
+            provider_env = dict(env, HOME=str(empty_home), XDG_DATA_HOME=str(empty_home / "data"),
+                                XDG_CONFIG_HOME=str(empty_home / "config"))
+            provider = subprocess.Popen([str(DAEMON), "--login"], stdin=subprocess.PIPE,
+                                        stdout=provider_log, stderr=provider_log, env=provider_env)
+            provider.stdin.write(secrets.token_hex(24).encode())
+            provider.stdin.close()
+            time.sleep(1)
+            run("unlock", success=False)
+            run("profile", "restore", "--code-stdin", payload=code + b"\n")
+            run("unlock")
+            assert run("show", document).stdout == body
+            run("profile", "verify-recovery", "--code-stdin", payload=code + b"\n")
+            added = run("add", payload=b"synthetic after keyring loss").stdout.decode().strip()
+            assert run("show", added).stdout == b"synthetic after keyring loss"
             run("agent", "stop")
         finally:
             subprocess.run(args + ["agent", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=5)
@@ -106,4 +138,4 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.Te
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait(timeout=5)
-print("PASS: real isolated encrypted Secret Service set/get/relock/restart/no-fallback")
+print("PASS: real isolated encrypted Secret Service set/get/relock/restart/no-fallback/code restore")

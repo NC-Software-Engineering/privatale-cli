@@ -106,11 +106,16 @@ fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) ->
         return Err("E_NOT_FOUND");
     };
     raw.protect_memory().safe("E_MEMORY")?;
-    SyncStore::for_stream(
+    let mut store = SyncStore::for_stream(
         raw,
         privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label),
     )
-    .safe("E_STORE")
+    .safe("E_STORE")?;
+    // An offline profile has no server copy. Do not accumulate a module queue.
+    if a.store.is_local() && !store.keep_local().safe("E_STORE")? {
+        return Err("E_STORE");
+    }
+    Ok(store)
 }
 
 fn sync_module<E: crate::sync_v1::client::Exchange>(
@@ -450,15 +455,19 @@ fn dispatch(
         if config.is_some() {
             return Err("E_EXISTS");
         }
-        profile::init(p, r.headless, &r.password)?;
+        let code = profile::init(p, r.headless, &r.password)?;
         *config = Some(Config::read(p)?);
-        return Ok(Reply::success("created".into()));
+        return Ok(Reply::success(code.to_string()));
     }
-    if r.op == "restore" {
+    if matches!(r.op.as_str(), "restore" | "restore-with-code") {
         if active.is_some() {
             return Err("E_BUSY");
         }
-        profile::restore(p, &r.password)?;
+        if r.op == "restore-with-code" {
+            profile::restore_with_code(p, &r.password, &r.code)?;
+        } else {
+            profile::restore(p, &r.password)?;
+        }
         *config = Some(Config::read(p)?);
         return Ok(Reply::success(
             "restored: fresh device/peer; remote enrollment is not configured".into(),
@@ -486,6 +495,29 @@ fn dispatch(
         };
         *config = Some(Config::read(p)?);
         return Ok(reply);
+    }
+    if matches!(r.op.as_str(), "profile-confirm" | "profile-verify-recovery") {
+        let a = active.as_ref().ok_or("E_LOCKED")?;
+        let c = config.as_ref().ok_or("E_PROFILE")?;
+        if r.op == "profile-confirm" {
+            profile::confirm(p, c, &a.keys, &r.code)?;
+            return Ok(Reply::success("confirmed".into()));
+        }
+        profile::verify_recovery(p, c, &a.keys, &r.code)?;
+        return Ok(Reply::success("verified".into()));
+    }
+    if r.op == "profile-add-recovery" {
+        let a = active.as_ref().ok_or("E_LOCKED")?;
+        let c = config.as_ref().ok_or("E_PROFILE")?;
+        profile::add_recovery(p, c, &a.keys, &r.code)?;
+        return Ok(Reply::success("recovery added".into()));
+    }
+    if r.op == "status-json" {
+        let mut row = serde_json::json!({"status":if active.is_some(){"unlocked"}else if config.is_none(){"uninitialized"}else{"locked"}});
+        if let (Some(a), Some(c)) = (active.as_ref(), config.as_ref()) {
+            row["recoveryMissing"] = profile::recovery_missing(p, c, &a.keys)?.into();
+        }
+        return Ok(Reply::success(row.to_string()));
     }
     if r.op == "status" {
         return Ok(Reply::success(
@@ -569,6 +601,14 @@ fn dispatch(
         return Err("E_PROTOCOL");
     }
     let a = active.as_mut().ok_or("E_LOCKED")?;
+    if matches!(r.op.as_str(), "add" | "edit" | "begin-edit" | "begin-new")
+        && profile::confirmed(p, config.as_ref().ok_or("E_PROFILE")?, &a.keys)? == Some(false)
+    {
+        return Err("E_PROFILE_CONFIRM_REQUIRED");
+    }
+    if r.op == "begin-new" {
+        return Ok(Reply::success(String::new()));
+    }
     let label = if r.module.is_empty() {
         TEST_RECORD
     } else if r.op.starts_with("test-record-") && TEST_MODULES.contains(&r.module.as_str()) {
@@ -585,7 +625,9 @@ fn dispatch(
             a.store.set_sync_selected(selected).safe("E_STORE")?;
             Reply::success(if selected { "enabled" } else { "disabled" }.into())
         }
-        "contacts" => contacts::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
+        "contacts" | "contacts-restore-revision" => {
+            contacts::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?
+        }
         "finance" => finance::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
         "search" => {
             let ids = a.store.search_journal(&r.body).safe("E_STORE")?;
@@ -597,6 +639,19 @@ fn dispatch(
         "calendar" => {
             let query: crate::calendar::Calendar = serde_json::from_str(&r.body).safe("E_USAGE")?;
             Reply::success(query.page(&a.store)?)
+        }
+        "trash-list" => {
+            let query: crate::calendar::Calendar = serde_json::from_str(&r.body).safe("E_USAGE")?;
+            Reply::success(query.trash_page(&a.store, !a.store.is_local())?)
+        }
+        "trash-revision" | "trash-restore" => {
+            let mut saved = recoverable_entry(&a.store, crate::id(&r.id)?)?;
+            if r.op == "trash-revision" {
+                return Ok(restore_revision(&saved));
+            }
+            let key = a.ring.current(a.keys.amk());
+            restore_entry(&mut a.store, &mut saved, r.revision, key)?;
+            Reply::success("restored".into())
         }
         "list" => {
             let mut rows = Vec::new();
@@ -614,9 +669,6 @@ fn dispatch(
         | "test-record-edit"
         | "test-record-disable" => {
             let c = config.as_ref().ok_or("E_PROFILE")?;
-            if a.store.is_local() {
-                return Err("E_NO_ACCOUNT");
-            }
             let mut module = module_store(
                 p,
                 c,
@@ -1028,9 +1080,6 @@ fn dispatch(
         | "rotate" => {
             let c = config.as_ref().ok_or("E_PROFILE")?;
             if r.op == "test-record-enable" {
-                if a.store.is_local() {
-                    return Err("E_NO_ACCOUNT");
-                }
                 rebuild::enable(label, p, c, a)?;
                 a.last = Instant::now();
                 return Ok(Reply::success("enabled".into()));
@@ -1266,6 +1315,62 @@ fn dispatch(
     };
     a.last = Instant::now();
     Ok(result)
+}
+
+fn recoverable_entry(
+    store: &SyncStore,
+    id: [u8; 16],
+) -> Result<privatale_core::native_store::StoredEntry> {
+    if let Some(entry) = store.load(id).safe("E_STORE")? {
+        return Ok(entry);
+    }
+    Err(if store.is_retired(id).safe("E_STORE")? {
+        "E_PURGED"
+    } else {
+        "E_NOT_FOUND"
+    })
+}
+
+fn restore_revision(saved: &privatale_core::native_store::StoredEntry) -> Reply {
+    let mut reply = Reply::success(String::new());
+    reply.revision = Some(saved.revision);
+    reply
+}
+
+pub(crate) fn trash_review_error(store: &SyncStore, entry: &Entry) -> Result<Option<&'static str>> {
+    if store.sync_review(entry.id()).safe("E_STORE")?.is_some() {
+        return Ok(Some("E_TRASH_REVIEW_REQUIRED"));
+    }
+    Ok(entry
+        .review()
+        .safe("E_DOCUMENT")?
+        .is_some()
+        .then_some("E_TRASH_ENTRY_REVIEW_REQUIRED"))
+}
+
+fn restore_entry(
+    store: &mut SyncStore,
+    saved: &mut privatale_core::native_store::StoredEntry,
+    expected: Option<u64>,
+    (amk, version): (&[u8; 32], u32),
+) -> Result<()> {
+    if expected != Some(saved.revision) {
+        return Err("E_STALE_REVISION");
+    }
+    if let Some(code) = trash_review_error(store, &saved.entry)? {
+        return Err(code);
+    }
+    if !saved.entry.is_deleted().safe("E_DOCUMENT")? {
+        return Ok(());
+    }
+    saved
+        .entry
+        .edit_at(now_ms()?, |entry| entry.restore())
+        .safe("E_DOCUMENT")?;
+    match store.local_commit(&saved.entry, expected, amk, version) {
+        Err(privatale_core::native_store::Error::StaleRevision) => Err("E_STALE_REVISION"),
+        other => other.map(|_| ()).safe("E_STORE"),
+    }
 }
 
 /// Typed core errors of attachment operations, as fixed codes.
@@ -1524,11 +1629,14 @@ mod tests {
         init.headless = true;
         init.password = "synthetic-local-test-passphrase".into();
         let reply = dispatch(&f.paths, &mut cfg, &mut active, &init, None).unwrap();
-        assert_eq!(reply.body, "created");
+        assert!(crate::account::parse_code(&reply.body).is_ok());
         assert!(active.is_none());
         let mut unlock = Request::new("unlock");
         unlock.password = init.password.clone();
         dispatch(&f.paths, &mut cfg, &mut active, &unlock, None).unwrap();
+        let mut confirm = Request::new("profile-confirm");
+        confirm.code = reply.body.clone();
+        dispatch(&f.paths, &mut cfg, &mut active, &confirm, None).unwrap();
         let a = active.as_mut().unwrap();
         let id = crate::uuid().unwrap();
         let mut e = Entry::create(
@@ -1562,12 +1670,20 @@ mod tests {
                 .ok
         );
         begin.op = "revision".into();
-        assert!(
-            dispatch(&f.paths, &mut cfg, &mut active, &begin, None)
-                .unwrap()
-                .body
-                .is_empty()
-        );
+        let current = dispatch(&f.paths, &mut cfg, &mut active, &begin, None).unwrap();
+        assert!(current.body.is_empty());
+        let mut rm = Request::new("rm");
+        rm.id = begin.id.clone();
+        rm.revision = current.revision;
+        dispatch(&f.paths, &mut cfg, &mut active, &rm, None).unwrap();
+        let mut trash = Request::new("trash-list");
+        trash.body = "{}".into();
+        let listed = dispatch(&f.paths, &mut cfg, &mut active, &trash, None).unwrap();
+        assert!(!listed.body.contains("synthetic private view"));
+        let page: serde_json::Value = serde_json::from_str(&listed.body).unwrap();
+        assert_eq!(page["items"][0]["id"], begin.id);
+        assert_eq!(page["items"][0]["deleted"], true);
+        assert!(page["items"][0].get("text").is_none());
         let mut wrong = Request::new("status");
         wrong.version = 2;
         assert!(matches!(
@@ -1685,6 +1801,13 @@ mod tests {
                 dispatch(p, config, active, &Request::new("sync-reviews"), None).unwrap();
             let reviews: Vec<serde_json::Value> = serde_json::from_str(&response.body).unwrap();
             assert_eq!(reviews.len(), 1);
+            let mut restore = Request::new("trash-restore");
+            restore.id = crate::hex(&id);
+            restore.revision = reviews[0]["revision"].as_u64();
+            assert!(matches!(
+                dispatch(p, config, active, &restore, None),
+                Err("E_TRASH_REVIEW_REQUIRED")
+            ));
             let mut r = Request::new("resolve-sync-review");
             r.id = crate::hex(&id);
             assert_eq!(reviews[0]["source"], r.id);
@@ -1746,7 +1869,7 @@ mod tests {
         let mut init = Request::new("init");
         init.headless = true;
         init.password = "synthetic-local-test-passphrase".into();
-        dispatch(&f.paths, &mut cfg, &mut active, &init, None).unwrap();
+        let reply = dispatch(&f.paths, &mut cfg, &mut active, &init, None).unwrap();
         let mut unlock = Request::new("unlock");
         unlock.password = init.password.clone();
         dispatch(&f.paths, &mut cfg, &mut active, &unlock, None).unwrap();
@@ -1761,6 +1884,10 @@ mod tests {
         let mut add = Request::new("add");
         add.body = "record".into();
         add.date = "2026-11-15".into();
+        assert!(matches!(run!(&add), Err("E_PROFILE_CONFIRM_REQUIRED")));
+        let mut confirm = Request::new("profile-confirm");
+        confirm.code = reply.body.clone();
+        run!(&confirm).unwrap();
         let record = run!(&add).unwrap().body.clone();
         macro_rules! revision {
             () => {{

@@ -16,8 +16,10 @@ pv() { target/release/privatale --profile synthetic --data-dir "$sample/data" --
 pv doctor
 pv agent start
 trap 'pv agent stop' EXIT
-printf 'Synthetic-example-2026!\n' | pv profile init --headless --password-stdin
+recovery=$(printf 'Synthetic-example-2026!\n' | pv profile init --headless --password-stdin --recovery-code-fd 3 3>&1 >/dev/null)
 printf 'Synthetic-example-2026!\n' | pv unlock --password-stdin
+printf '%s\n' "$recovery" | pv profile confirm --code-stdin
+unset recovery
 printf 'Blue paper kite' | pv add --date 2026-11-25
 printf 'paper kite' | pv --json search
 pv doctor --log
