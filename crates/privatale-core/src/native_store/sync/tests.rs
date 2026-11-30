@@ -3974,3 +3974,106 @@ fn journal_search_rebuilds_early_projection_and_respects_privacy_after_vacuum() 
     store.local_commit(&entry, Some(revision), &A, 1).unwrap();
     assert!(store.search_journal("SECRET").unwrap().is_empty());
 }
+
+#[test]
+fn backup_source_uses_live_rows_and_reports_missing_media() {
+    use crate::backup_v1::{BackupSource, Error as BackupError};
+    use crate::documents::{AttachmentSpec, FileKey};
+    use std::io::Read;
+    let journal = Fixture::new();
+    let contacts = Fixture::new();
+    let mut main = journal.create();
+    let mut module = SyncStore::for_stream(
+        Store::create(&contacts.path(), &K, O, D, M, budget()).unwrap(),
+        [77; 16],
+    )
+    .unwrap();
+
+    let mut entry = doc(&main);
+    for n in [12, 13] {
+        entry
+            .add_attachment(&AttachmentSpec {
+                id: [n; 16],
+                blob_id: [n + 8; 16],
+                mime: "image/png".into(),
+                size: 3,
+                created_at: 1,
+                caption: String::new(),
+                file_key: FileKey::new([n; 32]),
+            })
+            .unwrap();
+    }
+    main.local_commit(&entry, None, &A, 1).unwrap();
+    // Retirement is authoritative even with a leftover document row.
+    let retired = [99u8; 16];
+    main.store
+        .db
+        .execute(
+            "INSERT INTO documents SELECT ?1,epoch,snapshot,revision FROM documents",
+            [retired],
+        )
+        .unwrap();
+    main.store
+        .db
+        .execute("INSERT INTO sync_retired VALUES(?1)", [retired])
+        .unwrap();
+
+    let path = journal.0.join("media-fixture");
+    fs::write(&path, b"cipher").unwrap();
+    let available = [20; 16];
+    let opener = |_: &str, _: DocumentId, id| -> Result<_, BackupError> {
+        Ok(if id == available {
+            Some(BackupBlobFile {
+                file: File::open(&path).unwrap(),
+                sha256: Some(crate::sha256(b"cipher")),
+            })
+        } else {
+            None
+        })
+    };
+    let mut src =
+        SqlBackupSource::new(&mut main, [("contacts", &mut module)], 123, opener).unwrap();
+    let m = src.manifest().unwrap();
+    assert_eq!(m.modules, ["contacts", "journal"]);
+    assert_eq!(m.owner, O);
+    assert_eq!(m.created_at, 123);
+    assert_eq!(m.documents.len(), 1);
+    let doc = &m.documents[0];
+    assert_eq!(doc.id, ID);
+    assert_eq!(doc.module, "journal");
+    let mut bytes = vec![];
+    src.document(doc).unwrap().read_to_end(&mut bytes).unwrap();
+    let decoded = Entry::from_snapshot(
+        &Packet {
+            doc_id: ID,
+            epoch: doc.epoch,
+            bytes,
+        },
+        entry.replica(),
+        budget(),
+    )
+    .unwrap();
+    assert_eq!(decoded.version(), entry.version());
+    assert_eq!(m.blobs.len(), 2);
+    assert_eq!(m.blobs[0].size, Some(6));
+    assert_eq!(m.blobs[1].size, None);
+    assert!(src.blob(&m.blobs[1]).is_err());
+    let mut ciphertext = vec![];
+    src.blob(&m.blobs[0])
+        .unwrap()
+        .read_to_end(&mut ciphertext)
+        .unwrap();
+    assert_eq!(ciphertext, b"cipher");
+
+    let replacement = path.with_extension("new");
+    fs::write(&replacement, b"broken").unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert!(src.blob(&m.blobs[0]).is_err()); // same length, new inode
+    let refreshed = src.manifest().unwrap();
+    assert!(
+        src.blob(&refreshed.blobs[0])
+            .unwrap()
+            .read_to_end(&mut vec![])
+            .is_err()
+    ); // stale digest
+}

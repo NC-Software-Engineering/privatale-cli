@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 NC Software Engineering
+//
+// This file is part of privatale-cli.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+#![cfg(all(feature = "documents", target_os = "linux"))]
+
+use std::{
+    cell::Cell,
+    io::{self, Cursor, Read, Write},
+    rc::Rc,
+};
+
+use privatale_core::{
+    backup_v1::{BackupSource, BackupStage, Blob, Document, Error, Manifest, decode, encode},
+    blob_v1,
+    documents::{AttachmentSpec, Budget, Entry, FileKey, Replica},
+    recovery_v1::{BackupWriterKeys, writer_keys},
+};
+
+const CODE: [u8; 32] = [91; 32];
+const CODE_ID: [u8; 16] = [37; 16];
+const OWNER: [u8; 16] = [52; 16];
+const DOC_ID: [u8; 16] = [71; 16];
+const BLOB_ID: [u8; 16] = [7; 16];
+const EPOCH: u64 = 2;
+const HEADER_LEN: usize = 53;
+const RECORD_LEN: usize = 65536;
+
+// Test-only adapter for the Linux OS random source.
+struct TestRandom;
+impl rand_core::TryRng for TestRandom {
+    type Error = std::convert::Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0; 4];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0; 8];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+    fn try_fill_bytes(&mut self, buf: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::fill(buf).expect("operating system randomness");
+        Ok(())
+    }
+}
+impl rand_core::TryCryptoRng for TestRandom {}
+
+struct Source {
+    manifest: Manifest,
+    snapshots: Vec<Vec<u8>>,
+    ciphertext: Vec<u8>,
+    generated_blob: Option<u64>,
+}
+impl Source {
+    fn empty() -> Self {
+        Self {
+            manifest: Manifest {
+                owner: OWNER,
+                created_at: 100,
+                modules: vec!["journal".into()],
+                documents: Vec::new(),
+                blobs: Vec::new(),
+            },
+            snapshots: Vec::new(),
+            ciphertext: Vec::new(),
+            generated_blob: None,
+        }
+    }
+
+    fn journal() -> Self {
+        let body = b"synthetic attachment";
+        let key = [11; 32];
+        let mut entry = Entry::create(
+            DOC_ID,
+            EPOCH,
+            actor(),
+            budget(),
+            100,
+            "2026-11-12",
+            "a synthetic journal",
+        )
+        .unwrap();
+        entry
+            .add_attachment(&AttachmentSpec {
+                id: [8; 16],
+                blob_id: BLOB_ID,
+                mime: "image/png".into(),
+                size: body.len() as u64,
+                created_at: 100,
+                caption: "test attachment".into(),
+                file_key: FileKey::new(key),
+            })
+            .unwrap();
+        let snapshot = entry.snapshot().unwrap().bytes;
+        let context = blob_v1::Context::Media {
+            owner_id: OWNER,
+            doc_id: DOC_ID,
+            blob_id: BLOB_ID,
+            format_version: 1,
+        };
+        let mut media = blob_v1::Encoder::new(context, &key, body.len() as u64).unwrap();
+        let mut ciphertext = media.header().to_vec();
+        ciphertext.extend(media.next(body).unwrap());
+        media.finish().unwrap();
+        let mut source = Self::empty();
+        source.manifest.documents.push(Document {
+            module: "journal".into(),
+            id: DOC_ID,
+            epoch: EPOCH,
+            size: snapshot.len() as u64,
+        });
+        source.manifest.blobs.push(Blob {
+            module: "journal".into(),
+            doc_id: DOC_ID,
+            id: BLOB_ID,
+            size: Some(ciphertext.len() as u64),
+        });
+        source.snapshots.push(snapshot);
+        source.ciphertext = ciphertext;
+        source
+    }
+
+    fn generated(size: u64) -> Self {
+        let mut source = Self::journal();
+        source.generated_blob = Some(size);
+        source.manifest.blobs[0].size = Some(size);
+        source
+    }
+}
+
+fn actor() -> Replica {
+    Replica {
+        device_id: [1; 16],
+        peer_id: 1,
+    }
+}
+fn budget() -> Budget {
+    Budget {
+        encoded_bytes: 1_000_000,
+        text_bytes: 100_000,
+    }
+}
+
+impl BackupSource for Source {
+    fn manifest(&mut self) -> Result<Manifest, Error> {
+        Ok(self.manifest.clone())
+    }
+    fn document(&mut self, doc: &Document) -> Result<Box<dyn Read + '_>, Error> {
+        let index = self
+            .manifest
+            .documents
+            .iter()
+            .position(|item| item == doc)
+            .ok_or(Error::Source)?;
+        Ok(Box::new(self.snapshots[index].as_slice()))
+    }
+    fn blob(&mut self, blob: &Blob) -> Result<Box<dyn Read + '_>, Error> {
+        if blob.id != BLOB_ID || blob.size.is_none() {
+            return Err(Error::Source);
+        }
+        match self.generated_blob {
+            Some(size) => Ok(Box::new(io::repeat(0xa7).take(size))),
+            None => Ok(Box::new(self.ciphertext.as_slice())),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Stage {
+    published: Rc<Cell<bool>>,
+    snapshots: Vec<Vec<u8>>,
+    ciphertexts: Vec<Vec<u8>>,
+}
+impl BackupStage for Stage {
+    type Output = (Manifest, Vec<Vec<u8>>, Vec<Vec<u8>>);
+    fn document(&mut self, _: &Document, data: &mut dyn Read) -> Result<(), Error> {
+        let mut bytes = Vec::new();
+        data.read_to_end(&mut bytes).map_err(Error::Io)?;
+        self.snapshots.push(bytes);
+        Ok(())
+    }
+    fn blob(&mut self, _: &Blob, data: &mut dyn Read) -> Result<(), Error> {
+        let mut bytes = Vec::new();
+        data.read_to_end(&mut bytes).map_err(Error::Io)?;
+        self.ciphertexts.push(bytes);
+        Ok(())
+    }
+    fn commit(self, manifest: Manifest) -> Result<Self::Output, Error> {
+        self.published.set(true);
+        Ok((manifest, self.snapshots, self.ciphertexts))
+    }
+}
+
+fn write_archive(
+    out: impl Write,
+    source: &mut Source,
+    keys: &BackupWriterKeys,
+) -> Result<(), Error> {
+    encode(out, source, &CODE_ID, keys, &mut TestRandom)
+}
+fn archive(source: &mut Source) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_archive(&mut bytes, source, &writer_keys(&CODE, &CODE_ID).unwrap()).unwrap();
+    bytes
+}
+fn round_trip(source: &mut Source) {
+    let bytes = archive(source);
+    assert_eq!(&bytes[..4], b"PTB1");
+    assert!(!bytes.windows(16).any(|window| window == OWNER));
+    let (manifest, snapshots, blobs) = decode(Cursor::new(bytes), &CODE, Stage::default()).unwrap();
+    assert_eq!(manifest, source.manifest);
+    assert_eq!(snapshots, source.snapshots);
+    let expected: Vec<_> = source
+        .manifest
+        .blobs
+        .iter()
+        .filter_map(|b| b.size.map(|_| source.ciphertext.clone()))
+        .collect();
+    assert_eq!(blobs, expected);
+}
+
+#[test]
+fn empty_profile_round_trip() {
+    round_trip(&mut Source::empty());
+}
+
+#[test]
+fn journal_and_encrypted_attachment_round_trip() {
+    round_trip(&mut Source::journal());
+}
+
+#[test]
+fn multiple_modules_and_missing_blob_round_trip() {
+    let mut source = Source::journal();
+    let mut contact = Entry::create(DOC_ID, 1, actor(), budget(), 120, "2026-11-12", "").unwrap();
+    contact
+        .append_module_values(&[(
+            "1234567890abcdef1234567890abcdef",
+            r#"{"field":"name","value":"synthetic contact","replaces":[]}"#,
+        )])
+        .unwrap();
+    let snapshot = contact.snapshot().unwrap().bytes;
+    source.manifest.modules.insert(0, "contacts".into());
+    // Document IDs are namespaced by module.
+    source.manifest.documents.insert(
+        0,
+        Document {
+            module: "contacts".into(),
+            id: DOC_ID,
+            epoch: 1,
+            size: snapshot.len() as u64,
+        },
+    );
+    source.snapshots.insert(0, snapshot);
+    source.manifest.blobs[0].size = None;
+    round_trip(&mut source);
+}
+
+fn rejected(bytes: &[u8], code: &[u8; 32]) -> Error {
+    let stage = Stage::default();
+    let published = stage.published.clone();
+    let err = decode(Cursor::new(bytes), code, stage).expect_err("damaged archive was accepted");
+    assert!(!published.get(), "a partial restore was published");
+    err
+}
+
+#[test]
+fn wrong_credentials_or_writer_psk_never_publish() {
+    let mut source = Source::journal();
+    let bytes = archive(&mut source);
+    assert!(matches!(rejected(&bytes, &[13; 32]), Error::Authentication));
+    let mut keys = writer_keys(&CODE, &CODE_ID).unwrap();
+    keys.psk.fill(0);
+    let mut forged = Vec::new();
+    write_archive(&mut forged, &mut source, &keys).unwrap();
+    assert!(matches!(rejected(&forged, &CODE), Error::Authentication));
+}
+
+#[test]
+fn corruption_reordering_and_truncation_never_publish() {
+    let bytes = archive(&mut Source::generated(3 * RECORD_LEN as u64 + 17));
+    assert_eq!((bytes.len() - HEADER_LEN) % RECORD_LEN, 0);
+    assert!(bytes.len() >= HEADER_LEN + 4 * RECORD_LEN);
+    for index in [
+        0,
+        4,
+        8,
+        27,
+        HEADER_LEN + 10,
+        HEADER_LEN + 2 * RECORD_LEN + 9,
+        bytes.len() - 1,
+    ] {
+        let mut corrupt = bytes.clone();
+        corrupt[index] ^= 1;
+        assert!(matches!(
+            rejected(&corrupt, &CODE),
+            Error::Format | Error::Authentication
+        ));
+    }
+    let mut swapped = bytes.clone();
+    let (prefix, rest) = swapped.split_at_mut(HEADER_LEN + RECORD_LEN);
+    prefix[HEADER_LEN..].swap_with_slice(&mut rest[..RECORD_LEN]);
+    assert!(matches!(rejected(&swapped, &CODE), Error::Authentication));
+
+    let mut removed = bytes.clone();
+    removed.drain(HEADER_LEN + RECORD_LEN..HEADER_LEN + 2 * RECORD_LEN);
+    assert!(matches!(rejected(&removed, &CODE), Error::Authentication));
+    for end in [
+        0,
+        HEADER_LEN - 1,
+        HEADER_LEN,
+        bytes.len() - RECORD_LEN,
+        bytes.len() - 1,
+    ] {
+        assert!(matches!(
+            rejected(&bytes[..end], &CODE),
+            Error::Format | Error::Authentication
+        ));
+    }
+    let mut extra = bytes;
+    extra.push(1);
+    assert!(matches!(rejected(&extra, &CODE), Error::Format));
+}
+
+#[test]
+fn inconsistent_inventory_cannot_be_published() {
+    for delta in [-1, 1] {
+        let mut source = Source::journal();
+        let blob = &mut source.manifest.blobs[0];
+        blob.size = blob
+            .size
+            .map(|size| size.checked_add_signed(delta).unwrap());
+        let mut bytes = Vec::new();
+        let error = write_archive(
+            &mut bytes,
+            &mut source,
+            &writer_keys(&CODE, &CODE_ID).unwrap(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Source));
+        assert!(matches!(rejected(&bytes, &CODE), Error::Format));
+    }
+
+    let mut duplicate = Source::journal();
+    duplicate
+        .manifest
+        .documents
+        .push(duplicate.manifest.documents[0].clone());
+    let error = write_archive(
+        io::sink(),
+        &mut duplicate,
+        &writer_keys(&CODE, &CODE_ID).unwrap(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::Format));
+}
+
+// The child inherits no accumulated high-water mark from the other Rust tests.
+// Limit locked memory explicitly and measure actual RSS too: RLIMIT_MEMLOCK
+// alone would not catch an implementation buffering the entire blob on its heap.
+#[test]
+fn large_blob_streams_with_limited_memlock() {
+    use std::{fs, os::unix::net::UnixStream, process::Command, thread};
+    const CHILD: &str = "PRIVATALE_TEST_BACKUP_STREAM_CHILD";
+    const SIZE: u64 = 24 * 1024 * 1024;
+    if std::env::var_os(CHILD).is_none() {
+        let result = Command::new("prlimit")
+            .arg("--memlock=1048576:1048576")
+            .arg("--")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "large_blob_streams_with_limited_memlock"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let limits = fs::read_to_string("/proc/self/limits").unwrap();
+    let limits = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max locked memory"))
+        .unwrap();
+    assert_eq!(
+        limits.split_whitespace().take(2).collect::<Vec<_>>(),
+        ["1048576", "1048576"]
+    );
+    fn peak_kib() -> u64 {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    struct CountingStage(u64);
+    impl BackupStage for CountingStage {
+        type Output = u64;
+        fn document(&mut self, _: &Document, data: &mut dyn Read) -> Result<(), Error> {
+            io::copy(data, &mut io::sink()).map_err(Error::Io)?;
+            Ok(())
+        }
+        fn blob(&mut self, _: &Blob, data: &mut dyn Read) -> Result<(), Error> {
+            self.0 += io::copy(data, &mut io::sink()).map_err(Error::Io)?;
+            Ok(())
+        }
+        fn commit(self, _: Manifest) -> Result<u64, Error> {
+            Ok(self.0)
+        }
+    }
+    let mut source = Source::generated(SIZE);
+    let keys = writer_keys(&CODE, &CODE_ID).unwrap();
+    let (writer, reader) = UnixStream::pair().unwrap();
+    let baseline = peak_kib();
+    let worker = thread::spawn(move || write_archive(writer, &mut source, &keys).unwrap());
+    assert_eq!(decode(reader, &CODE, CountingStage(0)).unwrap(), SIZE);
+    worker.join().unwrap();
+    let growth_kib = peak_kib().saturating_sub(baseline);
+    assert!(
+        growth_kib < SIZE / 2048,
+        "resident growth {growth_kib} KiB for a {} KiB blob",
+        SIZE / 1024
+    );
+}

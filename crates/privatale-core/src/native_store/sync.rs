@@ -19,6 +19,8 @@ use super::*;
 use crate::documents::RecoveryReason;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+mod backup;
+pub use backup::{BackupBlobFile, SqlBackupSource};
 mod entry;
 mod history;
 mod keys;

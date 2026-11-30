@@ -38,5 +38,6 @@ python3 tests/oracles/check_pte0_vectors.py
 python3 tests/oracles/check_hkdf_vectors.py
 python3 tests/oracles/check_amk_vectors.py
 python3 tests/oracles/check_blob_vectors.py
+python3 tests/oracles/check_backup_frames.py
 cargo run --locked --offline --example argon-cost
 printf '%s\n' 'PASS: synthetic local P1 checks; actual Chromium observation and independent review still REQUIRED.'
