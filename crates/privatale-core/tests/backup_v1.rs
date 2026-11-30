@@ -444,3 +444,149 @@ fn large_blob_streams_with_limited_memlock() {
         SIZE / 1024
     );
 }
+
+// RFC 9180 DeriveKeyPair input for this published synthetic fixture only.
+struct VectorCoins;
+impl rand_core::TryRng for VectorCoins {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(u32::from_le_bytes([42; 4]))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(u64::from_le_bytes([42; 8]))
+    }
+
+    fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        bytes.fill(42);
+        Ok(())
+    }
+}
+impl rand_core::TryCryptoRng for VectorCoins {}
+
+#[test]
+fn logical_backup_vector() {
+    use privatale_core::documents::Packet;
+
+    fn hex(value: &str) -> Vec<u8> {
+        assert_eq!(value.len() % 2, 0);
+        (0..value.len())
+            .step_by(2)
+            .map(|offset| u8::from_str_radix(&value[offset..offset + 2], 16).unwrap())
+            .collect()
+    }
+
+    let mut rows = include_str!("../../../test-vectors/backup-v1.csv").lines();
+    assert_eq!(
+        rows.next().unwrap(),
+        "code_hex,archive_hex,owner_hex,created_at,modules,document_module,document_id_hex,epoch,snapshot_hex,blob_document,blob_id_hex,blob_hex"
+    );
+    let [
+        code,
+        archive,
+        owner,
+        created_at,
+        modules,
+        doc_module,
+        doc_id,
+        epoch,
+        snapshot,
+        blob_doc,
+        blob_id,
+        ciphertext,
+    ]: [&str; 12] = rows
+        .next()
+        .unwrap()
+        .split(',')
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert!(rows.next().is_none());
+
+    let code: [u8; 32] = hex(code).try_into().unwrap();
+    let mut archive = hex(archive);
+    let (manifest, snapshots, blobs) = decode(archive.as_slice(), &code, Stage::default()).unwrap();
+    let modules: Vec<String> = modules.split('|').map(String::from).collect();
+    assert_eq!(modules, ["contacts", "journal"]);
+    let snapshot = hex(snapshot);
+    let ciphertext = hex(ciphertext);
+    let doc = Document {
+        module: modules[doc_module.parse::<usize>().unwrap()].clone(),
+        id: hex(doc_id).try_into().unwrap(),
+        epoch: epoch.parse().unwrap(),
+        size: snapshot.len() as u64,
+    };
+    let docs = vec![doc];
+    let parent = &docs[blob_doc.parse::<usize>().unwrap()];
+    let expected_blob = Blob {
+        module: parent.module.clone(),
+        doc_id: parent.id,
+        id: hex(blob_id).try_into().unwrap(),
+        size: Some(ciphertext.len() as u64),
+    };
+    assert_eq!(
+        manifest,
+        Manifest {
+            owner: hex(owner).try_into().unwrap(),
+            created_at: created_at.parse().unwrap(),
+            modules,
+            documents: docs,
+            blobs: vec![expected_blob],
+        }
+    );
+    let mut source = Source {
+        manifest: manifest.clone(),
+        snapshots: vec![snapshot],
+        ciphertext,
+        generated_blob: None,
+    };
+    assert_eq!(snapshots, source.snapshots);
+    assert_eq!(blobs.as_slice(), std::slice::from_ref(&source.ciphertext));
+
+    let code_id = [2; 16];
+    let keys = writer_keys(&code, &code_id).unwrap();
+    let mut reproduced = Vec::new();
+    encode(
+        &mut reproduced,
+        &mut source,
+        &code_id,
+        &keys,
+        &mut VectorCoins,
+    )
+    .unwrap();
+    assert!(
+        reproduced == archive,
+        "writer disagrees with the backup vector"
+    );
+
+    // Verify that the stored bodies are an actual snapshot and its encrypted attachment.
+    let document = &manifest.documents[0];
+    let packet = Packet {
+        doc_id: document.id,
+        epoch: document.epoch,
+        bytes: snapshots.into_iter().next().unwrap(),
+    };
+    let entry = Entry::from_snapshot(&packet, actor(), budget()).unwrap();
+    assert_eq!(entry.markdown(), "a synthetic journal");
+    let attachments = entry.attachments().unwrap();
+    assert_eq!(attachments.len(), 1);
+    let attachment = attachments.values().next().unwrap();
+    assert_eq!(attachment.blob_id, manifest.blobs[0].id);
+    let context = blob_v1::Context::Media {
+        owner_id: manifest.owner,
+        doc_id: document.id,
+        blob_id: attachment.blob_id,
+        format_version: 1,
+    };
+    let (header, record) = blobs[0].split_at(45);
+    let mut reader = blob_v1::Reader::new(context, attachment.file_key.as_bytes(), header).unwrap();
+    let content = reader.authenticated_prefix(record).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(content.as_slice(), b"synthetic attachment");
+    assert_eq!(content.len() as u64, attachment.size);
+
+    // Flip the same first ciphertext byte as the independent Python recipient.
+    archive[HEADER_LEN + 1] ^= 1;
+    assert!(matches!(rejected(&archive, &code), Error::Authentication));
+}

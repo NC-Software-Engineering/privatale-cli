@@ -93,3 +93,19 @@ without buffering its full contents. The native source reads the logical
 documents rather than backing up SQL pages. Device identity, AMK, local queues
 and derived indexes are outside this format. Publication and item-specific
 restore checks belong to the consumer's transaction.
+
+## Logical archive test vector
+
+The [synthetic vector](../../test-vectors/backup-v1.csv) contains the recovery
+code, complete PTB1 archive and expected logical contents. Binary columns use
+hex, integer columns use decimal, and the module labels are separated by
+`|`. The snapshot and attachment ciphertext are the exact bytes expected
+after backup decryption. The snapshot is a synthetic Loro journal entry with a
+reference to an encrypted attachment. The second module, contacts, is empty.
+To reproduce the archive from the saved fields, use code bytes `01` × 32,
+code ID `02` × 16 and KEM input `2a` × 32. These fixed values are for this
+test vector only.
+
+Run `python3 tests/oracles/check_backup_vectors.py` to decrypt the frozen
+archive independently in Python. Both implementations compare the manifest and
+item bodies with the same row and reject the same one-byte ciphertext change.
