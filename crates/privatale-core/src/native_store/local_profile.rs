@@ -44,14 +44,11 @@ impl LocalProfileIdentity {
         budget: Budget,
     ) -> Result<SyncStore, Error> {
         let key = journal_db_key(amk, &self.owner, &self.store_id);
-        Self::offline(Store::create(
-            directory,
+        Self::offline(
+            Store::create(directory, &key, self.owner, self.device, marker, budget)?,
             &key,
-            self.owner,
-            self.device,
-            marker,
-            budget,
-        )?)
+            amk,
+        )
     }
 
     pub fn open(
@@ -62,22 +59,21 @@ impl LocalProfileIdentity {
         budget: Budget,
     ) -> Result<SyncStore, Error> {
         let key = journal_db_key(amk, &self.owner, &self.store_id);
-        Self::offline(Store::open(
-            directory,
+        Self::offline(
+            Store::open(directory, &key, self.owner, self.device, marker, budget)?,
             &key,
-            self.owner,
-            self.device,
-            marker,
-            budget,
-        )?)
+            amk,
+        )
     }
 
-    fn offline(store: Store) -> Result<SyncStore, Error> {
+    fn offline(store: Store, key: &[u8; 32], amk: &[u8; 32]) -> Result<SyncStore, Error> {
         store.protect_memory()?;
         let mut store = SyncStore::new(store)?;
         if !store.keep_local()? {
             return Err(Error::WrongOwner);
         }
+        store.migrate_journal(key, amk)?;
+        store.finish_profile_open()?;
         Ok(store)
     }
 }

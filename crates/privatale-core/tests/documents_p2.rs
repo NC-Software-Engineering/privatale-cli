@@ -59,6 +59,30 @@ fn deep(entry: &Entry) -> loro::LoroValue {
 }
 
 #[test]
+fn journal_period_edits_converge_as_one_register_and_keep_identity() {
+    let base = seed("body");
+    let v = base.version();
+    let mut a = fork(&base, 2, 20);
+    let mut b = fork(&base, 3, 30);
+    a.set_entry_date("1990/1998-06").unwrap();
+    b.set_entry_date("2010-03/2014").unwrap();
+    let left = a.changes_since(&v).unwrap();
+    let right = b.changes_since(&v).unwrap();
+    a.apply(&right).unwrap();
+    b.apply(&left).unwrap();
+    let result = a.entry_date().unwrap();
+    assert!(matches!(result.as_str(), "1990/1998-06" | "2010-03/2014"));
+    assert_eq!(b.entry_date().unwrap(), result);
+    for value in ["", "2005-06", ""] {
+        a.set_entry_date(value).unwrap();
+        assert_eq!(a.id(), base.id());
+        assert_eq!(a.markdown(), "body");
+        assert_eq!(a.created_at(), base.created_at());
+        assert_eq!(a.entry_date().unwrap(), value);
+    }
+}
+
+#[test]
 fn unicode_byte_preserving_roundtrip_and_scalar_edit_positions() {
     let source = "---\r\nnot: metadata\r\n---\r\n🦀e\u{301}\0\n**unpaired  \n";
     let mut a = seed(source);

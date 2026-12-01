@@ -161,6 +161,7 @@ impl Entry {
     pub(crate) fn accept_sync_epoch(&self, packet: &Packet) -> Result<Self, Error> {
         let replacement = Self::from_snapshot(packet, self.replica, self.budget)?;
         if replacement.id != self.id
+            || replacement.kind()? != self.kind()?
             || replacement.created_at != self.created_at
             || replacement.created_by != self.created_by
         {
@@ -202,7 +203,10 @@ impl Entry {
         if !replacement.doc.is_shallow() {
             return Err(Error::NotShallow);
         }
-        if replacement.created_at != self.created_at || replacement.created_by != self.created_by {
+        if replacement.kind()? != self.kind()?
+            || replacement.created_at != self.created_at
+            || replacement.created_by != self.created_by
+        {
             return Err(Error::InvalidIdentity);
         }
         let notice = |reason, edits| RecoveryNotice {
@@ -251,6 +255,16 @@ impl Entry {
             )));
         }
         self.check_attachment_anchors(&replacement)?;
+        if self.kind()? != "entry" {
+            if edits.is_empty() {
+                *self = replacement;
+                return Ok(EpochRecovery::Installed);
+            }
+            return Ok(EpochRecovery::NeedsReview(notice(
+                RecoveryReason::MetadataNeedsReview,
+                edits,
+            )));
+        }
         let deleted_target = replacement.is_deleted()?;
         if edits.is_empty() || (!deleted_target && replacement.markdown() == self.markdown()) {
             *self = replacement;

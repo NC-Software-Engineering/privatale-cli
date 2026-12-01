@@ -30,6 +30,10 @@ use zeroize::{Zeroize, Zeroizing};
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_attachments: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_missing: bool,
     pub headless: bool,
     pub op: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -64,6 +68,8 @@ impl Request {
     pub fn new(op: &str) -> Self {
         Self {
             version: 1,
+            no_attachments: false,
+            allow_missing: false,
             headless: false,
             op: op.into(),
             module: String::new(),

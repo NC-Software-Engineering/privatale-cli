@@ -18,6 +18,7 @@
 //! recovery bases and retired documents are outside the archive.
 use super::*;
 use crate::backup_v1::{BackupSource, Blob, Document, Error as BackupError, Manifest};
+use crate::{blob_v1, record::AttachmentMetadata};
 use rusqlite::{Row, Transaction};
 use std::io::{self, Cursor, Read};
 use zeroize::Zeroize;
@@ -56,9 +57,44 @@ impl FileStamp {
         })
     }
 }
+/// Authenticate the inner media stream and remember exactly which ciphertext
+/// bytes we checked so the later archive copy cannot substitute other bytes.
+fn verify_media(
+    media: &mut BackupBlobFile,
+    owner: [u8; 16],
+    doc: DocumentId,
+    attachment: &AttachmentMetadata,
+) -> Result<SelectedFile, BackupError> {
+    let stamp = FileStamp::read(&media.file).map_err(|_| BackupError::Source)?;
+    let context = blob_v1::Context::Media {
+        owner_id: owner,
+        doc_id: doc,
+        blob_id: attachment.blob_id,
+        format_version: 1,
+    };
+    let mut hash = crate::Sha256Stream::default();
+    crate::backup_v1::check_media(
+        &mut media.file,
+        context,
+        &attachment.file_key,
+        attachment.size,
+        stamp.len,
+        |record| {
+            hash.update(record);
+            Ok(())
+        },
+    )
+    .map_err(|_| BackupError::Source)?;
+    let digest = hash.finish();
+    if media.sha256.is_some_and(|expected| expected != digest) {
+        return Err(BackupError::Source);
+    }
+    Ok(SelectedFile { stamp, digest })
+}
+
 struct SelectedFile {
     stamp: FileStamp,
-    digest: Option<[u8; 32]>,
+    digest: [u8; 32],
 }
 struct CheckedBlob {
     file: File,
@@ -99,7 +135,8 @@ impl Read for CheckedBlob {
 ///
 /// The opener returns the complete immutable ciphertext file, or `None` for
 /// an absent file. I/O and security failures must be propagated. No network
-/// fetch, media decryption, or database key is needed by the encoder.
+/// fetch is performed. Present media are authenticated here with the snapshot's
+/// file key; the outer encoder receives only their original ciphertext.
 pub struct SqlBackupSource<'a, F> {
     owner: [u8; 16],
     created_at: i64,
@@ -202,8 +239,8 @@ where
                 };
                 let entry = Entry::from_snapshot(&packet, view.replica, view.budget);
                 packet.bytes.zeroize();
-                let ids = entry
-                    .and_then(|entry| entry.attachment_blobs())
+                let attachments = entry
+                    .and_then(|entry| entry.attachments())
                     .map_err(|_| BackupError::Source)?;
                 documents.push(Document {
                     module: module.to_owned(),
@@ -212,21 +249,28 @@ where
                     size: size as u64,
                 });
                 // Different attachment IDs may reference the same encrypted stream.
-                for blob_id in ids.into_iter().collect::<BTreeSet<_>>() {
+                let mut unique = BTreeMap::<_, AttachmentMetadata>::new();
+                for item in attachments.into_values() {
+                    if let Some(first) = unique.get(&item.blob_id) {
+                        if first.size != item.size
+                            || first.file_key.as_bytes() != item.file_key.as_bytes()
+                        {
+                            return Err(BackupError::Source);
+                        }
+                    } else {
+                        unique.insert(item.blob_id, item);
+                    }
+                }
+                for (blob_id, attachment) in unique {
                     if documents.len() + blobs.len() >= crate::backup_v1::MAX_ENTRIES {
                         return Err(BackupError::Source);
                     }
-                    let size = if let Some(media) = (self.open_blob)(module, id, blob_id)? {
-                        let stamp =
-                            FileStamp::read(&media.file).map_err(|_| BackupError::Source)?;
-                        self.files.insert(
-                            (module.to_owned(), id, blob_id),
-                            SelectedFile {
-                                stamp,
-                                digest: media.sha256,
-                            },
-                        );
-                        Some(stamp.len)
+                    let size = if let Some(mut media) = (self.open_blob)(module, id, blob_id)? {
+                        let selected = verify_media(&mut media, self.owner, id, &attachment)?;
+                        let size = selected.stamp.len;
+                        self.files
+                            .insert((module.to_owned(), id, blob_id), selected);
+                        Some(size)
                     } else {
                         None
                     };
@@ -276,7 +320,7 @@ where
             (self.open_blob)(&blob.module, blob.doc_id, blob.id)?.ok_or(BackupError::Source)?;
         if Some(selected.stamp.len) != blob.size
             || FileStamp::read(&media.file).map_err(|_| BackupError::Source)? != selected.stamp
-            || matches!((selected.digest, media.sha256), (Some(a), Some(b)) if a != b)
+            || media.sha256.is_some_and(|d| d != selected.digest)
         {
             return Err(BackupError::Source);
         }
@@ -284,10 +328,7 @@ where
             file: media.file,
             stamp: selected.stamp,
             remaining: selected.stamp.len,
-            hash: selected
-                .digest
-                .or(media.sha256)
-                .map(|d| (crate::Sha256Stream::default(), d)),
+            hash: Some((crate::Sha256Stream::default(), selected.digest)),
         }))
     }
 }

@@ -14,6 +14,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
+import { cargoArtifact } from './cargo-artifacts.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
@@ -22,7 +23,7 @@ import {runP1Browser} from './check-v1.mjs';
 import {createBrowserCryptoV1} from './crypto-v1.mjs';
 Object.defineProperty(globalThis,'crypto',{configurable:true,value:webcrypto});
 globalThis.isSecureContext=true;
-const wasm=await readFile(new URL('../../target/wasm32-unknown-unknown/debug/examples/browser_v1.wasm',import.meta.url));
+const wasm=await readFile(cargoArtifact('wasm32-unknown-unknown/debug/examples/browser_v1.wasm'));
 test('P1 v1 adapter: real WASM, bounded streams, types, entropy, poison',()=>{
  return runP1Browser(wasm).then(result=>{assert.equal(result.status,'PASS');assert.equal(result.deviceChecks,2);assert.equal(result.entropyFailures,15);assert.equal(result.argon.length,2);console.log(JSON.stringify({nodeNotBrowser:true,...result}));});
 });

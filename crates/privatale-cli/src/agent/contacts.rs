@@ -123,6 +123,10 @@ fn fields(entry: &Entry) -> Result<Fields> {
     Ok(fields)
 }
 
+pub(crate) fn valid_backup_entry(entry: &Entry) -> bool {
+    fields(entry).is_ok()
+}
+
 fn append(entry: &mut Entry, field: Field, value: &str, replaces: BTreeSet<String>) -> Result<()> {
     validate(value)?;
     let key = crate::hex(&crate::uuid()?);
@@ -165,6 +169,11 @@ pub(super) fn view(store: &SyncStore, id: &str, entry: &Entry) -> Result<Value> 
 
 pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Result<Reply> {
     let cmd: Command = serde_json::from_str(&r.choice).safe("E_USAGE")?;
+    if let Some(reason) = a.format_block
+        && !matches!(cmd, Command::List(_) | Command::Show { .. })
+    {
+        return Err(reason);
+    }
     if r.op == "contacts-restore-revision" && !matches!(cmd, Command::Restore { .. }) {
         return Err("E_PROTOCOL");
     }
@@ -183,6 +192,9 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
         }
         Command::Create => {
             let id = crate::uuid()?;
+            if !privatale_core::documents::valid_date(&r.date) {
+                return Err("E_DOCUMENT");
+            }
             let mut entry = Entry::create(
                 id,
                 1,
@@ -198,7 +210,8 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
             view(&store, &crate::hex(&id), &entry)?
         }
         Command::List(query) => {
-            let mut page: Value = serde_json::from_str(&query.page(&store)?).safe("E_PROTOCOL")?;
+            let mut page: Value =
+                serde_json::from_str(&query.module_page(&store)?).safe("E_PROTOCOL")?;
             for row in page["items"].as_array_mut().ok_or("E_PROTOCOL")? {
                 let id = row["id"].as_str().ok_or("E_PROTOCOL")?;
                 let saved = store

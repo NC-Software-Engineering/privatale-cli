@@ -15,21 +15,22 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 // Local synthetic harness only: exact allowlist, loopback, no directory listing.
+import { cargoArtifact } from './cargo-artifacts.mjs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 const root = new URL('../../', import.meta.url);
 const routes = new Map([
-  ['/', ['tests/web/index.html', 'text/html; charset=utf-8']],
-  ['/check.mjs', ['tests/web/check.mjs', 'text/javascript; charset=utf-8']],
-  ['/nonce.mjs', ['tests/web/nonce.mjs', 'text/javascript; charset=utf-8']],
-  ['/crypto-v1.mjs', ['tests/web/crypto-v1.mjs', 'text/javascript; charset=utf-8']],
-  ['/check-v1.mjs', ['tests/web/check-v1.mjs', 'text/javascript; charset=utf-8']],
-  ['/bridge-v1.wasm', ['target/wasm32-unknown-unknown/debug/examples/browser_v1.wasm', 'application/wasm']],
-  ['/crypto.mjs', ['tests/web/crypto.mjs', 'text/javascript; charset=utf-8']],
-  ['/bridge.wasm', ['target/wasm32-unknown-unknown/debug/examples/browser_bridge.wasm', 'application/wasm']],
-  ['/core.wasm', ['target/wasm32-unknown-unknown/debug/privatale_core.wasm', 'application/wasm']],
-  ['/vectors.wasm', ['target/wasm32-unknown-unknown/debug/examples/framing_vectors.wasm', 'application/wasm']],
-  ['/padme.csv', ['test-vectors/padme.csv', 'text/plain; charset=utf-8']],
+  ['/', [new URL('tests/web/index.html', root), 'text/html; charset=utf-8']],
+  ['/check.mjs', [new URL('tests/web/check.mjs', root), 'text/javascript; charset=utf-8']],
+  ['/nonce.mjs', [new URL('tests/web/nonce.mjs', root), 'text/javascript; charset=utf-8']],
+  ['/crypto-v1.mjs', [new URL('tests/web/crypto-v1.mjs', root), 'text/javascript; charset=utf-8']],
+  ['/check-v1.mjs', [new URL('tests/web/check-v1.mjs', root), 'text/javascript; charset=utf-8']],
+  ['/bridge-v1.wasm', [cargoArtifact('wasm32-unknown-unknown/debug/examples/browser_v1.wasm'), 'application/wasm']],
+  ['/crypto.mjs', [new URL('tests/web/crypto.mjs', root), 'text/javascript; charset=utf-8']],
+  ['/bridge.wasm', [cargoArtifact('wasm32-unknown-unknown/debug/examples/browser_bridge.wasm'), 'application/wasm']],
+  ['/core.wasm', [cargoArtifact('wasm32-unknown-unknown/debug/privatale_core.wasm'), 'application/wasm']],
+  ['/vectors.wasm', [cargoArtifact('wasm32-unknown-unknown/debug/examples/framing_vectors.wasm'), 'application/wasm']],
+  ['/padme.csv', [new URL('test-vectors/padme.csv', root), 'text/plain; charset=utf-8']],
 ]);
 const server = createServer(async (request, response) => {
   response.setHeader('Cache-Control', 'no-store');
@@ -41,7 +42,7 @@ const server = createServer(async (request, response) => {
     return;
   }
   try {
-    const contents = await readFile(new URL(route[0], root));
+    const contents = await readFile(route[0]);
     response.writeHead(200, { 'Content-Type': route[1] }).end(contents);
   } catch {
     response.writeHead(500).end('Build the WASM targets first.');

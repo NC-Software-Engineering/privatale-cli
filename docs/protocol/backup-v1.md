@@ -94,6 +94,25 @@ documents rather than backing up SQL pages. Device identity, AMK, local queues
 and derived indexes are outside this format. Publication and item-specific
 restore checks belong to the consumer's transaction.
 
+## History, deletion and older archives
+
+A snapshot includes the history retained within its current document epoch.
+An ordinary edit can hide text from the current view while the snapshot
+still carries it. Trash status is part of a document snapshot until purge.
+After forget-history takes effect, a new archive contains the replacement
+epoch and its retained state. After purge takes effect, a new archive omits
+the retired document and its attachment inventory. An account profile
+refuses to create an archive while a known history removal or purge still
+awaits confirmation or local application.
+
+An archive already written continues to contain the state it captured.
+Restoring it can bring back text or attachments removed from the live
+profile later. Each archive requires the recovery code used to create it.
+A replacement recovery code opens archives written with that replacement.
+Account encryption-key rotation can leave the recovery code unchanged,
+so both sides of that rotation can use the same code. The clear code ID
+links archives written with that ID.
+
 ## Logical archive test vector
 
 The [synthetic vector](../../test-vectors/backup-v1.csv) contains the recovery

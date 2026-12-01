@@ -211,6 +211,15 @@ impl<W: Write> Write for FrameWriter<W> {
     }
 }
 
+pub(super) fn read_header(mut input: impl Read) -> Result<[u8; HEADER_LEN], FrameError> {
+    let mut h = [0; HEADER_LEN];
+    input.read_exact(&mut h)?;
+    if &h[..5] != b"PTB1\x01" {
+        return Err(FrameError::Format);
+    }
+    Ok(h)
+}
+
 pub struct FrameReader<R> {
     input: R,
     stream: Stream,
@@ -222,11 +231,7 @@ pub struct FrameReader<R> {
 }
 impl<R: Read> FrameReader<R> {
     pub fn new(mut input: R, code: &[u8; 32]) -> Result<Self, FrameError> {
-        let mut h = [0; HEADER_LEN];
-        input.read_exact(&mut h)?;
-        if &h[..5] != b"PTB1\x01" {
-            return Err(FrameError::Format);
-        }
+        let h = read_header(&mut input)?;
         let id: &[u8; 16] = (&h[5..21]).try_into().unwrap();
         let secret = recovery_v1::recipient_secret(code, id);
         let sk =

@@ -126,9 +126,18 @@ fn labelled_device_data(
 }
 // HPKE requests exactly one 32-byte IKM. It is prefilled fallibly before entering
 // the infallible library interface. No repeated bytes/PRNG fallback on exhaustion.
-struct Coins {
+pub(crate) struct Coins {
     bytes: Zeroizing<[u8; 32]>,
     used: bool,
+}
+#[cfg(all(feature = "documents", target_os = "linux"))]
+impl Coins {
+    pub(crate) fn from_os() -> Result<Self, Error> {
+        Ok(Self {
+            bytes: fresh::<32>(&mut os_fill)?,
+            used: false,
+        })
+    }
 }
 impl rand_core::TryRng for Coins {
     type Error = core::convert::Infallible;
@@ -333,8 +342,17 @@ pub fn password_key(
     salt: &[u8; 16],
     t: u32,
 ) -> Result<Zeroizing<[u8; 32]>, Error> {
-    password_valid(password, t)?;
     let info = domain("password/key", c)?;
+    let raw = password_raw_key(password, salt, t)?;
+    Ok(hkdf_key(&*raw, None, &info))
+}
+
+fn password_raw_key(
+    password: &[u8],
+    salt: &[u8; 16],
+    t: u32,
+) -> Result<Zeroizing<[u8; 32]>, Error> {
+    password_valid(password, t)?;
     let mut raw = Zeroizing::new([0; 32]);
     // Library's allocating convenience method frees but does not wipe the arena.
     // Own the fixed allowlisted arena so all 64 MiB are wiped on every return.
@@ -350,7 +368,7 @@ pub fn password_key(
     )
     .hash_password_into_with_memory(password, salt, raw.as_mut(), &mut memory)
     .map_err(|_| Error::InvalidContext)?;
-    Ok(hkdf_key(&*raw, None, &info))
+    Ok(raw)
 }
 /// t=3 default, t=4 explicit upgrade. Deterministic fixture/browser entropy boundary only.
 pub fn fixture_password_seal(
@@ -362,6 +380,17 @@ pub fn fixture_password_seal(
     t: u32,
 ) -> Result<Vec<u8>, Error> {
     let k = password_key(c, password, salt, t)?;
+    seal_password_with_key(c, &k, amk, salt, nonce, t)
+}
+
+fn seal_password_with_key(
+    c: &Context,
+    k: &[u8; 32],
+    amk: &[u8; 32],
+    salt: &[u8; 16],
+    nonce: &[u8; 24],
+    t: u32,
+) -> Result<Vec<u8>, Error> {
     let mut h = b"PTW1".to_vec();
     h.extend(salt);
     h.extend(65536u32.to_le_bytes());
@@ -370,7 +399,7 @@ pub fn fixture_password_seal(
     h.extend(nonce);
     let mut aad = domain("password/aad", c)?;
     aad.extend(&h);
-    h.extend(encrypt(&k, nonce, &aad, amk)?);
+    h.extend(encrypt(k, nonce, &aad, amk)?);
     Ok(h)
 }
 pub fn password_open(c: &Context, password: &[u8], e: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
@@ -447,6 +476,32 @@ pub fn password_seal(
     upgrade: bool,
 ) -> Result<Vec<u8>, Error> {
     password_with_entropy(c, password, amk, upgrade, &mut os_fill)
+}
+
+/// One PTW1 wrapping operation prepared before the caller locks all future
+/// mappings. The 64 MiB Argon2 arena is wiped and released before returning.
+/// Only afterwards can the caller bind the wrap to an authenticated context
+/// without holding that arena while entering the protected restore worker.
+#[cfg(target_os = "linux")]
+pub struct PreparedPasswordWrap {
+    salt: Zeroizing<[u8; 16]>,
+    nonce: Zeroizing<[u8; 24]>,
+    raw: Zeroizing<[u8; 32]>,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedPasswordWrap {
+    pub fn new(password: &[u8]) -> Result<Self, Error> {
+        let salt = fresh::<16>(&mut os_fill)?;
+        let nonce = fresh::<24>(&mut os_fill)?;
+        let raw = password_raw_key(password, &salt, 3)?;
+        Ok(Self { salt, nonce, raw })
+    }
+
+    pub fn seal(self, c: &Context, value: &[u8; 32]) -> Result<Vec<u8>, Error> {
+        let key = hkdf_key(&*self.raw, None, &domain("password/key", c)?);
+        seal_password_with_key(c, &key, value, &self.salt, &self.nonce, 3)
+    }
 }
 #[cfg(any(target_os = "linux", test))]
 fn password_with_entropy(

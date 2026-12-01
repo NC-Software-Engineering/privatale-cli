@@ -23,7 +23,15 @@ use std::{
 use crate::recovery_v1::BackupWriterKeys;
 
 mod frames;
+mod verify;
+pub use frames::HEADER_LEN;
 use frames::{FrameError, FrameReader, FrameWriter};
+#[cfg(all(
+    feature = "native-store",
+    any(target_os = "linux", target_os = "android")
+))]
+pub(crate) use verify::check_media;
+pub use verify::{RestoreStage, restore, verify};
 
 #[derive(Debug)]
 pub enum Error {
@@ -31,6 +39,10 @@ pub enum Error {
     Authentication,
     Limit,
     Source,
+    InvalidDocument([u8; 16]),
+    InvalidBlob([u8; 16]),
+    /// Fixed error code from a caller-owned transactional restore target.
+    Stage(&'static str),
     Io(io::Error),
 }
 
@@ -50,6 +62,22 @@ impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         FrameError::from_io(e).into()
     }
+}
+
+/// Inspect the public code ID and wire length without authenticating the archive.
+pub fn inspect_header(input: impl Read, size: u64) -> Result<[u8; 16], Error> {
+    let records = size
+        .checked_sub(frames::HEADER_LEN as u64)
+        .ok_or(Error::Format)?;
+    if records == 0 || !records.is_multiple_of(frames::RECORD_LEN as u64) {
+        return Err(Error::Format);
+    }
+    header_code_id(input)
+}
+
+/// Public diagnostic identifier of a recognizable header, even if its body is damaged.
+pub fn header_code_id(input: impl Read) -> Result<[u8; 16], Error> {
+    Ok(frames::read_header(input)?[5..21].try_into().unwrap())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,6 +296,18 @@ pub fn encode(
     Ok(())
 }
 
+/// Linux writer using a fresh, fallibly obtained 32-byte HPKE input.
+#[cfg(target_os = "linux")]
+pub fn encode_native(
+    out: impl Write,
+    source: &mut impl BackupSource,
+    code_id: &[u8; 16],
+    keys: &BackupWriterKeys,
+) -> Result<(), Error> {
+    let mut rng = crate::amk_v1::Coins::from_os().map_err(|_| Error::Source)?;
+    encode(out, source, code_id, keys, &mut rng)
+}
+
 fn stage_error(error: Error) -> Error {
     match error {
         Error::Io(e) => Error::from(e),
@@ -278,10 +318,19 @@ fn stage_error(error: Error) -> Error {
 pub fn decode<S: BackupStage>(
     input: impl Read,
     code: &[u8; 32],
-    mut stage: S,
+    stage: S,
+) -> Result<S::Output, Error> {
+    decode_with(input, code, |_| Ok(stage))
+}
+
+fn decode_with<S: BackupStage>(
+    input: impl Read,
+    code: &[u8; 32],
+    start: impl FnOnce(&Manifest) -> Result<S, Error>,
 ) -> Result<S::Output, Error> {
     let mut reader = FrameReader::new(input, code)?;
     let manifest = Manifest::read(&mut reader)?;
+    let mut stage = start(&manifest)?;
     for doc in &manifest.documents {
         let mut item = reader.by_ref().take(doc.size);
         stage.document(doc, &mut item).map_err(stage_error)?;

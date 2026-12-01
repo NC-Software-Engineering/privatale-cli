@@ -173,7 +173,7 @@ pub(super) fn base(
 pub(super) fn save(db: &Connection, e: &Entry, revision: u64) -> Result<(), Error> {
     let p = e.snapshot().map_err(|_| Error::InvalidDocument)?;
     db.execute("INSERT INTO documents VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch,snapshot=excluded.snapshot,revision=excluded.revision",params![e.id().as_slice(),e.epoch().to_be_bytes().as_slice(),p.bytes,revision.to_be_bytes().as_slice()]).map_err(|_|Error::Database)?;
-    Ok(())
+    project_date(db, e)
 }
 pub(super) fn enqueue(
     db: &Connection,
@@ -488,18 +488,15 @@ pub(super) fn apply_reset(
         quarantine(tx, p.id)?;
     }
     if let Some(e) = p.entry {
+        if p.replace {
+            discard_old_epoch_payloads(tx, p.id, e.epoch())?;
+        }
         save(tx, &e, p.revision)?;
         if p.send {
             enqueue(tx, &e, owner, keys, p.revision, sync_item_v1::Kind::Change)?;
         }
     } else {
-        tx.execute("DELETE FROM documents WHERE id=?1", [p.id.as_slice()])
-            .map_err(|_| Error::Database)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO sync_retired VALUES(?1)",
-            [p.id.as_slice()],
-        )
-        .map_err(|_| Error::Database)?;
+        retire(tx, p.id)?;
     }
     tx.execute(
         "DELETE FROM sync_compaction WHERE doc=?1",
@@ -616,6 +613,7 @@ pub(super) fn complete_forget(
     seq: u64,
     (replica, budget, owner): Parts,
     keys: Option<&Ring>,
+    pulled: bool,
 ) -> Result<OwnEpoch, Error> {
     type ForgetRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
     let f: Option<ForgetRow> = tx
@@ -674,13 +672,18 @@ pub(super) fn complete_forget(
                 Some(RecoveryReason::MetadataNeedsReview),
                 &[],
             )?;
-            tx.execute("DELETE FROM sync_forget WHERE doc=?1", [id.as_slice()])
-                .map_err(|_| Error::Database)?;
+            // Until the pulled item is durably waiting for review, the
+            // request keeps backups fenced even after an acknowledged push.
+            if pulled {
+                tx.execute("DELETE FROM sync_forget WHERE doc=?1", [id.as_slice()])
+                    .map_err(|_| Error::Database)?;
+            }
             return Ok(OwnEpoch::Review);
         }
     }
     let revision = revision.checked_add(1).ok_or(Error::CounterExhausted)?;
     quarantine(tx, id)?;
+    discard_old_epoch_payloads(tx, id, start.epoch)?;
     save(tx, &entry, revision)?;
     if send {
         let keys = keys.ok_or(Error::WrongEpoch)?;
@@ -744,6 +747,7 @@ pub(super) fn install_epoch(
     };
     let revision = revision.checked_add(1).ok_or(Error::CounterExhausted)?;
     quarantine(tx, id)?;
+    discard_old_epoch_payloads(tx, id, start.epoch)?;
     save(tx, &e, revision)?;
     if send {
         enqueue(tx, &e, owner, keys, revision, sync_item_v1::Kind::Change)?;
@@ -936,6 +940,7 @@ pub(super) fn accept_review_epoch(
         .accept_sync_epoch(start)
         .map_err(|_| Error::InvalidDocument)?;
     drop(current);
+    discard_old_epoch_payloads(tx, start.doc_id, start.epoch)?;
     save(
         tx,
         &entry,
@@ -944,7 +949,68 @@ pub(super) fn accept_review_epoch(
     set_base(tx, start)
 }
 
+/// Early mappings used an implicit rowid that VACUUM could renumber. Drop an
+/// unsafe projection before a privacy transition can fire its old triggers.
+pub(super) fn discard_legacy_search_projection(db: &Connection) -> Result<(), Error> {
+    if !has_table(db, "main", "journal_search_ids")? {
+        return Ok(());
+    }
+    let stable: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal_search_ids') WHERE name='search_id' AND pk=1)",
+        [], |row| row.get(0),
+    ).map_err(|_|Error::Database)?;
+    let protected = has_table(db, "main", "journal_fts_config")?
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM journal_fts_config WHERE k='secure-delete' AND v=1)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|_| Error::Database)?;
+    if !stable || !protected {
+        db.execute_batch(
+            "DROP TRIGGER IF EXISTS invalidate_search_update;
+             DROP TRIGGER IF EXISTS invalidate_search_delete;
+             DROP TABLE IF EXISTS journal_fts; DROP TABLE journal_search_ids;",
+        )
+        .map_err(|_| Error::Database)?;
+    }
+    Ok(())
+}
+
 impl SyncStore {
+    pub fn search_undated(&self) -> Result<Vec<DocumentId>, Error> {
+        let mut ids = Vec::new();
+        let mut after = None;
+        loop {
+            let batch = self.journal_date_page(after.as_ref(), None, None, Some(true), false)?;
+            if batch.is_empty() {
+                break;
+            }
+            for key in batch {
+                let id = key.3;
+                after = Some(key);
+                if let Some(saved) = self.load(id)?
+                    && !saved
+                        .entry
+                        .is_deleted()
+                        .map_err(|_| Error::InvalidDocument)?
+                    && !saved
+                        .entry
+                        .privacy()
+                        .map_err(|_| Error::InvalidDocument)?
+                        .encrypted_only
+                {
+                    ids.push(id);
+                    if ids.len() == 100 {
+                        return Ok(ids);
+                    }
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     /// Local journal search. Only unlocked SQLCipher state holds the disposable
     /// projection. Document commits invalidate changed rows in the same transaction.
     pub fn search_journal(&self, phrase: &str) -> Result<Vec<DocumentId>, Error> {
@@ -957,22 +1023,7 @@ impl SyncStore {
             .unchecked_transaction()
             .map_err(|_| Error::Database)?;
         fence(&tx, self.store.owner, self.store.replica)?;
-        // Early projections used an implicit rowid, which VACUUM may renumber.
-        // Rebuild that disposable index before using its document mapping.
-        if has_table(&tx, "main", "journal_search_ids")? {
-            let stable: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal_search_ids') WHERE name='search_id' AND pk=1)",
-                [], |row| row.get(0),
-            ).map_err(|_|Error::Database)?;
-            if !stable {
-                tx.execute_batch(
-                    "DROP TRIGGER IF EXISTS invalidate_search_update;
-                    DROP TRIGGER IF EXISTS invalidate_search_delete;
-                    DROP TABLE IF EXISTS journal_fts; DROP TABLE journal_search_ids;",
-                )
-                .map_err(|_| Error::Database)?;
-            }
-        }
+        discard_legacy_search_projection(&tx)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS journal_search_ids(search_id INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE);
             CREATE VIRTUAL TABLE IF NOT EXISTS journal_fts USING fts5(body);
             CREATE TRIGGER IF NOT EXISTS invalidate_search_update AFTER UPDATE ON documents BEGIN
@@ -1006,6 +1057,12 @@ impl SyncStore {
                 .map_err(|_| Error::Database)?;
                 let rowid = tx.last_insert_rowid();
                 if let Some(saved) = self.load(id)?
+                    && saved.entry.kind().map_err(|_| Error::InvalidDocument)? == "entry"
+                    && !saved
+                        .entry
+                        .entry_date()
+                        .map_err(|_| Error::InvalidDocument)?
+                        .is_empty()
                     && !saved
                         .entry
                         .is_deleted()
@@ -1036,6 +1093,42 @@ impl SyncStore {
         Ok(results)
     }
 
+    /// Insert a validated backup document into a new local staging store.
+    /// Preserve its document ID and epoch while giving it a new local
+    /// revision. The caller owns staging and publishes the profile after
+    /// validating the entire archive. This operation never queues sync work.
+    pub fn import_backup_entry(&mut self, entry: &Entry) -> Result<(), Error> {
+        if !self.is_local() {
+            return Err(Error::WrongOwner);
+        }
+        let packet = entry.snapshot().map_err(|_| Error::InvalidDocument)?;
+        let bytes = zeroize::Zeroizing::new(packet.bytes);
+        if bytes.len() > self.store.budget.encoded_bytes {
+            return Err(Error::InvalidDocument);
+        }
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Database)?;
+        fence(&tx, self.store.owner, self.store.replica)?;
+        if is_retired(&tx, entry.id())? || row(&tx, entry.id())?.is_some() {
+            return Err(Error::InvalidIdentity);
+        }
+        tx.execute(
+            "INSERT INTO documents(id,epoch,snapshot,revision) VALUES(?1,?2,?3,?4)",
+            params![
+                entry.id().as_slice(),
+                entry.epoch().to_be_bytes().as_slice(),
+                bytes.as_slice(),
+                1_u64.to_be_bytes().as_slice()
+            ],
+        )
+        .map_err(|_| Error::Database)?;
+        project_date(&tx, entry)?;
+        tx.commit().map_err(|_| Error::Database)
+    }
+
     /// Import a verified local snapshot into a fresh, paused staging store.
     /// The sealed initial item and the local record survive the same transaction.
     pub fn import_offline(
@@ -1045,7 +1138,7 @@ impl SyncStore {
         amk: &[u8; 32],
         version: u32,
     ) -> Result<(), Error> {
-        Entry::from_snapshot(packet, self.store.replica, self.store.budget)
+        let entry = Entry::from_snapshot(packet, self.store.replica, self.store.budget)
             .map_err(|_| Error::InvalidDocument)?;
         let mut item = [0; 16];
         getrandom::fill(&mut item).map_err(|_| Error::EntropyUnavailable)?;
@@ -1081,6 +1174,7 @@ impl SyncStore {
             ],
         )
         .map_err(|_| Error::Database)?;
+        project_date(&tx, &entry)?;
         tx.execute(
             "INSERT INTO mailbox.snapshot_inflight VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![
@@ -1187,6 +1281,9 @@ impl SyncStore {
         let Some(d) = self.load(id)? else {
             return Ok(None);
         };
+        if d.entry.kind().map_err(|_| Error::InvalidDocument)? != "entry" {
+            return Ok(None);
+        }
         if !matches!(
             d.entry.purge_eligibility(now_unix_seconds, false),
             Ok(crate::documents::PurgeEligibility::Ready(_))
@@ -1273,6 +1370,7 @@ impl SyncStore {
         let packet = entry.forget_history().map_err(|_| Error::InvalidDocument)?;
         let base = cursor(&tx)?;
         quarantine(&tx, id)?;
+        discard_old_epoch_payloads(&tx, id, entry.epoch())?;
         save(&tx, &entry, next)?;
         hook(1);
         if !self.store.local {

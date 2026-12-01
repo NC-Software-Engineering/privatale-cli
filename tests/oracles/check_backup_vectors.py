@@ -97,6 +97,12 @@ def decrypt_archive(code, wire):
     return payload
 
 
+def decrypt_cli_archive(code, path):
+    """Open a synthetic archive with the code printed by the CLI."""
+    secret = bytes.fromhex(code.decode('ascii').replace('-', ''))
+    return decrypt_archive(secret, path.read_bytes())
+
+
 def decode_fixture(payload):
     """Parse every field of the two-module, one-document, one-blob fixture."""
     stream = BytesIO(payload)

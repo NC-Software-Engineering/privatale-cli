@@ -25,8 +25,9 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = Path(os.environ.get("P3_TEST_BINARY", ROOT / "target/release/privatale"))
-BROKER = ROOT / "target/release/examples/p3-test-bus"
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+BINARY = Path(os.environ.get("P3_TEST_BINARY", TARGET / "release/privatale"))
+BROKER = TARGET / "release/examples/p3-test-bus"
 DAEMON = ROOT / ".tools/bin/oo7-daemon"
 if not DAEMON.is_file():
     raise SystemExit("Missing pinned isolated test provider: install oo7-daemon 0.7.1")
@@ -99,6 +100,8 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.Te
             run("unlock")
             if run("show", document).stdout != body:
                 raise AssertionError("isolated provider agent restart")
+            archive = base / "desktop.ptb"
+            run("backup", "create", "--out", str(archive))
             run("agent", "stop")
             agent_log.flush()
             assert code not in (base / "agent.log").read_bytes()
@@ -110,6 +113,11 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.Te
             diagnosis=json.loads(run("doctor").stdout)
             if diagnosis["keyStore"] != "E_SECRET_SERVICE" or not any("bus" in hint for hint in diagnosis["hints"]):
                 raise AssertionError("missing service readiness")
+            restore = ("--json", "--profile", "copy", "restore", str(archive), "--code-stdin")
+            failed = run(*restore, payload=code + b"\n", success=False)
+            assert b"E_SECRET_SERVICE" in failed.stderr.splitlines() and not failed.stdout
+            assert not (base / "app/copy").exists()
+
             # A fresh provider home has no original keyring item.
             empty_home = base / "empty-keyring"
             empty_home.mkdir(mode=0o700)
@@ -127,8 +135,19 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.Te
             run("profile", "verify-recovery", "--code-stdin", payload=code + b"\n")
             added = run("add", payload=b"synthetic after keyring loss").stdout.decode().strip()
             assert run("show", added).stdout == b"synthetic after keyring loss"
+            # Retry a desktop restore with the original code once the
+            # chosen provider is ready again.
+            copied = run(*restore, payload=code + b"\n")
+            assert json.loads(copied.stdout)["profile"] == "copy"
+            assert code not in copied.stdout + copied.stderr
+            assert not (base / "app/.restore-copy").exists()
+            assert not (base / "vault/.restore-copy").exists()
+            run("--profile", "copy", "unlock")
+            assert run("--profile", "copy", "show", document).stdout == body
+            run("--profile", "copy", "profile", "verify-recovery", "--code-stdin", payload=code + b"\n")
             run("agent", "stop")
         finally:
+            subprocess.run(args + ["--profile", "copy", "agent", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=5)
             subprocess.run(args + ["agent", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=5)
             for process in [agent, provider, broker]:
                 if process is not None and process.poll() is None:
@@ -138,4 +157,4 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.Te
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait(timeout=5)
-print("PASS: real isolated encrypted Secret Service set/get/relock/restart/no-fallback/code restore")
+print("PASS: real isolated encrypted Secret Service set/get/relock/restart/no-fallback/code restore and backup restore")

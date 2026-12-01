@@ -295,6 +295,9 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
             projection(&e).into_bytes()
         }
         4 => check_empty_backup(&input[1..]),
+        5 => privatale_core::format_v1::open(&[3; 32], &[1; 16], 2, &input[1..])
+            .map(|floor| floor.to_le_bytes().to_vec())
+            .unwrap_or_default(),
         _ => panic!("invalid synthetic test operation"),
     }
 }

@@ -23,7 +23,10 @@ use std::{
 };
 
 use privatale_core::{
-    backup_v1::{BackupSource, BackupStage, Blob, Document, Error, Manifest, decode, encode},
+    backup_v1::{
+        BackupSource, BackupStage, Blob, Document, Error, Manifest, RestoreStage, decode, encode,
+        restore,
+    },
     blob_v1,
     documents::{AttachmentSpec, Budget, Entry, FileKey, Replica},
     recovery_v1::{BackupWriterKeys, writer_keys},
@@ -82,7 +85,10 @@ impl Source {
     }
 
     fn journal() -> Self {
-        let body = b"synthetic attachment";
+        Self::journal_with_media(b"synthetic attachment")
+    }
+
+    fn journal_with_media(mut body: &[u8]) -> Self {
         let key = [11; 32];
         let mut entry = Entry::create(
             DOC_ID,
@@ -114,7 +120,11 @@ impl Source {
         };
         let mut media = blob_v1::Encoder::new(context, &key, body.len() as u64).unwrap();
         let mut ciphertext = media.header().to_vec();
-        ciphertext.extend(media.next(body).unwrap());
+        for _ in 0..blob_v1::sizes(body.len() as u64).unwrap().1 {
+            let (part, rest) = body.split_at(media.next_body_len().unwrap());
+            ciphertext.extend(media.next(part).unwrap());
+            body = rest;
+        }
         media.finish().unwrap();
         let mut source = Self::empty();
         source.manifest.documents.push(Document {
@@ -589,4 +599,242 @@ fn logical_backup_vector() {
     // Flip the same first ciphertext byte as the independent Python recipient.
     archive[HEADER_LEN + 1] ^= 1;
     assert!(matches!(rejected(&archive, &code), Error::Authentication));
+}
+
+#[test]
+fn verify_authenticates_outer_frames_and_semantically_checks_the_inventory() {
+    use privatale_core::backup_v1::verify;
+    fn check(source: &mut Source) -> Result<Manifest, Error> {
+        verify(archive(source).as_slice(), &CODE, budget(), |_, _| true)
+    }
+    let mut source = Source::journal();
+    assert_eq!(check(&mut source).unwrap(), source.manifest);
+    let bytes = archive(&mut source);
+    assert!(matches!(
+        verify(bytes.as_slice(), &[0; 32], budget(), |_, _| true),
+        Err(Error::Authentication)
+    ));
+    assert!(matches!(
+        verify(bytes.as_slice(), &CODE, budget(), |_, _| false),
+        Err(Error::InvalidDocument(DOC_ID))
+    ));
+    let mut damaged = bytes;
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        verify(damaged.as_slice(), &CODE, budget(), |_, _| true),
+        Err(Error::Authentication)
+    ));
+
+    source.snapshots[0][0] ^= 1;
+    assert!(matches!(
+        check(&mut source),
+        Err(Error::InvalidDocument(DOC_ID))
+    ));
+    source.snapshots[0][0] ^= 1;
+    source.manifest.documents[0].epoch += 1;
+    assert!(matches!(
+        check(&mut source),
+        Err(Error::InvalidDocument(DOC_ID))
+    ));
+
+    let mut source = Source::journal();
+    *source.ciphertext.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        check(&mut source),
+        Err(Error::InvalidBlob(BLOB_ID))
+    ));
+    *source.ciphertext.last_mut().unwrap() ^= 1;
+    source.manifest.owner = [2; 16];
+    assert!(matches!(
+        check(&mut source),
+        Err(Error::InvalidBlob(BLOB_ID))
+    ));
+
+    // The outer AEAD and inner AEAD are both valid; plaintext is one byte
+    // shorter than the snapshot declares, but has the same padded wire size.
+    let mut source = Source::journal();
+    let context = blob_v1::Context::Media {
+        owner_id: OWNER,
+        doc_id: DOC_ID,
+        blob_id: BLOB_ID,
+        format_version: 1,
+    };
+    let body = b"synthetic attachmen";
+    let mut encoder = blob_v1::Encoder::new(context, &[11; 32], body.len() as u64).unwrap();
+    source.ciphertext = encoder.header().to_vec();
+    source.ciphertext.extend(encoder.next(body).unwrap());
+    encoder.finish().unwrap();
+    assert!(matches!(
+        check(&mut source),
+        Err(Error::InvalidBlob(BLOB_ID))
+    ));
+
+    // A valid omission is explicit; absence from the table or an extra
+    // manifest-only omission is an inconsistency in the authenticated archive.
+    source.manifest.blobs[0].size = None;
+    assert_eq!(check(&mut source).unwrap(), source.manifest);
+    source.manifest.blobs.clear();
+    assert!(matches!(
+        check(&mut source),
+        Err(Error::InvalidBlob(BLOB_ID))
+    ));
+    let mut source = Source::journal();
+    let orphan = [99; 16];
+    source.manifest.blobs.push(Blob {
+        module: "journal".into(),
+        doc_id: DOC_ID,
+        id: orphan,
+        size: None,
+    });
+    assert!(matches!(check(&mut source), Err(Error::InvalidBlob(id)) if id == orphan));
+}
+
+#[test]
+fn verify_accepts_shared_attachment_bytes_only_with_consistent_metadata() {
+    fn with_alias(size: u64, key: [u8; 32]) -> Source {
+        let mut source = Source::journal();
+        let packet = privatale_core::documents::Packet {
+            doc_id: DOC_ID,
+            epoch: EPOCH,
+            bytes: source.snapshots.pop().unwrap(),
+        };
+        let mut entry = Entry::from_snapshot(&packet, actor(), budget()).unwrap();
+        entry
+            .add_attachment(&AttachmentSpec {
+                id: [9; 16],
+                blob_id: BLOB_ID,
+                mime: "text/plain".into(),
+                size,
+                created_at: 102,
+                caption: String::new(),
+                file_key: FileKey::new(key),
+            })
+            .unwrap();
+        let snapshot = entry.snapshot().unwrap().bytes;
+        source.manifest.documents[0].size = snapshot.len() as u64;
+        source.snapshots.push(snapshot);
+        source
+    }
+    let size = b"synthetic attachment".len() as u64;
+    for (alias_size, key, valid) in [
+        (size, [11; 32], true),
+        (size + 1, [11; 32], false),
+        (size, [12; 32], false),
+    ] {
+        let wire = archive(&mut with_alias(alias_size, key));
+        let result =
+            privatale_core::backup_v1::verify(wire.as_slice(), &CODE, budget(), |_, _| true);
+        if valid {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(Error::InvalidBlob(BLOB_ID))));
+        }
+    }
+}
+
+#[test]
+fn verify_distinguishes_inner_and_outer_damage_in_a_later_record() {
+    use privatale_core::backup_v1::verify;
+    let mut source = Source::journal_with_media(&vec![42; 3 * blob_v1::CHUNK]);
+    let mut bytes = archive(&mut source);
+    assert_eq!(
+        verify(bytes.as_slice(), &CODE, budget(), |_, _| true).unwrap(),
+        source.manifest
+    );
+    // Damage the second physical record, after the manifest and document.
+    bytes[HEADER_LEN + 2 * RECORD_LEN - 1] ^= 1;
+    assert!(matches!(
+        verify(bytes.as_slice(), &CODE, budget(), |_, _| true),
+        Err(Error::Authentication)
+    ));
+    // Re-seal a damaged final inner record with an authentic outer stream.
+    *source.ciphertext.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        verify(archive(&mut source).as_slice(), &CODE, budget(), |_, _| {
+            true
+        }),
+        Err(Error::InvalidBlob(BLOB_ID))
+    ));
+}
+
+#[test]
+fn semantic_restore_commits_only_after_authentication_and_preserves_omissions() {
+    struct Restore<'a> {
+        published: &'a Cell<bool>,
+        documents: usize,
+        ciphertext: Option<Vec<u8>>,
+    }
+
+    impl RestoreStage for Restore<'_> {
+        type Output = (Manifest, Option<Vec<u8>>);
+        type BlobWriter = Vec<u8>;
+
+        fn document(&mut self, doc: &Document, entry: &Entry) -> Result<(), Error> {
+            assert_eq!(doc.id, DOC_ID);
+            assert_eq!(entry.epoch(), EPOCH);
+            assert_eq!(entry.markdown(), "a synthetic journal");
+            assert_eq!(entry.attachments().unwrap().len(), 1);
+            self.documents += 1;
+            Ok(())
+        }
+
+        fn open_blob(&mut self, blob: &Blob) -> Result<Vec<u8>, Error> {
+            assert_eq!(blob.id, BLOB_ID);
+            Ok(Vec::new())
+        }
+
+        fn finish_blob(&mut self, _: &Blob, writer: Vec<u8>) -> Result<(), Error> {
+            assert!(self.ciphertext.replace(writer).is_none());
+            Ok(())
+        }
+
+        fn commit(self, manifest: Manifest) -> Result<Self::Output, Error> {
+            assert_eq!(self.documents, 1);
+            self.published.set(true);
+            Ok((manifest, self.ciphertext))
+        }
+    }
+
+    let published = Cell::new(false);
+    let process = |bytes: &[u8]| {
+        published.set(false);
+        restore(
+            bytes,
+            &CODE,
+            budget(),
+            |_, _| true,
+            |manifest| {
+                assert_eq!(manifest.owner, OWNER);
+                Ok(Restore {
+                    published: &published,
+                    documents: 0,
+                    ciphertext: None,
+                })
+            },
+        )
+    };
+
+    let mut source = Source::journal_with_media(&vec![42; 3 * blob_v1::CHUNK]);
+    let mut bytes = archive(&mut source);
+    let (manifest, ciphertext) = process(&bytes).unwrap();
+    assert_eq!(manifest, source.manifest);
+    assert_eq!(ciphertext.as_deref(), Some(source.ciphertext.as_slice()));
+    assert!(published.get());
+
+    *bytes.last_mut().unwrap() ^= 1;
+    assert!(matches!(process(&bytes), Err(Error::Authentication)));
+    assert!(!published.get());
+
+    *source.ciphertext.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        process(&archive(&mut source)),
+        Err(Error::InvalidBlob(BLOB_ID))
+    ));
+    assert!(!published.get());
+
+    source.manifest.blobs[0].size = None;
+    let (manifest, ciphertext) = process(&archive(&mut source)).unwrap();
+    assert_eq!(manifest, source.manifest);
+    assert!(ciphertext.is_none());
+    assert!(published.get());
 }

@@ -238,7 +238,7 @@ impl<'a> Ring<'a> {
             return Ok(None);
         }
         let Some(stream) = self.stream.filter(|id| id != &c.owner_id) else {
-            return Ok(None);
+            return Ok(Some(crate::stream_v1::JOURNAL_CODEC));
         };
         let key = self.get(1)?;
         Ok(crate::stream_v1::codecs().find_map(|(label, codec)| {
@@ -421,7 +421,7 @@ mod typed_read_tests {
         }
         let main = Ring::new(&rotated, 2, &older).in_stream(owner);
         assert_eq!(
-            main.open(&context, &main.seal(&context, supported).unwrap()),
+            main.open(&context, &seal_item(&rotated, &context, supported).unwrap()),
             Err(Error::UnsupportedBody)
         );
         let mut corrupted = ring.seal(&context, supported).unwrap();

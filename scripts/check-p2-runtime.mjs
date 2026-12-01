@@ -73,3 +73,13 @@ for (const runtime of [native, wasm]) {
  assert.equal(check(backup.subarray(0, backup.length-1)).length, 0);
 }
 console.log('PASS: native and WASM authenticate the independent PTB1 fixture and reject damaged archives');
+
+const accountFormat = command('python3', ['tests/oracles/account_format_record.py']);
+for (const runtime of [native, wasm]) {
+ const check = record => runtime(Buffer.concat([Buffer.from([5]), record]));
+ assert.deepEqual(check(accountFormat), Buffer.from([1, 2, 0, 0]));
+ const corrupt = Buffer.from(accountFormat);
+ corrupt[24] ^= 1;
+ assert.equal(check(corrupt).length, 0);
+}
+console.log('PASS: native and WASM authenticate the independent account format record');

@@ -256,6 +256,19 @@ fn existing_media_file(path: &Path) -> Result<Option<File>> {
     }
 }
 
+fn restore_omission_tag(
+    amk: &[u8; 32],
+    stream: [u8; 16],
+    doc: DocumentId,
+    blob: [u8; 16],
+) -> Zeroizing<[u8; 32]> {
+    let mut ids = [0; 48];
+    ids[..16].copy_from_slice(&stream);
+    ids[16..32].copy_from_slice(&doc);
+    ids[32..].copy_from_slice(&blob);
+    privatale_core::amk_v1::hkdf_key(amk, Some(&ids), b"privatale/restore/v1/omitted-media")
+}
+
 impl Media {
     /// `<profile root>/media`, created owner-only.
     pub fn open(root: &Path) -> Result<Self> {
@@ -280,6 +293,49 @@ impl Media {
     /// Whether the complete stream is stored here.
     pub fn has(&self, doc: DocumentId, blob: [u8; 16]) -> bool {
         fs::symlink_metadata(self.path(doc, blob, "")).is_ok_and(|m| m.is_file())
+    }
+
+    /// Keep a local proof that the authenticated archive explicitly omitted
+    /// this attachment. Account linking uses it only for genuine absence.
+    pub fn record_restore_omission(
+        &self,
+        amk: &[u8; 32],
+        stream: [u8; 16],
+        doc: DocumentId,
+        blob: [u8; 16],
+    ) -> Result<()> {
+        secure::directory(&self.doc_dir(doc))?;
+        secure::create(
+            &self.path(doc, blob, "omitted"),
+            &*restore_omission_tag(amk, stream, doc, blob),
+        )
+    }
+
+    pub fn declared_restore_omission(
+        &self,
+        amk: &[u8; 32],
+        stream: [u8; 16],
+        doc: DocumentId,
+        blob: [u8; 16],
+    ) -> Result<bool> {
+        let dir = self.doc_dir(doc);
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err("E_MEDIA"),
+            Ok(_) => secure::existing_directory(&dir)?,
+        };
+        let Some(mut proof) = existing_media_file(&self.path(doc, blob, "omitted"))? else {
+            return Ok(false);
+        };
+        if proof.metadata().safe("E_MEDIA")?.len() != 32 {
+            return Err("E_MEDIA");
+        }
+        let mut bytes = [0; 32];
+        proof.read_exact(&mut bytes).safe("E_MEDIA")?;
+        if bytes != *restore_omission_tag(amk, stream, doc, blob) {
+            return Err("E_MEDIA");
+        }
+        Ok(self.open_backup_blob(doc, blob)?.is_none())
     }
 
     /// Open only the completed local ciphertext for a logical backup. Only
@@ -556,7 +612,7 @@ impl Media {
 
     /// Forget a sealed stream that no record references (failed attach).
     pub fn discard(&self, doc: DocumentId, blob: [u8; 16]) {
-        for ext in ["up", "", "new", "part"] {
+        for ext in ["up", "", "new", "part", "omitted"] {
             let _ = fs::remove_file(self.path(doc, blob, ext));
         }
     }
@@ -763,6 +819,15 @@ impl Media {
             }
         }
         Ok(out)
+    }
+
+    /// Only for a locally retired document that has never been synchronized.
+    pub fn discard_retired_local(&self, doc: DocumentId) -> Result<()> {
+        match fs::remove_dir_all(self.doc_dir(doc)) {
+            Ok(()) => sync_dir(&self.dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("E_MEDIA"),
+        }
     }
 
     /// Delete on the server every blob of a purged record known here, then

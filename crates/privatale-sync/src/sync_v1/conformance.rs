@@ -244,6 +244,7 @@ pub fn run_each<H: Harness>(h: &mut H, mut report: impl FnMut(&'static str, &Out
     run!(
         roundtrip_preserves_aad_fields,
         account_is_the_session_owner,
+        account_format_cas,
         push_is_idempotent_by_item_id,
         backlog_pages_by_limit,
         batch_and_request_limits,
@@ -324,6 +325,46 @@ fn account_is_the_session_owner<H: Harness>(h: &mut H) -> Outcome {
     );
     ensure!(oa == ob, "two sessions of one owner disagree");
     ensure!(oa != oc && oa != [0; 16], "owners not distinct");
+    Ok(())
+}
+
+fn account_format_cas<H: Harness>(h: &mut H) -> Outcome {
+    use super::wire::FormatRecord;
+    let mut a = device(h, 0);
+    let mut b = device(h, 0);
+    let mut other = device(h, 1);
+    let error = |e: SyncError| format!("{e:?}");
+    let start = a.account_format().map_err(error)?;
+    ensure!(
+        start.record.is_none() && start.revision == 0,
+        "legacy floor"
+    );
+    b.select_stream(Some([3; 16]));
+    let first = b.account_format().map_err(error)?;
+    let record = FormatRecord {
+        key_version: 1,
+        ciphertext: b64_encode(&[8; privatale_core::format_v1::RECORD_BYTES]),
+    };
+    a.compare_set_format(start.revision, record.clone())
+        .map_err(error)?;
+    ensure!(
+        b.compare_set_format(first.revision, record.clone()) == Err(SyncError::Conflict),
+        "stale CAS accepted"
+    );
+    let winner = b.account_format().map_err(error)?;
+    ensure!(
+        winner.revision == 1 && winner.record == Some(record.clone()),
+        "wrong winner"
+    );
+    ensure!(
+        other.account_format().map_err(error)?.record.is_none(),
+        "cross-owner format"
+    );
+    a.revoke(b.device()).map_err(error)?;
+    ensure!(
+        b.compare_set_format(1, record) == Err(SyncError::DeviceRevoked),
+        "revoked writer"
+    );
     Ok(())
 }
 

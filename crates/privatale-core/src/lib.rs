@@ -24,6 +24,7 @@ pub mod blob_v1;
 #[cfg(feature = "documents")]
 pub mod documents;
 pub mod envelope;
+pub mod format_v1;
 pub mod framing;
 pub mod keys;
 #[cfg(target_os = "linux")]

@@ -264,6 +264,59 @@ pub fn client(
     ))
 }
 
+fn format_error(e: privatale_sync::account_format::Error) -> &'static str {
+    match e {
+        privatale_sync::account_format::Error::Transport(SyncError::NotFound) => {
+            "E_FORMAT_ENDPOINT"
+        }
+        privatale_sync::account_format::Error::Transport(e) => sync_error(e),
+        privatale_sync::account_format::Error::Invalid => "E_FORMAT_RECORD",
+    }
+}
+/// Refresh the authenticated floor and durably retain it before permitting writes.
+pub(crate) fn check_format(
+    p: &Paths,
+    c: &Config,
+    k: &Keys,
+    account: &Account,
+    publish: u32,
+) -> Result<()> {
+    let mut remote = client(
+        &account.server,
+        &account.ca_pem,
+        &account.token,
+        c.device,
+        c.owner,
+    )?;
+    check_format_on(p, c, k, &mut remote, &mut account.ring(), publish)
+}
+pub(crate) fn check_format_on<E: Exchange>(
+    p: &Paths,
+    c: &Config,
+    k: &Keys,
+    remote: &mut Client<E>,
+    ring: &mut Ring,
+    publish: u32,
+) -> Result<()> {
+    let known = crate::profile::format_floor(p, c, k)?;
+    let found =
+        privatale_sync::account_format::reconcile(remote, &c.owner, k.amk(), ring, known, publish)
+            .map_err(format_error);
+    // A lower, missing or unverifiable observation cannot undo a known fence.
+    let minimum = match found {
+        Ok(v) => v,
+        Err("E_FORMAT_ENDPOINT") if known > 0 => {
+            privatale_sync::account_format::writable(known)?;
+            return Err("E_FORMAT_RECORD");
+        }
+        Err(e) => {
+            privatale_sync::account_format::writable(known)?;
+            return Err(e);
+        }
+    };
+    crate::profile::remember_floor(p, c, k, minimum)?;
+    privatale_sync::account_format::writable(minimum)
+}
 pub fn sync_error(e: SyncError) -> &'static str {
     match e {
         SyncError::Unauthenticated => "E_SYNC_AUTH",
@@ -471,6 +524,10 @@ pub fn join(
         }
         envelopes = remote.envelopes(ring.max() + 1).map_err(sync_error)?;
     }
+    let floor =
+        privatale_sync::account_format::reconcile(&mut remote, &owner, &amk, &mut ring, 0, 0)
+            .map_err(format_error)?;
+    privatale_sync::account_format::writable(floor)?;
     let keys = crate::profile::create(
         p,
         headless,
@@ -497,6 +554,7 @@ pub fn join(
         device_key_registered: false,
         recovery_public: Some(recovery_public(&secret, owner, envelope_id)?),
     };
+    crate::profile::remember_floor(p, &c, &keys, floor)?;
     save(p, &c, &keys, &a)?;
     // §6.2: the joined versions are saved; declare them (best effort).
     let _ = remote.declare_held(ring.max());
@@ -655,11 +713,13 @@ pub fn rotate<E: Exchange>(
         ring.changed = false;
         let _ = client.declare_held(ring.max());
     }
-    r.map_err(|e| match e {
+    let rotation = r.map_err(|e| match e {
         keyring::KeyError::Sync(e) => sync_error(e),
         keyring::KeyError::Missing => "E_KEY_MISSING",
         keyring::KeyError::Crypto => "E_KEY_WRAP",
-    })
+    })?;
+    check_format_on(p, c, k, client, ring, 0)?;
+    Ok(rotation)
 }
 
 #[cfg(test)]

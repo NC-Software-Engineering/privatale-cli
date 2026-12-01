@@ -38,16 +38,38 @@ if ! command -v cargo >/dev/null && [[ -x ${HOME:-}/.cargo/bin/cargo ]]; then
 fi
 binary=privatale
 if [[ ${1:-} == --privatecon ]]; then binary=privatecon; fi
+target=${CARGO_TARGET_DIR:-"$repo/target"}
 profile=debug
 build_flags=()
-if [[ ${1:-} == --link-modules || ${1:-} == --finance || ${1:-} == --finance-bench || ${1:-} == --contacts || ${1:-} == --contact-links || ${1:-} == --privatecon || ${1:-} == --integration || ${1:-} == --schedule || ${1:-} == --throttle || ${1:-} == --doctor || ${1:-} == --memlock || ${1:-} == --search ]]; then
+if [[ ${1:-} == --calendar || ${1:-} == --format-gate || ${1:-} == --backup || ${1:-} == --link-modules || ${1:-} == --finance || ${1:-} == --finance-bench || ${1:-} == --contacts || ${1:-} == --contact-links || ${1:-} == --privatecon || ${1:-} == --integration || ${1:-} == --schedule || ${1:-} == --throttle || ${1:-} == --doctor || ${1:-} == --memlock || ${1:-} == --search ]]; then
     profile=release
     build_flags+=(--release)
 fi
-if ! { "$cargo" build "${build_flags[@]}" --locked --target-dir "$repo/target" -p privatale-cli --bin "$binary" &&
-       "$cargo" build "${build_flags[@]}" --locked --target-dir "$repo/target" -p privatale-sync --example b32-memory-server; } >/dev/null 2>&1; then
+examples=(--example b32-memory-server)
+if [[ ${1:-} == --format-gate ]]; then examples+=(--example b32-format-record); fi
+if ! { "$cargo" build "${build_flags[@]}" --locked --target-dir "$target" -p privatale-cli --bin "$binary" &&
+       "$cargo" build "${build_flags[@]}" --locked --target-dir "$target" -p privatale-sync "${examples[@]}"; } >/dev/null 2>&1; then
     echo 'FAIL: could not build the host CLI and MemoryServer example' >&2
     exit 1
 fi
-exec python3 -I scripts/check-b32-host.py "$repo/target/$profile/$binary" \
-    "$repo/target/$profile/examples/b32-memory-server" "$@"
+if [[ ${1:-} == --backup ]]; then
+    "$cargo" build "${build_flags[@]}" --locked --offline --target-dir "$target" -p privatale-cli --example b32-legacy-pair
+fi
+target=$(cd -- "$target" && pwd)
+if [[ ${1:-} == --format-gate && -z ${PRIVATALE_TEST_FORMAT_ZERO_CLI:-} ]]; then
+    # Compile a synthetic old-capability reader from this exact source tree.
+    # Its binary and Cargo fingerprints are isolated from the real client.
+    fixture=$(mktemp -d "$target/format-zero.XXXXXX")
+    trap 'rm -rf -- "$fixture"' EXIT
+    mkdir "$fixture/source"
+    cp -R Cargo.toml Cargo.lock rust-toolchain.toml .cargo crates "$fixture/source/"
+    ln -s "$repo/vendor" "$fixture/source/vendor"
+    source_file="$fixture/source/crates/privatale-core/src/format_v1.rs"
+    sed -i 's/^pub const SUPPORTED: u32 = JOURNAL_DATES;$/pub const SUPPORTED: u32 = 0;/' "$source_file"
+    grep -qx 'pub const SUPPORTED: u32 = 0;' "$source_file"
+    "$cargo" build --manifest-path "$fixture/source/Cargo.toml" --locked --offline --release \
+        --target-dir "$fixture/build" -p privatale-cli --bin privatale
+    export PRIVATALE_TEST_FORMAT_ZERO_CLI="$fixture/build/release/privatale"
+fi
+python3 -I scripts/check-b32-host.py "$target/$profile/$binary" \
+    "$target/$profile/examples/b32-memory-server" "$@"

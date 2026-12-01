@@ -94,6 +94,11 @@ fn balance(store: &SyncStore, account: &str) -> Result<Value> {
 
 pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Result<Reply> {
     let cmd: Command = serde_json::from_str(&r.body).safe("E_USAGE")?;
+    if let Some(reason) = a.format_block
+        && !matches!(cmd, Command::List(_) | Command::Show { .. })
+    {
+        return Err(reason);
+    }
     if matches!(cmd, Command::Enable) {
         rebuild::enable(FINANCE, p, c, a)?;
         return Ok(Reply::success(json!({"enabled":true}).to_string()));
@@ -109,7 +114,8 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
         }
         Command::Show { id } => show(&store, &id)?,
         Command::List(query) => {
-            let mut page: Value = serde_json::from_str(&query.page(&store)?).safe("E_PROTOCOL")?;
+            let mut page: Value =
+                serde_json::from_str(&query.module_page(&store)?).safe("E_PROTOCOL")?;
             for row in page["items"].as_array_mut().ok_or("E_PROTOCOL")? {
                 row["needsReview"] =
                     show(&store, row["id"].as_str().ok_or("E_PROTOCOL")?)?["needsReview"].clone();
@@ -188,6 +194,9 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                 parents: Default::default(),
                 value: header.normalized(&value)?,
             };
+            if !privatale_core::documents::valid_date(&r.date) {
+                return Err("E_DOCUMENT");
+            }
             let mut entry = Entry::create(
                 id,
                 1,

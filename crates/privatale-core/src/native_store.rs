@@ -38,7 +38,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 pub mod local_profile;
+mod migration;
 mod sync;
+pub use migration::{discard_migration_backup, migration_backup_version};
 pub use sync::*;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,6 +54,8 @@ pub enum Error {
     ReleaseInProgress,
     RestoreRequired,
     InvalidSchema,
+    /// A pre-migration copy could not be verified, published or removed.
+    MigrationBackup,
     StaleRevision,
     CursorRewind,
     WrongEpoch,
@@ -93,6 +97,7 @@ pub struct Store {
     budget: Budget,
     /// No account: a commit queues nothing ([`SyncStore::keep_local`]).
     local: bool,
+    migration_expiry: Option<migration::Expiry>,
 }
 
 /// No main database key/AMK is accepted by this read-only transport view.
@@ -101,6 +106,7 @@ pub struct LockedMailbox {
     owner: [u8; 16],
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct Identity {
     owner: [u8; 16],
     device: [u8; 16],
@@ -126,6 +132,17 @@ impl Store {
         device: [u8; 16],
         marker: [u8; 32],
         budget: Budget,
+    ) -> Result<Self, Error> {
+        Self::create_with(dir, owner, device, marker, budget, |dir| keyed(dir, key))
+    }
+
+    fn create_with(
+        dir: &Path,
+        owner: [u8; 16],
+        device: [u8; 16],
+        marker: [u8; 32],
+        budget: Budget,
+        connect: impl FnOnce(&Path) -> Result<Connection, Error>,
     ) -> Result<Self, Error> {
         valid_identity(owner, device, marker)?;
         let peer = new_peer(0)?;
@@ -153,7 +170,7 @@ impl Store {
                 .open(dir.join(name))
                 .map_err(|_| Error::Io)?;
         }
-        let mut db = keyed(dir, key)?;
+        let mut db = connect(dir)?;
         if db
             .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
                 r.get::<_, i64>(0)
@@ -212,6 +229,7 @@ impl Store {
             },
             budget,
             local: false,
+            migration_expiry: None,
         })
     }
 
@@ -223,8 +241,23 @@ impl Store {
         marker: [u8; 32],
         budget: Budget,
     ) -> Result<Self, Error> {
+        let mut store = Self::open_for_profile(dir, key, owner, device, marker, budget)?;
+        store.finish_profile_open()?;
+        Ok(store)
+    }
+
+    /// Validate and open this pair. Finish the open only after the embedding
+    /// profile has passed its own higher-level validation.
+    pub fn open_for_profile(
+        dir: &Path,
+        key: &[u8; 32],
+        owner: [u8; 16],
+        device: [u8; 16],
+        marker: [u8; 32],
+        budget: Budget,
+    ) -> Result<Self, Error> {
         valid_identity(owner, device, marker)?;
-        let db = keyed(dir, key)?;
+        let mut db = keyed(dir, key)?;
         let identity = identity(&db)?;
         if identity.owner != owner {
             return Err(Error::WrongOwner);
@@ -236,6 +269,7 @@ impl Store {
         check_mailbox(&db, "mailbox", owner)?;
         check_versions(&db)?;
         check_pair(&db, identity.pair_id)?;
+        let migration_expiry = migration::on_open(&mut db, dir, key, &identity)?;
         Ok(Self {
             db,
             owner,
@@ -245,7 +279,18 @@ impl Store {
             },
             budget,
             local: false,
+            migration_expiry,
         })
+    }
+
+    /// Expire a previous migration copy after the profile has opened.
+    /// Successful migration itself does not schedule its fresh copy for removal.
+    pub fn finish_profile_open(&mut self) -> Result<(), Error> {
+        if let Some(expiry) = self.migration_expiry.as_ref() {
+            migration::finish_open(&mut self.db, expiry)?;
+            self.migration_expiry = None;
+        }
+        Ok(())
     }
 
     /// Explicit recovery after a clone/restore signal. The caller must persist
@@ -273,6 +318,7 @@ impl Store {
         check_mailbox(&db, "mailbox", owner)?;
         check_versions(&db)?;
         check_pair(&db, old.pair_id)?;
+        let _ = migration::on_open(&mut db, dir, key, &old)?;
         let peer = new_peer(old.peer)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -307,6 +353,7 @@ impl Store {
             },
             budget,
             local: false,
+            migration_expiry: None,
         })
     }
 
@@ -500,6 +547,7 @@ impl Store {
             ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch,snapshot=excluded.snapshot,revision=excluded.revision",
             params![entry.id().as_slice(), entry.epoch().to_be_bytes().as_slice(), snapshot.bytes,
                 revision.to_be_bytes().as_slice()]).map_err(|_| Error::Database)?;
+        sync::project_date(&tx, entry)?;
         stage(Stage::State);
         // sync-v1 §5.7: while a forget request waits, the change stays local;
         // the epoch made after the next pull carries its result.
@@ -670,13 +718,20 @@ fn check_paths(dir: &Path) -> Result<(), Error> {
     }
     Ok(())
 }
-fn keyed(dir: &Path, key: &[u8; 32]) -> Result<Connection, Error> {
+fn open_state(dir: &Path) -> Result<Connection, Error> {
     check_paths(dir)?;
-    let db = Connection::open_with_flags(
+    Connection::open_with_flags(
         dir.join("state.db"),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
-    .map_err(|_| Error::Database)?;
+    .map_err(|_| Error::Database)
+}
+fn keyed(dir: &Path, key: &[u8; 32]) -> Result<Connection, Error> {
+    let db = open_state(dir)?;
+    set_key(&db, key)?;
+    Ok(db)
+}
+fn set_key(db: &Connection, key: &[u8; 32]) -> Result<(), Error> {
     let mut literal = Zeroizing::new(String::from("x'"));
     for byte in key {
         use std::fmt::Write;
@@ -685,6 +740,9 @@ fn keyed(dir: &Path, key: &[u8; 32]) -> Result<Connection, Error> {
     literal.push('\'');
     db.pragma_update(None, "key", literal.as_str())
         .map_err(|_| Error::Database)?;
+    configure_state(db)
+}
+fn configure_state(db: &Connection) -> Result<(), Error> {
     db.execute_batch(
         "PRAGMA cipher_memory_security=ON; PRAGMA temp_store=MEMORY;
         PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON;",
@@ -696,8 +754,7 @@ fn keyed(dir: &Path, key: &[u8; 32]) -> Result<Connection, Error> {
     })
     .map_err(|_| Error::Database)?;
     db.busy_timeout(std::time::Duration::from_secs(2))
-        .map_err(|_| Error::Database)?;
-    Ok(db)
+        .map_err(|_| Error::Database)
 }
 fn attach(db: &Connection, dir: &Path) -> Result<(), Error> {
     let path = dir.join("mailbox.db");
@@ -729,7 +786,7 @@ fn attach(db: &Connection, dir: &Path) -> Result<(), Error> {
 /// "everything up to here is applied" and could make the server delete an
 /// item this device has only stored. That build refuses 2.
 fn known_schema(version: i64) -> bool {
-    (1..=2).contains(&version)
+    (1..=4).contains(&version)
 }
 fn schema_version(db: &Connection, schema: &str) -> Result<i64, Error> {
     // schema is an internal constant, never a caller-controlled SQL identifier.
@@ -925,7 +982,9 @@ mod tests {
             .map(|item| Packet {
                 doc_id: ID,
                 epoch: 1,
-                bytes: sync_item_v1::open(&AMK, &item.context, &item.ciphertext).unwrap(),
+                bytes: sync::Ring::new(&AMK, 1, &Default::default())
+                    .open(&item.context, &item.ciphertext)
+                    .unwrap(),
             })
             .collect();
         for _ in 0..3 {
@@ -1198,7 +1257,7 @@ mod tests {
         store.commit(&doc, None, &AMK, 1, 1).unwrap();
         drop(store);
         LockedMailbox::open(&b.db(), OWNER).unwrap();
-        raise(3);
+        raise(5);
         assert!(matches!(
             Store::open(&b.db(), &DB_KEY, OWNER, DEVICE, MARKER, budget()),
             Err(Error::InvalidSchema)

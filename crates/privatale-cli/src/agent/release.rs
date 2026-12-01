@@ -16,7 +16,9 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Receipt and physical cleanup under the unlocked profile's single-writer lease.
 use super::*;
-use privatale_core::native_store::VerifiedRelease;
+use privatale_core::native_store::{
+    VerifiedRelease, discard_migration_backup, migration_backup_version,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
@@ -52,6 +54,29 @@ fn sync_dir(dir: &std::path::Path) -> Result<()> {
 }
 
 impl Module<'_> {
+    /// Modules open lazily after unlock. Only consider existing migration
+    /// copies here, so ordinary unlock never opens a new module.
+    pub fn finish_profile_open(&self) -> Result<()> {
+        if !self.dir.try_exists().safe("E_PATH")? {
+            return Ok(());
+        }
+        let dir = privatale_sync::secure::existing_directory(self.dir)?;
+        if migration_backup_version(&dir)
+            .safe("E_MIGRATION_BACKUP")?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let store =
+            Store::open_for_profile(&dir, self.key, self.owner, self.device, self.marker, BUDGET)
+                .map_err(|error| profile::store_error(error, "E_STORE"))?;
+        store.protect_memory().safe("E_MEMORY")?;
+        SyncStore::for_stream(store, self.stream)
+            .safe("E_STORE")?
+            .finish_profile_open()
+            .map_err(|error| profile::store_error(error, "E_STORE"))
+    }
+
     fn verify(&self) -> Result<ReleaseRecovery> {
         privatale_sync::secure::directory(self.dir)?;
         recover_module_release(
@@ -131,7 +156,8 @@ impl Module<'_> {
             .verify_cleanup_files(dir, self.key)
             .safe("E_RELEASE_RECOVERY")?;
         let media = dir.join("media");
-        if media.try_exists().safe("E_PATH")? {
+        let media_present = media.try_exists().safe("E_PATH")?;
+        if media_present {
             let present = crate::media::Media::open(dir)?
                 .release_manifest()?
                 .ok_or("E_RELEASE_RECOVERY")?;
@@ -147,6 +173,10 @@ impl Module<'_> {
                     return Err("E_RELEASE_RECOVERY");
                 }
             }
+        }
+        discard_migration_backup(dir)
+            .map_err(|error| profile::store_error(error, "E_RELEASE_RECOVERY"))?;
+        if media_present {
             fs::remove_dir_all(&media).safe("E_RELEASE_RECOVERY")?;
         }
         sync_dir(dir)?;
@@ -169,7 +199,9 @@ fn validate_root(dir: &std::path::Path) -> Result<()> {
         let ty = child.file_type().safe("E_RELEASE_RECOVERY")?;
         match child.file_name().to_str() {
             Some("state.db" | "mailbox.db") if ty.is_file() => (),
-            Some("media") if ty.is_dir() => (),
+            Some(
+                "media" | ".pre-migration" | ".pre-migration.pending" | ".pre-migration.discarding",
+            ) if ty.is_dir() => (),
             _ => return Err("E_RELEASE_RECOVERY"),
         }
     }
@@ -209,6 +241,7 @@ pub(super) fn group(
             Ok(Some(status)) => serde_json::json!({"status":status}),
             Ok(None) if selected.is_empty() => continue,
             Ok(None) => serde_json::json!({"status":"skipped","reason":"not_disabled_here"}),
+            Err(reason) if a.format_block.is_some() => return Err(reason),
             Err(reason)
                 if listing
                     && !matches!(
@@ -263,6 +296,7 @@ fn group_member(
     let mut store = match module_store(p, c, a, label, false) {
         Err("E_NOT_FOUND" | "E_MODULE_RELEASED") => return Ok(None),
         Err("E_RELEASE_IN_PROGRESS") if execute => {
+            refresh_format(p, c, a)?;
             return match finish_module(label, p, c, &a.keys, &mut a.store)? {
                 Outcome::Released => Ok(Some("released")),
                 _ => Err("E_RELEASE_PENDING"),
@@ -292,6 +326,7 @@ fn group_member(
     if !execute {
         return Ok(Some("ready"));
     }
+    refresh_format(p, c, a)?;
     let mut account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
     if account.pending_recovery.is_some() {
         return Err("E_NOT_CONFIRMED");
@@ -333,6 +368,7 @@ fn group_member(
     round.map_err(|e| match e {
         crate::sync_engine::Failure::Sync(e) => crate::account::sync_error(e),
         crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
+        crate::sync_engine::Failure::MigrationBackup => "E_MIGRATION_BACKUP",
         _ => "E_MODULE_SYNC",
     })?;
     crate::sync_engine::begin_release(
@@ -439,6 +475,12 @@ mod tests {
         for name in ["state.db", "mailbox.db"] {
             fs::copy(dir.join(name), backup.join(name)).unwrap();
         }
+        let retained = dir.join(".pre-migration");
+        privatale_sync::secure::directory(&retained).unwrap();
+        for name in ["state.db", "mailbox.db"] {
+            fs::copy(backup.join(name), retained.join(name)).unwrap();
+        }
+        privatale_sync::secure::replace(&retained.join("version"), b"1\n").unwrap();
         let digest = media.release_inventory().unwrap().unwrap();
         assert!(
             store
@@ -468,6 +510,7 @@ mod tests {
         assert_eq!(module(&live).finish(&mut main, |_| {}), Err("E_STORE"));
         reader.execute_batch("ROLLBACK").unwrap();
         assert!(main.release_receipt(STREAM).unwrap().is_none());
+        assert!(live.join(".pre-migration/state.db").is_file());
         assert!(matches!(
             module(&live).verify(),
             Ok(ReleaseRecovery::Confirmed(_))

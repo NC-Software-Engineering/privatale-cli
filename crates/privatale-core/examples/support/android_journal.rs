@@ -117,7 +117,7 @@ fn journal(root: &Path, amk: &[u8; 32], create: bool) -> Result<bool, Code> {
         let mut found = 0;
         let mut after = None;
         loop {
-            let page = store.offline_document_page(after).map_err(|_| "E_STATE")?;
+            let page = store.journal_page(after).map_err(|_| "E_STATE")?;
             if page.is_empty() {
                 break;
             }

@@ -24,6 +24,8 @@ use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, VersionVector};
 use std::collections::BTreeMap;
 
 mod attachments;
+pub mod dates;
+pub use dates::valid_date;
 mod epochs;
 mod hlc;
 mod lifecycle;
@@ -112,9 +114,7 @@ impl Entry {
         markdown: &str,
     ) -> Result<Self, Error> {
         check_identity(id, replica)?;
-        if !valid_date(date) {
-            return Err(Error::InvalidDate);
-        }
+        dates::interval(date)?;
         if markdown.len() > budget.text_bytes {
             return Err(Error::TooLarge);
         }
@@ -125,6 +125,7 @@ impl Entry {
         let header = doc.get_map("identity");
         for (key, value) in [
             ("schema", "1".to_owned()),
+            ("kind", "entry".to_owned()),
             ("docId", hex(&id)),
             ("epoch", format!("{epoch:016x}")),
             ("createdAt", created_at.clone()),
@@ -201,6 +202,19 @@ impl Entry {
     pub fn created_by(&self) -> &str {
         &self.created_by
     }
+    /// Legacy snapshots have no kind and are journal entries.
+    pub fn kind(&self) -> Result<String, Error> {
+        let header = self.doc.get_map("identity");
+        if header.get("kind").is_none() {
+            return Ok("entry".to_owned());
+        }
+        let kind = scalar(&header, "kind")?;
+        if kind.is_empty() {
+            return Err(Error::InvalidSchema);
+        }
+        Ok(kind)
+    }
+
     pub fn entry_date(&self) -> Result<String, Error> {
         self.register("entryDate")
     }
@@ -238,9 +252,7 @@ impl Entry {
     }
 
     pub fn set_entry_date(&mut self, date: &str) -> Result<(), Error> {
-        if !valid_date(date) {
-            return Err(Error::InvalidDate);
-        }
+        dates::interval(date)?;
         self.edit(|candidate, clock| candidate.write_register("entryDate", clock, date))
     }
 
@@ -345,6 +357,9 @@ impl Entry {
             .import(&packet.bytes)
             .map_err(|_| Error::Crdt)?;
         candidate.validate()?;
+        if candidate.kind()? != self.kind()? {
+            return Err(Error::InvalidSchema);
+        }
         self.check_attachment_anchors(&candidate)?;
         candidate.snapshot()?;
         *self = candidate;
@@ -452,11 +467,11 @@ impl Entry {
         if self.markdown().len() > self.budget.text_bytes {
             return Err(Error::TooLarge);
         }
-        if !valid_date(&self.entry_date()?) {
-            return Err(Error::InvalidDate);
-        }
-        if !matches!(self.register("deleted")?.as_str(), "true" | "false") {
-            return Err(Error::InvalidSchema);
+        if self.kind()? == "entry" {
+            dates::interval(&self.entry_date()?)?;
+            if !matches!(self.register("deleted")?.as_str(), "true" | "false") {
+                return Err(Error::InvalidSchema);
+            }
         }
         for key in self.doc.get_map("registers").keys() {
             let (field, _) = split_register(key.as_str())?;
@@ -516,36 +531,4 @@ fn check_identity(id: DocumentId, replica: Replica) -> Result<(), Error> {
     } else {
         Ok(())
     }
-}
-pub fn valid_date(date: &str) -> bool {
-    let b = date.as_bytes();
-    if b.len() != 10
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || !b
-            .iter()
-            .enumerate()
-            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
-    {
-        return false;
-    }
-    let Ok(year) = date[..4].parse::<u32>() else {
-        return false;
-    };
-    let Ok(month) = date[5..7].parse::<u32>() else {
-        return false;
-    };
-    let Ok(day) = date[8..].parse::<u32>() else {
-        return false;
-    };
-    let max = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
-            29
-        }
-        2 => 28,
-        _ => return false,
-    };
-    year != 0 && (1..=max).contains(&day)
 }
