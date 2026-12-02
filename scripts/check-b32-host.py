@@ -186,6 +186,7 @@ def pending_state(root, profile):
 
 
 def scenario(root, stack, cli, bridge_path, stage, legacy=None):
+    journal_export = legacy == "--journal-export"
     markdown_links = legacy == "--markdown-links"
     tree = legacy == "--tree"
     tree_link = legacy == "--tree-link"
@@ -210,7 +211,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     link_modules = legacy == "--link-modules"
     link = legacy == "--link" or link_modules or tree_link
     replay = legacy == "--confirm-retry"
-    if markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
+    if journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -752,6 +753,42 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
+
+    if journal_export:
+        stage("journal export on a second device with uncached attachment")
+        marker = secrets.token_hex(24).encode()
+        target = record_id("a", "add", "--undated", stdin=marker)
+        source = record_id("a", "add", "--undated",
+                           stdin=f"[Target](privatale:journal/{target})".encode())
+        original = root / "example.txt"
+        payload = secrets.token_bytes(80)
+        original.write_bytes(payload)
+        aid = record_id("a", "attachment", "add", target, original)
+        original.unlink()
+        pv("a", "sync")
+        pv("b", "sync")
+        stage("journal backlink over agent IPC")
+        row = json.loads(pv("b", "--json", "--fields", "backlinks", "show", target))
+        require(row == {"backlinks": [{"id": f"journal/{source}", "state": "active"}]})
+        stage("journal export fetches the authenticated blob")
+        offset = len(host.paths)
+        destination = root / "export"
+        pv("b", "export", "--json", destination, "--yes", "--attachments")
+        requests = zip(host.methods[offset:], host.paths[offset:], strict=True)
+        require(any(method == "GET" and path.startswith("/blobs/v1/") and "/chunks/" in path
+                    for method, path in requests))
+        record = json.loads((destination / f"{target}.json").read_bytes())
+        require(record["attachments"] == [{"id": aid, "fileName": original.name}])
+        require((destination / f"{target}-{aid}.bin").read_bytes() == payload)
+        stage("journal export private modes and plaintext confined to destination")
+        require(destination.stat().st_mode & 0o777 == 0o700)
+        require(all(p.stat().st_mode & 0o777 == 0o600 for p in destination.iterdir()))
+        for path in root.rglob("*"):
+            if destination not in path.parents and path.is_file() and not path.is_symlink():
+                data = path.read_bytes()
+                require(marker not in data and payload not in data)
+        require(not host.failed)
+        return
 
     if tree:
         host.v2 = True
@@ -2295,7 +2332,7 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
-    if sys.argv[3:] in (["--tree"], ["--tree-link"], ["--markdown-links"]):
+    if sys.argv[3:] in (["--journal-export"], ["--tree"], ["--tree-link"], ["--markdown-links"]):
         print("PASS: " + sys.argv[3])
         return 0
     if sys.argv[3:] == ["--tags"]:
