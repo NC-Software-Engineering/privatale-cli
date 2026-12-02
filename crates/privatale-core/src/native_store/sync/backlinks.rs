@@ -112,3 +112,22 @@ impl SyncStore {
         Ok(result)
     }
 }
+
+/// Aggregate only the stores selected by the host. Module labels qualify source IDs.
+pub fn backlinks_across<'a>(
+    stores: impl IntoIterator<Item = (&'a str, &'a SyncStore)>,
+    target: Document,
+    include_trash: bool,
+) -> Result<Vec<(Document, Option<TargetState>)>, Error> {
+    let mut result = Vec::new();
+    for (label, store) in stores {
+        for link in store.backlinks(target, include_trash)? {
+            result.push((
+                Document::new(label, link.id).map_err(|_| Error::InvalidIdentity)?,
+                link.state,
+            ));
+        }
+    }
+    result.sort_by_key(|(source, _)| *source);
+    Ok(result)
+}

@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 mod backlinks;
 mod backup;
-pub use backlinks::Backlink;
+pub use backlinks::{Backlink, backlinks_across};
 mod dates;
 pub use backup::{BackupBlobFile, SqlBackupSource};
 pub(super) use dates::project_date;
