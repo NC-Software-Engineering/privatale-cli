@@ -71,13 +71,17 @@ def offline_backups(run, args, env, scratch, runtime, data, vault, doc, first_id
     require(set(public) == {"version", "size", "codeId"} and public["version"] == 1
             and public["size"] == len(saved) and public["codeId"] == saved[5:21].hex(),
             "public backup header omits inventory and date")
+    # Two journal entries and the trash-fixture tag catalogue document.
+    expected_documents = 3
+
     def verify_and_preview(path, excluded):
         refs = sorted((doc, item) for item in excluded)
         for args in (("backup", "verify"), ("restore", "--dry-run")):
             result = run("--json", *args, str(path), "--code-stdin", profile="preview", payload=recovery)
             report = json.loads(result.stdout)
             reported = sorted((item["documentId"], item["blobId"]) for item in report["omittedAttachments"])
-            require(report["verified"] and report["documentCount"] == 2 and reported == refs
+            require(report["verified"] and report["documentCount"] == expected_documents, "verified document inventory")
+            require(reported == refs
                     and all(item["module"] == "journal" for item in report["omittedAttachments"])
                     and report["includedAttachmentCount"] == 2 - len(refs), "verified attachment inventory")
             if args[0] == "restore":
@@ -87,8 +91,8 @@ def offline_backups(run, args, env, scratch, runtime, data, vault, doc, first_id
 
     verify_and_preview(destination, [])
     summary = details(destination)
-    require(summary["createdAt"] == receipt["createdAt"] and "journal" in summary["modules"]
-            and summary["documentCount"] == 2 and summary["attachmentCount"] == 2
+    require(summary["createdAt"] == receipt["createdAt"] and {"journal", "tags"}.issubset(summary["modules"])
+            and summary["documentCount"] == expected_documents and summary["attachmentCount"] == 2
             and summary["omittedAttachmentCount"] == 0, "authenticated offline inventory")
     require(stat.S_IMODE(destination.stat().st_mode) == 0o600, "owner-only published backup")
     failed = run("backup", "create", "--out", str(destination), success=False)
@@ -318,7 +322,8 @@ def migration_backups(run, stop, pid, data, document):
     profile = data / "a"
     store = profile / "store"
     report_without_copy = {"present": False, "versions": []}
-    journal_copy = {"present": True, "versions": [4]}
+    journal_layout = 6
+    journal_copy = {"present": True, "versions": [journal_layout]}
 
     def report(*command):
         response = run(*command)
@@ -362,7 +367,7 @@ def migration_backups(run, stop, pid, data, document):
     require(not old.exists(), "successful unlock retires a prior schema copy")
     stop()
 
-    copy = seed_copy(store, 4)
+    copy = seed_copy(store, journal_layout)
     require(report("doctor")["migrationBackup"] == journal_copy,
             "doctor reports retained journal copy without running agent")
     run("agent", "start")
@@ -374,7 +379,7 @@ def migration_backups(run, stop, pid, data, document):
     (copy / "version").write_bytes(b"invalid migration version\n")
     require(report("doctor")["migrationBackup"] == {"status": "E_MIGRATION_BACKUP"},
             "malformed copy metadata is unavailable")
-    (copy / "version").write_bytes(b"4\n")
+    (copy / "version").write_text(f"{journal_layout}\n")
 
     run("unlock", "--password-stdin", payload=PASSWORD + b"\n")
     require(report("status", "--json")["migrationBackup"] == journal_copy,
@@ -390,7 +395,7 @@ def migration_backups(run, stop, pid, data, document):
             "applied forget removes retained migration copy")
     stop()
 
-    copy = seed_copy(store, 4)
+    copy = seed_copy(store, journal_layout)
     run("unlock", "--password-stdin", payload=PASSWORD + b"\n")
     pid()
     run("rm", disposable)

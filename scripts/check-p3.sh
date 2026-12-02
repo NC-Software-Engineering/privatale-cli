@@ -20,13 +20,13 @@ export PATH="$HOME/.cargo/bin:$PATH"
 [ "$(uname -s)" = Linux ] || { echo 'Linux required' >&2; exit 1; }
 [ -x .tools/bin/oo7-daemon ] || { echo 'Install pinned isolated oo7-daemon test provider (CONTRIBUTING.md)' >&2; exit 1; }
 cargo fmt --all -- --check
-cargo clippy --locked --offline --workspace --all-features --all-targets -- -D warnings
-cargo test --locked --offline -p privatale-cli -p privatale-sync --lib
-cargo test --locked --offline -p privatale-core --features documents --test editor_p3
 # The private broker uses the workspace lock (including patched bytes), NOT the
 # upstream busd CLI lock. The standalone upstream CLI is deliberately not used.
 cargo build --release --locked --offline -p privatale-cli --bin privatale --example p3-test-bus
 python3 scripts/check-p3-runtime.py
+cargo clippy --locked --offline --workspace --all-features --all-targets -- -D warnings
+cargo test --locked --offline -p privatale-cli -p privatale-sync --lib
+cargo test --locked --offline -p privatale-core --features documents --test editor_p3
 python3 scripts/check-p3-secret-service.py
 python3 - <<'AUDIT'
 import pathlib, subprocess
