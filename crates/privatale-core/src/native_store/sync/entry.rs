@@ -1254,13 +1254,15 @@ impl SyncStore {
     /// Look up a document within this open owner/module store. A caller with no
     /// local store for the module has no observations and reports Unknown.
     pub fn reference_state(&self, id: DocumentId) -> Result<crate::references::TargetState, Error> {
+        if self.is_retired(id)? {
+            return Ok(crate::references::TargetState::Purged);
+        }
         let deleted = self
             .load(id)?
             .map(|saved| saved.entry.is_deleted())
             .transpose()
             .map_err(|_| Error::InvalidDocument)?;
-        let retired = deleted.is_none() && self.is_retired(id)?;
-        Ok(crate::references::TargetState::from_local(deleted, retired))
+        Ok(crate::references::TargetState::from_local(deleted, false))
     }
     /// The blob of every file attached to the record, removed attachments
     /// included. None: no such record here.

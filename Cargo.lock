@@ -1783,6 +1783,8 @@ dependencies = [
  "pulldown-cmark",
  "rand_core 0.10.1",
  "rusqlite",
+ "serde",
+ "serde_json",
  "sha2",
  "zeroize",
 ]

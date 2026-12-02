@@ -95,6 +95,9 @@ fn catalog(store: &SyncStore) -> Result<Catalog> {
             break;
         };
         for id in page {
+            if store.is_retired(id).safe("E_STORE")? {
+                continue;
+            }
             let item = store.load(id).safe("E_STORE")?.ok_or("E_STORE")?;
             if !item.entry.is_deleted().safe("E_DOCUMENT")?
                 && !item.entry.privacy().safe("E_DOCUMENT")?.encrypted_only
@@ -263,9 +266,9 @@ pub(crate) fn migrate_store(
 }
 
 pub(super) fn local_catalog(p: &Paths, c: &Config, a: &Active) -> Result<Option<Catalog>> {
-    match module_store(p, c, a, TAGS, false) {
+    match module_stream(c, a, TAGS).and_then(|stream| readonly_module(p, c, a, TAGS, stream)) {
         Ok(store) => catalog(&store).map(Some),
-        Err("E_NOT_FOUND" | "E_MODULE_RELEASED") => Ok(None),
+        Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => Ok(None),
         Err(e) => Err(e),
     }
 }

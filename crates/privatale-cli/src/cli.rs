@@ -62,6 +62,24 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Export the journal as plaintext JSON into a new destination.
+    Export {
+        destination: PathBuf,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        attachments: bool,
+        #[arg(long)]
+        single_file: bool,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        module: Option<String>,
+    },
     /// Manage the shared tag catalogue.
     Tags {
         #[command(subcommand)]
@@ -568,7 +586,7 @@ pub fn run_contacts() -> Result<()> {
 }
 
 fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: bool) -> Result<()> {
-    let a = match parsed {
+    let mut a = match parsed {
         Ok(a) => a,
         Err(e) => {
             if matches!(
@@ -581,7 +599,39 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             return Err("E_USAGE");
         }
     };
+    if let Action::Show { id } = &mut a.command {
+        if id.contains('/') {
+            let doc = id
+                .parse::<privatale_core::references::Document>()
+                .safe("E_ID")?;
+            if doc.module() != privatale_core::stream_v1::JOURNAL {
+                eprintln!(
+                    "Use the {} module command for this reference.",
+                    doc.module()
+                );
+                return Err("E_MODULE_COMMAND");
+            }
+            *id = crate::hex(&doc.id());
+        } else {
+            crate::id(id)?;
+        }
+    }
     let fmt = Format::new(&a)?;
+    if let Action::Export {
+        yes, destination, ..
+    } = &a.command
+    {
+        if !yes {
+            eprintln!("Export writes decrypted journal data. Confirm with --yes.");
+            return Err("E_CONFIRM");
+        }
+        if !fmt.json {
+            return Err("E_USAGE");
+        }
+        if std::fs::symlink_metadata(destination).is_ok() {
+            return Err("E_EXISTS");
+        }
+    }
     secure::harden()?;
     // These offline commands never prepare directories or connect to an agent.
     match &a.command {
@@ -1329,8 +1379,59 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             output(&format!("{}\n", serde_json::Value::Array(items)))
         }
+        Action::Export {
+            destination,
+            yes: _,
+            attachments,
+            single_file,
+            since,
+            until,
+            tag,
+            module,
+        } => {
+            use std::os::{fd::AsFd, unix::fs::DirBuilderExt};
+            let options = agent::export::Options {
+                attachments,
+                single_file,
+                filters: privatale_core::export_json::writer::Filters {
+                    since,
+                    until,
+                    tag,
+                    module,
+                },
+            };
+            options.filters.validate().safe("E_USAGE")?;
+            let mut r = Request::new("export-json");
+            r.body = serde_json::to_string(&options).safe("E_PROTOCOL")?;
+            if single_file {
+                let output = NewOutput::open(&destination)?;
+                check(&agent::call_with_fd(&p, &r, output.file.as_fd())?)?;
+                output.publish()?;
+                output.parent.sync_all().safe("E_OUTPUT")?;
+            } else {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&destination)
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            "E_EXISTS"
+                        } else {
+                            "E_OUTPUT"
+                        }
+                    })?;
+                let dir = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(&destination)
+                    .safe("E_OUTPUT")?;
+                if let Err(e) = agent::call_with_fd(&p, &r, dir.as_fd()).and_then(|r| check(&r)) {
+                    let _ = std::fs::remove_dir(&destination);
+                    return Err(e);
+                }
+            }
+            fmt.emit(Reply::success("saved".into()), true)
+        }
         Action::Show { id } => {
-            crate::id(&id)?;
             if fmt.json {
                 let mut r = Request::new("show-json");
                 r.id = id;

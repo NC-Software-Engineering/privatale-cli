@@ -41,6 +41,7 @@ pub(crate) mod allocation;
 mod backup;
 pub(crate) use backup::create_backup;
 pub(crate) mod contacts;
+pub(crate) mod export;
 mod finance;
 pub(crate) mod link;
 mod rebuild;
@@ -655,6 +656,7 @@ fn call_with(p: &Paths, request: &Request, fd: Option<std::os::fd::BorrowedFd>) 
         | "account-link-confirm"
         | "attachment-add"
         | "attachment-get"
+        | "export-json"
         | "resolve-sync-review" => Some(3600),
         _ => Some(120),
     };
@@ -749,8 +751,13 @@ fn dispatch(
     if r.version != 1 {
         return Err("E_PROTOCOL");
     }
-    // Only attachment add/get take a file; anything else with one is refused.
-    if fd.is_some() && !matches!(r.op.as_str(), "attachment-add" | "attachment-get") {
+    // Refuse descriptors for operations without a destination or input file.
+    if fd.is_some()
+        && !matches!(
+            r.op.as_str(),
+            "attachment-add" | "attachment-get" | "export-json"
+        )
+    {
         return Err("E_PROTOCOL");
     }
     if let Some(reason) = active.as_ref().and_then(|a| a.format_block)
@@ -775,6 +782,12 @@ fn dispatch(
         )
     {
         return Err(reason);
+    }
+    if r.op == "export-json" {
+        let a = active.as_mut().ok_or("E_LOCKED")?;
+        let reply = export::write(p, config.as_ref().ok_or("E_PROFILE")?, a, r, fd)?;
+        a.last = Instant::now();
+        return Ok(reply);
     }
     if r.op.starts_with("attachment-") {
         let a = active.as_mut().ok_or("E_LOCKED")?;
@@ -2018,6 +2031,38 @@ fn passed_file(fd: Option<OwnedFd>, write: bool) -> Result<fs::File> {
     Ok(file)
 }
 
+type MediaClient = crate::sync_v1::client::Client<crate::sync_v1::http::HttpExchange>;
+fn media_client(
+    p: &Paths,
+    c: &Config,
+    keys: &secure::Keys,
+    store: &SyncStore,
+    module: bool,
+) -> Result<MediaClient> {
+    if !store.sync_selected().safe("E_STORE")? {
+        return Err("E_MEDIA_MISSING");
+    }
+    let account = crate::account::load(p, c, keys)?.ok_or("E_NO_ACCOUNT")?;
+    let mut client = crate::account::client(
+        &account.server,
+        &account.ca_pem,
+        &account.token,
+        c.device,
+        c.owner,
+    )?;
+    if module {
+        client.select_stream(Some(store.stream_id()));
+    }
+    Ok(client)
+}
+fn fetch_error(f: crate::media::Fetch) -> &'static str {
+    match f {
+        crate::media::Fetch::Crypto => "E_CRYPTO",
+        crate::media::Fetch::Missing => "E_MEDIA_MISSING",
+        crate::media::Fetch::Sync(e) => crate::account::sync_error(e),
+        crate::media::Fetch::Io(code) => code,
+    }
+}
 /// CONF-12 attachment operations on record `r.id` (sync-v1 §7.1).
 fn attachment(
     p: &Paths,
@@ -2088,32 +2133,12 @@ fn attachment(
         // Download only what is not stored here; that needs the account.
         let mut client = if media.has(id, m.blob_id) {
             None
-        } else if !store.sync_selected().safe("E_STORE")? {
-            return Err("E_MEDIA_MISSING");
         } else {
-            let account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
-            Some(crate::account::client(
-                &account.server,
-                &account.ca_pem,
-                &account.token,
-                c.device,
-                c.owner,
-            )?)
+            Some(media_client(p, c, &a.keys, store, !r.module.is_empty())?)
         };
-        if !r.module.is_empty()
-            && let Some(client) = client.as_mut()
-        {
-            client.select_stream(Some(store.stream_id()));
-        }
-        use crate::media::Fetch;
         media
             .export(c.owner, id, &m, client.as_mut(), &mut out)
-            .map_err(|f| match f {
-                Fetch::Crypto => "E_CRYPTO",
-                Fetch::Missing => "E_MEDIA_MISSING",
-                Fetch::Sync(e) => crate::account::sync_error(e),
-                Fetch::Io(code) => code,
-            })?;
+            .map_err(fetch_error)?;
         out.sync_all().safe("E_OUTPUT")?;
         return Ok(Reply::success("saved".into()));
     }
