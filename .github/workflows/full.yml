@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 NC Software Engineering
+#
+# This file is part of privatale-cli.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, version 3.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+name: Full verification
+on:
+  push:
+    branches: [main]
+    tags: ["**"]
+  workflow_dispatch:
+concurrency:
+  group: public-core-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [p1, p2, p3, p4]
+    name: ${{ matrix.phase }}
+    runs-on: ubuntu-24.04
+    # A cold run builds the pinned WASM and Secret Service tools in addition
+    # to running P1-P4, browser checks and dependency audits.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 25.2.1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: 3.13.7
+      - name: Restore test environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends libsodium23=1.0.18-1ubuntu0.24.04.1 libargon2-1=0~20190702+dfsg-4build1
+          dpkg-query -W libsodium23 libargon2-1
+          python3 -m pip install --require-hashes -r tests/oracles/requirements.txt
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+          cargo fetch --locked
+          google-chrome --version
+      - name: Install pinned verification tools
+        run: python3 scripts/bootstrap-tools.py
+      - name: Pinned isolated Secret Service test provider
+        if: matrix.phase == 'p3'
+        run: cargo install --locked --version 0.7.1 --root .tools --no-default-features --features native_crypto --bin oo7-daemon oo7-daemon
+      - name: P3 local Linux CLI and actual isolated Secret Service
+        if: matrix.phase == 'p3'
+        # The agent locks all its memory and refuses to start below a 64 MiB
+        # memlock limit; raise this shell's limit when the runner's is lower.
+        run: |
+          if [ "$(ulimit -l)" != unlimited ] && [ "$(ulimit -l)" -lt 65536 ]; then
+            sudo prlimit --pid "$$" --memlock=67108864:67108864
+          fi
+          bash scripts/check-p3.sh
+      # Each test step has its own shell. Set the agent memlock limit in the
+      # same shell that launches the tests requiring it.
+      - name: Native, WASM and independent oracles
+        if: matrix.phase == 'p1'
+        run: |
+          if [ "$(ulimit -l)" != unlimited ] && [ "$(ulimit -l)" -lt 65536 ]; then
+            sudo prlimit --pid "$$" --memlock=67108864:67108864
+          fi
+          bash scripts/check-p1.sh
+      - name: Pinned document WASM glue tool
+        if: matrix.phase == 'p2'
+        run: bash scripts/install-wasm-bindgen-cli.sh
+      - name: P2 dependency, document and durable lifecycle/runtime regressions
+        if: matrix.phase == 'p2'
+        run: |
+          if [ "$(ulimit -l)" != unlimited ] && [ "$(ulimit -l)" -lt 65536 ]; then
+            sudo prlimit --pid "$$" --memlock=67108864:67108864
+          fi
+          bash scripts/check-p2.sh
+      - name: P4 public sync-v1 contract and reference conformance
+        if: matrix.phase == 'p4'
+        run: bash scripts/check-p4.sh
+      - name: Real browser
+        if: matrix.phase == 'p1'
+        run: node scripts/check-browser.mjs
+  entropy-control:
+    name: glibc vDSO entropy control
+    # glibc 2.41+ and Linux 6.11+ are needed for the libc positive control.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify raw entropy and require detectable libc state
+        run: |
+          uname -r
+          getconf GNU_LIBC_VERSION
+          rustup toolchain install 1.99.1 --profile minimal
+          cc -std=c11 -O2 -Wall -Wextra -Werror tests/oracles/libc_entropy_probe.c -o "$RUNNER_TEMP/libc-entropy-probe"
+          PRIVATALE_LIBC_ENTROPY_PROBE="$RUNNER_TEMP/libc-entropy-probe" \
+            cargo test --locked -p privatale-cli --lib memory_lock::tests::entropy_bypasses_glibc_droppable_cache -- --exact --nocapture
