@@ -53,12 +53,22 @@ jobs:
           python3 scripts/check-secrets.py tree
           python3 scripts/check-secrets.py history
           python3 tests/security/check-scanner.py
+      # Each test step has its own shell. Set the agent memlock limit in the
+      # same shell that launches the tests requiring it.
       - name: Native, WASM and independent oracles
-        run: bash scripts/check-p1.sh
+        run: |
+          if [ "$(ulimit -l)" != unlimited ] && [ "$(ulimit -l)" -lt 65536 ]; then
+            sudo prlimit --pid "$$" --memlock=67108864:67108864
+          fi
+          bash scripts/check-p1.sh
       - name: Pinned document WASM glue tool
         run: bash scripts/install-wasm-bindgen-cli.sh
       - name: P2 dependency, document and durable lifecycle/runtime regressions
-        run: bash scripts/check-p2.sh
+        run: |
+          if [ "$(ulimit -l)" != unlimited ] && [ "$(ulimit -l)" -lt 65536 ]; then
+            sudo prlimit --pid "$$" --memlock=67108864:67108864
+          fi
+          bash scripts/check-p2.sh
       - name: Pinned isolated Secret Service test provider
         run: cargo install --locked --version 0.7.1 --root .tools --no-default-features --features native_crypto --bin oo7-daemon oo7-daemon
       - name: P3 local Linux CLI and actual isolated Secret Service
