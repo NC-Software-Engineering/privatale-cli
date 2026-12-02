@@ -1070,6 +1070,7 @@ mod tests {
                 Some(&acknowledged),
                 crate::documents::CopyIdentity {
                     id: [42; 16],
+                    source_revision: 7,
                     created_at: 456,
                 },
             )

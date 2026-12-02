@@ -395,6 +395,7 @@ impl Entry {
             &self.entry_date()?,
             &inserts,
         )?;
+        self.initialize_copy(&mut copy, identity.source_revision)?;
         let privacy = self.privacy()?;
         if privacy.hidden_from_ai {
             copy.set_privacy(super::PrivacyFlag::HiddenFromAi, true)?;

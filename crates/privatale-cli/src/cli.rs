@@ -1853,13 +1853,23 @@ impl Format {
                     "needsReview",
                     "parent",
                     "parentState",
+                    "copyOf",
+                    "copyOfRevision",
                     "storedParent",
                     "depth",
                 ],
             ),
             Action::List { .. } => (
                 "list",
-                &["id", "date", "revision", "deleted", "needsReview"],
+                &[
+                    "id",
+                    "date",
+                    "revision",
+                    "deleted",
+                    "needsReview",
+                    "copyOf",
+                    "copyOfRevision",
+                ],
             ),
             Action::Trash {
                 action: TrashAction::List(_),
@@ -1876,7 +1886,16 @@ impl Format {
             ),
             Action::Show { .. } => (
                 "record",
-                &["id", "date", "revision", "deleted", "needsReview", "text"],
+                &[
+                    "id",
+                    "date",
+                    "revision",
+                    "deleted",
+                    "needsReview",
+                    "text",
+                    "copyOf",
+                    "copyOfRevision",
+                ],
             ),
             Action::Tags { .. } => (
                 "record",
@@ -2437,6 +2456,32 @@ mod tests {
             Err("E_WAITING_LIMIT")
         );
     }
+    #[test]
+    fn journal_copy_fields_are_selectable_without_changing_the_other_fields() {
+        use super::{Args, Format, Parser};
+        use serde_json::json;
+        for command in [&["list"][..], &["list", "--tree"], &["show", "id"]] {
+            let args = Args::try_parse_from(
+                [
+                    "privatale",
+                    "--json",
+                    "--fields",
+                    "date,revision,copyOf,copyOfRevision",
+                ]
+                .into_iter()
+                .chain(command.iter().copied()),
+            )
+            .unwrap();
+            let mut row = json!({"id":"copy", "date":"2026-11-12", "revision":1,
+                                  "deleted":false, "needsReview":false, "copyOf":"journal/source", "copyOfRevision":7});
+            Format::new(&args).unwrap().project(&mut row);
+            assert_eq!(
+                row,
+                json!({"date":"2026-11-12","revision":1,"copyOf":"journal/source","copyOfRevision":7})
+            );
+        }
+    }
+
     #[test]
     fn sync_review_cli_demands_an_explicit_choice_and_bound_selection() {
         use super::{Action, Args, Parser, SyncReviewChoice};

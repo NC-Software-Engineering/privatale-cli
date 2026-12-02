@@ -122,12 +122,12 @@ impl Entry {
     ))]
     pub(crate) fn copy_for_sync_review(
         &self,
-        id: DocumentId,
-        now: u64,
+        identity: CopyIdentity,
         mut attachments: impl FnMut(&AttachmentMetadata) -> Result<Option<AttachmentSpec>, Error>,
     ) -> Result<Self, Error> {
+        let now = identity.created_at;
         let mut copy = Self::create(
-            id,
+            identity.id,
             1,
             self.replica,
             self.budget,
@@ -135,6 +135,7 @@ impl Entry {
             &self.entry_date()?,
             &self.markdown(),
         )?;
+        self.initialize_copy(&mut copy, identity.source_revision)?;
         copy.edit_at(
             now.checked_mul(1000).ok_or(Error::ClockExhausted)?,
             |copy| {

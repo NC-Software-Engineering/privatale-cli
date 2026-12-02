@@ -1117,7 +1117,7 @@ fn dispatch(
                         return Err("E_STORE");
                     }
                     if let Some(e) = a.store.load(id).safe("E_STORE")? {
-                        rows.push(serde_json::json!({"id":crate::hex(&id),"date":e.entry.entry_date().safe("E_DOCUMENT")?,"deleted":e.entry.is_deleted().safe("E_DOCUMENT")?,"needsReview":e.entry.review().safe("E_DOCUMENT")?.is_some(),"revision":e.revision}));
+                        rows.push(journal_metadata(&crate::hex(&id), &e)?);
                     }
                 }
             }
@@ -1408,7 +1408,7 @@ fn dispatch(
             let id = crate::id(&r.id)?;
             let mut e = journal_entry(a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?)?;
             if r.op == "show-json" {
-                let mut row = serde_json::json!({"id":r.id,"revision":e.revision,"date":e.entry.entry_date().safe("E_DOCUMENT")?,"deleted":e.entry.is_deleted().safe("E_DOCUMENT")?, "needsReview":e.entry.review().safe("E_DOCUMENT")?.is_some()});
+                let mut row = journal_metadata(&r.id, &e)?;
                 if r.choice == "text" {
                     e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
                     row["text"] = e.entry.markdown().into();
@@ -1845,6 +1845,19 @@ fn dispatch(
     Ok(result)
 }
 
+fn journal_metadata(
+    id: &str,
+    stored: &privatale_core::native_store::StoredEntry,
+) -> Result<serde_json::Value> {
+    let entry = &stored.entry;
+    let mut row = serde_json::json!({
+        "id": id, "revision": stored.revision, "date": entry.entry_date().safe("E_DOCUMENT")?,
+        "deleted": entry.is_deleted().safe("E_DOCUMENT")?, "needsReview": entry.review().safe("E_DOCUMENT")?.is_some()
+    });
+    crate::calendar::add_copy_origin(&mut row, entry)?;
+    Ok(row)
+}
+
 fn journal_entry(
     saved: privatale_core::native_store::StoredEntry,
 ) -> Result<privatale_core::native_store::StoredEntry> {
@@ -2145,6 +2158,50 @@ mod tests {
         }
     }
     #[test]
+    fn journal_copy_json_preserves_the_original_metadata_fields() {
+        use privatale_core::documents::{CopyIdentity, PurgeRecovery, Replica};
+        use privatale_core::native_store::StoredEntry;
+        let replica = Replica {
+            device_id: [1; 16],
+            peer_id: 1,
+        };
+        let id = [2; 16];
+        let entry = Entry::create(id, 1, replica, BUDGET, 10, "2026-11-12", "old").unwrap();
+        let mut stored = StoredEntry { entry, revision: 7 };
+        let mut expected = serde_json::json!({"id":crate::hex(&id), "revision":7, "date":"2026-11-12", "deleted":false, "needsReview":false});
+        assert_eq!(
+            journal_metadata(&crate::hex(&id), &stored).unwrap(),
+            expected
+        );
+        let base = stored.entry.recovery_base();
+        stored.entry.splice(0, 0, "offline").unwrap();
+        let identity = CopyIdentity {
+            id: [3; 16],
+            created_at: 11,
+            source_revision: stored.revision,
+        };
+        let PurgeRecovery::ConflictCopy { copy, .. } = stored
+            .entry
+            .recover_purged(id, Some(&base), identity)
+            .unwrap()
+        else {
+            panic!("expected a conflict copy")
+        };
+        let copied = StoredEntry {
+            entry: *copy,
+            revision: 1,
+        };
+        expected["id"] = crate::hex(&identity.id).into();
+        expected["revision"] = 1.into();
+        expected["copyOf"] = format!("journal/{}", crate::hex(&id)).into();
+        expected["copyOfRevision"] = 7.into();
+        assert_eq!(
+            journal_metadata(&crate::hex(&identity.id), &copied).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn initialization_restore_and_plaintext_policy_stay_inside_agent_dispatch() {
         // The production agent is a separate process; do not pin the parent
         // Rust test runner's unrelated thread stacks or allocator arenas.
@@ -2373,6 +2430,24 @@ mod tests {
                     a.store.load(copy).unwrap().unwrap().entry.markdown(),
                     "local"
                 );
+                let review_revision = r.revision.unwrap();
+                let expected = serde_json::json!({
+                    "id": crate::hex(&copy), "date":"2026-11-12", "deleted":false,
+                    "revision":1, "needsReview":false, "copyOf":format!("journal/{}", crate::hex(&id)),
+                    "copyOfRevision":review_revision
+                });
+                let mut show = Request::new("show-json");
+                show.id = crate::hex(&copy);
+                let shown = dispatch(p, config, active, &show, None).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&shown.body).unwrap(),
+                    expected
+                );
+                let mut list = Request::new("calendar");
+                list.body = "{}".into();
+                let page = dispatch(p, config, active, &list, None).unwrap();
+                let page: serde_json::Value = serde_json::from_str(&page.body).unwrap();
+                assert!(page["items"].as_array().unwrap().contains(&expected));
             } else {
                 assert!(result["copy"].is_null());
             }

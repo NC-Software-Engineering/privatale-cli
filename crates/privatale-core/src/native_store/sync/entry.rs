@@ -339,9 +339,8 @@ pub(super) fn plan_reset(
     generated: &mut BTreeSet<DocumentId>,
 ) -> Result<ResetPlan, Error> {
     let existing = row(tx, id)?;
-    let revision = existing
-        .as_ref()
-        .map_or(0, |x| x.2)
+    let source_revision = existing.as_ref().map_or(0, |row| row.2);
+    let revision = source_revision
         .checked_add(1)
         .ok_or(Error::CounterExhausted)?;
     let mut copyid = [0; 16];
@@ -356,6 +355,7 @@ pub(super) fn plan_reset(
     }
     let copy_identity = CopyIdentity {
         id: copyid,
+        source_revision,
         created_at,
     };
     let mut p = ResetPlan {
@@ -599,13 +599,21 @@ pub(super) fn merge(
     }
     Ok(true)
 }
-pub(super) fn fresh_copy(tx: &Connection, created_at: u64) -> Result<CopyIdentity, Error> {
+pub(super) fn fresh_copy(
+    tx: &Connection,
+    created_at: u64,
+    source_revision: u64,
+) -> Result<CopyIdentity, Error> {
     let mut id = [0; 16];
     getrandom::fill(&mut id).map_err(|_| Error::EntropyUnavailable)?;
     if id == [0; 16] || row(tx, id)?.is_some() || is_retired(tx, id)? {
         return Err(Error::InvalidIdentity);
     }
-    Ok(CopyIdentity { id, created_at })
+    Ok(CopyIdentity {
+        id,
+        created_at,
+        source_revision,
+    })
 }
 pub(super) fn complete_forget(
     tx: &Connection,
@@ -726,7 +734,7 @@ pub(super) fn install_epoch(
     .map_err(|_| Error::InvalidDocument)?;
     let b = base(tx, id, replica, budget)?;
     let (send, copy, planned) = match e
-        .recover_epoch(start, b.as_ref(), fresh_copy(tx, created_at)?)
+        .recover_epoch(start, b.as_ref(), fresh_copy(tx, created_at, revision)?)
         .map_err(|_| Error::InvalidDocument)?
     {
         EpochRecovery::Installed => (false, None, None),
@@ -784,7 +792,7 @@ pub(super) fn purge_received(
 ) -> Result<bool, Error> {
     let mut copy = None;
     let mut planned = None;
-    if let Some((epoch, bytes, _)) = old {
+    if let Some((epoch, bytes, revision)) = old {
         let mut e = Entry::from_snapshot(
             &Packet {
                 doc_id: id,
@@ -797,7 +805,7 @@ pub(super) fn purge_received(
         .map_err(|_| Error::InvalidDocument)?;
         let b = base(tx, id, replica, budget)?;
         match e
-            .recover_purged(id, b.as_ref(), fresh_copy(tx, created_at)?)
+            .recover_purged(id, b.as_ref(), fresh_copy(tx, created_at, revision)?)
             .map_err(|_| Error::InvalidDocument)?
         {
             PurgeRecovery::Retired { notice: n } => planned = Some((epoch, n)),
@@ -1279,12 +1287,13 @@ impl SyncStore {
         if current.revision != review.revision {
             return Err(Error::StaleRevision);
         }
-        let id = fresh_copy(&self.store.db, now)?.id;
+        let identity = fresh_copy(&self.store.db, now, current.revision)?;
+        let id = identity.id;
         let mut failure = None;
         let mut omitted = Vec::new();
         let entry = current
             .entry
-            .copy_for_sync_review(id, now, |m| {
+            .copy_for_sync_review(identity, |m| {
                 let spec = (|| {
                     let blob = match reseal(id, m)? {
                         ReviewAttachment::Resealed(blob) => blob,

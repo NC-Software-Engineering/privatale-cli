@@ -50,6 +50,8 @@ impl RecoveryBase {
 pub struct CopyIdentity {
     pub id: DocumentId,
     pub created_at: u64,
+    /// Local store revision of the source immediately before recovery.
+    pub source_revision: u64,
 }
 
 /// Exact recovered TEXT operation in old-base Unicode-scalar coordinates.
@@ -108,6 +110,75 @@ pub enum EpochRecovery {
 }
 
 impl Entry {
+    /// The immediate source and its local store revision at the time of copying.
+    pub fn copy_origin(&self) -> Result<Option<(DocumentId, u64)>, Error> {
+        let header = self.doc.get_map("identity");
+        if header.get("copyOf").is_none() && header.get("copyOfRevision").is_none() {
+            return Ok(None);
+        }
+        let source = attachments::decode_hex(&scalar(&header, "copyOf")?)
+            .map_err(|_| Error::InvalidIdentity)?;
+        let value = scalar(&header, "copyOfRevision")?;
+        let revision: u64 = value.parse().map_err(|_| Error::InvalidIdentity)?;
+        if revision == 0 || revision.to_string() != value || source == self.id || source == [0; 16]
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(Some((source, revision)))
+    }
+
+    pub(super) fn initialize_copy(&self, copy: &mut Self, revision: u64) -> Result<(), Error> {
+        self.carry_extensions(copy)?;
+        copy.edit(|entry, _| {
+            let header = entry.doc.get_map("identity");
+            header
+                .insert("copyOf", hex(&self.id))
+                .map_err(|_| Error::Crdt)?;
+            header
+                .insert("copyOfRevision", revision.to_string())
+                .map_err(|_| Error::Crdt)
+        })
+    }
+
+    // Only the winning opaque value crosses into the new document. Older
+    // register values can contain content which the user already replaced.
+    fn extension_values(&self) -> Result<BTreeMap<String, String>, Error> {
+        let registers = self.doc.get_map("registers");
+        let mut winners = BTreeMap::new();
+        for key in registers.keys() {
+            let (field, rank) = split_register(key.as_str())?;
+            if (field.starts_with("meta/") || field.starts_with("app/"))
+                && winners
+                    .get(field)
+                    .is_none_or(|(old, _): &(String, String)| rank > old.as_str())
+            {
+                winners.insert(
+                    field.to_owned(),
+                    (rank.to_owned(), scalar(&registers, key.as_str())?),
+                );
+            }
+        }
+        Ok(winners
+            .into_iter()
+            .map(|(key, (_, value))| (key, value))
+            .collect())
+    }
+
+    fn carry_extensions(&self, target: &mut Self) -> Result<(), Error> {
+        let mut changes = self.extension_values()?;
+        let existing = target.extension_values()?;
+        changes.retain(|key, value| existing.get(key) != Some(value));
+        if changes.is_empty() {
+            return Ok(());
+        }
+        target.edit(|entry, clock| {
+            for (field, value) in changes {
+                entry.write_register(&field, clock, &value)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn recovery_base(&self) -> RecoveryBase {
         RecoveryBase {
             id: self.id,
@@ -164,6 +235,7 @@ impl Entry {
             || replacement.kind()? != self.kind()?
             || replacement.created_at != self.created_at
             || replacement.created_by != self.created_by
+            || replacement.copy_origin()? != self.copy_origin()?
         {
             return Err(Error::InvalidIdentity);
         }
@@ -206,6 +278,7 @@ impl Entry {
         if replacement.kind()? != self.kind()?
             || replacement.created_at != self.created_at
             || replacement.created_by != self.created_by
+            || replacement.copy_origin()? != self.copy_origin()?
         {
             return Err(Error::InvalidIdentity);
         }
@@ -320,6 +393,7 @@ impl Entry {
             &replacement.entry_date()?,
             &inserts,
         )?;
+        self.initialize_copy(&mut copy, copy_identity.source_revision)?;
         let old_privacy = self.privacy()?;
         let new_privacy = replacement.privacy()?;
         if old_privacy.hidden_from_ai || new_privacy.hidden_from_ai {
@@ -520,6 +594,7 @@ impl Entry {
             }
             _ => {}
         }
+        self.carry_extensions(&mut t)?;
         if let Some(stamp) = self.modified_at()? {
             t.doc
                 .get_map("modifiedHlc")

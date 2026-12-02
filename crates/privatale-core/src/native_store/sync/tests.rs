@@ -2476,6 +2476,10 @@ fn itemless_checkpoint_purge_can_be_resolved_before_its_marker() {
         .unwrap()
         .copy
         .unwrap();
+    assert_eq!(
+        s.load(copy).unwrap().unwrap().entry.copy_origin().unwrap(),
+        Some((ID, review.revision))
+    );
     let purge = delivery_as(
         &Packet {
             doc_id: ID,

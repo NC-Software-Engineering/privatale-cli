@@ -361,7 +361,7 @@ impl Entry {
             .import(&packet.bytes)
             .map_err(|_| Error::Crdt)?;
         candidate.validate()?;
-        if candidate.kind()? != self.kind()? {
+        if candidate.kind()? != self.kind()? || candidate.copy_origin()? != self.copy_origin()? {
             return Err(Error::InvalidSchema);
         }
         self.check_attachment_anchors(&candidate)?;
@@ -477,6 +477,7 @@ impl Entry {
         {
             return Err(Error::InvalidSchema);
         }
+        self.copy_origin()?;
         if self.markdown().len() > self.budget.text_bytes {
             return Err(Error::TooLarge);
         }
