@@ -109,6 +109,11 @@ pub enum EpochRecovery {
     NeedsReview(RecoveryNotice),
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct ExtensionValue {
+    pub(super) text: String,
+    pub(super) typed: bool,
+}
 impl Entry {
     /// The immediate source and its local store revision at the time of copying.
     pub fn copy_origin(&self) -> Result<Option<(DocumentId, u64)>, Error> {
@@ -142,7 +147,7 @@ impl Entry {
 
     // Only the winning opaque value crosses into the new document. Older
     // register values can contain content which the user already replaced.
-    fn extension_values(&self) -> Result<BTreeMap<String, String>, Error> {
+    pub(super) fn extension_values(&self) -> Result<BTreeMap<String, ExtensionValue>, Error> {
         let registers = self.doc.get_map("registers");
         let mut winners = BTreeMap::new();
         for key in registers.keys() {
@@ -150,11 +155,17 @@ impl Entry {
             if (field.starts_with("meta/") || field.starts_with("app/"))
                 && winners
                     .get(field)
-                    .is_none_or(|(old, _): &(String, String)| rank > old.as_str())
+                    .is_none_or(|(old, _): &(String, ExtensionValue)| rank > old.as_str())
             {
                 winners.insert(
                     field.to_owned(),
-                    (rank.to_owned(), scalar(&registers, key.as_str())?),
+                    (
+                        rank.to_owned(),
+                        ExtensionValue {
+                            text: scalar(&registers, key.as_str())?,
+                            typed: field.starts_with("meta/") && self.is_typed_metadata(&key),
+                        },
+                    ),
                 );
             }
         }
@@ -173,7 +184,10 @@ impl Entry {
         }
         target.edit(|entry, clock| {
             for (field, value) in changes {
-                entry.write_register(&field, clock, &value)?;
+                if value.typed {
+                    entry.mark_typed_metadata(&field, clock)?;
+                }
+                entry.write_register(&field, clock, &value.text)?;
             }
             Ok(())
         })
@@ -236,6 +250,7 @@ impl Entry {
             || replacement.created_at != self.created_at
             || replacement.created_by != self.created_by
             || replacement.copy_origin()? != self.copy_origin()?
+            || replacement.import_origin()? != self.import_origin()?
         {
             return Err(Error::InvalidIdentity);
         }
@@ -279,6 +294,7 @@ impl Entry {
             || replacement.created_at != self.created_at
             || replacement.created_by != self.created_by
             || replacement.copy_origin()? != self.copy_origin()?
+            || replacement.import_origin()? != self.import_origin()?
         {
             return Err(Error::InvalidIdentity);
         }
@@ -552,15 +568,18 @@ impl Entry {
             };
             match t.attachment(id)? {
                 None => {
-                    t.add_attachment(&AttachmentSpec {
-                        id,
-                        blob_id: a.blob_id,
-                        mime: a.mime.clone(),
-                        size: a.size,
-                        created_at: a.created_at,
-                        caption: a.caption.clone(),
-                        file_key: a.file_key.clone(),
-                    })?;
+                    t.add_named_attachment(
+                        &AttachmentSpec {
+                            id,
+                            blob_id: a.blob_id,
+                            mime: a.mime.clone(),
+                            size: a.size,
+                            created_at: a.created_at,
+                            caption: a.caption.clone(),
+                            file_key: a.file_key.clone(),
+                        },
+                        a.file_name.as_deref(),
+                    )?;
                     if a.deleted {
                         t.remove_attachment(id, removed_at()?)?;
                     }

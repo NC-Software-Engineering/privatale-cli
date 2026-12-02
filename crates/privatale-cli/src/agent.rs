@@ -1993,7 +1993,7 @@ fn attachment(
         e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
         let mut rows = Vec::new();
         for (aid, m) in e.entry.attachments().map_err(attachment_error)? {
-            rows.push(serde_json::json!({
+            let mut row = serde_json::json!({
                 "id": crate::hex(&aid),
                 "mime": m.mime,
                 "size": m.size,
@@ -2002,7 +2002,11 @@ fn attachment(
                 "deleted": m.deleted,
                 "review": e.entry.attachment_review(aid).map_err(attachment_error)?.is_some(),
                 "local": media.has(id, m.blob_id),
-            }));
+            });
+            if let Some(name) = m.file_name {
+                row["fileName"] = name.into();
+            }
+            rows.push(row);
         }
         let mut reply = Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?);
         reply.revision = Some(e.revision);
@@ -2083,7 +2087,9 @@ fn attachment(
             };
             let added = e
                 .entry
-                .edit_at(stamp, |entry| entry.add_attachment(&spec))
+                .edit_at(stamp, |entry| {
+                    entry.add_named_attachment(&spec, Some(&r.body))
+                })
                 .map_err(attachment_error)
                 .and_then(|_| {
                     store
@@ -2523,6 +2529,7 @@ mod tests {
         let mut attach = Request::new("attachment-add");
         attach.id = record.clone();
         attach.mime = "image/png".into();
+        attach.body = "dir/sub\\photo\n.png".into();
         // Without a file, or with a stale revision, nothing is attached.
         assert!(matches!(
             run!(&attach),
@@ -2568,6 +2575,10 @@ mod tests {
         let mut list = Request::new("attachment-list");
         list.id = record.clone();
         let listed = run!(&list).unwrap().body.clone();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&listed).unwrap()[0]["fileName"],
+            "photo.png"
+        );
         assert!(
             listed.contains("\"review\":true") && listed.contains("\"deleted\":true"),
             "{listed}"

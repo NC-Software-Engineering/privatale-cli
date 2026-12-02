@@ -1516,6 +1516,10 @@ fn attachment(fmt: &Format, p: &Paths, action: AttachmentAction, module: &str) -
             let mut r = Request::new("attachment-add");
             r.module = module.into();
             r.id = record;
+            r.body = file
+                .file_name()
+                .and_then(|s| privatale_core::documents::attachment_file_name(&s.to_string_lossy()))
+                .unwrap_or_default();
             r.mime = mime.unwrap_or_default();
             r.revision = current.revision;
             use std::os::fd::AsFd;

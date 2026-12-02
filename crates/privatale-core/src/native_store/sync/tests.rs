@@ -4554,9 +4554,9 @@ fn backup_source_uses_live_rows_and_reports_missing_media() {
 
 /// Use the actual archive encoder, authentication, and offline importer.
 #[cfg(target_os = "linux")]
-fn round_trip_journal_backup(store: &mut SyncStore, dest: &mut SyncStore) {
+fn round_trip_journal_backup(store: &mut SyncStore, dest: &mut SyncStore, count: usize) {
     use crate::backup_v1::{self, Blob, Document, Manifest, RestoreStage};
-    struct JournalTarget<'a>(&'a mut SyncStore);
+    struct JournalTarget<'a>(&'a mut SyncStore, usize);
     impl RestoreStage for JournalTarget<'_> {
         type Output = ();
         type BlobWriter = std::io::Sink;
@@ -4572,7 +4572,7 @@ fn round_trip_journal_backup(store: &mut SyncStore, dest: &mut SyncStore) {
             Err(backup_v1::Error::Source)
         }
         fn commit(self, manifest: Manifest) -> Result<(), backup_v1::Error> {
-            assert_eq!(manifest.documents.len(), 1);
+            assert_eq!(manifest.documents.len(), self.1);
             Ok(())
         }
     }
@@ -4588,7 +4588,7 @@ fn round_trip_journal_backup(store: &mut SyncStore, dest: &mut SyncStore) {
         &code,
         budget(),
         |d, _| d.module == "journal",
-        |_| Ok(JournalTarget(dest)),
+        |_| Ok(JournalTarget(dest, count)),
     )
     .unwrap();
     dest.migrate_journal(&K, &A).unwrap();
@@ -4611,7 +4611,7 @@ fn partial_dates_survive_receive_backup_and_restore() {
         assert_eq!(store.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
         let other = Fixture::new();
         let mut restored = other.create();
-        round_trip_journal_backup(&mut store, &mut restored);
+        round_trip_journal_backup(&mut store, &mut restored, 1);
         assert_eq!(
             restored
                 .load(ID)
@@ -4663,7 +4663,7 @@ fn journal_unknown_kind_survives_sync_and_backup_without_entering_views() {
     );
     let new_profile = Fixture::new();
     let mut dest = new_profile.create();
-    round_trip_journal_backup(&mut store, &mut dest);
+    round_trip_journal_backup(&mut store, &mut dest, 1);
     assert_eq!(
         dest.load(ID).unwrap().unwrap().entry.kind().unwrap(),
         "settings"
@@ -4686,7 +4686,7 @@ fn journal_migrates_historical_fixture() {
     let mut s = SyncStore::new(Store::open(&live, &K, O, D, M, budget()).unwrap()).unwrap();
     let recovered = Fixture::new();
     let mut dest = recovered.create();
-    round_trip_journal_backup(&mut s, &mut dest);
+    round_trip_journal_backup(&mut s, &mut dest, 1);
     assert_eq!(
         dest.load(ID).unwrap().unwrap().entry.markdown(),
         "later SECRET"
@@ -4712,7 +4712,7 @@ fn journal_migrates_historical_fixture() {
     assert!(!rolled_back.backup_history_pending(&A).unwrap());
     let restored = Fixture::new();
     let mut restored = restored.create();
-    round_trip_journal_backup(&mut rolled_back, &mut restored);
+    round_trip_journal_backup(&mut rolled_back, &mut restored, 1);
     assert_eq!(
         restored.load(ID).unwrap().unwrap().entry.markdown(),
         "later SECRET"
@@ -5033,4 +5033,115 @@ fn legacy_contact_links_preserve_queue_and_apply_late_unlinks_after_restart() {
         assert!(!item.entry.tags().unwrap().contains_key(&name));
         assert_eq!(outbox(&f).len(), 3);
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn imported_metadata_converges_and_survives_backup_restore() {
+    use crate::documents::{ImportMetadata, ImportOrigin, front_matter::Value};
+    let f = Fixture::new();
+    let mut store = f.create();
+    let setup = |instance: &str, format: &str| ImportMetadata {
+        created_at: 123,
+        origin: ImportOrigin {
+            imported_from: format.into(),
+            source_instance: instance.into(),
+            source_id: "row-9".into(),
+        },
+    };
+    let origin = setup("one", "json");
+    let mut local =
+        Entry::create_imported(ID, 1, store.replica(), budget(), &origin, "", "memo").unwrap();
+    let fields = [
+        ("title", "string", "true"),
+        ("amount", "number", "-12.5"),
+        ("when", "date", "2024-01/2025"),
+        ("visible", "bool", "false"),
+        (
+            "link",
+            "ref",
+            "privatale:journal/01010101010101010101010101010101",
+        ),
+        ("list", "yaml", "[null, \"hello\", 007]"),
+        ("x", "future-v2", "a:b\nvalue"),
+    ];
+    for (key, kind, text) in fields {
+        local
+            .set_metadata(key, &Value::new(kind, text).unwrap())
+            .unwrap();
+    }
+    local.splice(0, 0, "new ").unwrap();
+    store.local_commit(&local, None, &A, 1).unwrap();
+    let lookup = |s: &SyncStore, instance: &str| s.find_import_origin(instance, "row-9").unwrap();
+    let leftover = [99u8; 16];
+    store
+        .store
+        .db
+        .execute(
+            "INSERT INTO documents SELECT ?1,epoch,snapshot,revision FROM documents",
+            [leftover],
+        )
+        .unwrap();
+    store
+        .store
+        .db
+        .execute("INSERT INTO sync_retired VALUES(?1)", [leftover])
+        .unwrap();
+    assert_eq!(lookup(&store, "one"), OriginMatches::Existing(ID));
+    assert_eq!(lookup(&store, "two"), OriginMatches::Missing);
+    for (seq, id, metadata) in [
+        (1, [7; 16], setup("one", "markdown")),
+        (2, [8; 16], setup("two", "json")),
+    ] {
+        let mut incoming = Entry::create_imported(
+            id,
+            1,
+            Replica {
+                device_id: [88; 16],
+                peer_id: 88,
+            },
+            budget(),
+            &metadata,
+            "",
+            "remote",
+        )
+        .unwrap();
+        for (k, v) in local.metadata_fields().unwrap() {
+            incoming.set_metadata(&k, &v).unwrap();
+        }
+        let snapshot = delivery_as(
+            &incoming.snapshot().unwrap(),
+            seq,
+            sync_item_v1::Kind::Snapshot,
+            Some(0),
+        );
+        f.transport().receive(&snapshot).unwrap();
+        assert_eq!(store.apply_next(&A, 1).unwrap(), ApplyResult::Applied(seq));
+    }
+    let dest = Fixture::new();
+    let mut restored = dest.create();
+    round_trip_journal_backup(&mut store, &mut restored, 3);
+    for s in [&store, &restored] {
+        assert_eq!(
+            lookup(s, "one"),
+            OriginMatches::Duplicates(vec![ID, [7; 16]])
+        );
+        assert_eq!(lookup(s, "two"), OriginMatches::Existing([8; 16]));
+        let saved = s.load([7; 16]).unwrap().unwrap().entry;
+        assert_eq!(saved.created_at(), "123");
+        assert_eq!(
+            saved.import_origin().unwrap(),
+            Some(setup("one", "markdown").origin)
+        );
+        assert_eq!(
+            saved.metadata_fields().unwrap(),
+            local.metadata_fields().unwrap()
+        );
+    }
+    store
+        .store
+        .db
+        .execute("INSERT INTO sync_retired VALUES(?1)", [ID])
+        .unwrap();
+    assert_eq!(lookup(&store, "one"), OriginMatches::Existing([7; 16]));
 }

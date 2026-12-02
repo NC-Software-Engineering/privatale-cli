@@ -920,6 +920,7 @@ mod tests {
             .seal([1; 16], doc, &mut photo.as_slice(), photo.len() as u64)
             .unwrap();
         let meta = AttachmentMetadata {
+            file_name: None,
             id: [4; 16],
             blob_id: sealed.blob_id,
             mime: "image/jpeg".into(),
