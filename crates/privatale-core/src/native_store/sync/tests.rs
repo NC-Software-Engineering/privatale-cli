@@ -5186,3 +5186,64 @@ fn versioned_search_recovers_from_partial_build_and_missing_table() {
     assert!(!has_table(&restored.store.db, "main", "journal_fts").unwrap());
     assert_eq!(restored.search_journal("SECRET").unwrap(), [ID]);
 }
+
+#[test]
+fn backlinks_follow_only_visible_ast_and_register_targets_and_rebuild() {
+    use crate::{
+        documents::PrivacyFlag,
+        references::{Document, TargetState},
+        stream_v1::CONTACTS,
+    };
+    let f = Fixture::new();
+    let mut store = f.create();
+    let target = Document::new(CONTACTS, [9; 16]).unwrap();
+    let link = format!("[reader]({})", target.markdown());
+    let mut entry = doc(&store);
+    entry
+        .update_markdown(&format!("BACKLINK_TEXT_CANARY {link}"))
+        .unwrap();
+    store.local_commit(&entry, None, &A, 1).unwrap();
+    let expected = vec![Backlink {
+        id: ID,
+        state: Some(TargetState::Active),
+    }];
+    assert_eq!(store.backlinks(target, false).unwrap(), expected);
+    for damage in [
+        "DROP TABLE backlink_targets",
+        "UPDATE derived_versions SET version=0 WHERE name='backlinks'",
+    ] {
+        store.store.db.execute_batch(damage).unwrap();
+        assert_eq!(store.backlinks(target, false).unwrap(), expected);
+    }
+    let payload:Vec<u8>=store.store.db.query_row("SELECT CAST(group_concat(module || hex(source) || hex(target)) AS BLOB) FROM backlink_targets",[],|r|r.get(0)).unwrap();
+    assert!(!payload.windows(7).any(|s| s == b"CANARY "));
+    entry
+        .update_markdown(&format!(
+            "```\n{link}\n```\n\n<div>\n{link}\n</div>\n\n[bad](privatale:nope)"
+        ))
+        .unwrap();
+    store.local_commit(&entry, Some(1), &A, 1).unwrap();
+    assert!(store.backlinks(target, false).unwrap().is_empty());
+    entry.set_contact_link(target.id(), true).unwrap();
+    store.local_commit(&entry, Some(2), &A, 1).unwrap();
+    assert_eq!(store.backlinks(target, false).unwrap(), expected);
+    entry.set_privacy(PrivacyFlag::EncryptedOnly, true).unwrap();
+    store.local_commit(&entry, Some(3), &A, 1).unwrap();
+    assert_eq!(
+        store.backlinks(target, false).unwrap(),
+        [Backlink {
+            id: ID,
+            state: None
+        }]
+    );
+    entry.mark_deleted(10).unwrap();
+    store.local_commit(&entry, Some(4), &A, 1).unwrap();
+    assert!(store.backlinks(target, false).unwrap().is_empty());
+    assert_eq!(
+        store.backlinks(target, true).unwrap(),
+        [Backlink {
+            id: ID,
+            state: None
+        }]
+    );
+}

@@ -1334,11 +1334,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             if fmt.json {
                 let mut r = Request::new("show-json");
                 r.id = id;
-                r.choice = if fmt.fields.iter().any(|f| f == "text") {
-                    "text".into()
-                } else {
-                    String::new()
-                };
+                r.choice = fmt.fields.join(",");
                 return fmt.emit(request(&p, r)?, true);
             }
             let terminal = std::io::stdout().is_terminal();
@@ -1896,6 +1892,7 @@ impl Format {
                     "revision",
                     "deleted",
                     "needsReview",
+                    "backlinks",
                     "text",
                     "copyOf",
                     "copyOfRevision",

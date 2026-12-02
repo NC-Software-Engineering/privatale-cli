@@ -37,6 +37,34 @@ fn contact_register(id: DocumentId) -> Result<String, Error> {
 }
 
 impl Entry {
+    pub fn outgoing_links(&self) -> Result<BTreeSet<Document>, Error> {
+        let mut links: BTreeSet<_> = targets(&self.markdown()).into_iter().collect();
+        for id in self.contact_links()? {
+            links.insert(Document::new(CONTACTS, id).map_err(|_| Error::InvalidSchema)?);
+        }
+        let registers = self.doc.get_map("registers");
+        let mut winners = BTreeMap::new();
+        for key in registers.keys() {
+            let (field, rank) = split_register(&key)?;
+            if field.starts_with("link/")
+                && let Some(Register::Link(doc)) =
+                    Register::parse(field).map_err(|_| Error::InvalidSchema)?
+                && doc.module() != CONTACTS
+            {
+                let item = winners.entry(doc).or_insert((String::new(), false));
+                if rank > item.0.as_str() {
+                    *item = (rank.to_string(), scalar(&registers, &key)? == "true")
+                }
+            }
+        }
+        links.extend(
+            winners
+                .into_iter()
+                .filter_map(|(doc, (_, present))| present.then_some(doc)),
+        );
+        Ok(links)
+    }
+
     pub fn set_contact_link(&mut self, target: DocumentId, present: bool) -> Result<(), Error> {
         let field = contact_register(target)?;
         self.edit(|e, clock| {

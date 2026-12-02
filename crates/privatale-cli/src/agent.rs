@@ -210,6 +210,45 @@ fn readonly_module(
     .map_err(|e| profile::store_error(e, "E_STORE"))
 }
 
+fn journal_backlinks(
+    p: &Paths,
+    c: &Config,
+    a: &Active,
+    id: [u8; 16],
+) -> Result<Vec<serde_json::Value>> {
+    use privatale_core::{
+        references::Document,
+        stream_v1::{self, JOURNAL},
+    };
+    let target = Document::new(JOURNAL, id).safe("E_ID")?;
+    let mut result = Vec::new();
+    for label in stream_v1::document_modules() {
+        let local;
+        let store = if label == JOURNAL {
+            &a.store
+        } else {
+            local = match module_store(p, c, a, label, false) {
+                Ok(store) => store,
+                Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => continue,
+                Err(error) => return Err(error),
+            };
+            if !local.sync_selected().safe("E_STORE")? && !local.is_local() {
+                continue;
+            }
+            &local
+        };
+        for link in store.backlinks(target, false).safe("E_STORE")? {
+            let source = Document::new(label, link.id).safe("E_ID")?;
+            let mut item = serde_json::json!({"id":source.to_string()});
+            if let Some(state) = link.state {
+                item["state"] = state.as_str().into();
+            }
+            result.push(item);
+        }
+    }
+    Ok(result)
+}
+
 fn journal_view(p: &Paths, c: &Config, a: &Active, mut body: String) -> Result<String> {
     use privatale_core::{documents::links, references::TargetState, stream_v1::JOURNAL};
     use std::{collections::BTreeMap, fmt::Write};
@@ -1409,7 +1448,11 @@ fn dispatch(
             let mut e = journal_entry(a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?)?;
             if r.op == "show-json" {
                 let mut row = journal_metadata(&r.id, &e)?;
-                if r.choice == "text" {
+                let backlinks = journal_backlinks(p, config.as_ref().ok_or("E_PROFILE")?, a, id)?;
+                if !backlinks.is_empty() || r.choice.contains("backlinks") {
+                    row["backlinks"] = backlinks.into();
+                }
+                if r.choice.split(',').any(|f| f == "text") {
                     e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
                     row["text"] = e.entry.markdown().into();
                 }
