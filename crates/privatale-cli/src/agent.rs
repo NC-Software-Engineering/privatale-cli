@@ -232,8 +232,24 @@ fn journal_backlinks(
             modules.push((label, local));
         }
     }
+    let readonly;
+    let journal = if a.format_block.is_some() && !a.read_only_handle {
+        readonly = SyncStore::open_read_only(
+            &p.store(),
+            &c.dbkey(&a.keys),
+            c.owner,
+            c.device,
+            *a.keys.marker(),
+            BUDGET,
+            c.owner,
+        )
+        .safe("E_STORE")?;
+        &readonly
+    } else {
+        &a.store
+    };
     let stores =
-        std::iter::once((JOURNAL, &a.store)).chain(modules.iter().map(|(label, s)| (*label, s)));
+        std::iter::once((JOURNAL, journal)).chain(modules.iter().map(|(label, s)| (*label, s)));
     let mut result = Vec::new();
     for (source, state) in
         privatale_core::native_store::backlinks_across(stores, target, false).safe("E_STORE")?
