@@ -30,7 +30,7 @@ profiles can read the password with `--password-stdin` and the recovery code
 with `--code-stdin`, in that order when both are needed.
 
 The agent builds and verifies a separate encrypted database and file set
-before switching the active profile. The original offline copy is retained.
+before switching the active profile. After the selector is durable, the agent removes the original offline databases, media, vault copy and superseded link generations. Unlock retries interrupted cleanup.
 After an interruption, repeat `account link-confirm` with the same code.
 Select the journal with `privatale journal-enable` and run `privatale sync`
 to send the initial snapshots. An existing remote document with the same ID
@@ -361,7 +361,7 @@ its media quota, until the record is purged.
 
 ## Checks
 
-`bash scripts/check-p4.sh` runs the contract (39 scenarios) against the
+`bash scripts/check-p4.sh` runs the contract (40 scenarios) against the
 in-memory reference server (once more with every access token refused after
 64 requests: a real server expires tokens after minutes and a slow store must
 not turn a long scenario into a `401`, so a long scenario renews its session;

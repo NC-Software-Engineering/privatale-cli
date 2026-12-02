@@ -218,7 +218,9 @@ impl<'a> Ring<'a> {
             return Err(Error::InvalidDocument);
         }
         let expected = self.body_header(c)?;
-        if expected.is_empty() || !bytes.starts_with(expected) {
+        let finance_v1 = expected == crate::stream_v1::FINANCE_HEADER && descriptor == (2, 1, 1);
+        let contacts_v1 = expected == crate::stream_v1::CONTACTS_HEADER && descriptor == (3, 1, 1);
+        if expected.is_empty() || (!bytes.starts_with(expected) && !finance_v1 && !contacts_v1) {
             return Err(Error::UnsupportedBody);
         }
         if !bytes[10..].starts_with(b"loro") {
@@ -238,7 +240,7 @@ impl<'a> Ring<'a> {
             return Ok(None);
         }
         let Some(stream) = self.stream.filter(|id| id != &c.owner_id) else {
-            return Ok(None);
+            return Ok(Some(crate::stream_v1::JOURNAL_CODEC));
         };
         let key = self.get(1)?;
         Ok(crate::stream_v1::codecs().find_map(|(label, codec)| {
@@ -412,7 +414,13 @@ mod typed_read_tests {
             [crate::stream_v1::FINANCE_HEADER.as_slice(), b"loro"].concat()
         );
         assert_eq!(financial.open(&context, &fbody).unwrap(), b"loro");
-        for wrong in [supported.as_slice(), b"loro".as_slice()] {
+        let legacy = seal_item(&fbase, &context, b"PTT1\0\x02\0\x01\0\x01loro").unwrap();
+        assert_eq!(financial.open(&context, &legacy).unwrap(), b"loro");
+        for wrong in [
+            supported.as_slice(),
+            b"loro".as_slice(),
+            b"PTT1\0\x02\0\x01\0\x03loro",
+        ] {
             assert!(
                 financial
                     .open(&context, &seal_item(&fbase, &context, wrong).unwrap())
@@ -421,7 +429,7 @@ mod typed_read_tests {
         }
         let main = Ring::new(&rotated, 2, &older).in_stream(owner);
         assert_eq!(
-            main.open(&context, &main.seal(&context, supported).unwrap()),
+            main.open(&context, &seal_item(&rotated, &context, supported).unwrap()),
             Err(Error::UnsupportedBody)
         );
         let mut corrupted = ring.seal(&context, supported).unwrap();

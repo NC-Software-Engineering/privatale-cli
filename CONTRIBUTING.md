@@ -7,6 +7,13 @@ Formatting, clippy, public-source checks and secret/advisory/license checks must
 also pass. Linux is the current verification target; other platforms are future
 work, not implied support from a successful WASM build.
 
+The required PR job `verify` checks formatting, public source, secrets,
+scanner behavior, dependency advisories and licenses. Before approval, the
+author records the full P1–P4, browser and entropy results and the tested
+commit SHA in the PR. The reviewer checks that SHA against the latest PR
+commit. To repeat the suite in Actions, run **Full verification** on the
+PR branch and verify the run SHA. The full suite also runs on main and tags.
+
 Keep changes focused. Protocol bytes, limits, KDF contexts and parameters need
 explicit versioning/security review and cross-runtime negative tests. Do not
 regenerate golden fixtures merely to make a failed implementation pass. Record

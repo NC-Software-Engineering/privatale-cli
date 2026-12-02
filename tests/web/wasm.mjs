@@ -14,15 +14,15 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
+import { cargoArtifact } from './cargo-artifacts.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 const root = new URL('../../', import.meta.url);
-const bytes = await readFile(new URL('target/wasm32-unknown-unknown/debug/privatale_core.wasm', root));
+const bytes = await readFile(cargoArtifact('wasm32-unknown-unknown/debug/privatale_core.wasm'));
 const { instance } = await WebAssembly.instantiate(bytes, {});
-const native = fileURLToPath(new URL('target/debug/privatale-prototype', root));
+const native = cargoArtifact('debug/privatale-prototype');
 const lines = (await readFile(new URL('test-vectors/padme.csv', root), 'utf8')).trim().split('\n').slice(1);
 for (const line of lines) {
   const [input, expected] = line.split(',');
@@ -37,7 +37,7 @@ for (const line of lines) {
 }
 console.log(`PASS: ${lines.length} shared vectors in the Linux CLI and real WASM (Node).`);
 
-const framingBytes = await readFile(new URL('target/wasm32-unknown-unknown/debug/examples/framing_vectors.wasm', root));
+const framingBytes = await readFile(cargoArtifact('wasm32-unknown-unknown/debug/examples/framing_vectors.wasm'));
 const framingModule = await WebAssembly.compile(framingBytes);
 assert.deepEqual(WebAssembly.Module.imports(framingModule), [], 'The harness requires no host imports.');
 const framingCases = [

@@ -247,6 +247,7 @@ impl<E: Exchange> Client<E> {
                 let v1 = format!("/{root}/v1");
                 if let Some(rest) = path.strip_prefix(&v1)
                     && !rest.starts_with("/account?")
+                    && !rest.starts_with("/account-format?")
                 {
                     return format!("/{root}/v2/{}{rest}", uuid_string(&id));
                 }
@@ -292,6 +293,38 @@ impl<E: Exchange> Client<E> {
     }
     pub fn device(&self) -> [u8; 16] {
         self.device
+    }
+
+    pub fn account_format(&mut self) -> Result<FormatState, SyncError> {
+        let path = format!("/sync/v1/account-format?{}", self.device_query());
+        let state: FormatState = self
+            .call("GET", &path, None::<&()>, 200)?
+            .ok_or(SyncError::Protocol)?;
+        if state.revision > MAX_SEQ || (state.revision == 0) != state.record.is_none() {
+            return Err(SyncError::Protocol);
+        }
+        Ok(state)
+    }
+    pub fn compare_set_format(
+        &mut self,
+        expected_revision: u64,
+        record: FormatRecord,
+    ) -> Result<(), SyncError> {
+        let path = format!("/sync/v1/account-format?{}", self.device_query());
+        let update = FormatUpdate {
+            expected_revision,
+            record,
+        };
+        let state: FormatState = self
+            .call("POST", &path, Some(&update), 200)?
+            .ok_or(SyncError::Protocol)?;
+        if expected_revision >= MAX_SEQ
+            || state.revision != expected_revision + 1
+            || state.record.as_ref() != Some(&update.record)
+        {
+            return Err(SyncError::Protocol);
+        }
+        Ok(())
     }
 
     fn device_query(&self) -> String {

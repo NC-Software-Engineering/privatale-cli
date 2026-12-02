@@ -259,10 +259,18 @@ impl Keys {
     pub fn bytes(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.p.as_ptr(), 64) }
     }
-    /// The second half of this same locked page holds the source SQLCipher
-    /// key and binding marker only while converting an offline profile.
-    pub fn migration_source(&mut self) -> &mut [u8; 64] {
-        unsafe { &mut *self.p.as_ptr().add(64).cast::<[u8; 64]>() }
+    /// Retain the offline AMK and marker on this locked page while the account
+    /// vault replaces the active keys. Keys::drop wipes the entire mapping.
+    pub fn preserve_link_source(&mut self) {
+        unsafe { std::ptr::copy_nonoverlapping(self.p.as_ptr(), self.p.as_ptr().add(64), 64) }
+    }
+    pub fn link_source(&self) -> (&[u8; 32], &[u8; 32]) {
+        unsafe {
+            (
+                &*self.p.as_ptr().add(64).cast::<[u8; 32]>(),
+                &*self.p.as_ptr().add(96).cast::<[u8; 32]>(),
+            )
+        }
     }
     pub fn amk(&self) -> &[u8; 32] {
         unsafe { &*self.p.as_ptr().cast::<[u8; 32]>() }

@@ -17,10 +17,13 @@
 //! Byte-preserving source plus an inert CommonMark/GFM event AST.
 //! There is deliberately no HTML serializer, URL opener, network or image loader.
 //! Consumers must build native elements/text nodes, never concatenate into HTML.
+use crate::references::Document;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkTarget {
+    /// A typed address inside the current owner.
+    Internal(Document),
     /// This target MUST be confirmed by the user before an embedding UI opens it.
     ConfirmationRequired(String),
     /// Unsafe/unsupported destinations are not handed to the UI as URLs.
@@ -83,64 +86,80 @@ impl<'a> Markdown<'a> {
         self.source
     }
     pub fn nodes(&self) -> Vec<Node> {
+        self.iter_nodes().collect()
+    }
+
+    pub(crate) fn iter_nodes(&self) -> impl Iterator<Item = Node> + '_ {
+        let mut image_depth = 0usize;
         let options =
             Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
-        Parser::new_ext(self.source, options)
-            .filter_map(|event| {
-                Some(match event {
-                    Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) => return None,
-                    Event::Start(tag) => Node::Open(match tag {
-                        Tag::Paragraph => Element::Paragraph,
-                        Tag::Heading { level, .. } => Element::Heading(level as u8),
-                        Tag::BlockQuote(_) => Element::Quote,
-                        Tag::CodeBlock(kind) => Element::CodeBlock(match kind {
-                            CodeBlockKind::Indented => String::new(),
-                            CodeBlockKind::Fenced(info) => info.into_string(),
-                        }),
-                        Tag::List(start) => Element::List(start),
-                        Tag::Item => Element::Item,
-                        Tag::Table(columns) => Element::Table(
-                            columns
-                                .into_iter()
-                                .map(|a| match a {
-                                    Alignment::None => Column::None,
-                                    Alignment::Left => Column::Left,
-                                    Alignment::Center => Column::Center,
-                                    Alignment::Right => Column::Right,
-                                })
-                                .collect(),
-                        ),
-                        Tag::TableHead => Element::TableHead,
-                        Tag::TableRow => Element::TableRow,
-                        Tag::TableCell => Element::TableCell,
-                        Tag::Emphasis => Element::Emphasis,
-                        Tag::Strong => Element::Strong,
-                        Tag::Strikethrough => Element::Strikethrough,
-                        Tag::Link { dest_url, .. } => Element::Link(link_target(&dest_url)),
-                        Tag::Image { .. } => Element::ImageAlt,
-                        // Other extensions are not enabled. Fail inertly if the parser
-                        // gains a structural tag; do not turn it into executable markup.
-                        _ => Element::Plain,
+        Parser::new_ext(self.source, options).filter_map(move |event| {
+            Some(match event {
+                Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) => return None,
+                Event::Start(tag) => Node::Open(match tag {
+                    Tag::Paragraph => Element::Paragraph,
+                    Tag::Heading { level, .. } => Element::Heading(level as u8),
+                    Tag::BlockQuote(_) => Element::Quote,
+                    Tag::CodeBlock(kind) => Element::CodeBlock(match kind {
+                        CodeBlockKind::Indented => String::new(),
+                        CodeBlockKind::Fenced(info) => info.into_string(),
                     }),
-                    Event::End(_) => Node::Close,
-                    Event::Text(text)
-                    | Event::Html(text)
-                    | Event::InlineHtml(text)
-                    | Event::InlineMath(text)
-                    | Event::DisplayMath(text)
-                    | Event::FootnoteReference(text) => Node::Text(text.into_string()),
-                    Event::Code(text) => Node::Code(text.into_string()),
-                    Event::SoftBreak => Node::SoftBreak,
-                    Event::HardBreak => Node::HardBreak,
-                    Event::Rule => Node::Rule,
-                    Event::TaskListMarker(checked) => Node::Checkbox(checked),
-                })
+                    Tag::List(start) => Element::List(start),
+                    Tag::Item => Element::Item,
+                    Tag::Table(columns) => Element::Table(
+                        columns
+                            .into_iter()
+                            .map(|a| match a {
+                                Alignment::None => Column::None,
+                                Alignment::Left => Column::Left,
+                                Alignment::Center => Column::Center,
+                                Alignment::Right => Column::Right,
+                            })
+                            .collect(),
+                    ),
+                    Tag::TableHead => Element::TableHead,
+                    Tag::TableRow => Element::TableRow,
+                    Tag::TableCell => Element::TableCell,
+                    Tag::Emphasis => Element::Emphasis,
+                    Tag::Strong => Element::Strong,
+                    Tag::Strikethrough => Element::Strikethrough,
+                    Tag::Link { dest_url, .. } => match link_target(&dest_url) {
+                        LinkTarget::Internal(_) if image_depth > 0 => Element::Plain,
+                        target => Element::Link(target),
+                    },
+                    Tag::Image { .. } => {
+                        image_depth += 1;
+                        Element::ImageAlt
+                    }
+                    // Other extensions are not enabled. Fail inertly if the parser
+                    // gains a structural tag; do not turn it into executable markup.
+                    _ => Element::Plain,
+                }),
+                Event::End(TagEnd::Image) => {
+                    image_depth -= 1;
+                    Node::Close
+                }
+                Event::End(_) => Node::Close,
+                Event::Text(text)
+                | Event::Html(text)
+                | Event::InlineHtml(text)
+                | Event::InlineMath(text)
+                | Event::DisplayMath(text)
+                | Event::FootnoteReference(text) => Node::Text(text.into_string()),
+                Event::Code(text) => Node::Code(text.into_string()),
+                Event::SoftBreak => Node::SoftBreak,
+                Event::HardBreak => Node::HardBreak,
+                Event::Rule => Node::Rule,
+                Event::TaskListMarker(checked) => Node::Checkbox(checked),
             })
-            .collect()
+        })
     }
 }
 
 fn link_target(url: &str) -> LinkTarget {
+    if let Ok(Some(doc)) = Document::parse_markdown(url) {
+        return LinkTarget::Internal(doc);
+    }
     let lower = url.to_ascii_lowercase();
     let control_escape = lower.as_bytes().windows(3).any(|w| {
         w[0] == b'%'

@@ -20,6 +20,8 @@
 from contextlib import ExitStack, closing
 from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -36,8 +38,12 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import zlib
 from urllib.parse import parse_qs, urlsplit
+
+
+FORMAT_PATH = "/sync/v1/account-format"
 
 
 def require(condition):
@@ -99,7 +105,11 @@ class Handler(BaseHTTPRequestHandler):
         host.paths.append(path)
         host.methods.append(self.command)
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        if path == "/sync/v1/pull" and getattr(host,"pull_error",0):
+        if self.command == "GET" and path == FORMAT_PATH and getattr(host, "format_status", None):
+            status, response = host.format_status, b'{}'
+        elif self.command == "GET" and path == FORMAT_PATH and hasattr(host, "format_override"):
+            status, response = 200, json.dumps(host.format_override).encode()
+        elif path == "/sync/v1/pull" and getattr(host,"pull_error",0):
             status, response = host.pull_error, b'{"error":"invalid_request"}'
         elif host.refuse_media_confirmation and path.startswith("/blobs/v2/") and path.endswith("/commit"):
             status, response = 503, b'{"error":"contention"}'
@@ -114,6 +124,8 @@ class Handler(BaseHTTPRequestHandler):
             host.bridge.stdin.flush()
             status, payload = json.loads(host.bridge.stdout.readline())
             response = bytes(payload)
+            if self.command == "POST" and path == FORMAT_PATH and status == 200:
+                host.published_format = json.loads(body)["record"]["ciphertext"]
             if (host.crash_before_pull_reply is not None and token == host.b_token
                     and path.startswith("/sync/v2/") and path.endswith("/pull")
                     and status == 200 and json.loads(response)["items"]):
@@ -174,6 +186,12 @@ def pending_state(root, profile):
 
 
 def scenario(root, stack, cli, bridge_path, stage, legacy=None):
+    markdown_links = legacy == "--markdown-links"
+    tree = legacy == "--tree"
+    tree_link = legacy == "--tree-link"
+    tags = legacy == "--tags"
+    format_gate = legacy == "--format-gate"
+    backup = legacy == "--backup"
     selection = legacy == "--selection"
     stale_module = legacy == "--stale-module"
     three = legacy == "--three-modules"
@@ -189,14 +207,17 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     finance = legacy in ("--finance", "--finance-bench")
     bench = legacy == "--finance-bench"
     calendar = legacy == "--calendar"
-    link = legacy == "--link"
+    link_modules = legacy == "--link-modules"
+    link = legacy == "--link" or link_modules or tree_link
     replay = legacy == "--confirm-retry"
-    if selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
+    if markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
     tokens = {p: secrets.token_hex(24) for p in ("a", "b")}
-    if integration:
+    if format_gate:
+        tokens["c"] = secrets.token_hex(24)
+    if integration or backup or tags:
         tokens["work"] = secrets.token_hex(24)
     for p, token in tokens.items():
         (root / f"{p}.token").write_text(token)
@@ -206,7 +227,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         quota_file.write_text(str(64 * 1024 * 1024))
         bridge_env["B32_TEST_QUOTA_FILE"] = str(quota_file)
     bridge = subprocess.Popen([bridge_path, root / "a.token", root / "b.token",
-                               *(["--other-owner",root/"work.token"] if integration else [])],
+                               *([root / "c.token"] if format_gate else []),
+                               *(["--other-owner",root/"work.token"] if integration or backup or tags else [])],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
     stack.callback(stop, bridge)
@@ -233,9 +255,10 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         thread.start()
         stack.callback(thread.join)
         stack.callback(host.shutdown)
+        return thread
 
     if not link:
-        serve()
+        thread = serve()
 
     for dirname in ("home", "config", "cache", "tmp"):
         (root / dirname).mkdir(mode=0o700)
@@ -244,7 +267,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
            "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache"),
            "TMPDIR": str(root / "tmp"), "RUST_MIN_STACK": "262144"}
     commands = {}
-    for p in tokens:
+    for p in [*tokens, *(["local"] if tags else [])]:
         dirs = [root / p / name for name in ("data", "keys", "run")]
         for directory in dirs:
             directory.mkdir(parents=True, mode=0o700)
@@ -254,13 +277,20 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     run = partial(subprocess.run, env=env, cwd=root, stdout=subprocess.PIPE,
                   stderr=subprocess.PIPE, timeout=60)
 
-    def pv(profile, *args, stdin=b"", error=None, expect_upgrade_warning=None):
-        result = run([*commands[profile], *args], input=stdin, timeout=600 if bench else 60)
+    def pv(profile, *args, stdin=b"", error=None, expect_upgrade_warning=None, pass_fds=()):
+        result = run([*commands[profile], *args], input=stdin, pass_fds=pass_fds, timeout=600 if bench else 60)
         if expect_upgrade_warning is not None:
             label = args[args.index("--module") + 1] if "--module" in args else "test-record"
             warning = f"update all devices that use {label}.".encode()
             require((warning in result.stderr) == expect_upgrade_warning)
         if error is None:
+            if (tags or tree or tree_link) and result.returncode:
+                codes = re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)
+                stage(f"CLI {profile} {next(arg for arg in args if arg != '--json')} " +
+                      ",".join(code.decode() for code in codes))
+            if backup and result.returncode:
+                codes = re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)
+                stage(f"backup {profile} " + ",".join(code.decode() for code in codes))
             if finance and result.returncode:
                 codes = re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)
                 operation = next((arg for arg in args if arg in ("sync","get","add","balance","enable","disable","modules-release","show","account","transfer","resolve","correct")), "cli")
@@ -268,6 +298,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             require(result.returncode == 0)
         else:
             require(result.returncode != 0 and error in result.stderr.splitlines())
+            if error == b"E_FORMAT_OUTDATED":
+                require(b"update" in result.stderr.lower())
         return result.stdout
 
     # Start the foreground agents ourselves so cleanup can reap exactly those children.
@@ -277,13 +309,17 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         stack.callback(stop, child)
         deadline = time.monotonic() + 5
-        while run([*commands[p], "status"]).returncode:
+        # A status invocation also prepares the profile directories. Wait for
+        # the foreground agent to finish creating them before polling its IPC.
+        runtime = Path(commands[p][commands[p].index("--runtime-dir") + 1])
+        endpoint = runtime / f"{p}.sock"
+        while not endpoint.exists() or run([*commands[p], "status"]).returncode:
             require(child.poll() is None and time.monotonic() < deadline)
             time.sleep(0.025)
 
         return child
 
-    agents = {p: start_agent(p) for p in tokens}
+    agents = {p: start_agent(p) for p in commands}
 
     def account(p, action, ca="ca.pem"):
         return ("account", action, "--headless", "--password-stdin",
@@ -291,6 +327,13 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                 "--ca", root / ca, "--token-file", root / f"{p}.token")
 
     password = secrets.token_hex(24).encode() + b"\n"
+    def offline(p):
+        rd,wr=os.pipe()
+        try:
+            pv(p,"profile","init","--headless","--password-stdin","--recovery-code-fd",str(wr),stdin=password,pass_fds=(wr,))
+            return os.read(rd,256)
+        finally:
+            os.close(rd); os.close(wr)
     if doctor:
         stage("offline doctor with absent, locked and open profile")
         unused = root / "unused"
@@ -300,13 +343,14 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(result.returncode == 0 and not unused.exists())
         absent = json.loads(result.stdout)
         require(absent["profile"] == "E_PATH" and absent["journalQueued"] is None)
-        pv("a","profile","init","--headless","--password-stdin",stdin=password)
+        recovery=offline("a")
         def report(*args):
             return json.loads(pv("a","doctor",*args))
         locked = report("--log")
         require(locked["agent"]=="locked" and locked["keyStore"]=="headless"
                 and locked["journalQueued"] is None and locked["log"]=="skipped")
         pv("a","unlock","--password-stdin",stdin=password)
+        pv("a","profile","confirm","--code-stdin",stdin=recovery)
         row = report()
         require(row["sqlcipher"]=="ok" and row["schema"]=="ok" and row["journalQueued"]==0)
         pv("a","doctor","--preview",error=b"E_NOT_FOUND")
@@ -334,14 +378,80 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         missing_agent=report()
         require(missing_agent["agent"]=="E_AGENT_UNAVAILABLE" and missing_agent["hints"])
         return
+    if markdown_links:
+        stage("terminal Markdown links across the offline target lifecycle")
+        recovery = offline("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "profile", "confirm", "--code-stdin", stdin=recovery)
+        canary = b"private target text"
+        target = pv("a", "add", stdin=canary).strip()
+        address = b"journal/" + target
+        missing = b"contacts/" + target
+        source = b"[label\x1b](privatale:" + address + b") and [missing](privatale:" + missing + b")"
+        entry = pv("a", "add", stdin=source).strip().decode()
+        original = pv("a", "--json", "show", entry)
+
+        def verify_view(state):
+            # Keep the slave open while reading the bounded synthetic output.
+            master, slave = os.openpty()
+            try:
+                result = run([*commands["a"], "show", entry], stdout=slave)
+                require(result.returncode == 0)
+                os.set_blocking(master, False)
+                output = os.read(master, 4096)
+            finally:
+                os.close(master)
+                os.close(slave)
+            require(b"[" + address + b": " + state + b"]" in output)
+            require(b"[" + missing + b": unknown]" in output)
+            require(canary not in output and b"\x1b" not in output)
+            require(pv("a", "show", entry) == source)
+            require(pv("a", "--json", "show", entry) == original)
+
+        verify_view(b"active")
+        pv("a", "rm", target)
+        verify_view(b"trashed")
+        pv("a", "trash", "restore", target)
+        verify_view(b"active")
+        pv("a", "rm", target)
+        pv("a", "purge", target, "--yes")
+        verify_view(b"purged")
+        require(not host.paths)
+        return
     if search:
         stage("offline FTS5 search with a locked profile, updates and deletion")
-        pv("a","profile","init","--headless","--password-stdin",stdin=password)
+        recovery=offline("a")
         pv("a","unlock","--password-stdin",stdin=password)
+        pv("a","profile","confirm","--code-stdin",stdin=recovery)
         doc=pv("a","add","--date","2026-11-25",stdin=b"synthetic old phrase").decode().strip()
         def hits(text):
             return json.loads(pv("a","--json","search",stdin=text.encode()))["ids"]
         require(hits("old phrase")==[doc])
+        def query(text):
+            return json.loads(pv("a","--json","search","--query",stdin=text.encode()))["ids"]
+        def add(text, *date):
+            return json.loads(pv("a","add","--json",*date,stdin=text.encode()))["id"]
+        period = add("лятна синя ваканция OR NEAR", "--date", "2000/2010")
+        month = add("лятна топла ваканция", "--date", "2005-07")
+        undated = add(f"ваканция [период](privatale:journal/{period})",
+                      "--undated", "--parent", period, "--tag", "Лято")
+        require(query("date:none tag:Лято вакан*") == [undated])
+        require(f"privatale:journal/{period}".encode() in pv("a", "show", undated))
+        require(json.loads(pv("a","list","--json","--tree","--parent",period))["items"][0]["id"] == undated)
+        require(set(query("вакан* лятна date:2005")) == {month,period})
+        require(query('date:2005-06-01 "синя ваканция"') == [period])
+        require(query('ваканция -син* -tag:missing date:2005/2006') == [month])
+        require(query('лятна -"топла ваканция"') == [period])
+        require(query("date:none вакан*") == [undated])
+        require(query("tag:missing") == [] and query("лятна OR NEAR") == [period])
+        require(query("лятна ^") == [] and query("лятна :") == [])
+        require(hits("лятна ваканция") == [] and hits("синя ваканция") == [period])
+        for expr, message in [('я "x', 'UnclosedQuote at byte 3'),
+                              ('я tag:', 'MissingValue at byte 7'),
+                              ('я xyz:x', 'UnknownFilter at byte 3'),
+                              ('я ва*к', 'InvalidWildcard at byte 7')]:
+            result = run([*commands["a"], "search", "--query"], input=expr.encode())
+            require(result.returncode == 2 and message.encode() in result.stderr)
         agents["a"].kill()
         agents["a"].wait(timeout=5)
         agents["a"]=start_agent("a")
@@ -353,14 +463,62 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(run([*commands["a"],"edit",doc],env=dict(env,VISUAL="/bin/sh "+str(editor))).returncode==0)
         require(hits("old")==[] and hits("new term")==[doc])
         pv("a","rm",doc)
-        require(hits("new term")==[])
+        require(hits("new term")==[] and doc not in query("-missing"))
         pv("a","purge",doc,"--yes")
         require(hits("new term")==[] and not host.paths)
+        stage("unavailable contacts leave the independent journal readable")
+        pv("a", "contacts", "enable")
+        pv("a", "contacts", "create", stdin=b"Synthetic")
+        pv("a", "lock")
+        db = root / "a/data/a/modules/contacts/state.db"
+        require(db.is_file() and not (db.parent / ".pre-migration").exists())
+        db.write_bytes(b"damaged synthetic database")
+        report = pv("a", "unlock", "--password-stdin", stdin=password)
+        require(b"contacts unavailable" in report and hits("синя ваканция") == [period])
+        pv("a", "contacts", "list", error=b"E_RESTORE_REQUIRED")
         return
     if calendar:
         stage("calendar across restart and 10,001 same-day records")
-        pv("a", "profile", "init", "--headless", "--password-stdin", stdin=password)
+        recovery=offline("a")
         pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a","profile","confirm","--code-stdin",stdin=recovery)
+        stage("partial dates, overlap, undated entries and date-only edits")
+        def add_date(*args):
+            return json.loads(pv("a","add","--json",*args,stdin=b"Period example"))["id"]
+        def date_rows(*args):
+            return json.loads(pv("a","list","--json","--fields","id,date",*args))["items"]
+        period = add_date("--date","2000/2010")
+        month = add_date("--date","2005-06")
+        day = add_date("--date","2005-06-12")
+        annual = add_date("--date","2005")
+        empty = add_date("--undated")
+        for year in range(2000,2011):
+            require(period in [r["id"] for r in date_rows("--since",str(year),"--until",str(year))])
+        require([r["id"] for r in date_rows("--since","2005-06","--until","2005-06")] == [period,annual,month,day])
+        require(date_rows("--undated")==[{"id":empty,"date":""}])
+        require(json.loads(pv("a","--json","search","--query",stdin=b"date:none"))["ids"]==[empty])
+        require(empty not in json.loads(pv("a","--json","search",stdin=b"Period example"))["ids"])
+        pv("a","edit",empty,"--date","2005-06-12")
+        require(date_rows("--undated")==[] and pv("a","show",empty).strip()==b"Period example")
+        pv("a","edit",empty,"--undated")
+        require(date_rows("--undated")==[{"id":empty,"date":""}])
+        # Creation time breaks ties on full dates; page and ordinary list agree.
+        same_day = [add_date("--date", "1998-01-02")]
+        # createdAt has whole-second precision.
+        time.sleep(1.05)
+        same_day.append(add_date("--date", "1998-01-02"))
+        require(date_rows("--since","1998-01-02","--until","1998-01-02") ==
+                [{"id":doc,"date":"1998-01-02"} for doc in same_day])
+        require([row["id"] for row in json.loads(pv("a","list")) if row["id"] in same_day] == same_day)
+        literal=json.loads(pv("a","add","--json","--date","2000-01-01",stdin=b"date:none"))["id"]
+        require(json.loads(pv("a","--json","search",stdin=b"date:none"))["ids"]==[literal])
+        editor=root/"write-undated.sh"
+        editor.write_text('printf %s "undated new" > "$1"\n')
+        new=run([*commands["a"],"--json","new","--undated"],env=dict(env,VISUAL="/bin/sh "+str(editor)))
+        require(new.returncode==0 and json.loads(new.stdout)["id"] in [r["id"] for r in date_rows("--undated")])
+        for bad in ("2010/2000","2005-13","2005/"):
+            pv("a","edit",empty,"--date",bad,error=b"E_DATE")
+        stage("calendar across restart and 10,001 same-day records")
         ids = set()
         for _ in range(10001):
             row = json.loads(pv("a", "add", "--json", "--tag", "sample", "--date", "2026-11-10", stdin=b"Synthetic"))
@@ -381,7 +539,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                 break
             require(len(page["items"]) == 1000)
             cursor = ["--cursor", page["nextCursor"]]
-        require(len(ids) == 10001 and seen == sorted(ids))
+        require(len(seen) == len(ids) == 10001 and set(seen) == ids)
         require(not host.paths)
         return
     if link:
@@ -395,10 +553,41 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             return pv(p, *args, stdin=password + code)
         def confirm(p, code, error=None):
             return pv(p, "account", "link-confirm", "--password-stdin", "--code-stdin", stdin=password+code, error=error)
+        offline_codes = {}
         for p in ("a","b"):
-            pv(p,"profile","init","--headless","--password-stdin",stdin=password)
+            recovery=offline(p)
+            offline_codes[p] = recovery
             pv(p,"unlock","--password-stdin",stdin=password)
-        doc = pv("a","add","--date","2026-11-25",stdin=b"offline text").decode().strip()
+            pv(p,"profile","confirm","--code-stdin",stdin=recovery)
+        if tree_link:
+            stage("link an offline journal with an undated editor-created child")
+            parent = pv("a", "add", "--date", "2026-11-25", stdin=b"offline parent").decode().strip()
+            editor = root / "write-child.sh"
+            editor.write_text('printf %s "offline child" > "$1"\n')
+            created = run([*commands["a"], "--json", "new", "--undated", "--parent", parent],
+                          env=dict(env, VISUAL="/bin/sh " + str(editor)))
+            require(created.returncode == 0)
+            child = json.loads(created.stdout)["id"]
+            def linked_tree():
+                return json.loads(pv("a", "list", "--json", "--tree",
+                                     "--fields", "id,parent,depth"))["items"]
+            before = linked_tree()
+            require(before == [{"id": parent, "parent": None, "depth": 0},
+                               {"id": child, "parent": parent, "depth": 1}])
+            require(not host.paths)
+            serve()
+            new_code = enroll("a")
+            require(confirm("a", new_code).strip() == b"linked")
+            pv("a", "unlock", "--password-stdin", stdin=password)
+            require(linked_tree() == before and not host.failed)
+            return
+        if link_modules:
+            pv("a", "finance", "enable")
+            pv("a", "contacts", "enable")
+            account_id = json.loads(pv("a", "--json", "finance", "account", "Cash", "--currency", "EUR", "--scale", "2"))["id"]
+            posting = json.loads(pv("a", "--json", "finance", "income", account_id, "1.25"))["id"]
+            person = json.loads(pv("a", "--json", "contacts", "create", stdin=b"Offline Example"))["id"]
+        doc = pv("a","add","--date","2026-11-25",*(["--tag","Работа"] if link_modules else []),stdin=b"offline text").decode().strip()
         # A valid synthetic grayscale PNG large enough to exercise the file path.
         def chunk(kind, body):
             return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
@@ -422,7 +611,6 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(not host.paths)
         before = json.loads(pv("a","list"))[0]
         vault = root / "a" / "keys" / "a.json"
-        offline_selector = vault.read_bytes()
         mark = len(host.paths)
         code = enroll("a")
         require(host.paths[mark:] == ["/keys/v1/enrollment"])
@@ -437,27 +625,39 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(json.loads(pv("a","list"))[0] == before)
         pv("a","attachment","get",doc,aid,"--out",root/"before.png")
         require((root/"before.png").read_bytes()==photo.read_bytes())
+        if link_modules:
+            # Directly link a disposable offline source with no remembered floor,
+            # as on versions predating the account-format record.
+            old_vault = json.loads(vault.read_bytes())
+            old_vault.pop("account_format")
+            vault.write_text(json.dumps(old_vault))
+            (root / "a/data/a/format-floor.pte").unlink()
         require(confirm("a", code).strip()==b"linked")
-        # Reconstruct the two durable outcomes of atomic replacement in this synthetic profile.
-        agents["a"].kill()
-        agents["a"].wait(timeout=5)
-        require("activeGeneration" in json.loads(vault.read_bytes()))
-        vault.write_bytes(offline_selector)
-        agents["a"] = start_agent("a")
-        pv("a", "unlock", "--password-stdin", stdin=password)
-        require(json.loads(pv("a","list"))[0] == before)
-        require(confirm("a", code).strip()==b"linked")
+        active = ".link-" + json.loads(vault.read_bytes())["activeGeneration"]
+        offline_root = root / "a/data/a"
+        if link_modules:
+            seal_tool = Path(bridge_path).with_name("b32-format-record")
+            decoded = run([seal_tool, offline_root / active / "a/profile.json", "read",
+                           host.published_format], input=password)
+            require(decoded.returncode == 0 and decoded.stdout.strip() == b"5")
+        require({p.name for p in offline_root.glob(".link-*")} == {active})
+        require({p.name for p in vault.parent.glob(".link-*")} == {active})
+        require(not any((offline_root / n).exists() for n in ("store", "modules", "media", "recovery.pte", "profile.json")))
+        require(not (vault.parent / "a.offline-vault").exists())
         agents["a"].kill()
         agents["a"].wait(timeout=5)
         agents["a"] = start_agent("a")
         require(confirm("a", code).strip()==b"linked")
         pv("a","unlock","--password-stdin",stdin=password)
+        pv("a", "profile", "verify-recovery", "--code-stdin", stdin=offline_codes["a"], error=b"E_RECOVERY_CODE")
+        pv("a", "profile", "verify-recovery", "--code-stdin", stdin=code)
+        require(not json.loads(pv("a", "--json", "status"))["recoveryMissing"])
         require(json.loads(pv("a","list"))[0] == before)
         pv("a","attachment","get",doc,aid,"--out",root/"after.png")
         require((root/"after.png").read_bytes()==photo.read_bytes())
         mark = len(host.paths)
         pv("a","sync")
-        require(not any(path.startswith(("/sync/","/blobs/")) for path in host.paths[mark:]))
+        require(not any(path.startswith(("/sync/","/blobs/")) for path in host.paths[mark:] if path != FORMAT_PATH))
         stage("select journal and send one initial snapshot")
         pv("a","journal-enable")
         host.watch_initial = True
@@ -471,7 +671,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(first[:2] == retried[:2] and first[2] == "stored" and retried[2] == "duplicate")
         require(host.paths[mark:].count("/sync/v1/snapshot") == 2 and "/sync/v1/push" not in host.paths[mark:])
         stage("link another offline profile to the initialized vault")
-        second = pv("b","add","--date","2026-11-26",stdin=b"second text").decode().strip()
+        second = pv("b","add","--date","2026-11-26",*(["--tag","Работа "] if link_modules else []),stdin=b"second text").decode().strip()
         args = list(account("b","link"))
         args.remove("--headless")
         mark=len(host.paths)
@@ -480,6 +680,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(enroll("b", True, code).strip()==b"prepared")
         confirm("b",code)
         pv("b","unlock","--password-stdin",stdin=password)
+        pv("b", "profile", "verify-recovery", "--code-stdin", stdin=offline_codes["b"], error=b"E_RECOVERY_CODE")
+        pv("b", "profile", "verify-recovery", "--code-stdin", stdin=code)
         pv("b","journal-enable")
         pv("b","sync")
         require(b"offline text" in pv("b","show",doc))
@@ -487,11 +689,45 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require((root/"second.png").read_bytes()==photo.read_bytes())
         pv("a","sync")
         require(b"second text" in pv("a","show",second))
+        if link_modules:
+            stage("linked modules retain their documents across retry and replication")
+            for device in ("a", "b"):
+                pv(device, "finance", "enable")
+                pv(device, "contacts", "enable")
+            for device in ("a", "b", "a", "b"):
+                pv(device, "sync")
+            for device in ("a", "b"):
+                rows = json.loads(pv(device, "list", "--json", "--tag", "Работа"))["items"]
+                require({row["id"] for row in rows} == {doc, second})
+                found = json.loads(pv(device, "search", "--json", "--query", stdin="tag:Работа".encode()))
+                require(set(found["ids"]) == {doc, second})
+                tags_page = json.loads(pv(device, "--json", "tags", "list"))["items"]
+                copies = [row for row in tags_page if row["name"] == "Работа"]
+                require(len(copies) == 2 and sum(row["aliasOf"] is None for row in copies) == 1)
+                people = json.loads(pv(device, "--json", "contacts", "list"))["items"]
+                require([row["id"] for row in people] == [person])
+                contact = json.loads(pv(device, "--json", "contacts", "show", person))
+                require(list(contact["fields"]["name"].values()) == ["Offline Example"])
+                balance = json.loads(pv(device, "--json", "finance", "balance", account_id))
+                require(balance["account"] == account_id and balance["currency"] == "EUR"
+                        and balance["balance"] == "1.25")
+                financial = json.loads(pv(device, "--json", "finance", "show", posting))
+                require(financial["id"] == posting and financial["value"] == "1.25")
         require(not host.failed)
         return
     stage("profile A enrollment and confirmation")
     code = pv("a", *account("a", "create"), stdin=password)
     pv("a", "unlock", "--password-stdin", stdin=password)
+    if not standalone:
+        pv("a", "profile", "verify-recovery", "--code-stdin", stdin=code)
+        require(not json.loads(pv("a", "--json", "status"))["recoveryMissing"])
+    if format_gate:
+        stage("unconfirmed enrollment cannot publish the account format")
+        pv("a", "test-record-add", "2026-12-01")
+        pv("a", "test-record-disable")
+        result = json.loads(pv("a", "modules-release", "--sync", "test-record"))
+        require(result["test-record"]["reason"] == "E_NOT_CONFIRMED")
+        require(("POST", FORMAT_PATH) not in zip(host.methods, host.paths))
     if replay:
         pv("a", "account", "confirm", "--code-stdin", stdin=code, error=b"E_SYNC_UNAVAILABLE")
         require(not host.lose_confirm)
@@ -505,6 +741,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     stage("profile B enrollment with trusted root")
     pv("b", *account("b", "join"), "--code-stdin", stdin=password + code)
     pv("b", "unlock", "--password-stdin", stdin=password)
+    if not legacy and not standalone:
+        pv("b", "profile", "verify-recovery", "--code-stdin", stdin=code)
+        require(not json.loads(pv("b", "--json", "status"))["recoveryMissing"])
 
     def record_id(p, *args, **kwargs):
         result = pv(p, *args, **kwargs).decode().strip()
@@ -514,6 +753,585 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
 
+    if tree:
+        host.v2 = True
+        def nodes(device, *args):
+            rows = json.loads(pv(device, "list", "--json", "--tree", *args))["items"]
+            return {r["id"]: (r["parent"], r["parentState"], r["depth"]) for r in rows}
+        def sync(*devices):
+            for device in devices:
+                pv(device, "sync")
+        stage("journal parent assignment and cycle rejection without revision change")
+        top = record_id("a", "add", "--date", "2026-11-25", stdin=b"root")
+        child = record_id("a", "add", "--undated", "--parent", top, stdin=b"child")
+        pv("a", "add", "--parent", "nothex", stdin=b"child", error=b"E_ID")
+        pv("a", "list", "--parent", "nothex", error=b"E_ID")
+        pv("a", "move", child, "--parent", "nothex", error=b"E_ID")
+        editor = root / "parent-preflight.sh"
+        marker = editor.with_suffix(".sh.opened")
+        editor.write_text('touch "$0.opened"\nprintf %s "draft" > "$1"\n')
+        def reject_before_editor(parent, code):
+            result = run([*commands["a"], "new", "--parent", parent],
+                         env=dict(env, VISUAL="/bin/sh " + str(editor)))
+            require(result.returncode != 0 and code in result.stderr.splitlines() and not marker.exists())
+        reject_before_editor("nothex", b"E_ID")
+        reject_before_editor("a" * 32, b"E_NOT_FOUND")
+        pv("a", "rm", top)
+        reject_before_editor(top, b"E_DELETED")
+        pv("a", "trash", "restore", top)
+        flat = pv("a", "list")
+        row, = json.loads(flat)
+        require(row["id"] == top and row["date"] == "2026-11-25" and not row["deleted"]
+                and not row["needsReview"] and isinstance(row["revision"], int)
+                and set(row) == {"id", "date", "deleted", "needsReview", "revision"})
+        pv("a", "move", top, "--parent", child, error=b"E_PARENT_CYCLE")
+        require(pv("a", "list") == flat)
+        require(nodes("a", "--parent", top) == {child: (top, "active", 1)})
+        pv("a", "move", child, "--root")
+        require(nodes("a")[child] == (None, None, 0))
+        sync("a", "b")
+        stage("concurrent journal cycle converges across replicas and backup restore")
+        pv("a", "move", top, "--parent", child)
+        pv("b", "move", child, "--parent", top)
+        sync("a", "b", "a", "b")
+        low, high = sorted([top, child])
+        expected = {low: (None, "active", 0), high: (low, "active", 1)}
+        require(nodes("a") == nodes("b") == expected)
+        for device in ("a", "b"):
+            rows = json.loads(pv(device, "list", "--json", "--tree", "--fields", "id,storedParent"))["items"]
+            require({r["id"]: r["storedParent"] for r in rows} == {low: high, high: low})
+        archive = root / "tree.ptb"
+        pv("a", "backup", "create", "--out", archive)
+        commands["restored"] = [cli, "--profile", "restored", *commands["a"][3:]]
+        pv("restored", "--json", "restore", archive, "--headless", "--password-stdin",
+           "--code-stdin", stdin=password + code)
+        agents["restored"] = start_agent("restored")
+        pv("restored", "unlock", "--password-stdin", stdin=password)
+        require(nodes("restored") == expected)
+        stage("trash, restore and purge preserve the surviving child's reference")
+        pv("a", "rm", low)
+        require(nodes("a") == {high: (None, "trashed", 0)})
+        pv("a", "trash", "restore", low)
+        require(nodes("a") == expected)
+        pv("a", "rm", low)
+        pv("a", "purge", low, "--yes")
+        sync("a", "b", "a", "b")
+        for device in ("a", "b"):
+            require(nodes(device, "--parent", low) == {high: (None, "unknown", 0)})
+        return
+    if tags:
+        host.v2 = True
+        def tag(device, *args, name=None):
+            data = name.encode() if name is not None else b""
+            return json.loads(pv(device, "--json", "tags", *args, stdin=data))
+        def sync(*devices):
+            for device in devices:
+                pv(device, "sync")
+        stage("accountless catalogue, locked profile and unknown ID")
+        local_code = offline("local")
+        pv("local", "unlock", "--password-stdin", stdin=password)
+        pv("local", "profile", "confirm", "--code-stdin", stdin=local_code)
+        mark = len(host.paths)
+        local_id = tag("local", "create", name="Day trip")["id"]
+        require(tag("local", "show", local_id)["name"] == "Day trip")
+        pv("local", "lock")
+        pv("local", "tags", "show", local_id, error=b"E_LOCKED")
+        require(len(host.paths) == mark)
+        stage("late inherited selection and checkpoint with a queued local edit")
+        pv("a", "journal-disable")
+        tracked = tag("b", "create", name="Original")["id"]
+        sync("b", "a")
+        require(tag("a", "show", tracked)["status"] == "unknown")
+        pv("a", "journal-enable")
+        sync("a")
+        require(tag("a", "show", tracked)["name"] == "Original")
+        pv("a", "journal-disable")
+        tag("a", "disable")
+        tag("a", "rename", tracked, name="Unsent")
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        require(tag("a", "show", tracked)["name"] == "Unsent")
+        for n in range(203):
+            tag("b", "rename", tracked, name=f"Renamed {n}")
+        outcome = json.loads(pv("b", "sync"))["modules"]["tags"]
+        require(outcome["compacted"] > 0)
+        sync("b")
+        host.expired.clear()
+        host.checkpoints.clear()
+        pv("a", "journal-enable")
+        sync("a", "b", "a")
+        require(host.expired and any(tracked in ids for _, _, ids in host.checkpoints))
+        require(tag("a", "show", tracked) == tag("b", "show", tracked))
+        stage("offline duplicate names, concurrent parent cycles and canonical rename")
+        first = tag("a", "create", name="  Family   trip  ")["id"]
+        second = tag("b", "create", name="Family trip")["id"]
+        require(first != second)
+        tagged = [record_id(d,"add","--tag"," Family  trip ",stdin=b"tagged entry") for d in ("a","b")]
+        winner, alias = sorted([first, second])
+        sync("a", "b", "a", "b")
+        for device in ("a", "b"):
+            require(tag(device, "show", alias)["aliasOf"] == winner)
+        page = tag("a", "list", "--limit", "1")
+        require(len(page["items"]) == 1 and page["nextCursor"] == page["items"][0]["id"])
+        require(tag("a", "list", "--cursor", page["nextCursor"])["items"][0]["id"] > page["nextCursor"])
+        pv("a", "tags", "show", "nothex", error=b"E_ID")
+        before_rename = tag("a", "list")
+        taken = tag("a", "show", tracked)["name"]
+        for source in (winner, alias):
+            pv("a", "tags", "rename", source, stdin=("  " + taken + "  ").encode(),
+               error=b"E_TAG_NAME_TAKEN")
+        require(tag("a", "list") == before_rename)
+        sync("a", "b")
+        require(tag("b", "list") == before_rename)
+        tag("a", "rename", alias, name="Vacation")
+        sync("a", "b")
+        require(tag("b", "show", alias)["name"] == "Vacation")
+        for name in ("Vacation","Family trip"):
+            term = f'tag:"{name}"'
+            for expr, expected in [(term, set(tagged)), (f"entry {term}", set(tagged)),
+                                   (f"entry -{term}", set())]:
+                found = json.loads(pv("b","--json","search","--query",stdin=expr.encode()))["ids"]
+                require(set(found) == expected)
+            rows=json.loads(pv("a","list","--json","--tag",name))["items"]
+            require({r["id"] for r in rows} == set(tagged))
+        tag("a", "move", winner, "--parent", tracked)
+        tag("b", "move", tracked, "--parent", winner)
+        sync("a", "b", "a")
+        for device in ("a", "b"):
+            low, high = sorted([winner,tracked])
+            require(tag(device, "show", low)["parent"] is None)
+            require(tag(device, "show", high)["parent"] == low)
+        stage("restore the catalogue and its aliases from an encrypted backup")
+        archive = root / "tags.ptb"
+        pv("b", "backup", "create", "--out", archive)
+        commands["restored"] = [cli, "--profile", "restored", *commands["b"][3:]]
+        report = json.loads(pv("restored", "--json", "restore", archive, "--headless",
+                               "--password-stdin", "--code-stdin", stdin=password + code))
+        require(report["restored"] and "tags" in report["modules"])
+        agents["restored"] = start_agent("restored")
+        pv("restored", "unlock", "--password-stdin", stdin=password)
+        require(tag("restored", "show", alias) == tag("b", "show", alias))
+        stage("dependent modules, owner isolation, purge and fresh identity")
+        pv("a", "tags", "disable", error=b"E_MODULE_REQUIRED")
+        pv("a", "journal-disable")
+        pv("a", "finance", "enable")
+        pv("a", "tags", "disable", error=b"E_MODULE_REQUIRED")
+        require(json.loads(pv("a","modules-release","tags"))["tags"]["reason"] == "E_MODULE_REQUIRED")
+        work_code = pv("work", *account("work", "create"), stdin=password)
+        pv("work", "unlock", "--password-stdin", stdin=password)
+        pv("work", "account", "confirm", "--code-stdin", stdin=work_code)
+        sync("work")
+        require(tag("work", "show", winner)["status"] == "unknown")
+        tag("a","delete",winner)
+        tag("a","purge",winner,"--yes")
+        sync("a","b")
+        require(tag("b","show",winner)["status"] == "unknown")
+        require(tag("b","show",alias)["status"] == "unknown")
+        fresh = tag("b", "create", name="Vacation")["id"]
+        require(fresh not in (winner, alias))
+        sync("b", "a")
+        pv("a", "finance", "disable")
+        tag("a", "disable")
+        released = json.loads(pv("a", "modules-release", "--sync", "tags"))
+        require(released["tags"]["status"] == "released")
+        require(tag("a", "show", fresh)["status"] == "unknown")
+        pv("a", "journal-enable")
+        require(tag("a", "show", fresh)["name"] == "Vacation")
+        require(not host.failed)
+        return
+    if format_gate:
+        stage("open a pre-gate vault with the exact fields from 0ff32c3")
+        pv("a", "lock")
+        legacy_vault = root / "a/keys/a.json"
+        vault = json.loads(legacy_vault.read_bytes())
+        legacy_fields = ("credential", "path", "dev", "inode", "marker_envelope")
+        legacy_vault.write_text(json.dumps({"version": 1, **{k: vault[k] for k in legacy_fields}}))
+        (root / "a/data/a/recovery.pte").unlink()
+        (root / "a/data/a/format-floor.pte").unlink(missing_ok=True)
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        stage("migrated journal: both clients can write, read and synchronize")
+        host.v2 = True
+        doc = record_id("a", "add", "--date", "2026-11-30", stdin=b"agreed format")
+        pv("a", "contacts", "enable")
+        contact = json.loads(pv("a", "--json", "contacts", "create", stdin=b"Format reader"))["id"]
+        pv("a", "sync")
+        pv("b", "sync")
+        journal("b", [doc])
+        pv("b", "lock")
+        host.format_status = 401
+        pv("b", "unlock", "--password-stdin", stdin=password)
+        mark = len(host.paths)
+        pv("b", "sync", error=b"E_SYNC_AUTH")
+        require(host.methods[mark:] == ["GET"])
+        queued = record_id("b", "add", "--date", "2026-12-01", stdin=b"pending locally")
+        host.format_status = None
+        pv("c", *account("c", "join"), "--code-stdin", stdin=password + code)
+        pv("c", "unlock", "--password-stdin", stdin=password)
+        module_doc = record_id("c", "test-record-add", "2026-12-01")
+        pv("c", "test-record-disable")
+        require(queue(root, "c") == [module_doc])
+        profile_path = root / "a/data/a/profile.json"
+        device_id = uuid.UUID(bytes=bytes(json.loads(profile_path.read_bytes())["device"]))
+        seal_tool = Path(bridge_path).with_name("b32-format-record")
+
+        def fixture_record(minimum):
+            result = run([seal_tool, profile_path, str(minimum)], input=password)
+            require(result.returncode == 0)
+            return {"keyVersion": 1, "ciphertext": result.stdout.decode("ascii")}
+
+        def exchange_format(method, payload=None):
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cafile=root / "ca.pem")
+            with closing(http.client.HTTPSConnection("127.0.0.1", host.server_port,
+                                                     context=context, timeout=5)) as connection:
+                headers = {"Authorization": "Bearer " + tokens["a"], "Content-Type": "application/json"}
+                connection.request(method, f"{FORMAT_PATH}?deviceId={device_id}",
+                                   body=json.dumps(payload).encode() if payload is not None else None,
+                                   headers=headers)
+                response = connection.getresponse()
+                return response.status, json.loads(response.read())
+
+        stage("authenticated raise and stale compare-and-set conflict")
+        status, initial = exchange_format("GET")
+        require(status == 200 and initial["revision"] == 1 and initial["record"]["keyVersion"] == 1)
+        decoded = run([seal_tool, profile_path, "read", initial["record"]["ciphertext"]], input=password)
+        require(decoded.returncode == 0 and decoded.stdout.strip() == b"5")
+        # The wrapper supplies an older-capability build to exercise the
+        # transition before the synthetic writer raises it a second time.
+        zero_cli = os.environ.get("PRIVATALE_TEST_FORMAT_ZERO_CLI")
+        if zero_cli:
+            stop(agents["b"])
+            commands["b"][0] = zero_cli
+            agents["b"] = start_agent("b")
+            pv("b", "unlock", "--password-stdin", stdin=password)
+            pv("b", "add", "--date", "2026-12-01", stdin=b"refused", error=b"E_FORMAT_OUTDATED")
+            mark = len(host.paths)
+            pv("b", "sync", error=b"E_FORMAT_OUTDATED")
+            require(all(method == "GET" for method in host.methods[mark:]))
+            require(pv("b", "show", queued).strip() == b"pending locally")
+            stop(agents["b"])
+            commands["b"][0] = cli
+            agents["b"] = start_agent("b")
+            pv("b", "unlock", "--password-stdin", stdin=password)
+        future = fixture_record("next")
+        status, raised = exchange_format("POST", {"expectedRevision": initial["revision"], "record": future})
+        require(status == 200 and raised == {"revision": 2, "record": future})
+        lower = fixture_record("baseline")
+        require(exchange_format("POST", {"expectedRevision": 0, "record": lower})[0] == 409)
+        require(exchange_format("GET") == (200, raised))
+
+        stage("rotation checks the format before mutating the account")
+        mark = len(host.paths)
+        pv("b", "rotate-key", error=b"E_FORMAT_OUTDATED")
+        require(list(zip(host.methods[mark:], host.paths[mark:])) == [("GET", FORMAT_PATH)])
+
+        stage("sync checks before sending any queued item")
+        mark = len(host.paths)
+        pv("b", "sync", error=b"E_FORMAT_OUTDATED")
+        require(list(zip(host.methods[mark:], host.paths[mark:])) == [("GET", FORMAT_PATH)])
+        journal("b", [doc, queued])
+        require(pv("b", "show", queued).strip() == b"pending locally")
+        pv("b", "add", "--date", "2026-12-01", stdin=b"refused", error=b"E_FORMAT_OUTDATED")
+
+        stage("a paused module release checks before sending pending changes")
+        mark = len(host.paths)
+        pv("c", "modules-release", "--sync", "test-record", error=b"E_FORMAT_OUTDATED")
+        require(list(zip(host.methods[mark:], host.paths[mark:])) == [("GET", FORMAT_PATH)])
+        require(queue(root, "c") == [module_doc])
+
+        stage("unlock discovers the new floor before the first local edit")
+        pv("a", "lock")
+
+        def journal_databases():
+            store = root / "a/data/a/store"
+            return {name: hashlib.sha256((store / name).read_bytes()).digest()
+                    for name in ("state.db", "mailbox.db")}
+
+        before = journal_databases()
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "rm", doc, error=b"E_FORMAT_OUTDATED")
+        journal("a", [doc])
+        require(pv("a", "show", doc).strip() == b"agreed format")
+        mark = len(host.paths)
+        contacts_page = json.loads(pv("a", "--json", "contacts", "list"))["items"]
+        require([item["id"] for item in contacts_page] == [contact])
+        person = json.loads(pv("a", "--json", "contacts", "show", contact))
+        require(list(person["fields"]["name"].values()) == ["Format reader"])
+        require(len(host.paths) == mark and journal_databases() == before)
+
+        stage("floor survives agent restart, replay, disappearance and tampering")
+        forged = dict(future)
+        text = forged["ciphertext"]
+        forged["ciphertext"] = text[:-6] + ("A" if text[-6] != "A" else "B") + text[-5:]
+        # Losing the optional vault field must not undo the authenticated floor.
+        vault_path = root / "b/keys/b.json"
+        current_vault = json.loads(vault_path.read_bytes())
+        del current_vault["account_format"]
+        vault_path.write_text(json.dumps(current_vault))
+        for reply in ({"revision": 0, "record": None}, initial, {"revision": 3, "record": lower}, {"revision": 4, "record": forged}):
+            host.format_override = reply
+            stop(agents["b"])
+            agents["b"] = start_agent("b")
+            pv("b", "unlock", "--password-stdin", stdin=password)
+            pv("b", "rm", queued, error=b"E_FORMAT_OUTDATED")
+            journal("b", [doc, queued])
+        require(not host.failed)
+        return
+    if backup:
+        stage("account backup on two devices and pending history guards")
+        host.v2 = True
+        pv("a", "contacts", "enable")
+        contact = json.loads(pv("a", "--json", "contacts", "create", stdin=b"Backup Example"))["id"]
+        pv("a", "finance", "enable")
+        finance_account = json.loads(pv("a", "--json", "finance", "account", "Cash",
+                                        "--currency", "EUR", "--scale", "2"))["id"]
+        attachment = root / "backup-attachment.txt"
+        attachment.write_bytes(b"synthetic attachment from an account profile")
+        restore_root = root / "backup-preview"
+        network = len(host.paths)
+        originals = {}
+        for device in ("a", "b"):
+            # Same account and recovery code, independent local vault receipts.
+            require(json.loads(pv(device, "--json", "status"))["lastBackupAt"] is None)
+            doc = record_id(device, "add", "--date", "2026-11-30", stdin=b"synthetic account entry")
+            aid = pv(device, "attachment", "add", doc, attachment).decode().strip()
+            destination = root / f"{device}.ptb"
+            receipt = json.loads(pv(device, "--json", "backup", "create", "--out", destination))
+            info = json.loads(pv(device, "--json", "backup", "info", destination, "--code-stdin",
+                                 stdin=code))
+            expected_modules = ["contacts", "finance", "journal"] if device == "a" else ["journal"]
+            require(info["modules"] == expected_modules and info["documentCount"] == len(expected_modules)
+                    and info["createdAt"] == receipt["createdAt"])
+            verification = json.loads(pv(device, "--json", "backup", "verify", destination, "--code-stdin",
+                                         stdin=code))
+            require(verification["verified"] and verification["modules"] == expected_modules
+                    and verification["documentCount"] == len(expected_modules)
+                    and verification["includedAttachmentCount"] == 1
+                    and not verification["omittedAttachments"])
+            preview = run([cli, "--json", "--data-dir", restore_root / "data",
+                           "--key-dir", restore_root / "keys", "--runtime-dir", restore_root / "run",
+                           "restore", destination, "--dry-run", "--code-stdin", "--profile", "new"],
+                          input=code)
+            require(preview.returncode == 0)
+            require(json.loads(preview.stdout) == dict(verification, dryRun=True, profile="new"))
+            require(not restore_root.exists())
+            require(len(host.paths) == network)
+            if device == "b":
+                pv(device, "lock")
+                pv(device, "profile", "restore", "--password-stdin", stdin=password)
+                pv(device, "unlock", "--password-stdin", stdin=password)
+                # Restoring this account profile preserves the account. Its
+                # unlock checks the gate; backup operations stay offline.
+                require(list(zip(host.methods[network:], host.paths[network:]))
+                        == [("GET", FORMAT_PATH)])
+                network = len(host.paths)
+                restored_status = json.loads(pv(device, "--json", "status"))
+                require(restored_status["lastBackupId"] == receipt["backupId"]
+                        and restored_status["lastBackupAt"] == receipt["createdAt"])
+            originals[device] = (doc, aid)
+        require(len(host.paths) == network)
+
+        stage("restore pre- and post-rotation archives")
+        older_doc, older_aid = originals["a"]
+        data_root = root / "a/data"
+        original_profile = json.loads((data_root / "a/profile.json").read_bytes())
+        original_blob, = (p for p in (data_root / "a/media" / older_doc).iterdir()
+                          if re.fullmatch("[0-9a-f]{32}", p.name))
+        # Populate the previous layout, then let the production migrator
+        # create and verify the actual pair used by the recovery rehearsal.
+        stop(agents["a"])
+        legacy_pair = root / "synthetic-layout-three"
+        fixture = Path(cli).parent / "examples/b32-legacy-pair"
+        require(run([fixture, data_root / "a", legacy_pair], input=password).returncode == 0)
+        store = data_root / "a/store"
+        for name in ("state.db", "mailbox.db"):
+            shutil.copyfile(legacy_pair / name, store / name)
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        retained = store / ".pre-migration"
+        require((retained / "version").read_text().strip() == "3")
+        previous_pair = root / "pre-migration-pair"
+        previous_pair.mkdir(mode=0o700)
+        for name in ("state.db", "mailbox.db"):
+            shutil.copy2(retained / name, previous_pair / name)
+        pv("a", "rotate-key")
+        editor = root / "backup-edit.sh"
+        editor.write_text('printf %s "edited after rotation" > "$1"\n')
+        edited = run([*commands["a"], "edit", older_doc], env=dict(env, VISUAL="/bin/sh " + str(editor)))
+        require(edited.returncode == 0)
+        new_doc = record_id("a", "add", "--date", "2005-06/2006", stdin=b"after rotation")
+        new_contact = json.loads(pv("a", "--json", "contacts", "create", stdin=b"After Rotation"))["id"]
+        pv("a", "finance", "income", finance_account, "1.25")
+        newer = root / "after-rotation.ptb"
+        pv("a", "backup", "create", "--out", newer)
+
+        def restore_profile(name, archive):
+            commands[name] = [cli, "--profile", name, *commands["a"][3:]]
+            before = len(host.paths)
+            report = json.loads(pv(name, "--json", "restore", archive, "--headless",
+                                   "--password-stdin", "--code-stdin", stdin=password + code))
+            require(report["restored"] and report["profile"] == name and not report["dryRun"])
+            agents[name] = start_agent(name)
+            pv(name, "unlock", "--password-stdin", stdin=password)
+            pv(name, "profile", "verify-recovery", "--code-stdin", stdin=code)
+            pv(name, "sync", error=b"E_NO_ACCOUNT")
+            require(len(host.paths) == before)
+            return report
+
+        for name, archive, after_rotation in (("older", root / "a.ptb", False), ("newer", newer, True)):
+            report = restore_profile(name, archive)
+            require(report["modules"] == ["contacts", "finance", "journal"])
+            restored_profile = json.loads((data_root / name / "profile.json").read_bytes())
+            require(restored_profile["owner"] == original_profile["owner"])
+            require(all(restored_profile[field] != original_profile[field]
+                        for field in ("device", "store_id", "credential")))
+            restored_blob = data_root / name / "media" / older_doc / original_blob.name
+            require(restored_blob.read_bytes() == original_blob.read_bytes())
+            if after_rotation:
+                require({"id": new_doc, "date": "2005-06/2006"} in json.loads(pv(name,"list","--json","--fields","id,date"))["items"])
+            expected_text = b"edited after rotation" if after_rotation else b"synthetic account entry"
+            require(pv(name, "show", older_doc).strip() == expected_text)
+            journal(name, [older_doc, new_doc] if after_rotation else [older_doc])
+            people = json.loads(pv(name, "--json", "contacts", "list"))["items"]
+            require({person["id"] for person in people} == ({contact, new_contact} if after_rotation else {contact}))
+            balance = json.loads(pv(name, "--json", "finance", "balance", finance_account))
+            require(balance["balance"] == ("1.25" if after_rotation else "0.00"))
+            out = root / f"{name}-attachment.txt"
+            pv(name, "attachment", "get", older_doc, older_aid, "--out", out)
+            require(out.read_bytes() == attachment.read_bytes())
+
+        stage("archive a rolled-back account database offline and restore it into a new profile")
+        stop(agents["a"])
+        rollback = root / "migration-recovery"
+        scratch_profile = rollback / "data/recovered"
+        scratch_profile.mkdir(parents=True, mode=0o700)
+        (rollback / "data").chmod(0o700)
+        for name in ("profile.json", "recovery.pte"):
+            shutil.copy2(data_root / "a" / name, scratch_profile / name)
+        for name in ("modules", "media"):
+            shutil.copytree(data_root / "a" / name, scratch_profile / name)
+        shutil.copytree(previous_pair, scratch_profile / "store")
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        commands["recovered"] = [cli, "--profile", "recovered", "--data-dir", rollback / "data",
+                                 "--key-dir", rollback / "keys", "--runtime-dir", rollback / "run"]
+        before = len(host.paths)
+        agents["recovered"] = start_agent("recovered")
+        pv("recovered", "profile", "restore", "--password-stdin", "--code-stdin", stdin=password + code)
+        pv("recovered", "unlock", "--password-stdin", stdin=password)
+        pv("recovered", "sync", error=b"E_NO_ACCOUNT")
+        recovered_archive = root / "before-migration.ptb"
+        pv("recovered", "backup", "create", "--out", recovered_archive)
+        require(restore_profile("from-migration", recovered_archive)["includedAttachmentCount"] == 1)
+        journal("from-migration", [older_doc])
+        require(pv("from-migration", "show", older_doc).strip() == b"synthetic account entry")
+        restored_media = root / "migration-recovered-attachment.txt"
+        pv("from-migration", "attachment", "get", older_doc, older_aid, "--out", restored_media)
+        require(restored_media.read_bytes() == attachment.read_bytes())
+        require(len(host.paths) == before)
+
+        stage("deny original owner and link restored omissions to another owner")
+        mark = len(host.paths)
+        link_a = list(account("a", "link"))
+        link_a.remove("--headless")
+        pv("older", *link_a, "--existing", "--code-stdin", stdin=password + code,
+           error=b"E_RESTORE_SAME_ACCOUNT")
+        require(host.paths[mark:] == ["/keys/v1/enrollment"] and host.methods[mark:] == ["GET"])
+
+        omitted = root / "account-omitted.ptb"
+        pv("a", "backup", "create", "--out", omitted, "--no-attachments")
+        report = restore_profile("omitted", omitted)
+        require(report["omittedAttachmentCount"] == 1 and report["includedAttachmentCount"] == 0)
+        link_other = list(account("work", "link"))
+        link_other.remove("--headless")
+        linked_code = pv("omitted", *link_other, stdin=password)
+        require(pv("omitted", "account", "link-confirm", "--password-stdin", "--code-stdin",
+                   stdin=password + linked_code).strip() == b"linked")
+        pv("omitted", "unlock", "--password-stdin", stdin=password)
+        require(pv("omitted", "show", older_doc).strip() == b"edited after rotation")
+        require(older_aid.encode() in pv("omitted", "--json", "attachment", "list", older_doc))
+
+        stage("archive canaries before account history removal")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "oracles"))
+        from check_backup_vectors import decrypt_cli_archive
+
+        forgotten = b"accountforgottenarchivecanary"
+        purged = b"accountpurgedarchivecanary"
+        current = b"surviving account text"
+        forget_id = record_id("a", "add", "--date", "2026-12-01", stdin=forgotten)
+        purge_id = record_id("b", "add", "--date", "2026-12-01", stdin=purged)
+        for device in ("a", "b", "a"):
+            pv(device, "sync")
+        before = root / "account-before-removal.ptb"
+        # Replicated documents can point to media this device has not fetched.
+        pv("a", "backup", "create", "--out", before, "--allow-missing")
+        saved = before.read_bytes()
+        payload = decrypt_cli_archive(code, before)
+        require(forgotten in payload and purged in payload)
+        editor.write_text('printf %s "surviving account text" > "$1"\n')
+        edited = run([*commands["a"], "edit", forget_id], env=dict(env, VISUAL="/bin/sh " + str(editor)))
+        require(edited.returncode == 0)
+        require(pv("a", "show", forget_id).strip() == current)
+
+        def create(device, name):
+            archive = root / f"{name}.ptb"
+            receipt = json.loads(pv(device, "--json", "backup", "create", "--out", archive,
+                                    "--allow-missing"))
+            return archive, receipt
+
+        ordinary, a_receipt = create("a", "account-before-forget")
+        require(forgotten in decrypt_cli_archive(code, ordinary))
+        _, b_receipt = create("b", "account-before-purge")
+        stage("pending history blocks new account backups")
+        network = len(host.paths)
+        for device, operation, doc, receipt in (
+            ("a", "forget", forget_id, a_receipt), ("b", "purge", purge_id, b_receipt)
+        ):
+            if operation == "forget":
+                require(pv(device, "forget", doc).strip() == b"forget-pending")
+            else:
+                pv(device, "rm", doc)
+                pv(device, "purge", doc, "--yes")
+            rejected = root / f"{device}-pending.ptb"
+            pv(device, "backup", "create", "--out", rejected, "--allow-missing",
+               error=b"E_BACKUP_PENDING_HISTORY")
+            status = json.loads(pv(device, "--json", "status"))
+            require(not rejected.exists() and status["lastBackupId"] == receipt["backupId"]
+                    and status["lastBackupAt"] == receipt["createdAt"])
+        require(len(host.paths) == network)
+
+        stage("confirmed history removal cleans account archives on both devices")
+        for device in ("a", "b", "a"):
+            pv(device, "sync")
+        for device in ("a", "b"):
+            after, _ = create(device, f"{device}-after-removal")
+            require(after.read_bytes()[5:21] == saved[5:21])
+            payload = decrypt_cli_archive(code, after)
+            require(forgotten not in payload and purged not in payload and current in payload
+                    and bytes.fromhex(purge_id) not in payload)
+            name = f"{device}-privacy"
+            restore_profile(name, after)
+            require(pv(name, "show", forget_id).strip() == current
+                    and purge_id.encode() not in pv(name, "list"))
+            mailbox = root / device / "data" / device / "store" / "mailbox.db"
+            with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
+                # Empty routing records can remain for conflict diagnostics.
+                for table in ("outbox", "inbox", "waiting", "unverified", "quarantine", "snapshot_inflight"):
+                    row = db.execute(
+                        f"SELECT count(*) FROM {table} WHERE length(ciphertext)>0 AND "
+                        "(doc=?1 OR (doc=?2 AND epoch<?3))",
+                        (bytes.fromhex(purge_id), bytes.fromhex(forget_id), (2).to_bytes(8, "big")),
+                    ).fetchone()
+                    require(row == (0,))
+
+        stage("old archive still restores with its original recovery code")
+        pv("a", "backup", "verify", before, "--code-stdin", stdin=linked_code, error=b"E_BACKUP_AUTH")
+        restore_profile("before-privacy", before)
+        require(pv("before-privacy", "show", forget_id).strip() == forgotten
+                and pv("before-privacy", "show", purge_id).strip() == purged
+                and before.read_bytes() == saved)
+        return
     if throttle:
         stage("bounded scheduled retry after controlled HTTP 429")
         records = {}
@@ -655,6 +1473,11 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         def sync(*devices):
             for device in devices:
                 pv(device,"sync")
+        period = record_id("a", "add", "--date", "2000/2010", stdin=b"interval")
+        undated = record_id("a", "add", "--undated", stdin=b"undated")
+        sync("a", "b")
+        require({"id": period, "date": "2000/2010"} in json.loads(pv("b","list","--json","--fields","id,date"))["items"])
+        require({"id": undated, "date": ""} in json.loads(pv("b","list","--undated","--json","--fields","id,date"))["items"])
         stage("different owners and local selection")
         work_code = pv("work",*account("work","create"),stdin=password)
         pv("work","unlock","--password-stdin",stdin=password)
@@ -747,7 +1570,26 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         contact("a","delete",person)
         sync("a","b")
         require(follow("b",task)=={"status":"deleted"})
+        contact("a", "restore", person)
+        sync("a", "b")
+        require(follow("b", task)["status"] == "available")
         require(json.loads(pv("b","test-record-show",task))["body"]=="test-record")
+        stage("journal trash restore propagates to the peer")
+        deleted = record_id("a", "add", "--date", "2026-11-26", stdin=b"synthetic journal restore")
+        sync("a", "b")
+        before = int(time.time())
+        pv("a", "rm", deleted)
+        after = int(time.time())
+        sync("a", "b")
+        row, = json.loads(pv("b", "trash", "list", "--json"))["items"]
+        retention = 30 * 24 * 60 * 60
+        require(row["id"] == deleted and row["deleted"]
+                and before + retention <= row["purgeEligibleAt"] <= after + retention)
+        pv("a", "trash", "restore", deleted)
+        sync("a", "b", "a", "b")
+        require(b"synthetic journal restore" in pv("b", "show", deleted))
+        require(json.loads(pv("b", "trash", "list", "--json"))["items"] == [])
+        require(not next(row for row in json.loads(pv("b", "list")) if row["id"] == deleted)["deleted"])
         require(not host.failed)
         return
 
@@ -777,6 +1619,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             contact("a","link",person,other)
             exchange("a","b")
             require(contact("b","show",person)["links"]=={other:"available"})
+            require(contact("b","list","--tag","contact-"+other)["items"] == [])
             contact("b","unlink",person,other)
             exchange("b","a")
             require(contact("a","show",person)["links"]=={})
@@ -790,7 +1633,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                 require(contact(device,"show",other)["deleted"])
             if standalone:
                 require(run([*commands["a"],"add"]).returncode != 0)
-                require(not any(path.startswith(("/sync/v1/","/blobs/v1/")) and path!="/sync/v1/account" for path in host.paths))
+                require(not any(path.startswith(("/sync/v1/","/blobs/v1/")) and path not in ("/sync/v1/account", FORMAT_PATH) for path in host.paths))
             require(not host.failed)
             return
 
@@ -847,6 +1690,19 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             row = contact(device,"show",person)
             require(not row["needsReview"] and list(row["fields"]["email"].values()) == [emails["b"]]
                     and list(row["fields"]["phone"].values()) == [phone])
+        stage("contact restore preserves fields and outgoing links")
+        related = contact("a", "create", value="Related Example")["id"]
+        contact("a", "link", person, related)
+        expected = contact("a", "show", person)
+        contact("a", "delete", person)
+        pv("a", "sync")
+        pv("b", "sync")
+        require(contact("b", "show", person)["deleted"])
+        contact("b", "restore", person)
+        contact("b", "restore", person)
+        pv("b", "sync")
+        pv("a", "sync")
+        require(contact("a", "show", person) == expected == contact("b", "show", person))
         require(not host.failed)
         return
 
@@ -1088,7 +1944,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         summary = json.loads(pv("a", "sync"))
         paths = host.paths[offset:]
         require(summary["main"]["pushed"] == 0 and summary["modules"]["test-record"]["pushed"] == 1)
-        require(not any(path.startswith(("/sync/v1/", "/blobs/v1/")) for path in paths))
+        require(not any(path.startswith(("/sync/v1/", "/blobs/v1/")) for path in paths if path != FORMAT_PATH))
         require("/keys/v1/envelopes" in paths and "/devices/v1/binding" in paths)
         for agent in agents.values():
             status = Path(f"/proc/{agent.pid}/status").read_text()
@@ -1398,7 +2254,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     pv("a", "unlock", "--password-stdin", stdin=password)
     offset = len(host.paths)
     pv("a", "test-record-enable", error=b"E_RELEASE_DEVICE_AHEAD")
-    require(host.paths[offset:] == ["/sync/v2/streams"] and host.methods[offset:] == ["GET"])
+    require(list(zip(host.methods[offset:], host.paths[offset:]))
+            == [("GET", FORMAT_PATH), ("GET", "/sync/v2/streams")])
     require(not module_dir.exists() and not list(module_dir.parent.glob(".rebuild-*")))
     pv("a", "test-record-add", "2026-11-25", error=b"E_MODULE_RELEASED")
     require(not host.failed)
@@ -1432,6 +2289,18 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] in (["--tree"], ["--tree-link"], ["--markdown-links"]):
+        print("PASS: " + sys.argv[3])
+        return 0
+    if sys.argv[3:] == ["--tags"]:
+        print("PASS: offline tags, aliases, parent cycles, checkpoint recovery, dependent selection and owner isolation")
+        return 0
+    if sys.argv[3:] == ["--format-gate"]:
+        print("PASS: authenticated account format, CAS conflict, read-only clients and durable floor")
+        return 0
+    if sys.argv[3:] == ["--backup"]:
+        print("PASS: account backups, pre/post-rotation restore, offline migration recovery, account link fence, device-local receipts and confirmed history removal")
+        return 0
     if sys.argv[3:] == ["--throttle"]:
         print("PASS: controlled HTTP 429 and scheduled catch-up")
         return 0
@@ -1464,6 +2333,9 @@ def main():
         return 0
     if sys.argv[3:] == ["--calendar"]:
         print("PASS: 10,001 offline calendar entries, keyset pages, tag, explicit fields, restart, zero network")
+        return 0
+    if sys.argv[3:] == ["--link-modules"]:
+        print("PASS: linked offline finance and contacts after interrupted publication and peer sync")
         return 0
     if sys.argv[3:] == ["--link"]:
         print("PASS: offline owner migration, restart before and after publication, selected initial snapshots and photos")

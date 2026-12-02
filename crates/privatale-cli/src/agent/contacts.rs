@@ -52,6 +52,10 @@ pub(crate) enum Command {
     Delete {
         id: String,
     },
+    /// Restore a deleted contact.
+    Restore {
+        id: String,
+    },
     /// Read the new field value from standard input.
     Set {
         id: String,
@@ -119,6 +123,10 @@ fn fields(entry: &Entry) -> Result<Fields> {
     Ok(fields)
 }
 
+pub(crate) fn valid_backup_entry(entry: &Entry) -> bool {
+    fields(entry).is_ok()
+}
+
 fn append(entry: &mut Entry, field: Field, value: &str, replaces: BTreeSet<String>) -> Result<()> {
     validate(value)?;
     let key = crate::hex(&crate::uuid()?);
@@ -149,10 +157,9 @@ pub(super) fn view(store: &SyncStore, id: &str, entry: &Entry) -> Result<Value> 
     }
     let fields = fields(entry)?;
     let mut links = BTreeMap::new();
-    for (tag, present) in entry.tags().safe("E_DOCUMENT")? {
-        if present && let Some(target) = tag.strip_prefix("contact-") {
-            links.insert(target.to_owned(), target_status(store, target)?);
-        }
+    for target in entry.contact_links().safe("E_DOCUMENT")? {
+        let target = crate::hex(&target);
+        links.insert(target.clone(), target_status(store, &target)?);
     }
     Ok(
         json!({"id":id,"deleted":false,"links":links,"needsReview":fields.values().any(|choices|choices.len()>1),"fields":fields}),
@@ -160,10 +167,15 @@ pub(super) fn view(store: &SyncStore, id: &str, entry: &Entry) -> Result<Value> 
 }
 
 pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Result<Reply> {
-    if a.store.is_local() {
-        return Err("E_NO_ACCOUNT");
-    }
     let cmd: Command = serde_json::from_str(&r.choice).safe("E_USAGE")?;
+    if let Some(reason) = a.format_block
+        && !matches!(cmd, Command::List(_) | Command::Show { .. })
+    {
+        return Err(reason);
+    }
+    if r.op == "contacts-restore-revision" && !matches!(cmd, Command::Restore { .. }) {
+        return Err("E_PROTOCOL");
+    }
     if matches!(cmd, Command::Enable) {
         rebuild::enable(CONTACTS, p, c, a)?;
         return Ok(Reply::success(json!({"enabled":true}).to_string()));
@@ -179,6 +191,9 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
         }
         Command::Create => {
             let id = crate::uuid()?;
+            if !privatale_core::documents::valid_date(&r.date) {
+                return Err("E_DOCUMENT");
+            }
             let mut entry = Entry::create(
                 id,
                 1,
@@ -194,7 +209,8 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
             view(&store, &crate::hex(&id), &entry)?
         }
         Command::List(query) => {
-            let mut page: Value = serde_json::from_str(&query.page(&store)?).safe("E_PROTOCOL")?;
+            let mut page: Value =
+                serde_json::from_str(&query.module_page(&store, None)?).safe("E_PROTOCOL")?;
             for row in page["items"].as_array_mut().ok_or("E_PROTOCOL")? {
                 let id = row["id"].as_str().ok_or("E_PROTOCOL")?;
                 let saved = store
@@ -211,6 +227,14 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                 .safe("E_STORE")?
                 .ok_or("E_NOT_FOUND")?;
             view(&store, &id, &saved.entry)?
+        }
+        Command::Restore { id } => {
+            let mut saved = super::recoverable_entry(&store, crate::id(&id)?)?;
+            if r.op == "contacts-restore-revision" {
+                return Ok(super::restore_revision(&saved));
+            }
+            super::restore_entry(&mut store, &mut saved, r.revision, (amk, v))?;
+            json!({"id":id,"deleted":false})
         }
         Command::Link { ref id, .. }
         | Command::Unlink { ref id, .. }
@@ -229,7 +253,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                     .mark_deleted(now_ms()? / 1000)
                     .safe("E_DOCUMENT")?,
                 Command::Link { target, .. } | Command::Unlink { target, .. } => {
-                    crate::id(target)?;
+                    let target_id = crate::id(target)?;
                     let add = matches!(cmd, Command::Link { .. });
                     if target == id {
                         return Err("E_USAGE");
@@ -239,7 +263,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                     }
                     saved
                         .entry
-                        .set_tag(&format!("contact-{target}"), add)
+                        .set_contact_link(target_id, add)
                         .safe("E_DOCUMENT")?;
                 }
                 _ => unreachable!(),

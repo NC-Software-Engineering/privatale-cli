@@ -81,9 +81,68 @@ impl Account {
     }
 }
 
-fn recovery_public(secret: &[u8; 32], owner: [u8; 16], recovery_id: [u8; 16]) -> Result<[u8; 32]> {
+pub(crate) fn recovery_public(
+    secret: &[u8; 32],
+    owner: [u8; 16],
+    recovery_id: [u8; 16],
+) -> Result<[u8; 32]> {
     amk_v1::device_public_key(&keyring::recovery_secret_key(secret, owner, recovery_id))
         .safe("E_KEY_WRAP")
+}
+
+pub(crate) fn verify_recovery_code(
+    c: &Config,
+    k: &Keys,
+    account: &Account,
+    code: &[u8; 32],
+) -> Result<()> {
+    if let Some(public) = account.recovery_public {
+        let actual = recovery_public(code, c.owner, account.recovery_envelope)?;
+        return if public == actual {
+            Ok(())
+        } else {
+            Err("E_RECOVERY_CODE")
+        };
+    }
+    if let Some(pending) = account.pending_recovery.as_ref() {
+        return if subtle_eq(pending, code) == 1 {
+            Ok(())
+        } else {
+            Err("E_RECOVERY_CODE")
+        };
+    }
+    // Profiles written before recovery_public was persisted can authenticate
+    // the same code against the existing account recovery envelope.
+    let mut remote = client(
+        &account.server,
+        &account.ca_pem,
+        &account.token,
+        c.device,
+        c.owner,
+    )?;
+    let id = uuid_string(&account.recovery_envelope);
+    let envelopes = remote.envelopes(1).map_err(sync_error)?;
+    let row = envelopes
+        .iter()
+        .find(|row| {
+            row.envelope_id == id
+                && row.recipient_id == id
+                && row.recipient_type == "recovery"
+                && row.key_version == 1
+        })
+        .ok_or("E_RECOVERY_CODE")?;
+    let bytes = b64_decode(&row.ciphertext).safe("E_SYNC_PROTOCOL")?;
+    let recovered = amk_v1::recovery_open(
+        &recovery_context(c.owner, account.recovery_envelope),
+        code,
+        &bytes,
+    )
+    .safe("E_RECOVERY_CODE")?;
+    if subtle_eq(&recovered, k.amk()) == 1 {
+        Ok(())
+    } else {
+        Err("E_RECOVERY_CODE")
+    }
 }
 
 /// The device id is bound to the session by the first server request, so a
@@ -205,6 +264,59 @@ pub fn client(
     ))
 }
 
+fn format_error(e: privatale_sync::account_format::Error) -> &'static str {
+    match e {
+        privatale_sync::account_format::Error::Transport(SyncError::NotFound) => {
+            "E_FORMAT_ENDPOINT"
+        }
+        privatale_sync::account_format::Error::Transport(e) => sync_error(e),
+        privatale_sync::account_format::Error::Invalid => "E_FORMAT_RECORD",
+    }
+}
+/// Refresh the authenticated floor and durably retain it before permitting writes.
+pub(crate) fn check_format(
+    p: &Paths,
+    c: &Config,
+    k: &Keys,
+    account: &Account,
+    publish: u32,
+) -> Result<()> {
+    let mut remote = client(
+        &account.server,
+        &account.ca_pem,
+        &account.token,
+        c.device,
+        c.owner,
+    )?;
+    check_format_on(p, c, k, &mut remote, &mut account.ring(), publish)
+}
+pub(crate) fn check_format_on<E: Exchange>(
+    p: &Paths,
+    c: &Config,
+    k: &Keys,
+    remote: &mut Client<E>,
+    ring: &mut Ring,
+    publish: u32,
+) -> Result<()> {
+    let known = crate::profile::format_floor(p, c, k)?;
+    let found =
+        privatale_sync::account_format::reconcile(remote, &c.owner, k.amk(), ring, known, publish)
+            .map_err(format_error);
+    // A lower, missing or unverifiable observation cannot undo a known fence.
+    let minimum = match found {
+        Ok(v) => v,
+        Err("E_FORMAT_ENDPOINT") if known > 0 => {
+            privatale_sync::account_format::writable(known)?;
+            return Err("E_FORMAT_RECORD");
+        }
+        Err(e) => {
+            privatale_sync::account_format::writable(known)?;
+            return Err(e);
+        }
+    };
+    crate::profile::remember_floor(p, c, k, minimum)?;
+    privatale_sync::account_format::writable(minimum)
+}
 pub fn sync_error(e: SyncError) -> &'static str {
     match e {
         SyncError::Unauthenticated => "E_SYNC_AUTH",
@@ -259,25 +371,28 @@ pub(crate) fn create_for_owner(
     owner: [u8; 16],
     device: [u8; 16],
 ) -> Result<Zeroizing<String>> {
+    let secret = Zeroizing::new(crate::random::<32>()?);
+    let code = format_code(&secret);
+    let recovery_envelope = crate::uuid()?;
     let keys = crate::profile::create(
         p,
         headless,
         password,
         owner,
         device,
-        crate::profile::Origin::NewAccount,
+        crate::profile::Origin::NewAccount {
+            code: &secret,
+            id: recovery_envelope,
+        },
     )?;
     let c = Config::read(p)?;
-    let secret: [u8; 32] = crate::random()?;
-    let code = format_code(&secret);
-    let recovery_envelope = crate::uuid()?;
     let a = Account {
         version: 1,
         server: server.into(),
         ca_pem: ca.into(),
         token: token.into(),
         recovery_envelope,
-        pending_recovery: Some(secret),
+        pending_recovery: Some(*secret),
         keys: Vec::new(),
         device_secret: None,
         device_proof_version: None,
@@ -409,13 +524,21 @@ pub fn join(
         }
         envelopes = remote.envelopes(ring.max() + 1).map_err(sync_error)?;
     }
+    let floor =
+        privatale_sync::account_format::reconcile(&mut remote, &owner, &amk, &mut ring, 0, 0)
+            .map_err(format_error)?;
+    privatale_sync::account_format::writable(floor)?;
     let keys = crate::profile::create(
         p,
         headless,
         password,
         owner,
         device,
-        crate::profile::Origin::Joined(&amk),
+        crate::profile::Origin::Joined {
+            amk: &amk,
+            code: &secret,
+            id: envelope_id,
+        },
     )?;
     let c = Config::read(p)?;
     let a = Account {
@@ -431,6 +554,7 @@ pub fn join(
         device_key_registered: false,
         recovery_public: Some(recovery_public(&secret, owner, envelope_id)?),
     };
+    crate::profile::remember_floor(p, &c, &keys, floor)?;
     save(p, &c, &keys, &a)?;
     // §6.2: the joined versions are saved; declare them (best effort).
     let _ = remote.declare_held(ring.max());
@@ -589,11 +713,13 @@ pub fn rotate<E: Exchange>(
         ring.changed = false;
         let _ = client.declare_held(ring.max());
     }
-    r.map_err(|e| match e {
+    let rotation = r.map_err(|e| match e {
         keyring::KeyError::Sync(e) => sync_error(e),
         keyring::KeyError::Missing => "E_KEY_MISSING",
         keyring::KeyError::Crypto => "E_KEY_WRAP",
-    })
+    })?;
+    check_format_on(p, c, k, client, ring, 0)?;
+    Ok(rotation)
 }
 
 #[cfg(test)]

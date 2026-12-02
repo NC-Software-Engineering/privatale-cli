@@ -75,7 +75,7 @@ impl Entry {
     /// Policy-checked user plaintext-export seam, NOT a filesystem implementation.
     /// markdown() remains an internal plaintext accessor for encrypted processing.
     pub fn plaintext_export(&self) -> Result<String, Error> {
-        if self.privacy()?.encrypted_only {
+        if self.kind()? != "entry" || self.privacy()?.encrypted_only {
             return Err(Error::ExportForbidden);
         }
         Ok(self.markdown())
@@ -141,6 +141,8 @@ impl Entry {
                 for (tag, present) in self.tags()? {
                     copy.set_tag(&tag, present)?;
                 }
+                self.copy_tag_ids_to(copy)?;
+                self.copy_contact_links_to(copy)?;
                 let privacy = self.privacy()?;
                 copy.set_privacy(PrivacyFlag::HiddenFromAi, privacy.hidden_from_ai)?;
                 copy.set_privacy(PrivacyFlag::EncryptedOnly, privacy.encrypted_only)?;

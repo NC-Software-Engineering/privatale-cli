@@ -51,3 +51,26 @@ The group operation skips pending changes. The explicit single-module command
 the uploaded receipts, then frees its local files if the final transaction
 confirms the same state. Inspect the returned per-module status and reason.
 A successful release leaves the module paused until the user enables it.
+
+## Shared tag catalogue
+
+The journal and finance modules select the owner's `tags` stream as a dependency.
+An empty profile can create tags offline. An account profile fetches the catalogue
+on sync once the owner has published tags. Disabling or releasing it while a
+dependent module is selected returns `E_MODULE_REQUIRED`.
+
+`privatale tags create` and `privatale tags rename ID` read the name from stdin.
+Use `tags move ID --parent PARENT` to reparent a tag, or omit `--parent` to move it
+to the root. `tags list --limit N --cursor ID` pages by ID. `--json tags show ID`
+returns the canonical name and parent, or `status: "unknown"` for an unavailable ID.
+Names preserve case and collapse runs of whitespace. Concurrent duplicates resolve
+to the smallest document ID. Parents resolve through aliases, and a parent cycle
+is displayed with its smallest ID at the root. A deleted tag can be purged with
+`tags purge ID --yes`. Recreating its name allocates a new ID.
+
+A local tag rename checks the normalized name against the current catalogue.
+If another active canonical tag already owns it, the command returns
+`E_TAG_NAME_TAKEN` and preserves both identities. An alias addresses its
+canonical tag. Concurrent offline name collisions still converge on one ID.
+
+Run `bash scripts/check-b32-host.sh --tags` for the two-device catalogue scenario.

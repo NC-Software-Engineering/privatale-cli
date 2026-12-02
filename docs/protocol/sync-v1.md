@@ -619,7 +619,11 @@ The registered tuple (1, 1, 1) uses a Loro payload in the `test-record` module
 stream derived from the owner's version-one AMK. Tuple (2, 1, 1) is registered
 for the finance stream and carries a Loro payload with module-owned posting and
 version fields. Finance requires this typed body for each Change and Snapshot.
-Unmarked legacy journal and test records use the existing decoder. Purge uses its authenticated outer kind.
+Tuple (4, 1, 1) identifies the journal (label `journal`, stream ID equal to
+owner ID). New journal Change and Snapshot bodies use this tuple. Unmarked
+legacy journal and test records use the existing decoder. The journal identity's
+`kind` defaults to `entry` when absent. Other kinds replicate and back up but
+are excluded from journal lists, calendars and search. Purge uses its authenticated outer kind.
 
 An unknown tuple or a tuple outside its registered stream parks the complete
 encrypted item in that stream's waiting table (reason 5). Later records for
@@ -632,6 +636,36 @@ before encryption, including blob-backed bodies. Local Loro snapshots stay direc
 readable. The CLI warns on standard error before adding a test record or syncing a
 locally selected test-record stream. Upgrade all readers of that stream before
 writing its first typed body. The historical v1 reader at `d9a7b20` stops at an
-authenticated typed body delivered on its own stream; the v1 journal retains its
-unmarked format. Reproduce the legacy decoder check with
+authenticated typed body delivered on its own stream; older journal bodies remain readable. Reproduce the legacy decoder check with
 `bash scripts/check-legacy-typed-body.sh` from a checkout containing that commit.
+
+### Account minimum format
+
+An admitted device reads `GET /sync/v1/account-format?deviceId=<uuid>` before
+writing on unlock and at the start of synchronization. The endpoint follows
+the usual bearer, device-session binding and revocation rules. It is shared
+by all streams of the session owner. A successful response contains
+`{"revision":0,"record":null}` for an account without a record. A missing
+endpoint, malformed response or authentication error is not this response.
+
+To publish a completed incompatible migration, send
+`POST /sync/v1/account-format?deviceId=<uuid>` with
+`{"expectedRevision":N,"record":{"keyVersion":K,"ciphertext":"..."}}`.
+The server checks the revision atomically, increments it and returns the
+updated state with HTTP 200. A stale revision returns 409
+`format_conflict`. Revisions are integers in [0, 2^53−1]. There is no
+delete operation. The server stores one opaque record per owner.
+
+The plaintext `minFormatVersion` is a little-endian u32. K is the positive
+u32 version of the AMK. The context is ASCII `privatale/account-format/v1`,
+one NUL byte, the 16 raw owner UUID bytes, and K as four little-endian bytes.
+HKDF-SHA-256 of AMK K with no salt and this context as info supplies the
+32-byte XChaCha20-Poly1305 key. Use the same context as associated data.
+Ciphertext is canonical padded RFC 4648 base64 of the fresh 24-byte nonce,
+four encrypted bytes, and the 16-byte tag.
+
+A writer opens the observed record, takes the greater of the remote and
+requested minimum, and retries a conflicting CAS from a fresh read. It
+rejects an invalid tag, an unknown key after fetching device envelopes,
+or a minimum below its durable observation. This prevents a concurrent
+compatible writer from replacing a higher floor with a lower one.

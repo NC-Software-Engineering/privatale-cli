@@ -28,6 +28,7 @@
 ))]
 compile_error!("build with --cfg getrandom_backend=\"linux_raw\" (see .cargo/config.toml)");
 
+pub mod account_format;
 pub mod keyring;
 pub mod media;
 pub mod profile;

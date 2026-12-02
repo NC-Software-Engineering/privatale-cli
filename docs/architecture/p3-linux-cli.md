@@ -333,3 +333,98 @@ After sync, `contacts show SOURCE` reports the target ID and its local state.
 `contacts unlink SOURCE TARGET` removes the relationship. Deleting the target
 keeps the source and its link visible with status `deleted`.
 Run `bash scripts/check-b32-host.sh --privatecon` for the standalone demo.
+
+### Create and inspect a backup
+
+With the profile unlocked and its recovery code confirmed, run
+`privatale backup create --out journal.ptb`. The destination directory must
+support Linux unnamed temporary files. The CLI publishes the completed archive
+with owner-only permissions and refuses an existing destination. Attachments are
+included by default. Use `--no-attachments` for a documents-only archive or
+`--allow-missing` to include every available attachment and record each missing
+one in the encrypted manifest. A damaged local attachment stops an ordinary
+backup even with `--allow-missing`.
+
+`privatale --json backup info journal.ptb` reads the public version, file size
+and code ID. Add `--code-stdin` and supply the recovery code on standard input
+to authenticate the archive and read its creation time, modules and item counts.
+Inspection works without an open profile. With a recovery code, a separate
+process disables core dumps and locks its writable memory before reading
+standard input. It requires a memlock budget of at least 64 MiB. The public
+header can be read without that budget. While the profile is unlocked,
+`privatale --json status` includes the creation time and SHA-256 ID of this
+device's last successful archive. The receipt is stored in the encrypted vault.
+
+Publication and the vault receipt are separate writes. An interruption before
+publication leaves the destination absent. If the process stops after linking
+the complete archive but before acknowledging the directory sync, the file may
+exist while the vault still shows the previous backup. If the vault cannot
+record a confirmed publication, the command reports `E_BACKUP_RECEIPT`.
+
+### Verify an archive and preview a restore
+
+Run `privatale backup verify journal.ptb --code-stdin` with the recovery code
+on standard input. The protected process validates each document snapshot,
+checks its attachment references against the inventory, and authenticates
+each included attachment with its file key and expected plaintext size.
+The report lists explicitly omitted blobs by module, document ID and blob ID.
+Several references within a document can point to the same blob. Error reports
+identify a damaged document or blob without printing its contents.
+The `unsupportedModules` field lists labels this CLI cannot restore. For their
+documents, verification covers the shared snapshot format and media integrity.
+
+Run `privatale restore journal.ptb --dry-run --code-stdin --profile new` to
+perform those checks and preview the named profile. The command checks the
+destination and reports the modules and item counts. It works on a machine
+without a profile, creates no files, and refuses an occupied destination.
+It refuses archives with unsupported modules (`E_BACKUP_MODULE`) and archives
+missing the journal inventory (`E_BACKUP_JOURNAL`). An empty journal is valid.
+Use `--json` for a machine-readable report.
+
+To restore, drop `--dry-run` and supply the same recovery code. For a profile
+using Secret Service, the broker and provider must be available. For a
+headless profile, add `--headless` and set a new password at the terminal.
+Automation can pass `--headless --password-stdin` and send the new password
+on the first line and the recovery code on the second line.
+
+The command writes encrypted databases and authenticated attachment
+ciphertext to private staging directories. It publishes only after the
+entire archive validates, including the final frame. A retry reconciles an
+interrupted staging operation. An existing profile is protected from
+replacement. The resulting profile retains the original owner ID and
+document IDs, receives fresh device and storage identities, and starts
+offline. The original recovery code opens its new recovery envelope.
+
+The result reports the same omitted attachments as the preview. The
+documents keep their references to those files. Linking to the original
+account is refused with `E_RESTORE_SAME_ACCOUNT`. Linking to another
+account uses the usual link flow for offline profiles.
+
+### Journal dates and calendar pages
+
+`add` and `new` default to today. Use `--undated` to leave the date empty, or
+`--date` with a year, month, day or inclusive range such as `2005-06/2010`.
+`edit ID --date VALUE` changes the date in place. `edit ID --undated` removes
+it. Both check the document revision and preserve its ID and Markdown.
+
+`list --since 2005-06 --until 2005-06` includes every entry whose interval
+overlaps June 2005. A year begins on January 1 and ends on December 31.
+A month ends on its last calendar day. Pages sort by start, end, creation time
+and document ID. Pass the returned opaque cursor to fetch the next page.
+Full dates retain their original text and JSON fields. Use `list --undated`
+or supply `date:none` on standard input to `search --query` to find undated entries. See the [query grammar](search-query-v1.md) for combined text, tag and date filters.
+
+### Journal subentries
+
+Use `add --parent ID` or `new --parent ID` to create a child. Use
+`move ID --parent PARENT` to move it, or `move ID --root` to detach it.
+A move checks the current revision. A local cycle returns `E_PARENT_CYCLE`
+and preserves that revision.
+
+`list --tree` includes dated and undated entries. Each page shows parents
+before children, orders siblings by document ID, and resolves ancestors outside the page. Display depth is
+limited to 64 levels. `list --parent ID` selects direct children, including
+children whose stored parent has since been purged. Combine the two options
+to see the displayed parent, stored parent ID (`storedParent`), depth, and parent state in JSON. A trashed or
+missing parent leaves its children visible at the root. Restoring the parent
+reattaches them. A concurrent cycle is broken for display at the smallest ID.

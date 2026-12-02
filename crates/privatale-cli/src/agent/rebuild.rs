@@ -65,6 +65,7 @@ pub(super) fn enable(label: &str, p: &Paths, c: &Config, a: &mut Active) -> Resu
     if receipt.remaining_manifest.is_some() {
         return Err("E_RELEASE_IN_PROGRESS");
     }
+    refresh_format(p, c, a)?;
     let mut account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
     if account.pending_recovery.is_some() {
         return Err("E_NOT_CONFIRMED");
@@ -78,7 +79,7 @@ pub(super) fn enable(label: &str, p: &Paths, c: &Config, a: &mut Active) -> Resu
     )?;
     client.select_stream(Some(stream));
     let proof = receipt.proof;
-    // First network request: no key registration, upload, or local database
+    // After format validation: no key registration, upload, or local database
     // creation before checking this device's exact released position.
     require_progress(&mut client, &proof, c.owner)?;
     let parent = privatale_sync::secure::directory(&p.root().join("modules"))?;
@@ -148,7 +149,7 @@ pub(super) fn enable(label: &str, p: &Paths, c: &Config, a: &mut Active) -> Resu
         .safe("E_STORE")?;
     let dir = privatale_sync::secure::directory(&live)?;
     let replacement = Store::open(&dir, &key, c.owner, c.device, *a.keys.marker(), BUDGET)
-        .safe("E_RESTORE_REQUIRED")?;
+        .map_err(|error| crate::profile::store_error(error, "E_RESTORE_REQUIRED"))?;
     replacement.protect_memory().safe("E_MEMORY")?;
     a.store
         .activate_rebuild(&proof, &replacement)

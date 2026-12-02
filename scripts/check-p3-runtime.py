@@ -15,21 +15,25 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """Real local Linux clients/agents, synthetic data only, no live keyring/network."""
+import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
+import select
 import shutil
 import signal
 import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target/release/privatale"
+BINARY = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "release/privatale"
 PASSWORD = secrets.token_hex(24).encode()
 BODY = "# Synthetic локален сценарий\n\nHello **world** 🦀\n".encode()
 checked = 0
@@ -40,6 +44,365 @@ def require(condition, label):
     if not condition:
         raise AssertionError(label)  # Never emit journal/password-bearing values.
     checked += 1
+
+
+def offline_backups(run, args, env, scratch, runtime, data, vault, doc, first_id, recovery):
+    def status():
+        return json.loads(run("--json", "status").stdout)
+
+    def create(path, *options):
+        return json.loads(run("--json", "backup", "create", "--out", str(path), *options).stdout)
+
+    def details(path):
+        return json.loads(run("--json", "backup", "info", str(path), "--code-stdin",
+                              payload=recovery).stdout)
+
+    media_dir = data / "a" / "media" / doc
+    blob, = (p for p in media_dir.iterdir() if re.fullmatch("[0-9a-f]{32}", p.name))
+    second = scratch / "second.bin"
+    second.write_bytes(b"second synthetic attachment")
+    second_id = run("attachment", "add", doc, str(second)).stdout.decode().strip()
+    destination = scratch / "full.ptb"
+    require(status()["lastBackupAt"] is None, "no previous backup on device")
+    receipt = create(destination)
+    saved = destination.read_bytes()
+    require(receipt["backupId"] == hashlib.sha256(saved).hexdigest(), "receipt identifies the published bytes")
+    public = json.loads(run("--json", "backup", "info", str(destination)).stdout)
+    require(set(public) == {"version", "size", "codeId"} and public["version"] == 1
+            and public["size"] == len(saved) and public["codeId"] == saved[5:21].hex(),
+            "public backup header omits inventory and date")
+    # Two journal entries and the trash-fixture tag catalogue document.
+    expected_documents = 3
+
+    def verify_and_preview(path, excluded):
+        refs = sorted((doc, item) for item in excluded)
+        for args in (("backup", "verify"), ("restore", "--dry-run")):
+            result = run("--json", *args, str(path), "--code-stdin", profile="preview", payload=recovery)
+            report = json.loads(result.stdout)
+            reported = sorted((item["documentId"], item["blobId"]) for item in report["omittedAttachments"])
+            require(report["verified"] and report["documentCount"] == expected_documents, "verified document inventory")
+            require(reported == refs
+                    and all(item["module"] == "journal" for item in report["omittedAttachments"])
+                    and report["includedAttachmentCount"] == 2 - len(refs), "verified attachment inventory")
+            if args[0] == "restore":
+                require(report["dryRun"] and report["profile"] == "preview", "dry-run names the new profile")
+            require(not (data / "preview").exists() and not (runtime / "preview.sock").exists(),
+                    "verification and preview do not initialize a profile or contact an agent")
+
+    verify_and_preview(destination, [])
+    summary = details(destination)
+    require(summary["createdAt"] == receipt["createdAt"] and {"journal", "tags"}.issubset(summary["modules"])
+            and summary["documentCount"] == expected_documents and summary["attachmentCount"] == 2
+            and summary["omittedAttachmentCount"] == 0, "authenticated offline inventory")
+    require(stat.S_IMODE(destination.stat().st_mode) == 0o600, "owner-only published backup")
+    failed = run("backup", "create", "--out", str(destination), success=False)
+    require(b"E_EXISTS" in failed.stderr.splitlines() and destination.read_bytes() == saved,
+            "existing backup is never replaced")
+    run("lock")
+    require("lastBackupAt" not in status() and "lastBackupId" not in status(),
+            "locked status hides backup receipt")
+    run("unlock", "--password-stdin", payload=PASSWORD + b"\n")
+    reopened = status()
+    require(reopened["lastBackupId"] == receipt["backupId"] and reopened["lastBackupAt"] == receipt["createdAt"],
+            "backup receipt survives relock and refused overwrite")
+
+    # Simulate the creating process exiting after encryption and before publication.
+    directory = scratch / "interrupted-create"
+    directory.mkdir(mode=0o700)
+    message = dict(version=1, headless=False, op="backup-create", id="", body="",
+                   date="", revision=None, password="")
+    frame = json.dumps(message).encode()
+    fd = os.open(directory, os.O_TMPFILE | os.O_RDWR, 0o600)
+    def handoff(link_before_disconnect=False):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(30)
+            client.connect(str(runtime / "a.sock"))
+            socket.send_fds(client, [struct.pack("!I", len(frame))], [fd])
+            client.sendall(frame)
+            reply = json.loads(read_frame(client.recv, 2 * 1024 * 1024))
+            if link_before_disconnect:
+                require(reply["ok"], "ciphertext ready for link")
+                dirfd = os.open(directory, os.O_DIRECTORY)
+                try:
+                    os.link(f"/proc/self/fd/{fd}", "unacknowledged.ptb", dst_dir_fd=dirfd)
+                    os.fsync(dirfd)
+                finally:
+                    os.close(dirfd)
+            return reply
+
+    try:
+        os.lseek(fd, 17, os.SEEK_SET)
+        require(handoff()["code"] == "E_FILE" and os.fstat(fd).st_size == 0,
+                "positioned unnamed output refuses before writing")
+        os.lseek(fd, 0, os.SEEK_SET)
+        require(handoff()["ok"] and os.fstat(fd).st_size > 53, "unpublished ciphertext completed")
+    finally:
+        os.close(fd)
+    require(not list(directory.iterdir()) and status()["lastBackupId"] == receipt["backupId"],
+            "disconnected caller publishes neither a file nor a new receipt")
+    fd = os.open(directory, os.O_TMPFILE | os.O_RDWR, 0o600)
+    try:
+        handoff(link_before_disconnect=True)
+    finally:
+        os.close(fd)
+    require((directory / "unacknowledged.ptb").is_file() and status()["lastBackupId"] == receipt["backupId"],
+            "linked file without publication acknowledgment does not replace the last success")
+
+    skipped = scratch / "without.ptb"
+    create(skipped, "--no-attachments")
+    verify_and_preview(skipped, [p.name for p in media_dir.iterdir() if re.fullmatch("[0-9a-f]{32}", p.name)])
+    skipped_info = details(skipped)
+    require(skipped_info["attachmentCount"] == 2 and skipped_info["omittedAttachmentCount"] == 2,
+            "explicitly excluded attachment remains in authenticated manifest")
+    away = scratch / "missing-synthetic-ciphertext"
+    blob.rename(away)
+    try:
+        missing = scratch / "missing.ptb"
+        failed = run("backup", "create", "--out", str(missing), success=False)
+        require(b"E_MEDIA_MISSING" in failed.stderr.splitlines() and not missing.exists(),
+                "a missing blob aborts before publication")
+        create(missing, "--allow-missing")
+        verify_and_preview(missing, [blob.name])
+        missing_info = details(missing)
+        require(missing_info["attachmentCount"] == 2 and missing_info["omittedAttachmentCount"] == 1,
+                "missing local ciphertext is explicitly omitted")
+    finally:
+        away.rename(blob)
+    # A present but damaged attachment must fail even with --allow-missing.
+    original = blob.read_bytes()
+    try:
+        blob.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        refused = scratch / "corrupt-media.ptb"
+        run("backup", "create", "--out", str(refused), "--allow-missing", success=False)
+        require(not refused.exists(), "corrupt ciphertext cannot become an authenticated omission")
+    finally:
+        blob.write_bytes(original)
+    damaged = scratch / "damaged.ptb"
+    damaged.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+    failed = run("--json", "backup", "info", str(damaged), "--code-stdin", payload=recovery, success=False)
+    require(not failed.stdout and recovery.strip() not in failed.stderr,
+            "damaged backup discloses no authenticated summary")
+
+    def restore_command(archive):
+        return ("restore", str(archive), "--headless", "--password-stdin", "--code-stdin")
+
+    secrets_in = PASSWORD + b"\n" + recovery
+    failed = run(*restore_command(damaged), profile="bad-archive", payload=secrets_in, success=False)
+    require(b"E_BACKUP_AUTH" in failed.stderr.splitlines() and not (data / "bad-archive").exists()
+            and not (vault / "bad-archive.json").exists(), "damaged archive is never published")
+
+    preview = json.loads(run("--json", "restore", str(missing), "--dry-run", "--code-stdin",
+                             profile="selected", payload=recovery).stdout)
+    report = json.loads(run("--json", *restore_command(missing), profile="selected", payload=secrets_in).stdout)
+    require(report == dict(preview, dryRun=False, restored=True), "restore preserves the exact preview inventory")
+    require((data / "selected" / "recovery.pte").is_file(), "new profile has same-code recovery")
+    run(*restore_command(destination), profile="selected", payload=secrets_in, success=False)
+    run("unlock", "--password-stdin", profile="selected", payload=PASSWORD + b"\n")
+    try:
+        run("profile", "verify-recovery", "--code-stdin", profile="selected", payload=recovery)
+        output = scratch / "recovered-attachment"
+        run("attachment", "get", doc, second_id, "--out", str(output), profile="selected")
+        require(output.read_bytes() == second.read_bytes(), "available media is recovered")
+        attachments = json.loads(run("--json", "attachment", "list", doc, profile="selected").stdout)["result"]
+        require({row["id"]: row["local"] for row in attachments} == {first_id: False, second_id: True},
+                "omitted attachment reference is retained")
+        require(not (data / "selected" / "media" / doc / blob.name).exists(), "omitted media remains absent")
+    finally:
+        run("agent", "stop", profile="selected")
+
+    # A large synthetic attachment keeps the worker busy after the staging
+    # directory appears so the parent can be killed before publication.
+    large = scratch / "crash-attachment"
+    with large.open("wb") as stream:
+        stream.truncate(48 * 1024 * 1024)
+    run("attachment", "add", doc, str(large))
+    slow = scratch / "crash.ptb"
+    create(slow)
+    command = [*args, "--profile", "interrupted", *restore_command(slow)]
+    with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as frontend:
+        try:
+            frontend.stdin.write(secrets_in)
+            frontend.stdin.close()
+            children = Path(f"/proc/{frontend.pid}/task/{frontend.pid}/children")
+            draft = data / ".restore-interrupted"
+            for _ in range(5000):
+                if draft.exists():
+                    break
+                if frontend.poll() is not None:
+                    raise AssertionError("restore worker exited before interruption")
+                time.sleep(0.002)
+            require(draft.exists(), "restore has written a private draft")
+            child, = children.read_text().split()
+            worker = os.pidfd_open(int(child))
+            try:
+                frontend.kill()
+                frontend.wait(timeout=10)
+                require(bool(select.select([worker], [], [], 10)[0]), "restore worker dies with frontend")
+            finally:
+                os.close(worker)
+        finally:
+            if frontend.poll() is None:
+                frontend.kill()
+    require(not (data / "interrupted").exists() and not (vault / "interrupted.json").exists(),
+            "interruption leaves no usable profile")
+    run("agent", "start", profile="interrupted", success=False)
+    require(not (data / "interrupted").exists(), "agent start preserves the interrupted restore")
+    run(*restore_command(destination), profile="interrupted", payload=secrets_in)
+    require((data / "interrupted" / "profile.json").is_file() and not draft.exists()
+            and not (vault / ".restore-interrupted").exists(), "retry replaces and cleans the interrupted draft")
+
+
+def offline_backup_privacy(run, scratch, recovery, replacement, writer, editor):
+    sys.path.insert(0, str(ROOT / "tests" / "oracles"))
+    from check_backup_vectors import decrypt_cli_archive
+
+    forgotten = b"offlineforgottenarchivecanary"
+    purged = b"offlinepurgedarchivecanary"
+    current = b"surviving offline text"
+    forget_id = run("add", "--date", "2026-01-03", payload=forgotten).stdout.decode().strip()
+    purge_id = run("add", "--date", "2026-01-03", payload=purged).stdout.decode().strip()
+
+    def create(name):
+        archive = scratch / f"{name}.ptb"
+        run("backup", "create", "--out", str(archive))
+        return archive
+
+    def restore(name, archive):
+        run("restore", str(archive), "--headless", "--password-stdin", "--code-stdin",
+            profile=name, payload=PASSWORD + b"\n" + recovery)
+        run("unlock", "--password-stdin", profile=name, payload=PASSWORD + b"\n")
+
+    attachment = scratch / "offline-purge-file"
+    attachment.write_bytes(b"synthetic purge attachment")
+    run("attachment", "add", purge_id, str(attachment))
+    before = create("offline-before-removal")
+    saved = before.read_bytes()
+    payload = decrypt_cli_archive(recovery, before)
+    require(forgotten in payload and purged in payload, "positive decrypted backup canaries")
+    writer.write_text(f"import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes({current!r})\n")
+    run("edit", forget_id, extra=editor)
+    require(run("show", forget_id).stdout == current, "edit hides the old text")
+    require(forgotten in decrypt_cli_archive(recovery, create("offline-before-forget")),
+            "ordinary edits retain old text in the logical backup")
+
+    run("forget", forget_id)
+    run("rm", purge_id)
+    run("purge", purge_id, "--yes")
+    require(not (scratch / "data/a/media" / purge_id).exists(), "offline purge removes local encrypted media")
+    after = create("offline-after-removal")
+    require(after.read_bytes()[5:21] == saved[5:21],
+            "archives written under the same code retain their public code ID")
+    payload = decrypt_cli_archive(recovery, after)
+    require(forgotten not in payload and purged not in payload and current in payload
+            and bytes.fromhex(purge_id) not in payload, "applied removal cleans decrypted offline backup")
+
+    restore("offline-after", after)
+    try:
+        require(run("show", forget_id, profile="offline-after").stdout == current
+                and purge_id.encode() not in run("list", profile="offline-after").stdout,
+                "offline restore preserves the new epoch and omits the purged record")
+    finally:
+        run("agent", "stop", profile="offline-after")
+
+    refused = run("backup", "verify", str(before), "--code-stdin", payload=replacement, success=False)
+    require(b"E_BACKUP_AUTH" in refused.stderr.splitlines(),
+            "a valid replacement code cannot open an old backup")
+    restore("offline-before", before)
+    try:
+        require(run("show", forget_id, profile="offline-before").stdout == forgotten
+                and run("show", purge_id, profile="offline-before").stdout == purged
+                and before.read_bytes() == saved,
+                "the original code still restores the original immutable backup")
+    finally:
+        run("agent", "stop", profile="offline-before")
+
+
+def migration_backups(run, stop, pid, data, document):
+    profile = data / "a"
+    store = profile / "store"
+    report_without_copy = {"present": False, "versions": []}
+    journal_layout = 6
+    journal_copy = {"present": True, "versions": [journal_layout]}
+
+    def report(*command):
+        response = run(*command)
+        require(os.fsencode(profile) not in response.stdout + response.stderr,
+                "migration diagnostics contain no path")
+        return json.loads(response.stdout)
+
+    def seed_copy(pair, schema):
+        # Seed maintenance metadata on a stopped synthetic store.
+        # The core tests exercise actual v1→v2 migration and authentication.
+        copy = pair / ".pre-migration"
+        copy.mkdir(mode=0o700)
+        for name in ("state.db", "mailbox.db"):
+            shutil.copyfile(pair / name, copy / name)
+            (copy / name).chmod(0o600)
+        version = copy / "version"
+        version.write_text(f"{schema}\n")
+        version.chmod(0o600)
+        return copy
+
+    require(report("status", "--json", "--fields", "migrationBackup")
+            == {"migrationBackup": report_without_copy}, "status projects an absent migration copy")
+    run("contacts", "enable")
+    disposable = run("add", "--date", "2026-01-03",
+                     payload=b"synthetic migration purge target").stdout.decode().strip()
+    stop()
+
+    pending = store / ".pre-migration.pending"
+    pending.mkdir(mode=0o700)
+    require(report("doctor")["migrationBackup"] == report_without_copy,
+            "doctor ignores incomplete unpublished migration copy")
+    pending.rmdir()
+    module_copy = seed_copy(profile / "modules" / "contacts", 1)
+    require(report("doctor")["migrationBackup"] == {"present": True, "versions": [1]},
+            "doctor reports retained module copy without running agent")
+    shutil.rmtree(module_copy)
+
+    old = seed_copy(store, 1)
+    run("unlock", "--password-stdin", payload=PASSWORD + b"\n")
+    pid()
+    require(not old.exists(), "successful unlock retires a prior schema copy")
+    stop()
+
+    copy = seed_copy(store, journal_layout)
+    require(report("doctor")["migrationBackup"] == journal_copy,
+            "doctor reports retained journal copy without running agent")
+    run("agent", "start")
+    pid()
+    locked = report("status", "--json")
+    require(locked == {"status": "locked", "migrationBackup": journal_copy},
+            "locked status permits migration metadata only")
+    require(run("status").stdout == b"locked\n", "plain status stays stable")
+    (copy / "version").write_bytes(b"invalid migration version\n")
+    require(report("doctor")["migrationBackup"] == {"status": "E_MIGRATION_BACKUP"},
+            "malformed copy metadata is unavailable")
+    (copy / "version").write_text(f"{journal_layout}\n")
+
+    run("unlock", "--password-stdin", payload=PASSWORD + b"\n")
+    require(report("status", "--json")["migrationBackup"] == journal_copy,
+            "failed migration copy remains until successful migration or removal")
+    extra = copy / "unrecognized"
+    extra.write_bytes(b"fixture that must survive refusal")
+    refused = run("forget", document, success=False)
+    require(b"E_MIGRATION_BACKUP" in refused.stderr.splitlines()
+            and extra.read_bytes() == b"fixture that must survive refusal",
+            "privacy transition refuses when a migration copy cannot be safely removed")
+    extra.unlink()
+    require(run("forget", document).stdout == b"forgotten\n" and not copy.exists(),
+            "applied forget removes retained migration copy")
+    stop()
+
+    copy = seed_copy(store, journal_layout)
+    run("unlock", "--password-stdin", payload=PASSWORD + b"\n")
+    pid()
+    run("rm", disposable)
+    require(copy.is_dir(), "soft deletion retains migration copy")
+    run("purge", disposable, "--yes")
+    require(not copy.exists() and report("doctor")["migrationBackup"] == report_without_copy,
+            "purge removes retained migration copy")
 
 
 # Four-byte big-endian length followed by exactly that many payload bytes.
@@ -65,10 +428,10 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
     args = [str(BINARY), "--data-dir", str(data), "--key-dir", str(vault), "--runtime-dir", str(runtime)]
     owned = {}
 
-    def run(*command, profile="a", payload=None, success=True, extra=None):
-        result = subprocess.run(args + ["--profile", profile, *command], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(env, **(extra or {})), timeout=120)
+    def run(*command, profile="a", payload=None, success=True, extra=None, pass_fds=()):
+        result = subprocess.run(args + ["--profile", profile, *command], input=payload, pass_fds=pass_fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(env, **(extra or {})), timeout=120)
         require(PASSWORD not in result.stdout + result.stderr, "password output refusal")
-        require((result.returncode == 0) == success, "command exit: " + command[0])
+        require((result.returncode == 0) == success, "command exit: " + command[0] + " " + ",".join(x.decode() for x in re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)))
         return result
 
     def rpc(op, **fields):
@@ -99,9 +462,15 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
 
     try:
         # Explicit backend, no implicit credential fallback, passwords never argv.
-        run("profile", "init", "--headless", "--password-stdin", payload=b"password1234\n", success=False)
-        run("profile", "init", "--headless", "--password-stdin", payload=PASSWORD + b"\n")
-        run("profile", "init", profile="ss", success=False)
+        rd,wr=os.pipe()
+        try:
+            channel=("--recovery-code-fd",str(wr))
+            run("profile","init","--headless","--password-stdin",*channel,payload=b"password1234\n",pass_fds=(wr,),success=False)
+            run("profile","init","--headless","--password-stdin",*channel,payload=PASSWORD+b"\n",pass_fds=(wr,))
+            recovery=os.read(rd,256)
+            run("profile","init",*channel,profile="ss",pass_fds=(wr,),success=False)
+        finally:
+            os.close(rd); os.close(wr)
         require(not (data / "ss" / "profile.json").exists(), "no silent headless fallback")
         pid("ss")
         stop("ss")
@@ -113,6 +482,11 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
         require(locked.returncode == 3 and not locked.stdout and b"privatale unlock" in locked.stderr, "locked exit and hint")
         run("unlock", "--password-stdin", payload=b"different-test-passphrase\n", success=False)
         run("unlock", "--password-stdin", payload=PASSWORD + b"\n")
+        blocked_backup = scratch / "unconfirmed.ptb"
+        blocked = run("backup", "create", "--out", str(blocked_backup), success=False)
+        require(b"E_PROFILE_CONFIRM_REQUIRED" in blocked.stderr.splitlines() and not blocked_backup.exists(),
+                "unconfirmed offline profile cannot publish a backup")
+        run("profile","confirm","--code-stdin",payload=recovery)
         document = run("add", "--date", "2026-11-12", payload=BODY).stdout.decode().strip()
         require(len(document) == 32 and document[12] == "4" and document[16] in "89ab", "CSPRNG UUIDv4")
         require(run("show", document).stdout == BODY, "exact Markdown")
@@ -166,6 +540,18 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
         # Active writer lock is held even while locked; restore cannot race it.
         run("profile", "restore", "--password-stdin", payload=PASSWORD + b"\n", success=False)
         stop()
+        # A present invalid vault must never be treated as a missing vault.
+        vault_file=vault/'a.json'; original=vault_file.read_bytes()
+        def snapshot():
+            return {f.relative_to(data/'a'):hashlib.sha256(f.read_bytes()).digest() for f in (data/'a').rglob('*') if f.is_file()}
+        stable=snapshot(); bad=json.loads(original); bad['recovery'][-1]^=1
+        mismatch=json.loads(original); mismatch['inode']+=1
+        for value in (b'{',json.dumps(bad).encode(),json.dumps(mismatch).encode()):
+            vault_file.write_bytes(value)
+            run('profile','restore','--password-stdin',payload=PASSWORD+b'\n',success=False)
+            require(snapshot()==stable and vault_file.read_bytes()==value,'invalid vault rejected before profile mutation')
+        vault_file.write_bytes(original)
+        run('profile','restore','--password-stdin',payload=PASSWORD+b'\n')
         # Byte-copying the profile does NOT copy its external OS marker.
         shutil.copytree(data / "a", data / "b")
         run("unlock", "--password-stdin", profile="b", payload=PASSWORD + b"\n", success=False)
@@ -177,13 +563,112 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
         require(before["device"] != after["device"] and before["credential"] != after["credential"], "restore rotates identity and marker")
         run("unlock", "--password-stdin", profile="b", payload=PASSWORD + b"\n")
         pid("b")
-        require(run("show", document, profile="b").stdout == edited, "restored profile preserves content")
+        require(run("show", document, profile="b").stdout == edited, "restored profile preserves content before key recovery")
+        require((data / 'a/recovery.pte').read_bytes() == (data / 'b/recovery.pte').read_bytes(), 'restore preserves recovery envelope')
+        require(json.loads(run('--json','status',profile='b').stdout)['recoveryMissing'], 'copied profile lacks backup writer keys')
+        blocked_backup = scratch / "restored-without-writer.ptb"
+        blocked = run("backup", "create", "--out", str(blocked_backup), profile="b", success=False)
+        require(b"E_RECOVERY_MISSING" in blocked.stderr.splitlines() and not blocked_backup.exists(),
+                "recovered documents remain usable while backup requires the recovery code")
+        created=run('add',profile='b',payload=b'synthetic copy write')
+        require(run('show',created.stdout.decode().strip(),profile='b').stdout == b'synthetic copy write', 'copy writable before key recovery')
+        run('profile','confirm','--code-stdin',profile='b',payload=recovery)
+        require(not json.loads(run('--json','status',profile='b').stdout)['recoveryMissing'], 'original code restores backup writer keys')
+        new_password = secrets.token_hex(24).encode() + b"\n"
+        root_b = data / "b"
+        snapshot_b = lambda: {f.relative_to(root_b): f.read_bytes() for f in root_b.rglob("*") if f.is_file()}
+        run("lock", profile="b")
+        before_files, before_vault = snapshot_b(), (vault / "b.json").read_bytes()
+        wrong_code = (b"0" if recovery[:1] != b"0" else b"1") + recovery[1:]
+        bad = run("profile", "restore", "--password-stdin", "--code-stdin",
+                  profile="b", payload=new_password + wrong_code, success=False)
+        require(b"E_UNLOCK" in bad.stderr and snapshot_b() == before_files
+                and (vault / "b.json").read_bytes() == before_vault, "wrong recovery code leaves profile intact")
+        run("profile", "restore", "--password-stdin", "--code-stdin",
+            profile="b", payload=new_password + recovery)
+        run("unlock", "--password-stdin", profile="b", payload=PASSWORD + b"\n", success=False)
+        run("unlock", "--password-stdin", profile="b", payload=new_password)
+        require(run("show", document, profile="b").stdout == edited, "code restore preserves journal content")
+        before_files, before_vault = snapshot_b(), (vault / "b.json").read_bytes()
+        run("profile", "verify-recovery", "--code-stdin", profile="b", payload=recovery)
+        require(snapshot_b() == before_files and (vault / "b.json").read_bytes() == before_vault,
+                "code verification leaves profile intact")
+        rd, wr = os.pipe()
+        os.close(rd)
+        try:
+            run("profile", "add-recovery", "--recovery-code-fd", str(wr),
+                profile="b", pass_fds=(wr,), success=False)
+        finally:
+            os.close(wr)
+        require(snapshot_b() == before_files and (vault / "b.json").read_bytes() == before_vault,
+                "failed code delivery leaves profile intact")
+        rd, wr = os.pipe()
+        try:
+            rotated = run("profile", "add-recovery", "--recovery-code-fd", str(wr),
+                          profile="b", pass_fds=(wr,))
+            replacement = os.read(rd, 256)
+        finally:
+            os.close(rd)
+            os.close(wr)
+        require(replacement and replacement != recovery and replacement.strip() not in rotated.stdout + rotated.stderr,
+                "replacement code stays on its own descriptor")
+        run("profile", "verify-recovery", "--code-stdin", profile="b", payload=recovery, success=False)
+        run("profile", "verify-recovery", "--code-stdin", profile="b", payload=replacement)
+        writer.write_text("import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(b'Recovered edit')\n")
+        run("edit", document, profile="b", extra=editor)
+        require(run("show", document, profile="b").stdout == b"Recovered edit", "code-restored note can be edited")
         run("unlock", "--password-stdin", payload=PASSWORD + b"\n")
         pid()
         require(run("show", document).stdout == edited, "original profile unaffected")
         run("rm", document, profile="b")
         require(json.loads(run("list", profile="b").stdout)[0]["deleted"], "persisted tombstone")
         require(not json.loads(run("list").stdout)[0]["deleted"], "profiles isolated")
+        marker = b"synthetic trash body canary"
+        item = run("add", "--date", "2026-01-01", "--tag", "trash-fixture", payload=marker).stdout.decode().strip()
+        source = scratch / "attachment.bin"
+        source.write_bytes(b"synthetic attachment")
+        attachment = run("attachment", "add", item, str(source)).stdout.decode().strip()
+        offline_backups(run, args, env, scratch, runtime, data, vault, item, attachment, recovery)
+        old_revision = rpc("trash-revision", id=item)["revision"]
+        run("rm", item)
+        second = run("add", "--date", "2026-01-02", "--tag", "trash-fixture",
+                     payload=b"synthetic second trash entry").stdout.decode().strip()
+        run("rm", second)
+        stale = rpc("trash-restore", id=item, revision=old_revision)
+        require(not stale["ok"] and stale["code"] == "E_STALE_REVISION", "restore rejects stale revisions")
+        plain = run("trash", "list").stdout
+        full_json = run("trash", "list", "--json").stdout
+        page = json.loads(run("trash", "list", "--json", "--fields", "id,revision",
+                              "--tag", "trash-fixture", "--limit", "1").stdout)
+        require(marker not in plain and json.loads(plain)["items"][0]["id"] == item,
+                "trashed pipe metadata has no document content")
+        require(marker not in full_json and "text" not in json.loads(full_json)["items"][0],
+                "unprojected trash JSON has no document content")
+        require(len(page["items"]) == 1 and set(page["items"][0]) == {"id", "revision"}
+                and page["items"][0]["id"] == item and isinstance(page["nextCursor"], str),
+                "trash list respects filters and projection")
+        next_page = json.loads(run("trash", "list", "--json", "--tag", "trash-fixture", "--limit", "1",
+                                   "--cursor", page["nextCursor"]).stdout)
+        require([row["id"] for row in next_page["items"]] == [second] and next_page["nextCursor"] is None,
+                "trash keyset cursor advances without repeating entries")
+        run("purge", second, "--yes")
+        run("trash", "restore", item)
+        restored = rpc("trash-revision", id=item)["revision"]
+        run("trash", "restore", item)
+        require(rpc("trash-revision", id=item)["revision"] == restored, "repeat restore keeps the same revision")
+        require(run("show", item).stdout == marker, "restored journal body preserved")
+        active_page = json.loads(run("list", "--json", "--tag", "trash-fixture").stdout)
+        require(len(active_page["items"]) == 1 and not active_page["items"][0]["deleted"], "tag and live state preserved")
+        output = scratch / "exported-attachment"
+        run("attachment", "get", item, attachment, "--out", str(output))
+        require(output.read_bytes() == source.read_bytes(), "restored attachment preserved")
+        require(json.loads(run("trash", "list").stdout)["items"] == [], "restored entry leaves the trash")
+        run("rm", item)
+        run("purge", item, "--yes")
+        for missing, code in ((item, b"E_PURGED"), ("aa" * 16, b"E_NOT_FOUND")):
+            result = run("trash", "restore", missing, success=False)
+            require(code in result.stderr.splitlines(), "purged and unknown entries have fixed errors")
+        offline_backup_privacy(run, scratch, recovery, replacement, writer, editor)
         # Status must not keep a key lease alive.
         stop()
         run("agent", "start", "--timeout-seconds", "1")
@@ -234,6 +719,7 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
             error = json.loads(response)
             require(not error["ok"] and error["code"] == "E_LIMIT" and PASSWORD not in response, "bounded IPC")
         require(run("status").returncode == 0, "agent survives malformed client")
+        migration_backups(run, stop, pid, data, document)
         stop()
         stop("b")
     finally:

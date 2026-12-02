@@ -50,3 +50,31 @@ These do not constitute a hardware enclave, production OS/account enrollment,
 universal clone detection or complete transient-memory/backup erasure. Actual
 isolated backend/CLI tests and the precise limits are documented in
 [the local CLI architecture](docs/architecture/p3-linux-cli.md).
+
+### Logical backups and history removal
+
+An archive captures the current document epochs and locally available attachment
+ciphertext. Ordinary edits and documents in trash remain in the epoch snapshots.
+The writer authenticates each included attachment against its document's file
+key, identity and declared size before publication. Local sync queues,
+retirement markers, notifications and derived search indexes stay on the
+device. An account profile refuses a backup while a known purge or history
+removal awaits confirmation or local application.
+
+New archives reflect applied history removal and purge. An older archive can
+still restore the text and attachments it captured. Keep its original recovery
+code for that restore. A replacement recovery code applies to archives written
+with the replacement. Account encryption-key rotation can use the same
+recovery code on both sides. Anyone holding an archive and its original code
+can decrypt it. Anyone holding archives with the same clear code ID can link
+those files. Treat older backups as copies of the original content when
+deciding which files to keep or delete.
+
+Logical restore authenticates the complete archive before publishing a
+new offline profile. The profile keeps the archive's owner ID for the
+restored attachment ciphertext and refuses account linking to that same
+owner. A published restore contains fresh device credentials. Locally
+declared omissions keep their document references and remain unavailable
+until that content is supplied separately.
+
+After a confirmed account link, the client removes the superseded offline store and its media. An interrupted cleanup resumes on unlock. External backups and filesystem snapshots have their own retention.

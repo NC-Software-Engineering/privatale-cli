@@ -20,10 +20,11 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { appendFileSync } from 'node:fs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const tool = join(root, '.tools/bin/wasm-bindgen');
+const target = resolve(root, process.env.CARGO_TARGET_DIR || 'target');
 function command(program,args,options={}) {
  const p=spawnSync(program,args,{cwd:root,timeout:300_000,maxBuffer:8*1024*1024,...options});
  if(p.error) throw p.error;
@@ -33,15 +34,15 @@ function command(program,args,options={}) {
 assert.equal(command(tool,['--version']).toString().trim(),'wasm-bindgen 0.2.130','Install pinned wasm-bindgen-cli 0.2.130 first');
 command('cargo',['build','--locked','--offline','--release','-p','privatale-core','--features','documents','--example','documents-native'],{stdio:'inherit'});
 command('cargo',['build','--locked','--offline','--release','-p','privatale-core','--features','documents','--example','documents-wasm','--target','wasm32-unknown-unknown'],{stdio:'inherit'});
-command(tool,['target/wasm32-unknown-unknown/release/examples/documents_wasm.wasm','--target','nodejs','--no-typescript','--out-dir','target/p2-runtime']);
+command(tool,[join(target, 'wasm32-unknown-unknown/release/examples/documents_wasm.wasm'),'--target','nodejs','--no-typescript','--out-dir',join(target, 'p2-runtime')]);
 // Official glue supplies all JS/WebCrypto imports. Expose its actual instance
 // only to this raw-pointer test ABI; no fake RNG/imports or public JS API.
-appendFileSync(join(root,'target/p2-runtime/documents_wasm.js'),'\nmodule.exports.__test_wasm = wasm;\n');
+appendFileSync(join(target,'p2-runtime/documents_wasm.js'),'\nmodule.exports.__test_wasm = wasm;\n');
 const require=createRequire(import.meta.url);
-const module=require(join(root,'target/p2-runtime/documents_wasm.js'));
+const module=require(join(target,'p2-runtime/documents_wasm.js'));
 const api=module.__test_wasm;
 assert.ok(api?.doc_alloc && api.doc_run && api.memory,'Missing document test ABI');
-const binary=join(root,'target/release/examples/documents-native');
+const binary=join(target,'release/examples/documents-native');
 function native(input){return command(binary,[],{input});}
 function wasm(input){
  const ptr=api.doc_alloc(input.length);
@@ -61,3 +62,24 @@ for(const [producer,consumer] of [[native,wasm],[wasm,native]]){
  assert.deepEqual(native(inspect),wasm(inspect),'Cross-runtime shallow snapshot/delta/Unicode import mismatch');
 }
 console.log(`PASS: document native/WASM Node parity, 48 deterministic 2/3-replica delivery/replay/epoch scenarios and bidirectional snapshot+delta+shallow packet exchange (${report.length} report bytes)`);
+
+const backup = command('python3', ['tests/oracles/check_backup_frames.py', '--empty-archive']);
+for (const runtime of [native, wasm]) {
+ const check = archive => runtime(Buffer.concat([Buffer.from([4]), archive]));
+ assert.deepEqual(check(backup), Buffer.alloc(16, 73));
+ const corrupt = Buffer.from(backup);
+ corrupt[corrupt.length-1] ^= 1;
+ assert.equal(check(corrupt).length, 0);
+ assert.equal(check(backup.subarray(0, backup.length-1)).length, 0);
+}
+console.log('PASS: native and WASM authenticate the independent PTB1 fixture and reject damaged archives');
+
+const accountFormat = command('python3', ['tests/oracles/account_format_record.py']);
+for (const runtime of [native, wasm]) {
+ const check = record => runtime(Buffer.concat([Buffer.from([5]), record]));
+ assert.deepEqual(check(accountFormat), Buffer.from([1, 2, 0, 0]));
+ const corrupt = Buffer.from(accountFormat);
+ corrupt[24] ^= 1;
+ assert.equal(check(corrupt).length, 0);
+}
+console.log('PASS: native and WASM authenticate the independent account format record');

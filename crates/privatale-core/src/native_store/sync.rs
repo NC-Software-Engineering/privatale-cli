@@ -19,6 +19,11 @@ use super::*;
 use crate::documents::RecoveryReason;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+mod backup;
+mod dates;
+pub use backup::{BackupBlobFile, SqlBackupSource};
+pub use dates::JournalDateKey;
+pub(super) use dates::project_date;
 mod entry;
 mod history;
 mod keys;
@@ -421,7 +426,22 @@ fn fingerprint(item: &EncryptedItem) -> Result<Vec<u8>, Error> {
     h.update(&item.ciphertext);
     Ok(h.finalize().to_vec())
 }
+fn scrub_local_history(db: &Connection, id: DocumentId) -> Result<(), Error> {
+    // A verified previous-schema copy can retain history this transaction
+    // would forget. Remove it durably while the writer lock is held.
+    migration::discard_for_db(db)?;
+    discard_legacy_search_projection(db)?;
+    // Review metadata remains useful, but a prior notice's textual edits
+    // can otherwise outlive either retired source text or a purged copy.
+    db.execute(
+        "UPDATE sync_notices SET edits=X'' WHERE (source=?1 OR copy=?1) AND length(edits)>0",
+        [id.as_slice()],
+    )
+    .map_err(|_| Error::Database)?;
+    Ok(())
+}
 fn quarantine(db: &Connection, id: DocumentId) -> Result<(), Error> {
+    scrub_local_history(db, id)?;
     note_dropped(db, id)?;
     // CONF-08: superseded work keeps its routing for review, never its text.
     db.execute("INSERT INTO mailbox.quarantine(doc,item,device,version,kind,epoch,covers,ciphertext) SELECT o.doc,o.item,o.device,o.key_version,coalesce(k.kind,1),o.epoch,NULL,X'' FROM mailbox.outbox o LEFT JOIN mailbox.outbox_kind k ON o.item=k.item WHERE o.doc=?1",[id.as_slice()]).map_err(|_|Error::Database)?;
@@ -440,12 +460,257 @@ fn quarantine(db: &Connection, id: DocumentId) -> Result<(), Error> {
         .map_err(|_| Error::Database)?;
     Ok(())
 }
+
+fn discard_inflight_snapshots(
+    db: &Connection,
+    doc: DocumentId,
+    before: Option<u64>,
+) -> Result<(), Error> {
+    let removed = db
+        .execute(
+            "DELETE FROM mailbox.snapshot_inflight WHERE doc=?1 AND (?2 IS NULL OR epoch<?2)",
+            params![doc.as_slice(), before.map(u64::to_be_bytes)],
+        )
+        .map_err(|_| Error::Database)?;
+    if removed > 0 {
+        // A snapshot may have reached the server before its reply was lost.
+        // Keep its uncertain progress, with no payload left to resend.
+        note_unsettled(db)?;
+    }
+    Ok(())
+}
+
+fn discard_old_epoch_payloads(db: &Connection, doc: DocumentId, epoch: u64) -> Result<(), Error> {
+    discard_inflight_snapshots(db, doc, Some(epoch))?;
+    let epoch = epoch.to_be_bytes();
+    let purge = sync_item_v1::Kind::Purge as u8;
+    shelve(
+        db,
+        &format!("doc=?1 AND epoch<?2 AND kind<>{purge}"),
+        &[&doc, &epoch],
+    )?;
+    db.execute(
+        "DELETE FROM mailbox.unverified WHERE doc=?1 AND epoch<?2 AND kind<>?3",
+        params![doc.as_slice(), epoch.as_slice(), purge],
+    )
+    .map_err(|_| Error::Database)?;
+    Ok(())
+}
 impl SyncStore {
+    /// Retire an earlier migration copy once the application has validated
+    /// its profile and key ring.
+    pub fn finish_profile_open(&mut self) -> Result<(), Error> {
+        self.store.finish_profile_open()
+    }
+
     /// Opt-in additive schema. Never invent ack bases for legacy pending work.
+    /// Local reads for a client fenced by the account format. Open only
+    /// the encrypted state database and skip migrations and mailbox maintenance.
+    pub fn open_read_only(
+        dir: &Path,
+        key: &[u8; 32],
+        owner: [u8; 16],
+        device: [u8; 16],
+        marker: [u8; 32],
+        budget: Budget,
+        stream: [u8; 16],
+    ) -> Result<Self, Error> {
+        super::check_paths(dir)?;
+        let db = Connection::open_with_flags(
+            dir.join("state.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| Error::Database)?;
+        super::set_key(&db, key)?;
+        let identity = super::identity(&db)?;
+        if identity.owner != owner || identity.device != device || identity.marker != marker {
+            return Err(Error::RestoreRequired);
+        }
+        if stream != owner || has_table(&db, "main", "module_binding")? {
+            let bound: [u8; 16] = db
+                .query_row(
+                    "SELECT stream FROM module_binding WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|_| Error::InvalidSchema)?;
+            if bound != stream {
+                return Err(Error::WrongOwner);
+            }
+        }
+        let store = Store {
+            db,
+            owner,
+            replica: Replica {
+                device_id: device,
+                peer_id: identity.peer,
+            },
+            budget,
+            local: false,
+            migration_expiry: None,
+        };
+        store.protect_memory()?;
+        Ok(Self {
+            stream,
+            store,
+            keys: BTreeMap::new(),
+        })
+    }
     pub fn new(store: Store) -> Result<Self, Error> {
         let stream = store.owner;
         Self::for_stream(store, stream)
     }
+    /// Reframe only journal items proven never sent. Device, item ID, key
+    /// version, epoch and sequence metadata remain bound to the original row.
+    pub fn migrate_journal(&mut self, db_key: &[u8; 32], root: &[u8; 32]) -> Result<(), Error> {
+        let owner = self.store.owner;
+        if self.stream != owner {
+            return Err(Error::WrongOwner);
+        }
+        let older = &self.keys;
+        let replica = self.store.replica;
+        let budget = self.store.budget;
+        migration::journal_layout(
+            &mut self.store.db,
+            db_key,
+            |db| {
+                let mut last = 0i64;
+                loop {
+                    let row = db.query_row(
+                    "SELECT q.n,o.item,o.doc,o.device,o.key_version,o.epoch,o.ciphertext,coalesce(k.kind,1)
+                     FROM mailbox.outbox_order q JOIN mailbox.outbox o USING(item)
+                     LEFT JOIN mailbox.outbox_kind k USING(item)
+                     WHERE q.n>?1 AND q.sent=0 AND coalesce(k.kind,1) IN (1,2) ORDER BY q.n LIMIT 1",
+                    [last], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_,Vec<u8>>(5)?, r.get::<_,Vec<u8>>(6)?, r.get::<_,u8>(7)?))
+                ).optional().map_err(|_| Error::Database)?;
+                    let Some((n, item_id, doc_id, device_id, key_version, epoch, ciphertext, kind)) =
+                        row
+                    else {
+                        break;
+                    };
+                    last = n;
+                    let context = sync_item_v1::Context {
+                        owner_id: owner,
+                        doc_id,
+                        device_id,
+                        item_id,
+                        key_version,
+                        epoch: number(epoch)?,
+                        kind: sync_item_v1::Kind::try_from(kind)
+                            .map_err(|_| Error::InvalidSchema)?,
+                        covers_up_to_seq: None,
+                    };
+                    let key = if key_version == 1 {
+                        root
+                    } else {
+                        older.get(&key_version).ok_or(Error::MissingKey)?
+                    };
+                    let keys = Ring::new(key, key_version, older);
+                    let bytes = Zeroizing::new(keys::open_item(key, &context, &ciphertext)?);
+                    if bytes.starts_with(b"PTT1") {
+                        keys.open(&context, &ciphertext)?;
+                        continue;
+                    }
+                    let sealed = keys.seal(&context, &bytes)?;
+                    db.execute(
+                        "UPDATE mailbox.outbox SET ciphertext=?1 WHERE item=?2",
+                        params![sealed, item_id.as_slice()],
+                    )
+                    .map_err(|_| Error::Database)?;
+                }
+                check_outbox(db)?;
+                // Rebuild any persisted search projection under the kind-aware filter.
+                if has_table(db, "main", "journal_search_ids")? {
+                    db.execute("DELETE FROM journal_search_ids", [])
+                        .map_err(|_| Error::Database)?;
+                    db.execute("DELETE FROM journal_fts", [])
+                        .map_err(|_| Error::Database)?;
+                }
+                Ok(())
+            },
+            |db| dates::build(db, replica, budget),
+            |db| dates::build_parents(db, replica, budget),
+            |db| dates::build_pending_tags(db, replica, budget),
+        )
+    }
+
+    /// Upgrade an authenticated finance store without reframing its existing outbox.
+    pub fn migrate_finance_tags(
+        &mut self,
+        db_key: &[u8; 32],
+        root: &[u8; 32],
+    ) -> Result<(), Error> {
+        if self.stream
+            != crate::stream_v1::module_id(root, &self.store.owner, crate::stream_v1::FINANCE)
+        {
+            return Err(Error::WrongOwner);
+        }
+        let replica = self.store.replica;
+        let budget = self.store.budget;
+        migration::journal_layout(
+            &mut self.store.db,
+            db_key,
+            |_| Ok(()),
+            |db| dates::build(db, replica, budget),
+            |db| dates::build_parents(db, replica, budget),
+            |db| dates::build_pending_tags(db, replica, budget),
+        )
+    }
+
+    pub fn migrate_contacts(&mut self, db_key: &[u8; 32], root: &[u8; 32]) -> Result<(), Error> {
+        if self.stream
+            != crate::stream_v1::module_id(root, &self.store.owner, crate::stream_v1::CONTACTS)
+        {
+            return Err(Error::WrongOwner);
+        }
+        let replica = self.store.replica;
+        let budget = self.store.budget;
+        migration::contacts_layout(&mut self.store.db, db_key, |db| {
+            dates::build_contact_links(db, replica, budget)
+        })
+    }
+
+    /// The normal commit atomically enqueues the conversion and clears its
+    /// pending row. If the bounded outbox is full, sync can drain it first.
+    pub fn normalize_contact_links(&mut self, key: &[u8; 32], version: u32) -> Result<bool, Error> {
+        loop {
+            let id: Option<DocumentId> = self
+                .store
+                .db
+                .query_row(
+                    "SELECT id FROM pending_contact_links ORDER BY id LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| Error::Database)?;
+            let Some(id) = id else { return Ok(true) };
+            let mut item = self.load(id)?.ok_or(Error::InvalidDocument)?;
+            item.entry
+                .migrate_contact_links()
+                .map_err(|_| Error::InvalidDocument)?;
+            match self.local_commit(&item.entry, Some(item.revision), key, version) {
+                Ok(_) => (),
+                Err(Error::QueueFull) => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    pub fn pending_tag_names(&self) -> Result<Vec<DocumentId>, Error> {
+        self.store
+            .db
+            .prepare("SELECT id FROM pending_tag_names ORDER BY id LIMIT 64")
+            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+            .map_err(|_| Error::Database)
+    }
+
+    pub fn finish_tag_names(&self, id: DocumentId, revision: u64) -> Result<(), Error> {
+        self.store.db.execute("DELETE FROM pending_tag_names WHERE id=?1 AND EXISTS(SELECT 1 FROM documents WHERE id=?1 AND revision=?2)",
+            params![id.as_slice(),revision.to_be_bytes().as_slice()]).map_err(|_|Error::Database)?;
+        Ok(())
+    }
+
     pub fn stream_id(&self) -> [u8; 16] {
         self.stream
     }
@@ -708,6 +973,29 @@ impl SyncStore {
             .map_err(|_| Error::Database)?
             .collect::<Result<Vec<DocumentId>, _>>()
             .map_err(|_| Error::InvalidSchema)
+    }
+
+    /// Journal presentation pages skip unknown kinds. Synchronization and
+    /// backup continue to enumerate the complete physical store.
+    pub fn journal_page(&self, mut after: Option<DocumentId>) -> Result<Vec<DocumentId>, Error> {
+        let mut visible = Vec::new();
+        loop {
+            let ids = self.document_page(after)?;
+            if ids.is_empty() {
+                return Ok(visible);
+            }
+            for id in ids {
+                after = Some(id);
+                if let Some(saved) = self.load(id)?
+                    && saved.entry.kind().map_err(|_| Error::InvalidDocument)? == "entry"
+                {
+                    visible.push(id);
+                    if visible.len() == 64 {
+                        return Ok(visible);
+                    }
+                }
+            }
+        }
     }
 
     /// Preserve permanent local deletion markers while preparing an unselected database.
@@ -1054,6 +1342,63 @@ impl SyncStore {
             .query_row("SELECT count(*) FROM sync_forget", [], |r| r.get(0))
             .map_err(|_| Error::Database)?;
         Ok(n as u64)
+    }
+    /// Taking a logical backup before a locally known forget or purge settles
+    /// can resurrect material the user asked to erase.
+    pub fn backup_history_pending(&self, amk: &[u8; 32]) -> Result<bool, Error> {
+        if self.is_local() {
+            return Ok(false);
+        }
+        let db = &self.store.db;
+        let epoch = sync_item_v1::Kind::Epoch as u8;
+        let purge = sync_item_v1::Kind::Purge as u8;
+        let pending: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_forget)
+                 OR EXISTS(SELECT 1 FROM mailbox.outbox_kind WHERE kind IN (?1,?2))
+                 OR EXISTS(SELECT 1 FROM mailbox.inbox WHERE kind IN (?1,?2))
+                 OR EXISTS(SELECT 1 FROM mailbox.waiting WHERE kind IN (?1,?2))
+                 OR EXISTS(
+                    SELECT 1 FROM mailbox.inbox i JOIN documents d ON i.doc=d.id
+                      WHERE i.epoch>d.epoch
+                    UNION ALL
+                    SELECT 1 FROM mailbox.waiting w JOIN documents d ON w.doc=d.id
+                      WHERE w.epoch>d.epoch
+                 )",
+                params![epoch, purge],
+                |row| row.get(0),
+            )
+            .map_err(|_| Error::Database)?;
+        if pending {
+            return Ok(true);
+        }
+        // A quarantined transition with a missing key can still take effect.
+        // A forged routing header with a bad tag cannot veto future backups.
+        let keys = Ring::new(amk, 1, &self.keys).in_stream(self.stream);
+        let mut query = db
+            .prepare(
+                "SELECT u.seq FROM mailbox.unverified u JOIN documents d ON u.doc=d.id
+              WHERE u.kind=?1 OR u.epoch>d.epoch",
+            )
+            .map_err(|_| Error::Database)?;
+        let sequences = query
+            .query_map([purge], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(|_| Error::Database)?;
+        for sequence in sequences {
+            let seq = number(sequence.map_err(|_| Error::Database)?)?;
+            let item = unverified_row(db, seq, self.store.owner)?.ok_or(Error::InvalidSchema)?;
+            match keys.open(&item.context, &item.ciphertext) {
+                Ok(bytes)
+                    if item.context.kind != sync_item_v1::Kind::Epoch || is_shallow(&bytes) =>
+                {
+                    return Ok(true);
+                }
+                Err(Error::MissingKey | Error::UnsupportedBody) => return Ok(true),
+                Ok(_) | Err(Error::Crypto | Error::InvalidDocument) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
     }
     /// Н13 (CONF-10): these queued items are about to be sent. An item never
     /// sent is known not to be stored, so the progress check may run while it
@@ -1460,7 +1805,7 @@ impl SyncStore {
             .map_err(|_| Error::Database)?;
         fence(&tx, self.store.owner, self.store.replica)?;
         let parts = (self.store.replica, self.store.budget, self.store.owner);
-        if complete_forget(&tx, item, seq, parts, keys)? != OwnEpoch::NotOwn {
+        if complete_forget(&tx, item, seq, parts, keys, false)? != OwnEpoch::NotOwn {
             return tx.commit().map_err(|_| Error::Database);
         }
         let doc: Option<Vec<u8>> = tx
@@ -1802,7 +2147,7 @@ impl SyncStore {
         // answer was seen (lost, or held back with its record): it completes the
         // request; it is never a conflict with this device's own work.
         let own_epoch = if kind == sync_item_v1::Kind::Epoch {
-            complete_forget(&tx, item.context.item_id, seq, parts, Some(keys))?
+            complete_forget(&tx, item.context.item_id, seq, parts, Some(keys), true)?
         } else {
             OwnEpoch::NotOwn
         };
@@ -2073,8 +2418,11 @@ fn insert_waiting(
     Ok(tx.last_insert_rowid())
 }
 fn waiting_version(tx: &Connection) -> Result<(), Error> {
-    tx.execute_batch("PRAGMA main.user_version=2; PRAGMA mailbox.user_version=2;")
-        .map_err(|_| Error::Database)
+    if schema_version(tx, "main")? == 1 {
+        tx.execute_batch("PRAGMA main.user_version=2; PRAGMA mailbox.user_version=2;")
+            .map_err(|_| Error::Database)?;
+    }
+    Ok(())
 }
 fn unapplied(tx: &Connection, item: &EncryptedItem) -> Result<(), Error> {
     let c = &item.context;
@@ -2972,6 +3320,8 @@ enum OwnEpoch {
     Review,
 }
 fn retire(tx: &Connection, id: DocumentId) -> Result<(), Error> {
+    scrub_local_history(tx, id)?;
+    discard_inflight_snapshots(tx, id, None)?;
     tx.execute("DELETE FROM documents WHERE id=?1", [id.as_slice()])
         .map_err(|_| Error::Database)?;
     tx.execute(

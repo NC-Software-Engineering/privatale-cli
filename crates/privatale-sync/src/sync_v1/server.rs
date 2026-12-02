@@ -97,6 +97,7 @@ struct Device {
 }
 
 struct Owner {
+    format: FormatState,
     main: Stream,
     modules: BTreeMap<[u8; 16], Stream>,
     devices: BTreeMap<[u8; 16], Device>,
@@ -106,7 +107,8 @@ struct Owner {
 }
 impl Owner {
     fn has_vault_data(&self) -> bool {
-        !self.envelopes.is_empty()
+        self.format.record.is_some()
+            || !self.envelopes.is_empty()
             || self.devices.values().any(|device| device.key.is_some())
             || std::iter::once(&self.main)
                 .chain(self.modules.values())
@@ -127,6 +129,7 @@ impl Owner {
 
     fn new() -> Self {
         Self {
+            format: FormatState::default(),
             main: Stream::new(),
             modules: Default::default(),
             devices: Default::default(),
@@ -540,6 +543,37 @@ impl MemoryServer {
             o.expire_staging(self.now);
             let rows=std::iter::once((&owner,&o.main)).chain(o.modules.iter().filter(|(_,s)|s.next_seq>1 || s.blobs.values().any(|b|!b.deleted && b.media && b.committed))).map(|(id,s)|serde_json::json!({"streamId":uuid_string(id),"headSeq":s.next_seq,"pushedSeq":s.progress.get(&device).map_or(0,|x|x.pushed),"usedBytes":s.used,"mediaBytes":s.media_used()})).collect::<Vec<_>>();
             return Ok(json(200, &serde_json::json!({"streams":rows})));
+        }
+        if segments == ["sync", "v1", "account-format"] {
+            let q = query(q, &["deviceId"])?;
+            self.admit(
+                token,
+                owner,
+                sid,
+                q.get("deviceId").ok_or(fail(400, "invalid_request"))?,
+            )?;
+            let state = &mut self.owners.get_mut(&owner).expect("session owner").format;
+            match method {
+                "GET" => (),
+                "POST" => {
+                    let update: FormatUpdate = parse(body)?;
+                    if update.record.key_version == 0
+                        || update.record.ciphertext.len() != 60
+                        || b64_decode(&update.record.ciphertext).map_or(true, |bytes| {
+                            bytes.len() != privatale_core::format_v1::RECORD_BYTES
+                        })
+                    {
+                        return Err(fail(400, "invalid_request"));
+                    }
+                    if update.expected_revision != state.revision || state.revision >= MAX_SEQ {
+                        return Err(fail(409, "format_conflict"));
+                    }
+                    state.revision += 1;
+                    state.record = Some(update.record);
+                }
+                _ => return Err(fail(404, "not_found")),
+            }
+            return Ok(json(200, state));
         }
         let mut segments = segments;
         let mut stream_id = owner;

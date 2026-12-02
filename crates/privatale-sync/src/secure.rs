@@ -30,17 +30,29 @@ pub fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 pub fn directory(path: &Path) -> Result<PathBuf> {
-    checked_directory(path, true)
+    checked_directory(path, DirectoryMode::Create)
 }
 /// Inspect an existing private directory without creating any component.
 pub fn existing_directory(path: &Path) -> Result<PathBuf> {
-    checked_directory(path, false)
+    checked_directory(path, DirectoryMode::Existing)
 }
-fn checked_directory(path: &Path, create: bool) -> Result<PathBuf> {
+/// Check a proposed private directory without creating its missing components.
+pub fn prospective_directory(path: &Path) -> Result<PathBuf> {
+    checked_directory(path, DirectoryMode::Prospective)
+}
+#[derive(PartialEq)]
+enum DirectoryMode {
+    Existing,
+    Create,
+    Prospective,
+}
+
+fn checked_directory(path: &Path, mode: DirectoryMode) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err("E_PATH");
     }
     let mut current = PathBuf::new();
+    let mut missing = false;
     for c in path.components() {
         if !matches!(
             c,
@@ -49,23 +61,36 @@ fn checked_directory(path: &Path, create: bool) -> Result<PathBuf> {
             return Err("E_PATH");
         }
         current.push(c);
-        match fs::symlink_metadata(&current) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+        if missing {
+            continue;
+        }
+        let m = match fs::symlink_metadata(&current) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && mode == DirectoryMode::Prospective =>
+            {
+                missing = true;
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && mode == DirectoryMode::Create => {
                 fs::DirBuilder::new()
                     .mode(0o700)
                     .create(&current)
                     .safe("E_PATH")?;
+                fs::symlink_metadata(&current).safe("E_PATH")?
             }
             Err(_) => return Err("E_PATH"),
-            Ok(_) => {}
-        }
-        let m = fs::symlink_metadata(&current).safe("E_PATH")?;
+            Ok(m) => m,
+        };
         if !m.is_dir()
             || (m.uid() != uid() && m.uid() != 0)
             || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
         {
             return Err("E_PATH");
         }
+    }
+    if missing {
+        return Ok(current);
     }
     let m = fs::symlink_metadata(path).safe("E_PATH")?;
     if m.uid() != uid() || m.mode() & 0o777 != 0o700 {

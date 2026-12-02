@@ -616,3 +616,23 @@ mod tests {
         }
     }
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FormatRecord {
+    pub key_version: u32,
+    pub ciphertext: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FormatState {
+    pub revision: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub record: Option<FormatRecord>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FormatUpdate {
+    pub expected_revision: u64,
+    pub record: FormatRecord,
+}

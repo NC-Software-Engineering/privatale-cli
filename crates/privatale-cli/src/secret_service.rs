@@ -82,3 +82,28 @@ pub fn get(id: &[u8; 16]) -> Result<oo7::Secret> {
         items[0].secret().await.safe("E_SECRET_SERVICE")
     })
 }
+
+/// Remove a newly allocated credential whose staged profile never published.
+pub(crate) fn remove(id: &[u8; 16]) -> Result<()> {
+    futures_lite::future::block_on(async {
+        let service = oo7::dbus::Service::encrypted()
+            .await
+            .safe("E_SECRET_SERVICE")?;
+        let collection = service
+            .default_collection()
+            .await
+            .safe("E_SECRET_SERVICE")?;
+        let items = collection
+            .search_items(&attributes(id))
+            .await
+            .safe("E_SECRET_SERVICE")?;
+        match items.as_slice() {
+            [] => Ok(()),
+            [item] => {
+                item.unlock(None).await.safe("E_SECRET_SERVICE")?;
+                item.delete(None).await.safe("E_SECRET_SERVICE")
+            }
+            _ => Err("E_SECRET_SERVICE"),
+        }
+    })
+}

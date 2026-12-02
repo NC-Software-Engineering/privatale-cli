@@ -68,6 +68,8 @@ there is no vulnerability suppression list. Pre-commit users can run
 - [Experimental document/Markdown and Linux storage APIs](docs/architecture/p2-local-state.md).
 - [Local Linux CLI, independent key agent and verification](docs/architecture/p3-linux-cli.md).
 - [Prototype API and limitations](docs/architecture/prototype.md).
+- [Logical backup v1 format and authentication](docs/protocol/backup-v1.md).
+- [Document references, register names and local target states](docs/protocol/references-v1.md).
 - [Version 1 byte profiles](docs/protocol/crypto-v1.md) and
   [future sync contract boundary](docs/protocol/sync-boundary.md).
 - [Security policy](SECURITY.md), [contributing](CONTRIBUTING.md),

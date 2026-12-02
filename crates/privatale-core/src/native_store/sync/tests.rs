@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use super::*;
+use crate::documents::TextEdit;
 use std::{
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
@@ -1246,6 +1247,103 @@ fn edit(s: &mut SyncStore, id: DocumentId, at: usize, text: &str) {
     s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
 }
 #[test]
+fn history_removal_discards_sealed_payloads_after_confirmation() {
+    for purge in [false, true] {
+        let (fa, fb) = (Fixture::new(), Fixture::new());
+        let (mut a, mut b) = (fa.create(), second(&fb));
+        let mut relay = MemoryRelay::new(O);
+        a.local_commit(&doc(&a), None, &A, 1).unwrap();
+        let log = push_outbox(&fa, &mut a, &mut relay);
+        pull_from(&fa, &mut a, &log, 1);
+        pull_from(&fb, &mut b, &log, 1);
+        assert!(a.compaction_snapshot(ID, &A, 1).unwrap().is_some());
+        assert!(b.compaction_snapshot(ID, &A, 1).unwrap().is_some());
+
+        let old = &log[0].item;
+        // Model sealed deferred input on the receiving device. These rows
+        // must be removed even when the source's transition is acknowledged.
+        unverified(&b.store.db, 40, old).unwrap();
+        insert_waiting(&b.store.db, 41, old, WAIT_UNAPPLIED, 0).unwrap();
+        let mailbox_contains_old_payload = || {
+            fs::read(fb.path().join("mailbox.db"))
+                .unwrap()
+                .windows(32)
+                .any(|w| w == &old.ciphertext[..32])
+        };
+        assert!(
+            mailbox_contains_old_payload(),
+            "positive raw mailbox payload control"
+        );
+        let ciphertext_count = |s: &SyncStore, table: &str| -> i64 {
+            let payload = if table == "quarantine" {
+                " AND length(ciphertext)>0"
+            } else {
+                ""
+            };
+            s.store
+                .db
+                .query_row(
+                    &format!(
+                        "SELECT count(*) FROM mailbox.{table}
+                          WHERE doc=?1 AND epoch=?2{payload}"
+                    ),
+                    params![ID.as_slice(), 1u64.to_be_bytes().as_slice()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(ciphertext_count(&a, "snapshot_inflight"), 1);
+        for table in ["snapshot_inflight", "waiting", "unverified"] {
+            assert_eq!(ciphertext_count(&b, table), 1, "positive {table} control");
+        }
+
+        let mut saved = a.load(ID).unwrap().unwrap();
+        if purge {
+            saved.entry.mark_deleted(5).unwrap();
+            let revision = a
+                .local_commit(&saved.entry, Some(saved.revision), &A, 1)
+                .unwrap()
+                .revision;
+            a.purge(ID, revision, &A, 1, 5).unwrap();
+        } else {
+            a.request_forget(ID, saved.revision).unwrap();
+            assert_eq!(a.prepare_forgets(&A, 1).unwrap(), 1);
+            assert!(a.backup_history_pending(&A).unwrap());
+        }
+        let transition = push_outbox(&fa, &mut a, &mut relay);
+        let through = transition.last().unwrap().seq;
+        pull_from(&fa, &mut a, &transition, through);
+        pull_from(&fb, &mut b, &transition, through);
+
+        assert!(
+            !mailbox_contains_old_payload(),
+            "retired payload survives in raw mailbox"
+        );
+        for (f, store) in [(&fa, &a), (&fb, &b)] {
+            assert!(!store.backup_history_pending(&A).unwrap());
+            assert!(store.inflight_snapshots().unwrap().is_empty());
+            for table in [
+                "outbox",
+                "inbox",
+                "waiting",
+                "unverified",
+                "quarantine",
+                "snapshot_inflight",
+            ] {
+                assert_eq!(ciphertext_count(store, table), 0, "old payload in {table}");
+            }
+            if purge {
+                assert!(store.load(ID).unwrap().is_none());
+            } else {
+                assert_eq!(store.load(ID).unwrap().unwrap().entry.epoch(), 2);
+            }
+            // Replay classification survives removal of the payload.
+            assert!(!f.transport().receive(&transition[0]).unwrap());
+        }
+    }
+}
+
+#[test]
 fn pulled_epoch_rebases_clean_offline_work_and_replaces_old_history() {
     let (fa, fb) = (Fixture::new(), Fixture::new());
     let (mut a, mut b) = (fa.create(), second(&fb));
@@ -1255,13 +1353,18 @@ fn pulled_epoch_rebases_clean_offline_work_and_replaces_old_history() {
     assert_eq!(pull_from(&fb, &mut b, &log, 1), [ApplyResult::Applied(1)]);
     edit(&mut b, ID, 6, " offline-B");
     let revision = a.load(ID).unwrap().unwrap().revision;
+    migration::retain_test_copy(&mut a.store.db, &K, &fa.path()).unwrap();
+    migration::retain_test_copy(&mut b.store.db, &K, &fb.path()).unwrap();
     a.forget_history(ID, revision, &A, 1).unwrap();
+    assert_eq!(migration_backup_version(&fa.path()).unwrap(), None);
     log.extend(push_outbox(&fa, &mut a, &mut relay));
     fb.transport().receive(&log[1]).unwrap();
     // Without a clock the transition is refused and nothing moves.
     assert_eq!(b.apply_next(&A, 1), Err(Error::WrongEpoch));
     assert_eq!(b.cursor().unwrap(), 1);
+    assert!(migration_backup_version(&fb.path()).unwrap().is_some());
     assert_eq!(pull_from(&fb, &mut b, &log, 2), [ApplyResult::Applied(2)]);
+    assert_eq!(migration_backup_version(&fb.path()).unwrap(), None);
     let got = b.load(ID).unwrap().unwrap().entry;
     assert_eq!(got.epoch(), 2);
     assert_eq!(got.markdown(), "SECRET offline-B");
@@ -1461,7 +1564,9 @@ fn compaction_snapshot_is_offered_only_for_an_exactly_applied_log() {
     let item = s.compaction_snapshot(ID, &A, 1).unwrap().expect("eligible");
     assert_eq!(item.context.kind, sync_item_v1::Kind::Snapshot);
     assert_eq!(item.context.covers_up_to_seq, Some(5));
-    let state = sync_item_v1::open(&A, &item.context, &item.ciphertext).unwrap();
+    let state = Ring::new(&A, 1, &Default::default())
+        .open(&item.context, &item.ciphertext)
+        .unwrap();
     let restored = Entry::from_snapshot(
         &Packet {
             doc_id: ID,
@@ -1687,6 +1792,12 @@ fn review_pulled_own_epoch(keep: Option<bool>) {
             [loro::Frontiers::default().encode()],
         )
         .unwrap();
+    s.acknowledge_at(epoch.context.item_id, 2, &A, 1).unwrap();
+    assert!(
+        s.backup_history_pending(&A).unwrap(),
+        "ACK before pull keeps backups fenced"
+    );
+    assert!(outbox(&f).is_empty());
     f.transport()
         .receive(&Delivery {
             seq: 2,
@@ -2937,7 +3048,7 @@ fn an_open_store_stops_writing_when_the_layout_versions_stop_agreeing() {
         )
     };
     let before = state(&s);
-    for (main, mailbox) in [(1, 2), (2, 1), (3, 3)] {
+    for (main, mailbox) in [(1, 2), (2, 1), (99, 99)] {
         set_versions(&f, main, mailbox);
         let mut d = s.load(ID).unwrap().unwrap();
         d.entry.splice(0, 0, "x").unwrap();
@@ -2956,7 +3067,7 @@ fn an_open_store_stops_writing_when_the_layout_versions_stop_agreeing() {
         assert_eq!(state(&s), before, "{main}/{mailbox}");
     }
     // The transport sees only the mailbox file; an unknown layout stops it.
-    set_versions(&f, 3, 3);
+    set_versions(&f, 99, 99);
     assert_eq!(
         transport.receive(&Delivery {
             seq: 2,
@@ -3001,6 +3112,71 @@ fn drop_waiting_rows(s: &SyncStore) {
         .unwrap();
 }
 #[test]
+fn backup_waits_for_inbound_purge_until_a_valid_disposition() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    let entry = bootstrap(&f, &mut store);
+    let mut incoming = delivery(&entry.snapshot().unwrap(), 2);
+    incoming.item.context.kind = sync_item_v1::Kind::Purge; // invalidates tag
+    f.transport().receive(&incoming).unwrap();
+    assert!(store.backup_history_pending(&A).unwrap());
+    store.apply_next(&A, 1).unwrap();
+    assert_eq!(store.unverified().unwrap().len(), 1);
+    assert!(!store.backup_history_pending(&A).unwrap());
+}
+#[test]
+fn backup_waits_for_future_epoch_change_before_the_epoch_arrives() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    let entry = bootstrap(&f, &mut store);
+    let mut next = remote(&entry);
+    next.forget_history().unwrap();
+    let version = next.version();
+    next.splice(0, 0, "later").unwrap();
+    let change = next.changes_since(&version).unwrap();
+    let delivery = delivery_as(&change, 2, sync_item_v1::Kind::Change, None);
+    f.transport().receive(&delivery).unwrap();
+    assert!(store.backup_history_pending(&A).unwrap());
+    assert_eq!(store.apply_next(&A, 1), Err(Error::WrongEpoch));
+    assert!(store.backup_history_pending(&A).unwrap());
+}
+
+#[test]
+fn backup_waits_for_a_new_epoch_snapshot_including_a_missing_key() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    let entry = bootstrap(&f, &mut store);
+    let mut next = remote(&entry);
+    let first = entry.snapshot().unwrap();
+    let later = next.forget_history().unwrap();
+    let ordinary = delivery_as(&first, 2, sync_item_v1::Kind::Snapshot, Some(1));
+    f.transport().receive(&ordinary).unwrap();
+    assert!(!store.backup_history_pending(&A).unwrap());
+    assert_eq!(
+        store.apply_next_at(&A, 1, 10).unwrap(),
+        ApplyResult::Applied(2)
+    );
+
+    let new_amk = [33; 32];
+    let mut replacement = delivery_as(&later, 3, sync_item_v1::Kind::Snapshot, Some(2));
+    replacement.item.context.key_version = 3;
+    replacement.item.ciphertext =
+        sync_item_v1::seal(&new_amk, &replacement.item.context, &later.bytes).unwrap();
+    f.transport().receive(&replacement).unwrap();
+    assert!(store.backup_history_pending(&A).unwrap());
+    assert_eq!(store.quarantine_next().unwrap(), Some(3));
+    assert!(
+        store.backup_history_pending(&A).unwrap(),
+        "a missing key is not a rejection"
+    );
+    store.add_key(3, &new_amk).unwrap();
+    assert!(
+        store.backup_history_pending(&A).unwrap(),
+        "a verified replacement still awaits application"
+    );
+}
+
+#[test]
 fn a_document_with_a_waiting_item_is_not_compacted_forgotten_or_purged() {
     let f = Fixture::new();
     let mut s = f.create();
@@ -3019,6 +3195,7 @@ fn a_document_with_a_waiting_item_is_not_compacted_forgotten_or_purged() {
     assert_eq!(s.request_forget(ID, rev), Err(Error::Unseen));
     assert!(!s.forget_requested(ID).unwrap());
     assert_eq!(s.forget_requests().unwrap(), 0);
+    assert!(!s.backup_history_pending(&A).unwrap());
     assert_eq!((queue_text(&f), queued(&s), fenced(&s)), before);
     assert_eq!(before.0.len(), 1);
     // Neither is the immediate forget of a store that has synced.
@@ -3040,6 +3217,7 @@ fn a_document_with_a_waiting_item_is_not_compacted_forgotten_or_purged() {
     store_waiting_row(&s);
     assert_eq!(s.prepare_forgets(&A, 1).unwrap(), 0);
     assert_eq!(s.forget_requests().unwrap(), 1);
+    assert!(s.backup_history_pending(&A).unwrap());
     assert!(outbox(&f).is_empty(), "no epoch item was queued");
     drop_waiting_rows(&s);
     assert_eq!(s.prepare_forgets(&A, 1).unwrap(), 1);
@@ -3065,6 +3243,10 @@ fn a_document_with_a_waiting_item_is_not_purged_and_the_store_is_not_local() {
     drop_waiting_rows(&s);
     s.purge(ID, rev, &A, 1, 9).unwrap();
     assert!(s.is_retired(ID).unwrap());
+    assert!(s.backup_history_pending(&A).unwrap());
+    let marker = outbox(&f).pop().unwrap();
+    s.acknowledge(marker.context.item_id, 2).unwrap();
+    assert!(!s.backup_history_pending(&A).unwrap());
     // A waiting item is a sign of a server: such a store never turns local.
     let g = Fixture::new();
     let mut t = g.create();
@@ -3632,6 +3814,7 @@ fn abandon_and_confirmed_purge_preserve_transition_and_rollback_on_veto() {
     d.entry.mark_deleted(5).unwrap();
     s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
     let rev = s.load(ID).unwrap().unwrap().revision;
+    migration::retain_test_copy(&mut s.store.db, &K, &f.path()).unwrap();
     for (seq, reason, kind, epoch) in [
         (10u64, 1, 1, 1u64),
         (11, 6, 1, 1),
@@ -3664,6 +3847,7 @@ fn abandon_and_confirmed_purge_preserve_transition_and_rollback_on_veto() {
         Err(Error::Unseen)
     );
     assert_eq!(s.waiting_items().unwrap(), 2);
+    assert!(migration_backup_version(&f.path()).unwrap().is_some());
     s.store
         .db
         .execute("DELETE FROM mailbox.waiting WHERE reason=2", [])
@@ -3680,6 +3864,7 @@ fn abandon_and_confirmed_purge_preserve_transition_and_rollback_on_veto() {
     assert_eq!(s.purge(ID, rev, &A, 1, 9), Err(Error::Unseen));
     s.purge_confirmed(ID, rev, &A, 1, 9, true).unwrap();
     assert!(s.is_retired(ID).unwrap());
+    assert_eq!(migration_backup_version(&f.path()).unwrap(), None);
 }
 
 #[test]
@@ -3951,6 +4136,208 @@ fn diagnostics_report_disabled_protections_and_unreadable_queues() {
 }
 
 #[test]
+fn history_removal_scrubs_plaintext_databases_and_search() {
+    const CANARY: &str = "privatalehistoryscrubcanary";
+    for (module, purge, legacy_index, account) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, true, true, false),
+        (false, true, false, true),
+        (false, false, false, true),
+    ] {
+        let fixture = Fixture::new();
+        let dir = if module {
+            fixture.0.join("test-record")
+        } else {
+            fixture.path()
+        };
+        // Exercise the real schema and production pragmas without SQLCipher
+        // hiding stale bytes. Only this disposable synthetic fixture omits a key.
+        let raw = Store::create_with(&dir, O, D, M, budget(), |dir| {
+            let db = open_state(dir)?;
+            configure_state(&db)?;
+            Ok(db)
+        })
+        .unwrap();
+        let stream = if module {
+            crate::stream_v1::module_id(&A, &O, "test-record")
+        } else {
+            O
+        };
+        let mut store = SyncStore::for_stream(raw, stream).unwrap();
+        if account {
+            store.mark_account().unwrap();
+        } else {
+            assert!(store.keep_local().unwrap());
+        }
+        let mut relay = MemoryRelay::new(O);
+        let mut entry =
+            Entry::create(ID, 1, store.replica(), budget(), 1, "2026-11-12", CANARY).unwrap();
+        let first = store.local_commit(&entry, None, &A, 1).unwrap();
+        let has_canary = |bytes: &[u8]| bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes());
+        let state = dir.join("state.db");
+        assert!(
+            has_canary(&fs::read(&state).unwrap()),
+            "positive SQLite page control"
+        );
+        let db = &store.store.db;
+        // Check a real rollback journal before completing the operation.
+        db.execute_batch(
+            "BEGIN IMMEDIATE; UPDATE documents SET snapshot=zeroblob(length(snapshot));",
+        )
+        .unwrap();
+        let journal = dir.join("state.db-journal");
+        assert!(
+            has_canary(&fs::read(&journal).unwrap()),
+            "positive rollback journal control"
+        );
+        db.execute_batch("ROLLBACK").unwrap();
+        let other = [83; 16];
+        notice(
+            db,
+            if purge { other } else { ID },
+            purge.then_some(ID),
+            1,
+            2,
+            Some(RecoveryReason::MetadataNeedsReview),
+            &[TextEdit {
+                position: 0,
+                delete: 0,
+                insert: CANARY.into(),
+            }],
+        )
+        .unwrap();
+        if !module {
+            if legacy_index {
+                db.execute_batch(
+                    "CREATE TABLE journal_search_ids(id BLOB NOT NULL UNIQUE);
+                     CREATE VIRTUAL TABLE journal_fts USING fts5(body);
+                     INSERT INTO journal_fts(journal_fts,rank) VALUES('secure-delete',1);
+                     CREATE TRIGGER invalidate_search_update AFTER UPDATE ON documents BEGIN
+                         DELETE FROM journal_fts WHERE rowid=(SELECT rowid FROM journal_search_ids WHERE id=old.id);
+                         DELETE FROM journal_search_ids WHERE id=old.id;
+                     END;
+                     CREATE TRIGGER invalidate_search_delete AFTER DELETE ON documents BEGIN
+                         DELETE FROM journal_fts WHERE rowid=(SELECT rowid FROM journal_search_ids WHERE id=old.id);
+                         DELETE FROM journal_search_ids WHERE id=old.id;
+                     END;",
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO journal_search_ids(rowid,id) VALUES(20,?1)",
+                    [ID.as_slice()],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO journal_fts(rowid,body) VALUES(20,?1)",
+                    [CANARY],
+                )
+                .unwrap();
+                // Reproduce a legacy rowid mismatch independently of the
+                // SQLite build's VACUUM rowid allocation.
+                db.execute_batch("UPDATE journal_search_ids SET rowid=1")
+                    .unwrap();
+            } else {
+                assert_eq!(store.search_journal(CANARY).unwrap(), [ID]);
+            }
+            let body: String = db
+                .query_row("SELECT c0 FROM journal_fts_content", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(body, CANARY, "positive FTS content control");
+        }
+
+        entry
+            .edit_at(5_000, |entry| {
+                if purge {
+                    entry.mark_deleted(5)
+                } else {
+                    entry.update_markdown("surviving text")
+                }
+            })
+            .unwrap();
+        store
+            .local_commit(&entry, Some(first.revision), &A, 1)
+            .unwrap();
+        if legacy_index {
+            let body: String = store
+                .store
+                .db
+                .query_row(
+                    "SELECT c0 FROM journal_fts_content WHERE id=20",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(body, CANARY, "stale legacy row survived a normal update");
+        }
+        assert!(
+            has_canary(&fs::read(&state).unwrap()),
+            "ordinary edits and trash retain history"
+        );
+        let sync = |store: &mut SyncStore, relay: &mut MemoryRelay| {
+            let deliveries = push_outbox(&fixture, store, relay);
+            pull_from(&fixture, store, &deliveries, deliveries.last().unwrap().seq);
+        };
+        if account {
+            sync(&mut store, &mut relay);
+        }
+        let revision = store.load(ID).unwrap().unwrap().revision;
+        if purge {
+            store.purge(ID, revision, &A, 1, 5).unwrap();
+            assert!(store.load(ID).unwrap().is_none());
+        } else {
+            if account {
+                store.request_forget(ID, revision).unwrap();
+                assert_eq!(store.prepare_forgets(&A, 1).unwrap(), 1);
+                sync(&mut store, &mut relay);
+            } else {
+                store.forget_history(ID, revision, &A, 1).unwrap();
+            }
+            let saved = store.load(ID).unwrap().unwrap().entry;
+            assert_eq!(
+                (saved.epoch(), saved.markdown()),
+                (2, "surviving text".into())
+            );
+        }
+
+        if account && purge {
+            sync(&mut store, &mut relay);
+        }
+
+        let scan = || {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    assert!(
+                        !has_canary(&fs::read(&path).unwrap()),
+                        "canary survives in {} (module={module}, purge={purge})",
+                        path.file_name().unwrap().to_string_lossy()
+                    );
+                }
+            }
+        };
+        // Inspect the files before a read can rebuild the derived projection.
+        scan();
+        assert!(!journal.exists());
+        assert!(
+            store
+                .notices()
+                .unwrap()
+                .iter()
+                .all(|notice| notice.edits.is_empty())
+        );
+        if !module {
+            assert!(store.search_journal(CANARY).unwrap().is_empty());
+        }
+        drop(store);
+        scan();
+    }
+}
+
+#[test]
 fn journal_search_rebuilds_early_projection_and_respects_privacy_after_vacuum() {
     let fixture = Fixture::new();
     let mut store = fixture.create();
@@ -3973,4 +4360,673 @@ fn journal_search_rebuilds_early_projection_and_respects_privacy_after_vacuum() 
         .unwrap();
     store.local_commit(&entry, Some(revision), &A, 1).unwrap();
     assert!(store.search_journal("SECRET").unwrap().is_empty());
+    for text in ["-missing", "-tag:missing", "date:none", "SECRET"] {
+        let query = crate::documents::query::Query::parse(text).unwrap();
+        assert!(store.search_query(&query, None).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn import_backup_entry_preserves_epoch_and_trash_without_sync_work() {
+    let fixture = Fixture::new();
+    let mut store = fixture.create();
+    let foreign = Replica {
+        device_id: [8; 16],
+        peer_id: 777,
+    };
+    let mut entry = Entry::create(ID, 4, foreign, budget(), 1, "2026-11-12", "retained").unwrap();
+    assert!(matches!(
+        store.import_backup_entry(&entry),
+        Err(Error::WrongOwner)
+    ));
+    assert!(store.keep_local().unwrap());
+    store.import_backup_entry(&entry).unwrap();
+    assert!(matches!(
+        store.import_backup_entry(&entry),
+        Err(Error::InvalidIdentity)
+    ));
+
+    let trashed_id = [79; 16];
+    let mut trashed = Entry::create(
+        trashed_id,
+        6,
+        foreign,
+        budget(),
+        1,
+        "2026-11-12",
+        "retained",
+    )
+    .unwrap();
+    trashed.mark_deleted(5).unwrap();
+    store.import_backup_entry(&trashed).unwrap();
+    assert_eq!(store.search_journal("retained").unwrap(), vec![ID]);
+    let no_outbox = || {
+        LockedMailbox::open(&fixture.path(), O)
+            .unwrap()
+            .outbox()
+            .unwrap()
+            .is_empty()
+    };
+    assert!(no_outbox());
+
+    drop(store);
+    let mut store = fixture.open();
+    assert!(store.keep_local().unwrap());
+    let saved = store.load(ID).unwrap().unwrap();
+    assert_eq!(saved.entry.epoch(), 4);
+    assert_eq!(saved.revision, 1);
+    assert_eq!(saved.entry.replica(), store.replica());
+    assert_ne!(saved.entry.replica(), foreign);
+    let saved_trash = store.load(trashed_id).unwrap().unwrap();
+    assert_eq!(saved_trash.entry.epoch(), 6);
+    assert!(saved_trash.entry.is_deleted().unwrap());
+    assert_eq!(store.cursor().unwrap(), 0);
+
+    entry = saved.entry;
+    entry.splice(0, 0, "edit ").unwrap();
+    store.local_commit(&entry, Some(1), &A, 1).unwrap();
+    assert_eq!(
+        store.load(ID).unwrap().unwrap().entry.markdown(),
+        "edit retained"
+    );
+    assert!(no_outbox());
+}
+
+#[test]
+fn backup_source_uses_live_rows_and_reports_missing_media() {
+    use crate::backup_v1::{BackupSource, Error as BackupError};
+    use crate::documents::{AttachmentSpec, FileKey};
+    use std::io::Read;
+    let journal = Fixture::new();
+    let contacts = Fixture::new();
+    let mut main = journal.create();
+    let mut module = SyncStore::for_stream(
+        Store::create(&contacts.path(), &K, O, D, M, budget()).unwrap(),
+        [77; 16],
+    )
+    .unwrap();
+
+    let mut entry = doc(&main);
+    for n in [12, 13] {
+        entry
+            .add_attachment(&AttachmentSpec {
+                id: [n; 16],
+                blob_id: [n + 8; 16],
+                mime: "image/png".into(),
+                size: 3,
+                created_at: 1,
+                caption: String::new(),
+                file_key: FileKey::new([n; 32]),
+            })
+            .unwrap();
+    }
+    main.local_commit(&entry, None, &A, 1).unwrap();
+    // Retirement is authoritative even with a leftover document row.
+    let retired = [99u8; 16];
+    main.store
+        .db
+        .execute(
+            "INSERT INTO documents SELECT ?1,epoch,snapshot,revision FROM documents",
+            [retired],
+        )
+        .unwrap();
+    main.store
+        .db
+        .execute("INSERT INTO sync_retired VALUES(?1)", [retired])
+        .unwrap();
+
+    let path = journal.0.join("media-fixture");
+    let available = [20; 16];
+    let context = crate::blob_v1::Context::Media {
+        owner_id: O,
+        doc_id: ID,
+        blob_id: available,
+        format_version: 1,
+    };
+    let mut media =
+        crate::blob_v1::Encoder::fixture_new(context.clone(), &[12; 32], 3, &[8; 32]).unwrap();
+    let mut valid = media.header().to_vec();
+    valid.extend(media.fixture_next(b"abc", &[9; 24]).unwrap());
+    media.finish().unwrap();
+    fs::write(&path, &valid).unwrap();
+    let opener = |_: &str, _: DocumentId, id| -> Result<_, BackupError> {
+        Ok(if id == available {
+            Some(BackupBlobFile {
+                file: File::open(&path).unwrap(),
+                sha256: None, // Uploaded media no longer has a retained digest.
+            })
+        } else {
+            None
+        })
+    };
+    let mut src =
+        SqlBackupSource::new(&mut main, [("contacts", &mut module)], 123, opener).unwrap();
+    let m = src.manifest().unwrap();
+    assert_eq!(m.modules, ["contacts", "journal"]);
+    assert_eq!(m.owner, O);
+    assert_eq!(m.created_at, 123);
+    assert_eq!(m.documents.len(), 1);
+    let doc = &m.documents[0];
+    assert_eq!(doc.id, ID);
+    assert_eq!(doc.module, "journal");
+    let mut bytes = vec![];
+    src.document(doc).unwrap().read_to_end(&mut bytes).unwrap();
+    let decoded = Entry::from_snapshot(
+        &Packet {
+            doc_id: ID,
+            epoch: doc.epoch,
+            bytes,
+        },
+        entry.replica(),
+        budget(),
+    )
+    .unwrap();
+    assert_eq!(decoded.version(), entry.version());
+    assert_eq!(m.blobs.len(), 2);
+    assert_eq!(m.blobs[0].size, Some(valid.len() as u64));
+    assert_eq!(m.blobs[1].size, None);
+    assert!(src.blob(&m.blobs[1]).is_err());
+    let mut ciphertext = vec![];
+    src.blob(&m.blobs[0])
+        .unwrap()
+        .read_to_end(&mut ciphertext)
+        .unwrap();
+    assert_eq!(ciphertext, valid);
+
+    let replacement = path.with_extension("new");
+    *valid.last_mut().unwrap() ^= 1;
+    fs::write(&replacement, valid).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert!(src.blob(&m.blobs[0]).is_err()); // same length, new inode
+    assert!(src.manifest().is_err()); // same size, invalid inner AEAD tag
+    // Valid tag and same padded length, but the authenticated document says three bytes.
+    let mut media = crate::blob_v1::Encoder::fixture_new(context, &[12; 32], 2, &[8; 32]).unwrap();
+    let mut wrong_size = media.header().to_vec();
+    wrong_size.extend(media.fixture_next(b"ab", &[10; 24]).unwrap());
+    media.finish().unwrap();
+    fs::write(&path, wrong_size).unwrap();
+    assert!(src.manifest().is_err());
+}
+
+/// Use the actual archive encoder, authentication, and offline importer.
+#[cfg(target_os = "linux")]
+fn round_trip_journal_backup(store: &mut SyncStore, dest: &mut SyncStore) {
+    use crate::backup_v1::{self, Blob, Document, Manifest, RestoreStage};
+    struct JournalTarget<'a>(&'a mut SyncStore);
+    impl RestoreStage for JournalTarget<'_> {
+        type Output = ();
+        type BlobWriter = std::io::Sink;
+        fn document(&mut self, _: &Document, entry: &Entry) -> Result<(), backup_v1::Error> {
+            self.0
+                .import_backup_entry(entry)
+                .map_err(|_| backup_v1::Error::Source)
+        }
+        fn open_blob(&mut self, _: &Blob) -> Result<Self::BlobWriter, backup_v1::Error> {
+            Err(backup_v1::Error::Source)
+        }
+        fn finish_blob(&mut self, _: &Blob, _: Self::BlobWriter) -> Result<(), backup_v1::Error> {
+            Err(backup_v1::Error::Source)
+        }
+        fn commit(self, manifest: Manifest) -> Result<(), backup_v1::Error> {
+            assert_eq!(manifest.documents.len(), 1);
+            Ok(())
+        }
+    }
+    let code = [7; 32];
+    let id = [1; 16];
+    let keys = crate::recovery_v1::writer_keys(&code, &id).unwrap();
+    let mut source = SqlBackupSource::new(store, [], 123, |_, _, _| Ok(None)).unwrap();
+    let mut archive = Vec::new();
+    backup_v1::encode_native(&mut archive, &mut source, &id, &keys).unwrap();
+    assert!(dest.keep_local().unwrap());
+    backup_v1::restore(
+        archive.as_slice(),
+        &code,
+        budget(),
+        |d, _| d.module == "journal",
+        |_| Ok(JournalTarget(dest)),
+    )
+    .unwrap();
+    dest.migrate_journal(&K, &A).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_dates_survive_receive_backup_and_restore() {
+    for date in ["", "2005", "2005-06", "2005-06-12/2005-07"] {
+        let f = Fixture::new();
+        let mut store = f.create();
+        let entry = Entry::create(ID, 1, store.replica(), budget(), 1, date, "fixture").unwrap();
+        let snapshot = delivery_as(
+            &entry.snapshot().unwrap(),
+            1,
+            sync_item_v1::Kind::Snapshot,
+            Some(0),
+        );
+        f.transport().receive(&snapshot).unwrap();
+        assert_eq!(store.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+        let other = Fixture::new();
+        let mut restored = other.create();
+        round_trip_journal_backup(&mut store, &mut restored);
+        assert_eq!(
+            restored
+                .load(ID)
+                .unwrap()
+                .unwrap()
+                .entry
+                .entry_date()
+                .unwrap(),
+            date
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_unknown_kind_survives_sync_and_backup_without_entering_views() {
+    use loro::{ExportMode, LoroDoc};
+
+    let fixture = Fixture::new();
+    let mut store = fixture.create();
+    let mut packet = doc(&store).snapshot().unwrap();
+    let raw = LoroDoc::new();
+    raw.import(&packet.bytes).unwrap();
+    raw.get_map("identity").insert("kind", "settings").unwrap();
+    let registers = raw.get_map("registers");
+    for key in registers.keys().collect::<Vec<_>>() {
+        registers.delete(key.as_str()).unwrap();
+    }
+    packet.bytes = raw.export(ExportMode::Snapshot).unwrap();
+    let mut received = delivery(&packet, 1);
+    received.item.ciphertext = Ring::new(&A, 1, &Default::default())
+        .seal(&received.item.context, &packet.bytes)
+        .unwrap();
+    fixture.transport().receive(&received).unwrap();
+    assert_eq!(store.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    assert_eq!(store.document_page(None).unwrap(), [ID]);
+    assert!(store.journal_page(None).unwrap().is_empty());
+    assert!(store.search_journal("SECRET").unwrap().is_empty());
+    assert!(store.purge_due(ID, u64::MAX).unwrap().is_none());
+
+    assert!(
+        store
+            .load(ID)
+            .unwrap()
+            .unwrap()
+            .entry
+            .plaintext_export()
+            .is_err()
+    );
+    let new_profile = Fixture::new();
+    let mut dest = new_profile.create();
+    round_trip_journal_backup(&mut store, &mut dest);
+    assert_eq!(
+        dest.load(ID).unwrap().unwrap().entry.kind().unwrap(),
+        "settings"
+    );
+    assert!(dest.journal_page(None).unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "scripts/check-legacy-journal.sh supplies a profile created by the archived writer"]
+fn journal_migrates_historical_fixture() {
+    let path = PathBuf::from(std::env::var_os("PT_JOURNAL_FIXTURE").unwrap());
+    let live = path.join("live");
+    let queue = || LockedMailbox::open(&live, O).unwrap().queued().unwrap();
+    let before = queue();
+    assert_eq!(before.len(), 2);
+    assert!(before[0].sent && !before[1].sent);
+    let mut relay = MemoryRelay::new(O);
+    let first_seq = relay.push(before[0].item.clone()).unwrap();
+    let mut s = SyncStore::new(Store::open(&live, &K, O, D, M, budget()).unwrap()).unwrap();
+    let recovered = Fixture::new();
+    let mut dest = recovered.create();
+    round_trip_journal_backup(&mut s, &mut dest);
+    assert_eq!(
+        dest.load(ID).unwrap().unwrap().entry.markdown(),
+        "later SECRET"
+    );
+    assert_eq!(dest.journal_page(None).unwrap(), [ID]);
+    s.migrate_journal(&K, &A).unwrap();
+    assert_eq!(migration_backup_version(&live).unwrap(), Some(1));
+    // Rehearse recovery from the paired files published by the migrator.
+    let scratch = Fixture::new();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(scratch.path())
+        .unwrap();
+    for file in ["state.db", "mailbox.db"] {
+        fs::copy(
+            live.join(".pre-migration").join(file),
+            scratch.path().join(file),
+        )
+        .unwrap();
+    }
+    let mut rolled_back = scratch.open();
+    rolled_back.migrate_journal(&K, &A).unwrap();
+    assert!(!rolled_back.backup_history_pending(&A).unwrap());
+    let restored = Fixture::new();
+    let mut restored = restored.create();
+    round_trip_journal_backup(&mut rolled_back, &mut restored);
+    assert_eq!(
+        restored.load(ID).unwrap().unwrap().entry.markdown(),
+        "later SECRET"
+    );
+    let after = queue();
+    assert_eq!(before[0].item.ciphertext, after[0].item.ciphertext);
+    assert_eq!(relay.push(after[0].item.clone()).unwrap(), first_seq);
+    s.acknowledge(after[0].item.context.item_id, first_seq)
+        .unwrap();
+    assert_eq!(
+        after[1].item.context.item_id,
+        before[1].item.context.item_id
+    );
+    assert_ne!(after[1].item.ciphertext, before[1].item.ciphertext);
+    let typed = &after[1].item;
+    let bytes = sync_item_v1::open(&A, &typed.context, &typed.ciphertext).unwrap();
+    assert!(bytes.starts_with(b"PTT1\0\x04\0\x01\0\x01loro"));
+    fs::write(path.join("new-item"), &typed.ciphertext).unwrap();
+    relay.push(typed.clone()).unwrap();
+    let receiver = Fixture::new();
+    let mut r = receiver.create();
+    for item in relay.pull(0).unwrap() {
+        receiver.transport().receive(&item).unwrap();
+        assert_eq!(r.apply_next(&A, 1).unwrap(), ApplyResult::Applied(item.seq));
+    }
+    assert_eq!(
+        r.load(ID).unwrap().unwrap().entry.markdown(),
+        "later SECRET"
+    );
+}
+
+#[test]
+fn dated_layout_rolls_back_if_a_snapshot_is_unreadable() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    bootstrap(&f, &mut store);
+    set_versions(&f, 3, 3);
+    store
+        .store
+        .db
+        .execute_batch(
+            "DROP TABLE IF EXISTS journal_dates; UPDATE documents SET snapshot=X'010203'",
+        )
+        .unwrap();
+    assert!(store.migrate_journal(&K, &A).is_err());
+    for schema in ["main", "mailbox"] {
+        let version: u32 = store
+            .store
+            .db
+            .pragma_query_value(Some(schema), "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+    }
+    assert!(!has_table(&store.store.db, "main", "journal_dates").unwrap());
+    assert_eq!(migration_backup_version(&f.path()).unwrap(), Some(3));
+}
+
+#[test]
+fn dated_layout_backfills_old_rows_and_keeps_both_cursor_orders() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    assert!(store.keep_local().unwrap());
+    // Synthetic task-12 journal. Two entries have colliding full dates and
+    // IDs in the opposite order to their creation times.
+    set_versions(&f, 3, 3);
+    for (id, created) in [(1, 200), (2, 100), (3, 100)] {
+        let entry = Entry::create(
+            [id; 16],
+            1,
+            store.replica(),
+            budget(),
+            created,
+            "2005-06-12",
+            "fixture",
+        )
+        .unwrap();
+        store.local_commit(&entry, None, &A, 1).unwrap();
+    }
+    store.migrate_journal(&K, &A).unwrap();
+    assert_eq!(migration_backup_version(&f.path()).unwrap(), Some(3));
+    let scan = |s: &SyncStore, after: Option<&JournalDateKey>, legacy| {
+        s.journal_date_page(after, None, None, Some(false), legacy)
+            .unwrap()
+    };
+    let keys = scan(&store, None, false);
+    assert_eq!(keys.iter().map(|k| k.3[0]).collect::<Vec<_>>(), [2, 3, 1]);
+    let old = ("2005-06-12".into(), "2005-06-12".into(), 0, [1; 16]);
+    store
+        .store
+        .db
+        .execute("DELETE FROM documents WHERE id=?1", [[1u8; 16].as_slice()])
+        .unwrap();
+    assert_eq!(
+        scan(&store, Some(&old), true)
+            .iter()
+            .map(|k| k.3[0])
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
+    let mut saved = store.load([2; 16]).unwrap().unwrap();
+    saved.entry.set_entry_date("").unwrap();
+    store
+        .local_commit(&saved.entry, Some(saved.revision), &A, 1)
+        .unwrap();
+    assert_eq!(scan(&store, None, false).len(), 1);
+    assert_eq!(
+        store
+            .journal_date_page(None, None, None, Some(true), false)
+            .unwrap()[0]
+            .3,
+        [2; 16]
+    );
+}
+
+#[test]
+fn journal_parent_layout_backfills_v4_without_changing_revisions() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    let replica = store.replica();
+    dates::build(&store.store.db, replica, budget()).unwrap();
+    set_versions(&f, 4, 4);
+    let mut old = Entry::create(ID, 1, replica, budget(), 100, "2026-01-01", "old").unwrap();
+    store.local_commit(&old, None, &A, 1).unwrap();
+    let revision = store.load(ID).unwrap().unwrap().revision;
+    store.migrate_journal(&K, &A).unwrap();
+    assert_eq!(versions(&store), (6, 6));
+    assert_eq!(migration_backup_version(&f.path()).unwrap(), Some(4));
+    assert_eq!(store.load(ID).unwrap().unwrap().revision, revision);
+    assert_eq!(store.journal_node(ID).unwrap().unwrap().parent, None);
+    let parent = [19; 16];
+    old.set_journal_parent(Some(parent)).unwrap();
+    store.local_commit(&old, Some(revision), &A, 1).unwrap();
+    old.set_journal_parent(None).unwrap();
+    assert!(store.local_commit(&old, Some(revision), &A, 1).is_err());
+    assert_eq!(
+        store.journal_node(ID).unwrap().unwrap().parent,
+        Some(parent)
+    );
+}
+
+#[test]
+fn reference_source_is_byte_identical_through_target_lifecycle() {
+    use crate::references::{Document, TargetState::*};
+    let f = Fixture::new();
+    let mut store = f.create();
+    assert!(store.keep_local().unwrap());
+    let source_id = [9; 16];
+    let address = Document::new(crate::stream_v1::JOURNAL, ID).unwrap();
+    let markdown = format!("[target]({})", address.markdown());
+    let source = Entry::create(source_id, 1, store.replica(), budget(), 1, "", &markdown).unwrap();
+    store.local_commit(&source, None, &A, 1).unwrap();
+    let stored_source = |s: &SyncStore| row(&s.store.db, source_id).unwrap().unwrap();
+    let original = stored_source(&store);
+    let canary = "synthetic-only-reference-target-canary";
+    let check = |s: &SyncStore, expected| {
+        assert_eq!(s.reference_state(address.id()).unwrap(), expected);
+        let source = stored_source(s);
+        assert_eq!(source, original);
+        assert!(
+            !source
+                .1
+                .windows(canary.len())
+                .any(|bytes| bytes == canary.as_bytes())
+        );
+        assert_eq!(
+            s.load(source_id).unwrap().unwrap().entry.markdown(),
+            markdown
+        );
+    };
+    check(&store, Unknown);
+    let mut target = Entry::create(ID, 1, store.replica(), budget(), 1, "", canary).unwrap();
+    let rev = store.local_commit(&target, None, &A, 1).unwrap().revision;
+    check(&store, Active);
+    target.mark_deleted(2).unwrap();
+    let rev = store
+        .local_commit(&target, Some(rev), &A, 1)
+        .unwrap()
+        .revision;
+    check(&store, Trashed);
+    target.restore().unwrap();
+    target.splice(0, canary.len(), "current").unwrap();
+    let rev = store
+        .local_commit(&target, Some(rev), &A, 1)
+        .unwrap()
+        .revision;
+    check(&store, Active);
+    store.forget_history(ID, rev, &A, 1).unwrap();
+    check(&store, Active);
+    let mut saved = store.load(ID).unwrap().unwrap();
+    saved.entry.mark_deleted(3).unwrap();
+    let rev = store
+        .local_commit(&saved.entry, Some(saved.revision), &A, 1)
+        .unwrap()
+        .revision;
+    store.purge_confirmed(ID, rev, &A, 1, 4, false).unwrap();
+    drop(store);
+    check(&f.open(), Purged);
+}
+
+#[test]
+fn tagged_queue_survives_layout_migration_and_late_legacy_delta() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    let mut entry = doc(&store);
+    entry.set_tag("Work ", true).unwrap();
+    store.local_commit(&entry, None, &A, 1).unwrap();
+    let mut old_device = remote(&entry);
+    let base = old_device.version();
+    old_device.set_tag("Work ", false).unwrap();
+    let delta = old_device.changes_since(&base).unwrap();
+
+    store.migrate_journal(&K, &A).unwrap();
+    assert_eq!(
+        LockedMailbox::open(&f.path(), O)
+            .unwrap()
+            .queued()
+            .unwrap()
+            .len(),
+        1
+    );
+    let names = BTreeMap::from([("Work ".to_owned(), [33; 16])]);
+    for present in [true, false] {
+        assert_eq!(store.pending_tag_names().unwrap(), [ID]);
+        let mut item = store.load(ID).unwrap().unwrap();
+        item.entry.migrate_tag_names(&names).unwrap();
+        assert!(item.entry.tags().unwrap().is_empty());
+        assert_eq!(item.entry.tag_references().unwrap()[&[33; 16]].1, present);
+        let done = store
+            .local_commit(&item.entry, Some(item.revision), &A, 1)
+            .unwrap();
+        store.finish_tag_names(ID, done.revision).unwrap();
+        assert!(store.pending_tag_names().unwrap().is_empty());
+        if present {
+            f.transport().receive(&delivery(&delta, 1)).unwrap();
+            assert_eq!(store.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+        }
+    }
+    assert_eq!(
+        LockedMailbox::open(&f.path(), O)
+            .unwrap()
+            .queued()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn legacy_contact_links_preserve_queue_and_apply_late_unlinks_after_restart() {
+    use crate::stream_v1::{self, CONTACTS};
+    let f = Fixture::new();
+    let stream = stream_v1::module_id(&A, &O, CONTACTS);
+    let key = stream_v1::item_base(&A, &O, &stream);
+    let raw = Store::create(&f.path(), &K, O, D, M, budget()).unwrap();
+    let mut store = SyncStore::for_stream(raw, stream).unwrap();
+    let target = [32; 16];
+    let legacy = "contact-not-an-id".to_owned();
+    let name = format!("contact-{:032x}", u128::from_be_bytes(target));
+    let mut e = doc(&store);
+    e.set_tag(&name, true).unwrap();
+    e.set_tag(&legacy, true).unwrap(); // not a canonical address
+    store.local_commit(&e, None, &A, 1).unwrap();
+    // Reproduce the on-disk unsent item emitted by a rules-v1 client.
+    let mut original = outbox(&f).remove(0);
+    let mut body = keys::open_item(&key, &original.context, &original.ciphertext).unwrap();
+    assert_eq!(&body[..10], stream_v1::CONTACTS_HEADER);
+    body[9] = 1;
+    original.ciphertext = keys::seal_item(&key, &original.context, &body).unwrap();
+    store
+        .store
+        .db
+        .execute(
+            "UPDATE mailbox.outbox SET ciphertext=?1 WHERE item=?2",
+            params![&original.ciphertext, original.context.item_id.as_slice()],
+        )
+        .unwrap();
+    let base = e.recovery_base();
+    let mut epoch = remote(&e);
+    epoch.forget_history().unwrap();
+    let mut other = remote(&e);
+    let version = other.version();
+    other.set_tag(&name, false).unwrap();
+    let delta = other.changes_since(&version).unwrap();
+    store.migrate_contacts(&K, &A).unwrap();
+    drop(store);
+    let raw = Store::open(&f.path(), &K, O, D, M, budget()).unwrap();
+    let mut store = SyncStore::for_stream(raw, stream).unwrap();
+    assert!(store.normalize_contact_links(&A, 1).unwrap());
+    assert_eq!(outbox(&f)[0].ciphertext, original.ciphertext);
+    assert_eq!(outbox(&f).len(), 2);
+    let migrated = store.load(ID).unwrap().unwrap().entry;
+    assert_eq!(migrated.contact_links().unwrap(), [target].into());
+    migrated.carry_onto(&base, &mut epoch).unwrap();
+    assert_eq!(epoch.contact_links().unwrap(), [target].into());
+    assert!(!epoch.tags().unwrap().contains_key(&name));
+    assert!(!migrated.tags().unwrap().contains_key(&name));
+    assert!(migrated.tags().unwrap()[&legacy]);
+    assert!(migrated.tag_references().unwrap().is_empty());
+    let mut late = delivery(&delta, 1);
+    let body = [b"PTT1\x00\x03\x00\x01\x00\x01".as_slice(), &delta.bytes].concat();
+    late.item.ciphertext = keys::seal_item(&key, &late.item.context, &body).unwrap();
+    f.transport().receive(&late).unwrap();
+    assert_eq!(store.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    assert!(
+        store
+            .load(ID)
+            .unwrap()
+            .unwrap()
+            .entry
+            .contact_links()
+            .unwrap()
+            .is_empty()
+    );
+    for _ in 0..2 {
+        assert!(store.normalize_contact_links(&A, 1).unwrap());
+        let item = store.load(ID).unwrap().unwrap();
+        assert!(item.entry.contact_links().unwrap().is_empty());
+        assert!(!item.entry.tags().unwrap().contains_key(&name));
+        assert_eq!(outbox(&f).len(), 3);
+    }
 }

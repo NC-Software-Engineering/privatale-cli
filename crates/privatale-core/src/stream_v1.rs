@@ -21,13 +21,26 @@ use zeroize::Zeroizing;
 /// Modules using the synthetic test-record codec, in stable iteration order.
 pub const TEST_MODULES: &[&str] = &["test-record", "test-record-2", "test-record-3"];
 
+/// The journal uses the owner's existing v1 stream ID and encryption domain.
+pub const JOURNAL: &str = "journal";
+#[cfg(feature = "native-store")]
+pub(crate) const JOURNAL_CODEC: ModuleCodec = ModuleCodec {
+    header: b"PTT1\x00\x04\x00\x01\x00\x01",
+    accepts_legacy: true,
+};
+
 pub const CONTACTS: &str = "contacts";
+pub const TAGS: &str = "tags";
 pub const FINANCE: &str = "finance";
 
 // PTT1 followed by type, schema and rules (network byte order).
 pub(crate) const TEST_RECORD_HEADER: &[u8; 10] = b"PTT1\x00\x01\x00\x01\x00\x01";
-pub(crate) const FINANCE_HEADER: &[u8; 10] = b"PTT1\x00\x02\x00\x01\x00\x01";
+pub(crate) const FINANCE_HEADER: &[u8; 10] = b"PTT1\x00\x02\x00\x01\x00\x02";
 
+pub(crate) const CONTACTS_HEADER: &[u8; 10] = b"PTT1\x00\x03\x00\x01\x00\x02";
+
+// Builds without local storage enumerate module labels but do not parse envelopes.
+#[cfg_attr(not(feature = "native-store"), allow(dead_code))]
 pub(crate) struct ModuleCodec {
     pub header: &'static [u8; 10],
     pub accepts_legacy: bool,
@@ -47,6 +60,13 @@ pub(crate) fn codecs() -> impl Iterator<Item = (&'static str, ModuleCodec)> {
         })
         .chain([
             (
+                TAGS,
+                ModuleCodec {
+                    header: b"PTT1\x00\x05\x00\x01\x00\x01",
+                    accepts_legacy: false,
+                },
+            ),
+            (
                 FINANCE,
                 ModuleCodec {
                     header: FINANCE_HEADER,
@@ -56,7 +76,7 @@ pub(crate) fn codecs() -> impl Iterator<Item = (&'static str, ModuleCodec)> {
             (
                 CONTACTS,
                 ModuleCodec {
-                    header: b"PTT1\x00\x03\x00\x01\x00\x01",
+                    header: CONTACTS_HEADER,
                     accepts_legacy: false,
                 },
             ),
@@ -67,8 +87,16 @@ pub fn modules() -> impl Iterator<Item = &'static str> {
     codecs().map(|(label, _)| label)
 }
 
+/// All addressable document streams, including the owner's main journal.
+pub fn document_modules() -> impl Iterator<Item = &'static str> {
+    std::iter::once(JOURNAL).chain(modules())
+}
+
 /// Stable across rotations: always supply version one of the account master key.
 pub fn module_id(first_amk: &[u8; 32], owner: &[u8; 16], label: &str) -> [u8; 16] {
+    if label == JOURNAL {
+        return *owner;
+    }
     let info = [
         b"privatale/stream-id/v1\0".as_slice(),
         owner,

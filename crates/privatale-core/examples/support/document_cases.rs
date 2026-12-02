@@ -294,6 +294,32 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
             let e = Entry::from_snapshot(&p[0], actor(4), budget()).unwrap();
             projection(&e).into_bytes()
         }
+        4 => check_empty_backup(&input[1..]),
+        5 => privatale_core::format_v1::open(&[3; 32], &[1; 16], 2, &input[1..])
+            .map(|floor| floor.to_le_bytes().to_vec())
+            .unwrap_or_default(),
         _ => panic!("invalid synthetic test operation"),
     }
+}
+
+/// Decodes a synthetic Python-generated archive using the real portable API.
+fn check_empty_backup(bytes: &[u8]) -> Vec<u8> {
+    use privatale_core::backup_v1::{BackupStage, Blob, Document, Error, Manifest, decode};
+    struct Empty;
+    impl BackupStage for Empty {
+        type Output = Vec<u8>;
+        fn document(&mut self, _: &Document, _: &mut dyn std::io::Read) -> Result<(), Error> {
+            Err(Error::Format)
+        }
+        fn blob(&mut self, _: &Blob, _: &mut dyn std::io::Read) -> Result<(), Error> {
+            Err(Error::Format)
+        }
+        fn commit(self, manifest: Manifest) -> Result<Vec<u8>, Error> {
+            if manifest.created_at != 123 || !manifest.modules.is_empty() {
+                return Err(Error::Format);
+            }
+            Ok(manifest.owner.to_vec())
+        }
+    }
+    decode(bytes, &[1; 32], Empty).unwrap_or_default()
 }

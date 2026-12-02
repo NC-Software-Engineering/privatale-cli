@@ -18,10 +18,13 @@
 //! The P2 disk format is experimental.
 
 pub mod amk_v1;
+#[cfg(feature = "documents")]
+pub mod backup_v1;
 pub mod blob_v1;
 #[cfg(feature = "documents")]
 pub mod documents;
 pub mod envelope;
+pub mod format_v1;
 pub mod framing;
 pub mod keys;
 #[cfg(target_os = "linux")]
@@ -35,6 +38,10 @@ pub mod markdown;
 pub mod native_store;
 #[cfg(feature = "documents")]
 pub mod record;
+#[cfg(feature = "documents")]
+pub mod recovery_v1;
+#[cfg(feature = "documents")]
+pub mod references;
 pub mod stream_v1;
 pub mod sync_item_v1;
 

@@ -42,7 +42,7 @@ const HEADER: usize = size_of::<Header>();
 
 /// Must be the agent's first SQLite operation. A failed/late/repeated install
 /// refuses startup; callbacks are never removed while SQLite might retain them.
-pub(super) fn install() -> Result<()> {
+pub(crate) fn install() -> Result<()> {
     INSTALL
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| "E_SQLITE_ALLOCATOR")?;

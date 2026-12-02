@@ -141,6 +141,8 @@ pub struct Summary {
 pub enum Failure {
     Sync(SyncError),
     Store,
+    /// Applying a privacy transition requires removing the previous copy.
+    MigrationBackup,
     /// Durable receipt continued, but the waiting limit prevented application.
     WaitingLimit,
     Crypto,
@@ -165,6 +167,7 @@ fn store_err<T>(r: Result<T, StoreError>) -> Result<T, Failure> {
         StoreError::Crypto => Failure::Crypto,
         StoreError::MissingKey => Failure::MissingKey,
         StoreError::RestoreRequired => Failure::RestoreRequired,
+        StoreError::MigrationBackup => Failure::MigrationBackup,
         _ => Failure::Store,
     })
 }

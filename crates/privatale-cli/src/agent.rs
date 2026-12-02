@@ -37,12 +37,15 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-mod allocation;
+pub(crate) mod allocation;
+mod backup;
+pub(crate) use backup::create_backup;
 pub(crate) mod contacts;
 mod finance;
 pub(crate) mod link;
 mod rebuild;
 mod release;
+pub(crate) mod tags;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn interrupted(_: libc::c_int) {
@@ -66,6 +69,8 @@ pub fn stopping() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 struct Active {
+    format_block: Option<&'static str>,
+    read_only_handle: bool,
     store: SyncStore,
     keys: PinnedKeys,
     /// AMK versions above 1 and the device envelope key (CONF-13).
@@ -77,7 +82,97 @@ struct Active {
 use privatale_core::stream_v1::TEST_MODULES;
 const TEST_RECORD: &str = "test-record";
 
-fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) -> Result<SyncStore> {
+// These failures yield no authenticated observation. Local work can use
+// the remembered floor. Online operations still return the transport error.
+fn format_unavailable(reason: &str) -> bool {
+    matches!(
+        reason,
+        "E_SYNC_OFFLINE"
+            | "E_SYNC_UNAVAILABLE"
+            | "E_SYNC_AUTH"
+            | "E_SYNC_TLS"
+            | "E_FORMAT_ENDPOINT"
+    )
+}
+
+fn refresh_format(p: &Paths, c: &Config, a: &mut Active) -> Result<()> {
+    let account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
+    if account.pending_recovery.is_some() {
+        return Err("E_NOT_CONFIRMED");
+    }
+    let mut client = crate::account::client(
+        &account.server,
+        &account.ca_pem,
+        &account.token,
+        c.device,
+        c.owner,
+    )?;
+    refresh_format_on(p, c, a, &mut client)
+}
+fn refresh_format_on<E: crate::sync_v1::client::Exchange>(
+    p: &Paths,
+    c: &Config,
+    a: &mut Active,
+    remote: &mut crate::sync_v1::client::Client<E>,
+) -> Result<()> {
+    if let Err(reason) = crate::account::check_format_on(
+        p,
+        c,
+        &a.keys,
+        remote,
+        &mut a.ring,
+        if a.read_only_handle {
+            0
+        } else {
+            privatale_core::format_v1::CONTACT_LINKS
+        },
+    ) {
+        if !format_unavailable(reason) {
+            a.format_block = Some(reason);
+        }
+        return Err(reason);
+    }
+    if a.read_only_handle {
+        return Err("E_RELOCK");
+    }
+    a.format_block = None;
+    Ok(())
+}
+
+fn checked_parent(store: &SyncStore, child: Option<[u8; 16]>, text: &str) -> Result<[u8; 16]> {
+    let parent = crate::id(text)?;
+    let first = store
+        .journal_node(parent)
+        .safe("E_STORE")?
+        .ok_or("E_NOT_FOUND")?;
+    if first.deleted {
+        return Err("E_DELETED");
+    }
+    let Some(child) = child else {
+        return Ok(parent);
+    };
+    let mut next = Some(parent);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = next {
+        if id == child {
+            return Err("E_PARENT_CYCLE");
+        }
+        if !seen.insert(id) {
+            break;
+        }
+        next = if id == parent {
+            first.parent
+        } else {
+            store
+                .journal_node(id)
+                .safe("E_STORE")?
+                .and_then(|n| n.parent)
+        };
+    }
+    Ok(parent)
+}
+
+fn module_stream(c: &Config, a: &Active, label: &str) -> Result<[u8; 16]> {
     let stream = privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label);
     if let Some(receipt) = a.store.release_receipt(stream).safe("E_STORE")? {
         return Err(if receipt.remaining_manifest.is_some() {
@@ -86,31 +181,126 @@ fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) ->
             "E_MODULE_RELEASED"
         });
     }
+    Ok(stream)
+}
+
+fn readonly_module(
+    p: &Paths,
+    c: &Config,
+    a: &Active,
+    label: &str,
+    stream: [u8; 16],
+) -> Result<SyncStore> {
+    let modules = p.root().join("modules");
+    let path = modules.join(label);
+    if !path.try_exists().safe("E_PATH")? {
+        return Err("E_NOT_FOUND");
+    }
+    privatale_sync::secure::existing_directory(&modules)?;
+    let dir = privatale_sync::secure::existing_directory(&path)?;
+    SyncStore::open_read_only(
+        &dir,
+        &c.module_dbkey(&a.keys, label),
+        c.owner,
+        c.device,
+        *a.keys.marker(),
+        BUDGET,
+        stream,
+    )
+    .map_err(|e| profile::store_error(e, "E_STORE"))
+}
+
+fn journal_view(p: &Paths, c: &Config, a: &Active, mut body: String) -> Result<String> {
+    use privatale_core::{documents::links, references::TargetState, stream_v1::JOURNAL};
+    use std::{collections::BTreeMap, fmt::Write};
+    let mut groups = BTreeMap::new();
+    for doc in links::targets(&body) {
+        groups
+            .entry(doc.module())
+            .or_insert_with(Vec::new)
+            .push(doc);
+    }
+    // Open at most one other local store at a time. Never fetch linked content.
+    for (label, docs) in groups {
+        let local;
+        let store = if label == JOURNAL {
+            Some(&a.store)
+        } else {
+            local = match module_stream(c, a, label)
+                .and_then(|stream| readonly_module(p, c, a, label, stream))
+            {
+                Ok(store) => Some(store),
+                Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => None,
+                Err(error) => return Err(error),
+            };
+            local.as_ref()
+        };
+        for doc in docs {
+            let state = match store {
+                Some(store) => store.reference_state(doc.id()).safe("E_STORE")?,
+                None => TargetState::Unknown,
+            };
+            write!(body, "\n[{}: {}]", doc, state.as_str()).expect("write to String");
+        }
+    }
+    Ok(body)
+}
+
+fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) -> Result<SyncStore> {
+    let stream = module_stream(c, a, label)?;
+    if a.format_block.is_some() {
+        return readonly_module(p, c, a, label, stream);
+    }
     let modules = p.root().join("modules");
     if create || modules.try_exists().safe("E_PATH")? {
         privatale_sync::secure::directory(&modules)?;
     }
     let path = modules.join(label);
     let key = c.module_dbkey(&a.keys, label);
-    let raw = if path.try_exists().safe("E_PATH")? {
+    let existing = path.try_exists().safe("E_PATH")?;
+    let raw = if existing {
         let dir = privatale_sync::secure::directory(&path)?;
-        Store::open(&dir, &key, c.owner, c.device, *a.keys.marker(), BUDGET).map_err(|err| {
-            match err {
+        Store::open_for_profile(&dir, &key, c.owner, c.device, *a.keys.marker(), BUDGET).map_err(
+            |err| match err {
                 privatale_core::native_store::Error::ReleaseInProgress => "E_RELEASE_IN_PROGRESS",
-                _ => "E_RESTORE_REQUIRED",
-            }
-        })?
+                other => profile::store_error(other, "E_RESTORE_REQUIRED"),
+            },
+        )?
     } else if create {
         Store::create(&path, &key, c.owner, c.device, *a.keys.marker(), BUDGET).safe("E_STORE")?
     } else {
         return Err("E_NOT_FOUND");
     };
     raw.protect_memory().safe("E_MEMORY")?;
-    SyncStore::for_stream(
-        raw,
-        privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label),
-    )
-    .safe("E_STORE")
+    let mut store = SyncStore::for_stream(raw, stream).safe("E_STORE")?;
+    // An offline profile has no server copy. Do not accumulate a module queue.
+    if a.store.is_local() && !store.keep_local().safe("E_STORE")? {
+        return Err("E_STORE");
+    }
+    if label == privatale_core::stream_v1::FINANCE {
+        store
+            .migrate_finance_tags(&key, a.keys.amk())
+            .map_err(|e| profile::store_error(e, "E_STORE"))?;
+    }
+    if label == privatale_core::stream_v1::CONTACTS {
+        store
+            .migrate_contacts(&key, a.keys.amk())
+            .map_err(|e| profile::store_error(e, "E_STORE"))?;
+        a.ring.install(&mut store, a.keys.amk())?;
+        let (key, version) = a.ring.current(a.keys.amk());
+        store
+            .normalize_contact_links(key, version)
+            .safe("E_STORE")?;
+    }
+    if !existing
+        && matches!(
+            label,
+            privatale_core::stream_v1::FINANCE | privatale_core::stream_v1::CONTACTS
+        )
+    {
+        privatale_core::native_store::discard_migration_backup(&path).safe("E_STORE")?;
+    }
+    Ok(store)
 }
 
 fn sync_module<E: crate::sync_v1::client::Exchange>(
@@ -124,7 +314,19 @@ fn sync_module<E: crate::sync_v1::client::Exchange>(
     let module_dir = p.root().join("modules").join(label);
 
     if !module_dir.try_exists().safe("E_PATH")? {
-        return Ok(None);
+        // Materialize the inherited catalogue only once this owner has published tags.
+        if label != privatale_core::stream_v1::TAGS || !tags::required(p, c, a)? {
+            return Ok(None);
+        }
+        let stream = privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label);
+        if !client
+            .stream_progress()
+            .map_err(crate::account::sync_error)?
+            .is_some_and(|streams| streams.contains_key(&stream))
+        {
+            return Ok(None);
+        }
+        rebuild::enable(label, p, c, a)?;
     }
     let mut store = match module_store(p, c, a, label, false) {
         Err("E_RELEASE_IN_PROGRESS" | "E_MODULE_RELEASED") => {
@@ -135,6 +337,7 @@ fn sync_module<E: crate::sync_v1::client::Exchange>(
     if !store.sync_selected().safe("E_STORE")? {
         return Ok(None);
     }
+    refresh_format_on(p, c, a, client)?;
     if client
         .stream_progress()
         .map_err(crate::account::sync_error)?
@@ -161,10 +364,25 @@ fn sync_module<E: crate::sync_v1::client::Exchange>(
     .map_err(|e| match e {
         crate::sync_engine::Failure::Sync(e) => crate::account::sync_error(e),
         crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
+        crate::sync_engine::Failure::MigrationBackup => "E_MIGRATION_BACKUP",
         _ => "E_MODULE_SYNC",
     });
     client.select_stream(None);
-    result.map(Some)
+    let summary = result?;
+    if label == privatale_core::stream_v1::CONTACTS {
+        let (key, version) = a.ring.current(a.keys.amk());
+        store
+            .normalize_contact_links(key, version)
+            .safe("E_STORE")?;
+    }
+    if label == privatale_core::stream_v1::FINANCE {
+        tags::migrate(p, c, a, Some(&mut store))?;
+    }
+    if label == privatale_core::stream_v1::TAGS {
+        let (key, version) = a.ring.current(a.keys.amk());
+        tags::reconcile(&mut store, key, version)?;
+    }
+    Ok(Some(summary))
 }
 
 fn finish_module(
@@ -252,6 +470,20 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
                                 .ok();
                         }
                         outcome
+                    } else if request.op == "backup-create" && request.version == 1 {
+                        link::effective(p).and_then(|target| {
+                            if let Some(reason) = active.as_ref().and_then(|a| a.format_block) {
+                                return Err(reason);
+                            }
+                            backup::serve(
+                                &target,
+                                c.as_ref().ok_or("E_PROFILE")?,
+                                active.as_mut().ok_or("E_LOCKED")?,
+                                &request,
+                                fd,
+                                &mut stream,
+                            )
+                        })
                     } else if matches!(request.op.as_str(), "sync" | "scheduled-sync")
                         && request.version == 1
                     {
@@ -294,10 +526,18 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
                         && request.version == 1
                         && fd.is_none()
                     {
-                        doctor(c.as_ref(), active.as_ref(), &request)
+                        doctor(p, c.as_ref(), active.as_ref(), &request)
                     } else {
-                        link::effective(p)
-                            .and_then(|target| dispatch(&target, &mut c, &mut active, &request, fd))
+                        link::effective(p).and_then(|target| {
+                            let reply = dispatch(&target, &mut c, &mut active, &request, fd)?;
+                            if request.op == "unlock"
+                                && let Err(error) = link::retire_offline(p, &target)
+                            {
+                                active = None;
+                                return Err(error);
+                            }
+                            Ok(reply)
+                        })
                     } {
                         Ok(r) => r,
                         Err(e) => {
@@ -337,13 +577,17 @@ pub fn call(p: &Paths, request: &Request) -> Result<Reply> {
 pub fn call_with_fd(p: &Paths, request: &Request, fd: std::os::fd::BorrowedFd) -> Result<Reply> {
     call_with(p, request, Some(fd))
 }
-fn call_with(p: &Paths, request: &Request, fd: Option<std::os::fd::BorrowedFd>) -> Result<Reply> {
+fn connect(p: &Paths) -> Result<UnixStream> {
     let m = fs::symlink_metadata(p.socket()).safe("E_AGENT_UNAVAILABLE")?;
     if !m.file_type().is_socket() || m.uid() != secure::uid() || m.mode() & 0o777 != 0o600 {
         return Err("E_SOCKET");
     }
-    let mut s = UnixStream::connect(p.socket()).safe("E_AGENT_UNAVAILABLE")?;
+    let s = UnixStream::connect(p.socket()).safe("E_AGENT_UNAVAILABLE")?;
     wire::configure(&s)?;
+    Ok(s)
+}
+fn call_with(p: &Paths, request: &Request, fd: Option<std::os::fd::BorrowedFd>) -> Result<Reply> {
+    let mut s = connect(p)?;
     // The single-threaded agent answers when done. Only the liveness probe
     // keeps the 2 s frame timeout; a loaded machine must not fail an edit.
     // Network rounds and whole-file encryption take as long as they take.
@@ -383,7 +627,12 @@ fn now_ms() -> Result<u64> {
         .try_into()
         .safe("E_CLOCK")
 }
-fn doctor(config: Option<&Config>, active: Option<&Active>, r: &Request) -> Result<Reply> {
+fn doctor(
+    p: &Paths,
+    config: Option<&Config>,
+    active: Option<&Active>,
+    r: &Request,
+) -> Result<Reply> {
     if r.op == "doctor-preview" {
         return Ok(Reply::success(
             active
@@ -401,6 +650,26 @@ fn doctor(config: Option<&Config>, active: Option<&Active>, r: &Request) -> Resu
     };
     let mut report = serde_json::json!({"agent": if active.is_some() {"unlocked"} else if config.is_some() {"locked"} else {"uninitialized"},
         "keyStore":backend,"agentMemlock":secure::inspect_memlock()});
+    report["migrationBackup"] = if config.is_some() {
+        match link::effective(p) {
+            Ok(target) => profile::migration_backup_status(Some(&target)),
+            Err(_) => serde_json::json!({"status":"E_MIGRATION_BACKUP"}),
+        }
+    } else {
+        profile::migration_backup_status(None)
+    };
+    if let Some(a) = active
+        && let Some(reason) = a.format_block
+    {
+        report["formatBlock"] = reason.into();
+        if a.read_only_handle {
+            // The read-only handle does not open the mailbox, so the paired
+            // database health checks below cannot produce a meaningful result.
+            report["sqlcipher"] = "unchecked".into();
+            report["schema"] = "unchecked".into();
+            return Ok(Reply::success(report.to_string()));
+        }
+    }
     if let Some(a) = active {
         let (protected, schema, queued) = a.store.diagnostic_checks();
         let protection = if protected { "ok" } else { "E_SQLCIPHER" };
@@ -408,7 +677,7 @@ fn doctor(config: Option<&Config>, active: Option<&Active>, r: &Request) -> Resu
         report["sqlcipher"] = protection.into();
         report["schema"] = version.into();
         report["journalQueued"] = queued.into();
-        if r.choice == "log" {
+        if r.choice == "log" && a.format_block.is_none() {
             let log = serde_json::json!([{"phase":"storage","durationMs":started.elapsed().as_millis() as u64,"code":if !protected {protection}else{version}}]);
             if a.store.save_diagnostic(&log.to_string()).is_ok() {
                 report["log"] = "saved".into()
@@ -431,6 +700,29 @@ fn dispatch(
     if fd.is_some() && !matches!(r.op.as_str(), "attachment-add" | "attachment-get") {
         return Err("E_PROTOCOL");
     }
+    if let Some(reason) = active.as_ref().and_then(|a| a.format_block)
+        && !(r.op == "account-takeover" && matches!(reason, "E_SYNC_AUTH" | "E_SYNC_DEVICE"))
+        && !matches!(
+            r.op.as_str(),
+            "sync"
+                | "tags"
+                | "contacts"
+                | "finance"
+                | "test-record-show"
+                | "status"
+                | "status-json"
+                | "list"
+                | "calendar"
+                | "show"
+                | "show-json"
+                | "view"
+                | "revision"
+                | "lock"
+                | "stop"
+        )
+    {
+        return Err(reason);
+    }
     if r.op.starts_with("attachment-") {
         let a = active.as_mut().ok_or("E_LOCKED")?;
         let c = config.as_ref().ok_or("E_PROFILE")?;
@@ -450,15 +742,19 @@ fn dispatch(
         if config.is_some() {
             return Err("E_EXISTS");
         }
-        profile::init(p, r.headless, &r.password)?;
+        let code = profile::init(p, r.headless, &r.password)?;
         *config = Some(Config::read(p)?);
-        return Ok(Reply::success("created".into()));
+        return Ok(Reply::success(code.to_string()));
     }
-    if r.op == "restore" {
+    if matches!(r.op.as_str(), "restore" | "restore-with-code") {
         if active.is_some() {
             return Err("E_BUSY");
         }
-        profile::restore(p, &r.password)?;
+        if r.op == "restore-with-code" {
+            profile::restore_with_code(p, &r.password, &r.code)?;
+        } else {
+            profile::restore(p, &r.password)?;
+        }
         *config = Some(Config::read(p)?);
         return Ok(Reply::success(
             "restored: fresh device/peer; remote enrollment is not configured".into(),
@@ -487,6 +783,33 @@ fn dispatch(
         *config = Some(Config::read(p)?);
         return Ok(reply);
     }
+    if matches!(r.op.as_str(), "profile-confirm" | "profile-verify-recovery") {
+        let a = active.as_ref().ok_or("E_LOCKED")?;
+        let c = config.as_ref().ok_or("E_PROFILE")?;
+        if r.op == "profile-confirm" {
+            profile::confirm(p, c, &a.keys, &r.code)?;
+            return Ok(Reply::success("confirmed".into()));
+        }
+        profile::verify_recovery(p, c, &a.keys, &r.code)?;
+        return Ok(Reply::success("verified".into()));
+    }
+    if r.op == "profile-add-recovery" {
+        let a = active.as_ref().ok_or("E_LOCKED")?;
+        let c = config.as_ref().ok_or("E_PROFILE")?;
+        profile::add_recovery(p, c, &a.keys, &r.code)?;
+        return Ok(Reply::success("recovery added".into()));
+    }
+    if r.op == "status-json" {
+        let mut row = serde_json::json!({"status":if active.is_some(){"unlocked"}else if config.is_none(){"uninitialized"}else{"locked"}});
+        row["migrationBackup"] = profile::migration_backup_status(config.as_ref().map(|_| p));
+        if let (Some(a), Some(c)) = (active.as_ref(), config.as_ref()) {
+            row["recoveryMissing"] = profile::recovery_missing(p, c, &a.keys)?.into();
+            let last = profile::last_backup(p, c, &a.keys)?;
+            row["lastBackupAt"] = last.as_ref().map(|r| r.created_at).into();
+            row["lastBackupId"] = last.map(|r| crate::hex(&r.id)).into();
+        }
+        return Ok(Reply::success(row.to_string()));
+    }
     if r.op == "status" {
         return Ok(Reply::success(
             if active.is_some() {
@@ -514,7 +837,43 @@ fn dispatch(
         }
         let c = config.as_ref().ok_or("E_PROFILE")?;
         let keys = PinnedKeys::new(profile::unlock(p, c, &r.password)?)?;
-        let store = Store::open(
+        let account = crate::account::load(p, c, &keys)?;
+        let known = profile::format_floor(p, c, &keys)?;
+        let check = match &account {
+            Some(account) => match crate::account::check_format(p, c, &keys, account, 0) {
+                Err(reason) if format_unavailable(reason) => {
+                    privatale_sync::account_format::writable(known)
+                }
+                result => result,
+            },
+            None => privatale_sync::account_format::writable(known),
+        };
+        if let Err(reason) = check {
+            let store = SyncStore::open_read_only(
+                &p.store(),
+                &c.dbkey(&keys),
+                c.owner,
+                c.device,
+                *keys.marker(),
+                BUDGET,
+                c.owner,
+            )
+            .map_err(|e| profile::store_error(e, "E_STORE"))?;
+            *active = Some(Active {
+                store,
+                keys,
+                ring: account
+                    .as_ref()
+                    .map(|account| account.ring())
+                    .unwrap_or_default(),
+                format_block: Some(reason),
+                read_only_handle: true,
+                last: Instant::now(),
+                last_trash_check: None,
+            });
+            return Ok(Reply::success(format!("unlocked (read-only, {reason})")));
+        }
+        let store = Store::open_for_profile(
             &p.store(),
             &c.dbkey(&keys),
             c.owner,
@@ -522,10 +881,10 @@ fn dispatch(
             *keys.marker(),
             BUDGET,
         )
-        .safe("E_RESTORE_REQUIRED")?;
+        .map_err(|error| profile::store_error(error, "E_RESTORE_REQUIRED"))?;
         store.protect_memory().safe("E_MEMORY")?;
         let mut store = SyncStore::new(store).safe("E_STORE")?;
-        let ring = match crate::account::load(p, c, &keys)? {
+        let ring = match &account {
             Some(account) => {
                 store.mark_account().safe("E_STORE")?;
                 account.ring()
@@ -538,24 +897,107 @@ fn dispatch(
                 crate::keyring::Ring::default()
             }
         };
+        if store.is_local() && p.root().join("media").try_exists().safe("E_PATH")? {
+            let media = crate::media::Media::open(&p.root())?;
+            for doc in media.retired(&store)? {
+                media.discard_retired_local(doc)?;
+            }
+        }
         ring.install(&mut store, keys.amk())?;
+        store
+            .migrate_journal(&c.dbkey(&keys), keys.amk())
+            .map_err(|e| profile::store_error(e, "E_STORE"))?;
         let mut status = String::from("unlocked");
         for label in privatale_core::stream_v1::modules() {
-            let message = match finish_module(label, p, c, &keys, &mut store) {
-                Ok(release::Outcome::Unmarked) => continue,
+            let module = release::Module {
+                dir: &p.root().join("modules").join(label),
+                key: &c.module_dbkey(&keys, label),
+                owner: c.owner,
+                device: c.device,
+                marker: *keys.marker(),
+                stream: privatale_core::stream_v1::module_id(keys.amk(), &c.owner, label),
+            };
+            let message = match module.finish(&mut store, |_| {}) {
+                Ok(release::Outcome::Unmarked) => {
+                    if module.finish_profile_open().is_ok() {
+                        continue;
+                    }
+                    "migration backup cleanup unavailable"
+                }
                 Ok(release::Outcome::Released) => "released",
                 Ok(release::Outcome::Cancelled) => "release cancelled",
                 Err(_) => "release recovery unavailable",
             };
             status.push_str(&format!("; {label} {message}"));
         }
-        *active = Some(Active {
+        let mut unlocked = Active {
+            format_block: None,
+            read_only_handle: false,
             store,
             keys,
             ring,
             last: Instant::now(),
             last_trash_check: None,
-        });
+        };
+        let journal_done = tags::migrate(p, c, &mut unlocked, None)?;
+        if !journal_done {
+            status.push_str("; pending tag migration");
+        }
+        for label in [
+            privatale_core::stream_v1::FINANCE,
+            privatale_core::stream_v1::CONTACTS,
+        ] {
+            let result = module_store(p, c, &unlocked, label, false).and_then(|mut module| {
+                if label == privatale_core::stream_v1::FINANCE {
+                    tags::migrate(p, c, &mut unlocked, Some(&mut module))
+                } else {
+                    Ok(true)
+                }
+            });
+            match result {
+                Ok(true) | Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => (),
+                Ok(false) => status.push_str("; finance pending tag migration"),
+                Err(code) => status.push_str(&format!("; {label} unavailable ({code})")),
+            }
+        }
+        let required = privatale_core::format_v1::CONTACT_LINKS;
+        let mut format_block = None;
+        if let Some(account) = &account {
+            // An offline account retains its last server observation. Its
+            // migrated layout requests publication again before the next push.
+            if account.pending_recovery.is_none()
+                && profile::format_floor(p, c, &unlocked.keys)? < required
+                && let Err(e) =
+                    crate::account::check_format(p, c, &unlocked.keys, account, required)
+                && !format_unavailable(e)
+            {
+                format_block = Some(e);
+            }
+        } else {
+            profile::remember_floor(p, c, &unlocked.keys, required)?;
+        }
+        if let Some(reason) = format_block {
+            drop(unlocked.store);
+            unlocked.store = SyncStore::open_read_only(
+                &p.store(),
+                &c.dbkey(&unlocked.keys),
+                c.owner,
+                c.device,
+                *unlocked.keys.marker(),
+                BUDGET,
+                c.owner,
+            )
+            .map_err(|e| profile::store_error(e, "E_STORE"))?;
+            unlocked.read_only_handle = true;
+            status.push_str(&format!("; read-only ({reason})"));
+        } else if journal_done {
+            unlocked
+                .store
+                .finish_profile_open()
+                .map_err(|error| profile::store_error(error, "E_STORE"))?;
+        }
+        unlocked.format_block = format_block;
+        *active = Some(unlocked);
         return Ok(Reply::success(status));
     }
     if !r.password.is_empty()
@@ -569,6 +1011,19 @@ fn dispatch(
         return Err("E_PROTOCOL");
     }
     let a = active.as_mut().ok_or("E_LOCKED")?;
+    if matches!(
+        r.op.as_str(),
+        "add" | "move" | "edit" | "edit-date" | "begin-edit" | "begin-new"
+    ) && profile::confirmed(p, config.as_ref().ok_or("E_PROFILE")?, &a.keys)? == Some(false)
+    {
+        return Err("E_PROFILE_CONFIRM_REQUIRED");
+    }
+    if r.op == "begin-new" {
+        if let Some(parent) = &r.parent {
+            checked_parent(&a.store, None, parent)?;
+        }
+        return Ok(Reply::success(String::new()));
+    }
     let label = if r.module.is_empty() {
         TEST_RECORD
     } else if r.op.starts_with("test-record-") && TEST_MODULES.contains(&r.module.as_str()) {
@@ -582,13 +1037,37 @@ fn dispatch(
                 return Err("E_NO_ACCOUNT");
             }
             let selected = r.op == "journal-enable";
+            if selected {
+                tags::select_dependency(p, config.as_ref().ok_or("E_PROFILE")?, a)?;
+            }
             a.store.set_sync_selected(selected).safe("E_STORE")?;
             Reply::success(if selected { "enabled" } else { "disabled" }.into())
         }
-        "contacts" => contacts::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
+        "contacts" | "contacts-restore-revision" => {
+            contacts::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?
+        }
+        "tags" => tags::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
         "finance" => finance::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
         "search" => {
-            let ids = a.store.search_journal(&r.body).safe("E_STORE")?;
+            use privatale_core::documents::query::{Predicate, Query};
+            let ids = match r.choice.as_str() {
+                "" => a.store.search_journal(&r.body),
+                "query" => {
+                    let query = Query::parse(&r.body).map_err(|_| "E_QUERY")?;
+                    let catalog = if query
+                        .0
+                        .iter()
+                        .any(|term| matches!(term.predicate, Predicate::Tag(_)))
+                    {
+                        tags::local_catalog(p, config.as_ref().ok_or("E_PROFILE")?, a)?
+                    } else {
+                        None
+                    };
+                    a.store.search_query(&query, catalog.as_ref())
+                }
+                _ => return Err("E_USAGE"),
+            }
+            .safe("E_STORE")?;
             Reply::success(
                 serde_json::json!({"ids":ids.iter().map(|id|crate::hex(id)).collect::<Vec<_>>()})
                     .to_string(),
@@ -596,13 +1075,50 @@ fn dispatch(
         }
         "calendar" => {
             let query: crate::calendar::Calendar = serde_json::from_str(&r.body).safe("E_USAGE")?;
-            Reply::success(query.page(&a.store)?)
+            let filter = query
+                .tag
+                .as_deref()
+                .map(|name| tags::filter(p, config.as_ref().ok_or("E_PROFILE")?, a, name))
+                .transpose()?;
+            Reply::success(query.page(&a.store, filter.as_ref())?)
+        }
+        "trash-list" => {
+            let query: crate::calendar::Calendar = serde_json::from_str(&r.body).safe("E_USAGE")?;
+            let filter = query
+                .tag
+                .as_deref()
+                .map(|name| tags::filter(p, config.as_ref().ok_or("E_PROFILE")?, a, name))
+                .transpose()?;
+            Reply::success(query.trash_page(&a.store, !a.store.is_local(), filter.as_ref())?)
+        }
+        "trash-revision" | "trash-restore" => {
+            let mut saved = recoverable_entry(&a.store, crate::id(&r.id)?)?;
+            if r.op == "trash-revision" {
+                return Ok(restore_revision(&saved));
+            }
+            let key = a.ring.current(a.keys.amk());
+            restore_entry(&mut a.store, &mut saved, r.revision, key)?;
+            Reply::success("restored".into())
         }
         "list" => {
             let mut rows = Vec::new();
-            for id in a.store.document_ids(10000).safe("E_STORE")? {
-                if let Some(e) = a.store.load(id).safe("E_STORE")? {
-                    rows.push(serde_json::json!({"id":crate::hex(&id),"date":e.entry.entry_date().safe("E_DOCUMENT")?,"deleted":e.entry.is_deleted().safe("E_DOCUMENT")?,"needsReview":e.entry.review().safe("E_DOCUMENT")?.is_some(),"revision":e.revision}));
+            let mut after = None;
+            loop {
+                let keys = a
+                    .store
+                    .journal_date_page(after.as_ref(), None, None, Some(false), false)
+                    .safe("E_STORE")?;
+                let Some(last) = keys.last().cloned() else {
+                    break;
+                };
+                after = Some(last);
+                for (_, _, _, id) in keys {
+                    if rows.len() == 10000 {
+                        return Err("E_STORE");
+                    }
+                    if let Some(e) = a.store.load(id).safe("E_STORE")? {
+                        rows.push(serde_json::json!({"id":crate::hex(&id),"date":e.entry.entry_date().safe("E_DOCUMENT")?,"deleted":e.entry.is_deleted().safe("E_DOCUMENT")?,"needsReview":e.entry.review().safe("E_DOCUMENT")?.is_some(),"revision":e.revision}));
+                    }
                 }
             }
             Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?)
@@ -614,9 +1130,6 @@ fn dispatch(
         | "test-record-edit"
         | "test-record-disable" => {
             let c = config.as_ref().ok_or("E_PROFILE")?;
-            if a.store.is_local() {
-                return Err("E_NO_ACCOUNT");
-            }
             let mut module = module_store(
                 p,
                 c,
@@ -720,6 +1233,9 @@ fn dispatch(
                 _ => {}
             }
             let id = crate::uuid()?;
+            if !privatale_core::documents::valid_date(&r.date) {
+                return Err("E_DOCUMENT");
+            }
             let mut entry = Entry::create(
                 id,
                 1,
@@ -767,6 +1283,7 @@ fn dispatch(
             Reply::success(crate::hex(&id))
         }
         "add" => {
+            privatale_core::documents::dates::interval(&r.date).safe("E_DATE")?;
             let id = crate::uuid()?;
             let mut e = Entry::create(
                 id,
@@ -778,8 +1295,12 @@ fn dispatch(
                 &r.body,
             )
             .safe("E_DOCUMENT")?;
+            if let Some(parent) = &r.parent {
+                let parent = checked_parent(&a.store, None, parent)?;
+                e.set_journal_parent(Some(parent)).safe("E_DOCUMENT")?;
+            }
             if !r.choice.is_empty() {
-                e.set_tag(&r.choice, true).safe("E_DOCUMENT")?;
+                tags::set_named(p, config.as_ref().ok_or("E_PROFILE")?, a, &mut e, &r.choice)?;
             }
             e.edit_at(now_ms()?, |_| Ok(())).safe("E_DOCUMENT")?;
             let (amk, v) = a.ring.current(a.keys.amk());
@@ -878,12 +1399,14 @@ fn dispatch(
         | "revision"
         | "begin-edit"
         | "edit"
+        | "edit-date"
+        | "move"
         | "rm"
         | "forget"
         | "purge"
         | "purge-discard-unapplied" => {
             let id = crate::id(&r.id)?;
-            let mut e = a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?;
+            let mut e = journal_entry(a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?)?;
             if r.op == "show-json" {
                 let mut row = serde_json::json!({"id":r.id,"revision":e.revision,"date":e.entry.entry_date().safe("E_DOCUMENT")?,"deleted":e.entry.is_deleted().safe("E_DOCUMENT")?, "needsReview":e.entry.review().safe("E_DOCUMENT")?.is_some()});
                 if r.choice == "text" {
@@ -909,7 +1432,12 @@ fn dispatch(
                     }
                 }
                 a.last = Instant::now();
-                let mut reply = Reply::success(e.entry.markdown());
+                let body = e.entry.markdown();
+                let mut reply = Reply::success(if r.op == "view" {
+                    journal_view(p, config.as_ref().ok_or("E_PROFILE")?, a, body)?
+                } else {
+                    body
+                });
                 reply.revision = Some(e.revision);
                 return Ok(reply);
             }
@@ -947,7 +1475,7 @@ fn dispatch(
                     Err(privatale_core::native_store::Error::Unseen) => {
                         return Err("E_FORGET_UNSEEN");
                     }
-                    other => other.safe("E_STORE")?,
+                    other => other.map_err(|error| profile::store_error(error, "E_STORE"))?,
                 };
                 return Ok(Reply::success("forgotten".into()));
             }
@@ -973,12 +1501,41 @@ fn dispatch(
                     Err(privatale_core::native_store::Error::Unseen) => {
                         return Err("E_PURGE_UNSEEN");
                     }
-                    other => other.safe("E_STORE")?,
+                    other => other.map_err(|error| profile::store_error(error, "E_STORE"))?,
+                }
+                if a.store.is_local() {
+                    crate::media::Media::open(&p.root())?.discard_retired_local(id)?;
                 }
                 a.last = Instant::now();
                 return Ok(Reply::success("purged".into()));
             }
-            if r.op == "edit" {
+            if r.op == "move" {
+                if e.entry.is_deleted().safe("E_DOCUMENT")? {
+                    return Err("E_DELETED");
+                }
+                let parent = r
+                    .parent
+                    .as_deref()
+                    .map(|p| checked_parent(&a.store, Some(id), p))
+                    .transpose()?;
+                if e.entry.journal_parent().safe("E_DOCUMENT")? == parent {
+                    return Ok(Reply::success("unchanged".into()));
+                }
+                e.entry
+                    .edit_at(now_ms()?, |e| e.set_journal_parent(parent))
+                    .safe("E_DOCUMENT")?;
+            } else if r.op == "edit-date" {
+                if e.entry.is_deleted().safe("E_DOCUMENT")? {
+                    return Err("E_DELETED");
+                }
+                privatale_core::documents::dates::interval(&r.date).safe("E_DATE")?;
+                if e.entry.entry_date().safe("E_DOCUMENT")? == r.date {
+                    return Ok(Reply::success("unchanged".into()));
+                }
+                e.entry
+                    .edit_at(now_ms()?, |e| e.set_entry_date(&r.date))
+                    .safe("E_DOCUMENT")?;
+            } else if r.op == "edit" {
                 if e.entry.is_deleted().safe("E_DOCUMENT")? {
                     return Err("E_DELETED");
                 }
@@ -1016,6 +1573,7 @@ fn dispatch(
         "account-confirm" => {
             let c = config.as_ref().ok_or("E_PROFILE")?;
             crate::account::confirm(p, c, &a.keys, &r.code)?;
+            refresh_format(p, c, a)?;
             Reply::success("confirmed".into())
         }
         "sync"
@@ -1028,21 +1586,12 @@ fn dispatch(
         | "rotate" => {
             let c = config.as_ref().ok_or("E_PROFILE")?;
             if r.op == "test-record-enable" {
-                if a.store.is_local() {
-                    return Err("E_NO_ACCOUNT");
-                }
                 rebuild::enable(label, p, c, a)?;
                 a.last = Instant::now();
                 return Ok(Reply::success("enabled".into()));
             }
-            if r.op == "test-record-release" {
-                match finish_module(label, p, c, &a.keys, &mut a.store)? {
-                    release::Outcome::Released => return Ok(Reply::success("released".into())),
-                    release::Outcome::Cancelled => return Err("E_RELEASE_PENDING"),
-                    release::Outcome::Unmarked => {}
-                }
-            }
-            let mut account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
+            let mut account = crate::account::load(p, c, &a.keys)?
+                .ok_or(a.format_block.unwrap_or("E_NO_ACCOUNT"))?;
             if a.store.is_local() {
                 // Unlocked without the account, which has appeared since: this
                 // handle queues nothing. Lock and unlock to pick it up.
@@ -1061,8 +1610,31 @@ fn dispatch(
             let scheduled =
                 r.op == "sync" && matches!(r.choice.as_str(), "scheduled" | "scheduled-contacts");
             let now = now_ms()? / 1000;
-            if scheduled && !a.store.retry_due("account", now).safe("E_STORE")? {
+            if scheduled
+                && a.format_block.is_none()
+                && !a.store.retry_due("account", now).safe("E_STORE")?
+            {
                 return Ok(Reply::success("waiting".into()));
+            }
+            if r.op != "devices"
+                && let Err(reason) = refresh_format_on(p, c, a, &mut client)
+            {
+                if r.op == "sync"
+                    && matches!(reason, "E_SYNC_OFFLINE" | "E_SYNC_UNAVAILABLE")
+                    && a.format_block.is_none()
+                {
+                    a.store
+                        .record_retry("account", now, Some(reason))
+                        .safe("E_STORE")?;
+                }
+                return Err(reason);
+            }
+            if r.op == "test-record-release" {
+                match finish_module(label, p, c, &a.keys, &mut a.store)? {
+                    release::Outcome::Released => return Ok(Reply::success("released".into())),
+                    release::Outcome::Cancelled => return Err("E_RELEASE_PENDING"),
+                    release::Outcome::Unmarked => {}
+                }
             }
             let registration =
                 crate::account::ensure_device_key(p, c, &a.keys, &mut account, &mut client);
@@ -1135,6 +1707,7 @@ fn dispatch(
                         engine.keys_only()
                     };
                     if attempt_main && selected && summary.is_ok() {
+                        tags::migrate(p, c, a, None)?;
                         a.last_trash_check = Some(Instant::now());
                     }
                     let mut modules = std::collections::BTreeMap::new();
@@ -1156,6 +1729,9 @@ fn dispatch(
                                 continue;
                             }
                             let result = sync_module(label, p, c, a, &mut client, now);
+                            if let Some(reason) = a.format_block {
+                                return Err(reason);
+                            }
                             if !matches!(result, Ok(None)) {
                                 a.store
                                     .record_retry(label, now, result.as_ref().err().copied())
@@ -1186,6 +1762,7 @@ fn dispatch(
                         crate::sync_engine::Failure::Sync(e) => crate::account::sync_error(e),
                         crate::sync_engine::Failure::Crypto => "E_CRYPTO",
                         crate::sync_engine::Failure::Store => "E_STORE",
+                        crate::sync_engine::Failure::MigrationBackup => "E_MIGRATION_BACKUP",
                         crate::sync_engine::Failure::WaitingLimit => "E_WAITING_LIMIT",
                         crate::sync_engine::Failure::MissingKey => "E_KEY_MISSING",
                         crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
@@ -1268,6 +1845,71 @@ fn dispatch(
     Ok(result)
 }
 
+fn journal_entry(
+    saved: privatale_core::native_store::StoredEntry,
+) -> Result<privatale_core::native_store::StoredEntry> {
+    if saved.entry.kind().safe("E_DOCUMENT")? != "entry" {
+        return Err("E_NOT_FOUND");
+    }
+    Ok(saved)
+}
+
+fn recoverable_entry(
+    store: &SyncStore,
+    id: [u8; 16],
+) -> Result<privatale_core::native_store::StoredEntry> {
+    if let Some(entry) = store.load(id).safe("E_STORE")? {
+        return journal_entry(entry);
+    }
+    Err(if store.is_retired(id).safe("E_STORE")? {
+        "E_PURGED"
+    } else {
+        "E_NOT_FOUND"
+    })
+}
+
+fn restore_revision(saved: &privatale_core::native_store::StoredEntry) -> Reply {
+    let mut reply = Reply::success(String::new());
+    reply.revision = Some(saved.revision);
+    reply
+}
+
+pub(crate) fn trash_review_error(store: &SyncStore, entry: &Entry) -> Result<Option<&'static str>> {
+    if store.sync_review(entry.id()).safe("E_STORE")?.is_some() {
+        return Ok(Some("E_TRASH_REVIEW_REQUIRED"));
+    }
+    Ok(entry
+        .review()
+        .safe("E_DOCUMENT")?
+        .is_some()
+        .then_some("E_TRASH_ENTRY_REVIEW_REQUIRED"))
+}
+
+fn restore_entry(
+    store: &mut SyncStore,
+    saved: &mut privatale_core::native_store::StoredEntry,
+    expected: Option<u64>,
+    (amk, version): (&[u8; 32], u32),
+) -> Result<()> {
+    if expected != Some(saved.revision) {
+        return Err("E_STALE_REVISION");
+    }
+    if let Some(code) = trash_review_error(store, &saved.entry)? {
+        return Err(code);
+    }
+    if !saved.entry.is_deleted().safe("E_DOCUMENT")? {
+        return Ok(());
+    }
+    saved
+        .entry
+        .edit_at(now_ms()?, |entry| entry.restore())
+        .safe("E_DOCUMENT")?;
+    match store.local_commit(&saved.entry, expected, amk, version) {
+        Err(privatale_core::native_store::Error::StaleRevision) => Err("E_STALE_REVISION"),
+        other => other.map(|_| ()).safe("E_STORE"),
+    }
+}
+
 /// Typed core errors of attachment operations, as fixed codes.
 fn attachment_error(e: privatale_core::documents::Error) -> &'static str {
     use privatale_core::documents::Error as D;
@@ -1325,6 +1967,9 @@ fn attachment(
     let store = module.as_mut().unwrap_or(&mut a.store);
     let media = crate::media::Media::open(&dir)?;
     let mut e = store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?;
+    if r.module.is_empty() {
+        e = journal_entry(e)?;
+    }
     if r.op == "attachment-revision" {
         let mut reply = Reply::success(String::new());
         reply.revision = Some(e.revision);
@@ -1524,11 +2169,14 @@ mod tests {
         init.headless = true;
         init.password = "synthetic-local-test-passphrase".into();
         let reply = dispatch(&f.paths, &mut cfg, &mut active, &init, None).unwrap();
-        assert_eq!(reply.body, "created");
+        assert!(crate::account::parse_code(&reply.body).is_ok());
         assert!(active.is_none());
         let mut unlock = Request::new("unlock");
         unlock.password = init.password.clone();
         dispatch(&f.paths, &mut cfg, &mut active, &unlock, None).unwrap();
+        let mut confirm = Request::new("profile-confirm");
+        confirm.code = reply.body.clone();
+        dispatch(&f.paths, &mut cfg, &mut active, &confirm, None).unwrap();
         let a = active.as_mut().unwrap();
         let id = crate::uuid().unwrap();
         let mut e = Entry::create(
@@ -1562,12 +2210,20 @@ mod tests {
                 .ok
         );
         begin.op = "revision".into();
-        assert!(
-            dispatch(&f.paths, &mut cfg, &mut active, &begin, None)
-                .unwrap()
-                .body
-                .is_empty()
-        );
+        let current = dispatch(&f.paths, &mut cfg, &mut active, &begin, None).unwrap();
+        assert!(current.body.is_empty());
+        let mut rm = Request::new("rm");
+        rm.id = begin.id.clone();
+        rm.revision = current.revision;
+        dispatch(&f.paths, &mut cfg, &mut active, &rm, None).unwrap();
+        let mut trash = Request::new("trash-list");
+        trash.body = "{}".into();
+        let listed = dispatch(&f.paths, &mut cfg, &mut active, &trash, None).unwrap();
+        assert!(!listed.body.contains("synthetic private view"));
+        let page: serde_json::Value = serde_json::from_str(&listed.body).unwrap();
+        assert_eq!(page["items"][0]["id"], begin.id);
+        assert_eq!(page["items"][0]["deleted"], true);
+        assert!(page["items"][0].get("text").is_none());
         let mut wrong = Request::new("status");
         wrong.version = 2;
         assert!(matches!(
@@ -1685,6 +2341,13 @@ mod tests {
                 dispatch(p, config, active, &Request::new("sync-reviews"), None).unwrap();
             let reviews: Vec<serde_json::Value> = serde_json::from_str(&response.body).unwrap();
             assert_eq!(reviews.len(), 1);
+            let mut restore = Request::new("trash-restore");
+            restore.id = crate::hex(&id);
+            restore.revision = reviews[0]["revision"].as_u64();
+            assert!(matches!(
+                dispatch(p, config, active, &restore, None),
+                Err("E_TRASH_REVIEW_REQUIRED")
+            ));
             let mut r = Request::new("resolve-sync-review");
             r.id = crate::hex(&id);
             assert_eq!(reviews[0]["source"], r.id);
@@ -1746,7 +2409,7 @@ mod tests {
         let mut init = Request::new("init");
         init.headless = true;
         init.password = "synthetic-local-test-passphrase".into();
-        dispatch(&f.paths, &mut cfg, &mut active, &init, None).unwrap();
+        let reply = dispatch(&f.paths, &mut cfg, &mut active, &init, None).unwrap();
         let mut unlock = Request::new("unlock");
         unlock.password = init.password.clone();
         dispatch(&f.paths, &mut cfg, &mut active, &unlock, None).unwrap();
@@ -1761,6 +2424,10 @@ mod tests {
         let mut add = Request::new("add");
         add.body = "record".into();
         add.date = "2026-11-15".into();
+        assert!(matches!(run!(&add), Err("E_PROFILE_CONFIRM_REQUIRED")));
+        let mut confirm = Request::new("profile-confirm");
+        confirm.code = reply.body.clone();
+        run!(&confirm).unwrap();
         let record = run!(&add).unwrap().body.clone();
         macro_rules! revision {
             () => {{

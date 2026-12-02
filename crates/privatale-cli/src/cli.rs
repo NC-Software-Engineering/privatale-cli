@@ -15,6 +15,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Minimal Linux local client. Passwords use TTY or explicitly selected stdin.
+mod backup;
+mod restore;
+
 use crate::{
     Result, Safe, agent,
     profile::{self, Config, Paths},
@@ -42,8 +45,8 @@ use zeroize::{Zeroize, Zeroizing};
     about = "Experimental Linux CLI. Sync requires an explicitly configured test server. Google sign-in is unavailable."
 )]
 struct Args {
-    #[arg(long, default_value = "default", global = true)]
-    profile: String,
+    #[arg(long, global = true, help = "Profile name (default: default)")]
+    profile: Option<String>,
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
     #[arg(long, global = true)]
@@ -59,6 +62,11 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Manage the shared tag catalogue.
+    Tags {
+        #[command(subcommand)]
+        action: crate::agent::tags::Command,
+    },
     /// Manage contacts and review concurrent edits.
     Contacts {
         #[command(subcommand)]
@@ -77,6 +85,24 @@ enum Action {
     Profile {
         #[command(subcommand)]
         action: ProfileAction,
+    },
+    /// Restore a backup into a new profile, or preview with --dry-run.
+    Restore {
+        file: PathBuf,
+        #[arg(long, conflicts_with = "headless")]
+        dry_run: bool,
+        #[arg(long, required = true)]
+        code_stdin: bool,
+        #[arg(long)]
+        headless: bool,
+        /// Read the new password on the line before the recovery code.
+        #[arg(long, requires = "headless")]
+        password_stdin: bool,
+    },
+    /// Create, inspect or verify a logical backup.
+    Backup {
+        #[command(subcommand)]
+        action: backup::Action,
     },
     /// Start or stop the local profile agent.
     Agent {
@@ -105,28 +131,68 @@ enum Action {
     },
     /// Add a journal entry from Markdown on standard input.
     Add {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "undated")]
         date: Option<String>,
         #[arg(long)]
+        undated: bool,
+        #[arg(long)]
         tag: Option<String>,
+        #[arg(long)]
+        parent: Option<String>,
     },
     /// Create a journal entry in your trusted $VISUAL or $EDITOR.
     New {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "undated")]
         date: Option<String>,
         #[arg(long)]
+        undated: bool,
+        #[arg(long)]
         tag: Option<String>,
+        #[arg(long)]
+        parent: Option<String>,
     },
     /// Search the unlocked local journal for a phrase read from standard input.
-    Search,
+    Search {
+        /// Combine words, quoted phrases, prefixes, exclusions, tag and date filters.
+        #[arg(long)]
+        query: bool,
+    },
     /// List journal entries, optionally filtered by date or tag.
-    List(crate::calendar::Calendar),
+    List {
+        #[command(flatten)]
+        query: crate::calendar::Calendar,
+        #[arg(long)]
+        tree: bool,
+        #[arg(long)]
+        parent: Option<String>,
+        #[arg(long, conflicts_with_all = ["since","until"])]
+        undated: bool,
+    },
+    /// Move an entry below another journal entry or back to the root.
+    Move {
+        id: String,
+        #[arg(long, required_unless_present = "root", conflicts_with = "root")]
+        parent: Option<String>,
+        #[arg(long)]
+        root: bool,
+    },
     /// Print a journal entry by ID.
     Show { id: String },
     /// Edit a journal entry in your trusted editor.
-    Edit { id: String },
+    Edit {
+        id: String,
+        #[arg(long, conflicts_with = "undated")]
+        date: Option<String>,
+        #[arg(long)]
+        undated: bool,
+    },
     /// Move a journal entry to the trash.
     Rm { id: String },
+    /// List or restore journal entries in the trash.
+    Trash {
+        #[command(subcommand)]
+        action: TrashAction,
+    },
     /// Forget an entry’s history by starting a new epoch (CONF-08).
     /// For an account profile, the next sync applies it after the device pulls
     /// all new changes. The entry stays unchanged while `forget-pending`.
@@ -364,6 +430,14 @@ enum AccountAction {
     },
 }
 #[derive(Subcommand)]
+enum TrashAction {
+    /// List trashed entries and account purge deadlines (Unix seconds).
+    List(crate::calendar::Calendar),
+    /// Restore a journal entry by ID.
+    Restore { id: String },
+}
+
+#[derive(Subcommand)]
 enum ProfileAction {
     /// Create a local profile.
     Init {
@@ -371,11 +445,32 @@ enum ProfileAction {
         headless: bool,
         #[arg(long)]
         password_stdin: bool,
+        #[arg(long)]
+        recovery_code_fd: Option<i32>,
+    },
+    /// Confirm the recovery code after unlocking the profile.
+    Confirm {
+        #[arg(long)]
+        code_stdin: bool,
     },
     /// Restore a locked profile with a new device ID, peer ID and OS marker.
     Restore {
         #[arg(long)]
         password_stdin: bool,
+        #[arg(long)]
+        code_stdin: bool,
+    },
+    /// Verify the recovery code for an unlocked profile without changing it.
+    VerifyRecovery {
+        #[arg(long)]
+        code_stdin: bool,
+    },
+    /// Add local recovery to an unlocked profile or replace a lost offline code.
+    AddRecovery {
+        #[arg(long)]
+        code_stdin: bool,
+        #[arg(long, conflicts_with = "code_stdin")]
+        recovery_code_fd: Option<i32>,
     },
 }
 #[derive(Subcommand)]
@@ -402,7 +497,7 @@ fn paths(a: &Args) -> Result<Paths> {
     } else {
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
-            .unwrap_or(home()?.join(".local/share"))
+            .map_or_else(|| home().map(|p| p.join(".local/share")), Ok)?
             .join("privatale")
     };
     let vault = if let Some(p) = &a.key_dir {
@@ -410,7 +505,7 @@ fn paths(a: &Args) -> Result<Paths> {
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .unwrap_or(home()?.join(".config"))
+            .map_or_else(|| home().map(|p| p.join(".config")), Ok)?
             .join("privatale-keys")
     };
     let runtime = if let Some(p) = &a.runtime_dir {
@@ -425,11 +520,19 @@ fn paths(a: &Args) -> Result<Paths> {
         data,
         vault,
         runtime,
-        profile: a.profile.clone(),
+        profile: a.profile.clone().unwrap_or_else(|| "default".into()),
     };
     if matches!(
         a.command,
-        Action::Doctor { .. } | Action::Sync { scheduled: true }
+        Action::Doctor { .. }
+            | Action::Sync { scheduled: true }
+            | Action::Restore { .. }
+            | Action::Backup {
+                action: backup::Action::Worker {
+                    operation: backup::Operation::Preview | backup::Operation::Restore,
+                    ..
+                }
+            }
     ) {
         p.validate_name()?;
     } else {
@@ -480,16 +583,104 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
     };
     let fmt = Format::new(&a)?;
     secure::harden()?;
-    agent::signals()?;
+    // These offline commands never prepare directories or connect to an agent.
+    match &a.command {
+        Action::Backup {
+            action: backup::Action::Info { file, code_stdin },
+        } => {
+            return if *code_stdin {
+                backup::protected(&fmt, file, backup::Operation::Info, None, false, false)
+            } else {
+                backup::inspect(&fmt, file, None, None, false, false)
+            };
+        }
+        Action::Backup {
+            action: backup::Action::Verify { file, .. },
+        } => {
+            return backup::protected(&fmt, file, backup::Operation::Verify, None, false, false);
+        }
+        Action::Restore {
+            file,
+            dry_run,
+            headless,
+            password_stdin,
+            ..
+        } => {
+            if a.profile.is_none() {
+                return Err("E_USAGE");
+            }
+            let operation = if *dry_run {
+                backup::Operation::Preview
+            } else {
+                backup::Operation::Restore
+            };
+            return backup::protected(
+                &fmt,
+                file,
+                operation,
+                Some(&paths(&a)?),
+                *headless,
+                *password_stdin,
+            );
+        }
+        Action::Backup {
+            action:
+                backup::Action::Worker {
+                    file,
+                    operation,
+                    headless,
+                    password_stdin,
+                },
+        } => {
+            let target = if matches!(
+                operation,
+                backup::Operation::Preview | backup::Operation::Restore
+            ) {
+                if a.profile.is_none() {
+                    return Err("E_USAGE");
+                }
+                Some(paths(&a)?)
+            } else {
+                None
+            };
+            return backup::inspect(
+                &fmt,
+                file,
+                Some(*operation),
+                target.as_ref(),
+                *headless,
+                *password_stdin,
+            );
+        }
+        Action::Backup { .. } => {}
+        _ => agent::signals()?,
+    }
     let p = paths(&a)?;
     match a.command {
+        Action::Backup {
+            action:
+                backup::Action::Create {
+                    out,
+                    no_attachments,
+                    allow_missing,
+                },
+        } => backup::create(&fmt, &p, &out, no_attachments, allow_missing),
+        Action::Backup {
+            action:
+                backup::Action::Info { .. }
+                | backup::Action::Worker { .. }
+                | backup::Action::Verify { .. },
+        }
+        | Action::Restore { .. } => unreachable!("handled above"),
         Action::Profile {
             action:
                 ProfileAction::Init {
                     headless,
                     password_stdin,
+                    recovery_code_fd,
                 },
         } => {
+            let mut sink = recovery_sink(recovery_code_fd)?;
             let pass = if headless {
                 password(password_stdin)?
             } else {
@@ -508,13 +699,79 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             let mut r = Request::new("init");
             r.headless = headless;
             r.password = pass.to_string();
+            let reply = request(&p, r)?;
+            check(&reply)?;
+            let warning = "Save the recovery code now. Losing the code and access to all devices means losing your data. Unlock and run `privatale profile confirm`.";
+            if recovery_code_fd.is_none() {
+                writeln!(sink, "{warning}").safe("E_OUTPUT")?;
+            } else {
+                eprintln!("{warning}");
+            }
+            writeln!(sink, "{}", reply.body).safe("E_OUTPUT")?;
+            fmt.emit(Reply::success("created".into()), true)
+        }
+        Action::Profile {
+            action: ProfileAction::Confirm { code_stdin },
+        } => {
+            let mut r = Request::new("profile-confirm");
+            r.code = secret(code_stdin, "Recovery code: ")?.to_string();
             fmt.emit(request(&p, r)?, true)
         }
         Action::Profile {
-            action: ProfileAction::Restore { password_stdin },
+            action: ProfileAction::VerifyRecovery { code_stdin },
         } => {
-            let c = Config::read(&p)?;
-            let pass = if c.headless {
+            let mut r = Request::new("profile-verify-recovery");
+            r.code = secret(code_stdin, "Recovery code: ")?.to_string();
+            fmt.emit(request(&p, r)?, true)
+        }
+        Action::Profile {
+            action:
+                ProfileAction::AddRecovery {
+                    code_stdin,
+                    recovery_code_fd,
+                },
+        } => {
+            let account = agent::link::effective(&p)?
+                .root()
+                .join("account.pte")
+                .try_exists()
+                .safe("E_FILE")?;
+            let mut r = Request::new("profile-add-recovery");
+            if account {
+                if recovery_code_fd.is_some() {
+                    return Err("E_BACKEND");
+                }
+                r.code = secret(code_stdin, "Account recovery code: ")?.to_string();
+            } else {
+                if code_stdin {
+                    return Err("E_BACKEND");
+                }
+                let mut sink = recovery_sink(recovery_code_fd)?;
+                let raw = Zeroizing::new(crate::random::<32>()?);
+                let code = crate::account::format_code(&raw);
+                let warning = "Save the new recovery code now. It takes effect after the command succeeds. Old backups still require their original code.";
+                if recovery_code_fd.is_some() {
+                    eprintln!("{warning}");
+                } else {
+                    writeln!(sink, "{warning}").safe("E_OUTPUT")?;
+                }
+                writeln!(sink, "{}", code.as_str()).safe("E_OUTPUT")?;
+                sink.flush().safe("E_OUTPUT")?;
+                r.code = code.to_string();
+            }
+            fmt.emit(request(&p, r)?, true)
+        }
+        Action::Profile {
+            action:
+                ProfileAction::Restore {
+                    password_stdin,
+                    code_stdin,
+                },
+        } => {
+            let c = Config::read(&agent::link::effective(&p)?)?;
+            let pass = if code_stdin {
+                new_password(c.headless, password_stdin)?
+            } else if c.headless {
                 password(password_stdin)?
             } else {
                 if password_stdin {
@@ -522,9 +779,16 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 }
                 Zeroizing::new(String::new())
             };
-            start(&p, 900)?;
-            let mut r = Request::new("restore");
+            let mut r = Request::new(if code_stdin {
+                "restore-with-code"
+            } else {
+                "restore"
+            });
             r.password = pass.to_string();
+            if code_stdin {
+                r.code = secret(true, "Recovery code: ")?.to_string();
+            }
+            start(&p, 900)?;
             fmt.emit(request(&p, r)?, true)
         }
         Action::Agent {
@@ -540,7 +804,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             action: AgentAction::Stop,
         } => fmt.emit(request(&p, Request::new("stop"))?, true),
         Action::Unlock { password_stdin } => {
-            let c = Config::read(&p)?;
+            let c = Config::read(&agent::link::effective(&p)?)?;
             start(&p, 900)?;
             let mut r = Request::new("unlock");
             if c.headless {
@@ -562,7 +826,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 },
         } => {
             let mut r = account_request("account-link", &server, &ca, &token_file)?;
-            if crate::profile::Config::read(&p)?.headless {
+            if crate::profile::Config::read(&agent::link::effective(&p)?)?.headless {
                 r.password = secret(password_stdin, "Password: ")?.to_string();
             }
             if existing {
@@ -579,12 +843,18 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 },
         } => {
             let mut r = Request::new("account-link-confirm");
-            if crate::profile::Config::read(&p)?.headless {
+            if crate::profile::Config::read(&agent::link::effective(&p)?)?.headless {
                 r.password = secret(password_stdin, "Password: ")?.to_string();
             }
             r.code = secret(code_stdin, "Recovery code: ")?.to_string();
             start(&p, 900)?;
-            fmt.emit(request(&p, r)?, true)
+            let reply = request(&p, r)?;
+            if check(&reply).is_ok() {
+                eprintln!(
+                    "The account recovery code now protects this profile. Old backups still require their original code."
+                );
+            }
+            fmt.emit(reply, true)
         }
         Action::Account {
             action: AccountAction::Takeover { token_file },
@@ -646,6 +916,24 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             start(&p, 900)?;
             fmt.emit(request(&p, r)?, true)
         }
+        Action::Tags { action } => {
+            use crate::agent::tags::Command;
+            let mut r = Request::new("tags");
+            if matches!(action, Command::Create { .. } | Command::Rename { .. }) {
+                r.body = input()?.trim_end_matches(['\r', '\n']).to_owned();
+            }
+            r.choice = serde_json::to_string(&action).safe("E_PROTOCOL")?;
+            let reply = request(&p, r)?;
+            if matches!(action, Command::Show { .. }) && !fmt.json {
+                check(&reply)?;
+                let tag: serde_json::Value =
+                    serde_json::from_str(&reply.body).safe("E_PROTOCOL")?;
+                if tag["status"] == "unknown" {
+                    return output("Unknown tag\n");
+                }
+            }
+            fmt.emit(reply, true)
+        }
         Action::Contacts { action } => {
             use crate::agent::contacts::Command;
             let mut r = Request::new("contacts");
@@ -657,6 +945,14 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             r.date = today()?;
             r.choice = serde_json::to_string(&action).safe("E_PROTOCOL")?;
+            if let Command::Restore { id } = &action {
+                crate::id(id)?;
+                let mut show = Request::new("contacts-restore-revision");
+                show.choice = r.choice.clone();
+                let current = request(&p, show)?;
+                check(&current)?;
+                r.revision = current.revision;
+            }
             fmt.emit(request(&p, r)?, true)
         }
         Action::Finance { action, date, tag } => {
@@ -870,8 +1166,11 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 "tmpfs":"unchecked","agent":"unchecked","agentMemlock":"unchecked","keyStore":"unchecked",
                 "sqlcipher":"unchecked","schema":"unchecked","journalQueued":null,"log":"skipped"
             });
-            report["profile"] = existing_directory(&p.root())
-                .and_then(|_| privatale_sync::secure::inspect_file(&p.config()))
+            report["profile"] = agent::link::effective(&p)
+                .and_then(|target| {
+                    existing_directory(&target.root())?;
+                    privatale_sync::secure::inspect_file(&target.config())
+                })
                 .err()
                 .unwrap_or("ok")
                 .into();
@@ -905,7 +1204,22 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                     }
                 }
             }
+            if report["migrationBackup"].is_null() {
+                report["migrationBackup"] = if report["profile"] == "ok" {
+                    match crate::agent::link::effective(&p) {
+                        Ok(target) => profile::migration_backup_status(Some(&target)),
+                        Err(_) => serde_json::json!({"status":"E_MIGRATION_BACKUP"}),
+                    }
+                } else {
+                    profile::migration_backup_status(None)
+                };
+            }
             let mut hints = std::collections::BTreeSet::new();
+            if report["migrationBackup"]["status"] == "E_MIGRATION_BACKUP"
+                && let (_, Some(hint)) = diagnostic("E_MIGRATION_BACKUP")
+            {
+                hints.insert(hint);
+            }
             for code in report
                 .as_object()
                 .ok_or("E_PROTOCOL")?
@@ -942,17 +1256,49 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             report["hints"] = serde_json::json!(hints);
             output(&format!("{report}\n"))
         }
-        Action::Status => fmt.emit(request(&p, Request::new("status"))?, true),
-        Action::Search => {
+        Action::Status => fmt.emit(
+            request(
+                &p,
+                Request::new(if fmt.json { "status-json" } else { "status" }),
+            )?,
+            true,
+        ),
+        Action::Search { query } => {
             let mut r = Request::new("search");
-            r.body = input()?.trim().to_owned();
-            if r.body.is_empty() || r.body.len() > 1024 || r.body.chars().any(char::is_control) {
-                return Err("E_USAGE");
+            let input = input()?;
+            if query {
+                r.choice = "query".into();
+                let text = input
+                    .strip_suffix("\r\n")
+                    .or_else(|| input.strip_suffix('\n'))
+                    .unwrap_or(&input);
+                if let Err(error) = privatale_core::documents::query::Query::parse(text) {
+                    eprintln!("E_QUERY {:?} at byte {}", error.kind, error.position);
+                    return Err("E_QUERY");
+                }
+                r.body = text.to_owned();
+            } else {
+                r.body = input.trim().to_owned();
+                if r.body.is_empty() || r.body.len() > 1024 || r.body.chars().any(char::is_control)
+                {
+                    return Err("E_USAGE");
+                }
             }
             fmt.emit(request(&p, r)?, true)
         }
-        Action::List(mut query) => {
-            let legacy = query.since.is_none()
+        Action::List {
+            mut query,
+            undated,
+            tree,
+            parent,
+        } => {
+            query.tree = tree;
+            query.parent = parent;
+            query.undated = undated;
+            let legacy = !tree
+                && query.parent.is_none()
+                && !undated
+                && query.since.is_none()
                 && query.until.is_none()
                 && query.limit.is_none()
                 && query.tag.is_none()
@@ -1006,20 +1352,45 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 fmt.emit(reply, false)
             }
         }
-        Action::Add { date, tag } => {
+        Action::Add {
+            date,
+            tag,
+            undated,
+            parent,
+        } => {
             let body = input()?;
-            add(&fmt, &p, &body, date, tag)
+            add(
+                &fmt,
+                &p,
+                &body,
+                date.or_else(|| undated.then(String::new)),
+                tag,
+                parent,
+            )
         }
-        Action::New { date, tag } => {
-            let state = request(&p, Request::new("status"))?;
-            check(&state)?;
-            if state.body != "unlocked" {
-                return Err("E_LOCKED");
-            }
+        Action::New {
+            date,
+            tag,
+            undated,
+            parent,
+        } => {
+            let mut begin = Request::new("begin-new");
+            begin.parent.clone_from(&parent);
+            check(&request(&p, begin)?)?;
             let body = editor(&p, "")?;
-            add(&fmt, &p, &body, date, tag)
+            add(
+                &fmt,
+                &p,
+                &body,
+                date.or_else(|| undated.then(String::new)),
+                tag,
+                parent,
+            )
         }
-        Action::Edit { id } => {
+        Action::Edit { id, date, undated } => {
+            if let Some(value) = date.or_else(|| undated.then(String::new)) {
+                return revised_with(&fmt, &p, "", "edit-date", id, |r| r.date = value);
+            }
             crate::id(&id)?;
             let mut show = Request::new("begin-edit");
             show.id = id.clone();
@@ -1032,7 +1403,20 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             update.revision = current.revision;
             fmt.emit(request(&p, update)?, true)
         }
+        Action::Move { id, parent, .. } => {
+            revised_with(&fmt, &p, "", "move", id, |r| r.parent = parent)
+        }
         Action::Rm { id } => revised(&fmt, &p, "rm", id),
+        Action::Trash {
+            action: TrashAction::List(query),
+        } => {
+            let mut r = Request::new("trash-list");
+            r.body = serde_json::to_string(&query).safe("E_PROTOCOL")?;
+            fmt.emit(request(&p, r)?, true)
+        }
+        Action::Trash {
+            action: TrashAction::Restore { id },
+        } => revised(&fmt, &p, "trash-restore", id),
         Action::Forget { id } => revised(&fmt, &p, "forget", id),
         Action::SyncWaiting => fmt.emit(request(&p, Request::new("sync-waiting"))?, true),
         Action::AbandonWaiting { id, yes } => {
@@ -1196,59 +1580,91 @@ fn get_attachment(
     out: &std::path::Path,
     module: &str,
 ) -> Result<()> {
-    use std::os::{fd::AsFd, unix::ffi::OsStrExt};
-    if std::fs::symlink_metadata(out).is_ok() {
-        return Err("E_EXISTS");
-    }
-    let parent = match out.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => std::path::Path::new("."),
-    };
-    let dir = std::ffi::CString::new(parent.as_os_str().as_bytes()).safe("E_PATH")?;
-    // SAFETY: a valid C string; the returned descriptor is owned by `tmp`.
-    let fd = unsafe {
-        libc::open(
-            dir.as_ptr(),
-            libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        return Err("E_OUTPUT");
-    }
-    let tmp = unsafe { File::from_raw_fd(fd) };
+    use std::os::fd::AsFd;
+    let dest = NewOutput::open(out)?;
     let mut r = Request::new("attachment-get");
     r.module = module.into();
     r.id = record;
     r.attachment = attachment;
-    check(&agent::call_with_fd(p, &r, tmp.as_fd())?)?;
-    let from = std::ffi::CString::new(format!("/proc/self/fd/{fd}")).safe("E_OUTPUT")?;
-    let to = std::ffi::CString::new(out.as_os_str().as_bytes()).safe("E_PATH")?;
-    // SAFETY: valid C strings; links the descriptor's inode, never a path.
-    if unsafe {
-        libc::linkat(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::AT_SYMLINK_FOLLOW,
-        )
-    } != 0
-    {
-        return Err(
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
-                "E_EXISTS"
-            } else {
-                "E_OUTPUT"
-            },
-        );
-    }
-    File::open(parent)
-        .safe("E_OUTPUT")?
-        .sync_all()
-        .safe("E_OUTPUT")?;
+    check(&agent::call_with_fd(p, &r, dest.file.as_fd())?)?;
+    dest.publish()?;
+    dest.parent.sync_all().safe("E_OUTPUT")?;
     fmt.emit(Reply::success("saved".into()), true)
 }
+/// An unnamed private inode and its pinned parent. The final link never
+/// replaces an existing directory entry, even when two writers race.
+struct NewOutput {
+    file: File,
+    parent: File,
+    name: std::ffi::CString,
+}
+
+impl NewOutput {
+    fn open(out: &std::path::Path) -> Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        if std::fs::symlink_metadata(out).is_ok() {
+            return Err("E_EXISTS");
+        }
+        // Path::file_name normalizes trailing slashes and "/."; preserve
+        // the user's directory-only spelling instead of creating a file.
+        let raw = out.as_os_str().as_bytes();
+        if raw.ends_with(b"/") || raw.ends_with(b"/.") {
+            return Err("E_PATH");
+        }
+        let name =
+            std::ffi::CString::new(out.file_name().ok_or("E_PATH")?.as_bytes()).safe("E_PATH")?;
+        let dir = out
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let parent = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(dir)
+            .safe("E_OUTPUT")?;
+        // SAFETY: valid borrowed directory fd and NUL-terminated literal.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err("E_OUTPUT");
+        }
+        // SAFETY: openat returned a new, exclusively owned descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        Ok(Self { file, parent, name })
+    }
+
+    fn publish(&self) -> Result<()> {
+        let from = std::ffi::CString::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+            .safe("E_OUTPUT")?;
+        // SAFETY: both path strings and the directory descriptor remain live.
+        let result = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                self.parent.as_raw_fd(),
+                self.name.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        };
+        if result != 0 {
+            return Err(
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                    "E_EXISTS"
+                } else {
+                    "E_OUTPUT"
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
 /// An operation bound to the record's current revision (stale writes are refused).
 fn revised(fmt: &Format, p: &Paths, op: &str, id: String) -> Result<()> {
     revised_with(fmt, p, "", op, id, |_| {})
@@ -1262,7 +1678,9 @@ fn revised_with(
     fill: impl FnOnce(&mut Request),
 ) -> Result<()> {
     crate::id(&id)?;
-    let mut show = Request::new(if module.is_empty() {
+    let mut show = Request::new(if op == "trash-restore" {
+        "trash-revision"
+    } else if module.is_empty() {
         "revision"
     } else {
         "attachment-revision"
@@ -1284,8 +1702,10 @@ fn add(
     body: &str,
     date: Option<String>,
     tag: Option<String>,
+    parent: Option<String>,
 ) -> Result<()> {
     let mut r = Request::new("add");
+    r.parent = parent;
     r.choice = tag.unwrap_or_default();
     r.body = body.to_owned();
     r.date = match date {
@@ -1302,6 +1722,7 @@ fn check(r: &Reply) -> Result<()> {
         return Ok(());
     }
     Err(match r.code.as_str() {
+        "E_QUERY" => "E_QUERY",
         "E_USAGE" => "E_USAGE",
         "E_WEAK_PASSWORD" => "E_WEAK_PASSWORD",
         "E_EXISTS" => "E_EXISTS",
@@ -1315,13 +1736,26 @@ fn check(r: &Reply) -> Result<()> {
         "E_STALE_REVISION" => "E_STALE_REVISION",
         "E_DELETED" => "E_DELETED",
         "E_NOT_FOUND" => "E_NOT_FOUND",
+        "E_PURGED" => "E_PURGED",
         "E_ENCRYPTED_ONLY" => "E_ENCRYPTED_ONLY",
         "E_MLOCK" => "E_MLOCK",
+        "E_MIGRATION_BACKUP" => "E_MIGRATION_BACKUP",
         "E_DOCUMENT" => "E_DOCUMENT",
+        "E_DATE" => "E_DATE",
         "E_ACCOUNT_EXISTS" => "E_ACCOUNT_EXISTS",
+        "E_PROFILE_CONFIRM_REQUIRED" => {
+            eprintln!("Unlock and run `privatale profile confirm` before writing.");
+            "E_PROFILE_CONFIRM_REQUIRED"
+        }
+        "E_BACKUP_PENDING_HISTORY" => "E_BACKUP_PENDING_HISTORY",
+        "E_BACKUP_SOURCE" => "E_BACKUP_SOURCE",
+        "E_BACKUP_RECEIPT" => "E_BACKUP_RECEIPT",
+        "E_BACKUP_PUBLICATION" => "E_BACKUP_PUBLICATION",
+        "E_RECOVERY_MISSING" => "E_RECOVERY_MISSING",
         "E_RECOVERY_CODE" => "E_RECOVERY_CODE",
         "E_CONFLICT" => "E_CONFLICT",
         "E_ACCOUNT_CONFLICT" => "E_ACCOUNT_CONFLICT",
+        "E_RESTORE_SAME_ACCOUNT" => "E_RESTORE_SAME_ACCOUNT",
         "E_NO_ACCOUNT" => "E_NO_ACCOUNT",
         "E_RELOCK" => "E_RELOCK",
         "E_NOT_CONFIRMED" => "E_NOT_CONFIRMED",
@@ -1352,6 +1786,8 @@ fn check(r: &Reply) -> Result<()> {
         "E_SYNC_UNAVAILABLE" => "E_SYNC_UNAVAILABLE",
         "E_SYNC_TLS" => "E_SYNC_TLS",
         "E_SYNC_AHEAD" => "E_SYNC_AHEAD",
+        "E_FORMAT_OUTDATED" => "E_FORMAT_OUTDATED",
+        "E_FORMAT_RECORD" => "E_FORMAT_RECORD",
         "E_SYNC_PROTOCOL" => "E_SYNC_PROTOCOL",
         "E_SERVER" => "E_SERVER",
         "E_ACCOUNT" => "E_ACCOUNT",
@@ -1361,6 +1797,11 @@ fn check(r: &Reply) -> Result<()> {
         "E_KEY_MISSING" => "E_KEY_MISSING",
         "E_KEY_WRAP" => "E_KEY_WRAP",
         "E_RECOVERY_KEY" => "E_RECOVERY_KEY",
+        "E_PARENT_CYCLE" => "E_PARENT_CYCLE",
+        "E_ID" => "E_ID",
+        "E_TAG_NAME_TAKEN" => "E_TAG_NAME_TAKEN",
+        "E_TAG_CYCLE" => "E_TAG_CYCLE",
+        "E_MODULE_REQUIRED" => "E_MODULE_REQUIRED",
         "E_DEVICE_ID" => "E_DEVICE_ID",
         "E_REVOKE_SELF" => "E_REVOKE_SELF",
         "E_ATTACHMENT" => "E_ATTACHMENT",
@@ -1368,6 +1809,8 @@ fn check(r: &Reply) -> Result<()> {
         "E_MEDIA_MISSING" => "E_MEDIA_MISSING",
         "E_REVIEW" => "E_REVIEW",
         "E_REVIEW_REQUIRED" => "E_REVIEW_REQUIRED",
+        "E_TRASH_REVIEW_REQUIRED" => "E_TRASH_REVIEW_REQUIRED",
+        "E_TRASH_ENTRY_REVIEW_REQUIRED" => "E_TRASH_ENTRY_REVIEW_REQUIRED",
         "E_PURGE_UNSEEN" => "E_PURGE_UNSEEN",
         "E_FORGET_UNSEEN" => "E_FORGET_UNSEEN",
         "E_FILE" => "E_FILE",
@@ -1400,19 +1843,61 @@ impl Format {
     fn new(args: &Args) -> Result<Self> {
         let (kind, allowed): (_, &[&str]) = match &args.command {
             Action::Add { .. } | Action::New { .. } => ("write", &["id", "saved"]),
-            Action::List(_) => (
+            Action::List { tree: true, .. } => (
+                "list",
+                &[
+                    "id",
+                    "date",
+                    "revision",
+                    "deleted",
+                    "needsReview",
+                    "parent",
+                    "parentState",
+                    "storedParent",
+                    "depth",
+                ],
+            ),
+            Action::List { .. } => (
                 "list",
                 &["id", "date", "revision", "deleted", "needsReview"],
+            ),
+            Action::Trash {
+                action: TrashAction::List(_),
+            } => (
+                "trash",
+                &[
+                    "id",
+                    "date",
+                    "revision",
+                    "deleted",
+                    "needsReview",
+                    "purgeEligibleAt",
+                ],
             ),
             Action::Show { .. } => (
                 "record",
                 &["id", "date", "revision", "deleted", "needsReview", "text"],
+            ),
+            Action::Tags { .. } => (
+                "record",
+                &[
+                    "id",
+                    "status",
+                    "name",
+                    "aliasOf",
+                    "parent",
+                    "enabled",
+                    "purged",
+                    "items",
+                    "nextCursor",
+                ],
             ),
             Action::Contacts { action } => match action {
                 crate::agent::contacts::Command::List(_) => (
                     "list",
                     &["id", "date", "revision", "needsReview", "deleted"],
                 ),
+                crate::agent::contacts::Command::Restore { .. } => ("record", &["id", "deleted"]),
                 crate::agent::contacts::Command::Enable
                 | crate::agent::contacts::Command::Disable => ("record", &["enabled"]),
                 _ => (
@@ -1445,8 +1930,64 @@ impl Format {
                     ],
                 ),
             },
-            Action::Search => ("record", &["ids"]),
-            Action::Status => ("status", &["status"]),
+            Action::Search { .. } => ("record", &["ids"]),
+            Action::Status => (
+                "status",
+                &[
+                    "status",
+                    "recoveryMissing",
+                    "lastBackupAt",
+                    "lastBackupId",
+                    "migrationBackup",
+                ],
+            ),
+            Action::Backup {
+                action:
+                    backup::Action::Info {
+                        code_stdin: false, ..
+                    },
+            } => ("record", &["version", "size", "codeId"]),
+            Action::Backup {
+                action:
+                    backup::Action::Info {
+                        code_stdin: true, ..
+                    }
+                    | backup::Action::Worker {
+                        operation: backup::Operation::Info,
+                        ..
+                    },
+            } => (
+                "record",
+                &[
+                    "version",
+                    "size",
+                    "codeId",
+                    "createdAt",
+                    "modules",
+                    "documentCount",
+                    "attachmentCount",
+                    "omittedAttachmentCount",
+                ],
+            ),
+            Action::Backup {
+                action: backup::Action::Create { .. },
+            } => ("record", &["backupId", "createdAt"]),
+            Action::Backup {
+                action:
+                    backup::Action::Verify { .. }
+                    | backup::Action::Worker {
+                        operation: backup::Operation::Verify,
+                        ..
+                    },
+            } => ("record", backup::VERIFY_FIELDS),
+            Action::Restore { .. }
+            | Action::Backup {
+                action:
+                    backup::Action::Worker {
+                        operation: backup::Operation::Preview | backup::Operation::Restore,
+                        ..
+                    },
+            } => ("record", backup::RESTORE_FIELDS),
             _ => ("result", &["result"]),
         };
         if args.fields.iter().any(|f| !allowed.contains(&f.as_str())) {
@@ -1470,9 +2011,9 @@ impl Format {
         if self.json {
             use serde_json::{Value, json};
             let mut value = match self.kind {
-                "list" | "record" => serde_json::from_str(&r.body).safe("E_PROTOCOL")?,
+                "list" | "trash" | "record" => serde_json::from_str(&r.body).safe("E_PROTOCOL")?,
                 "write" => json!({"id":r.body,"saved":"local"}),
-                "status" => json!({"status":r.body}),
+                "status" => serde_json::from_str(&r.body).safe("E_PROTOCOL")?,
                 _ => {
                     let result = if r.body.starts_with(['{', '[']) {
                         serde_json::from_str(&r.body).safe("E_PROTOCOL")?
@@ -1482,7 +2023,7 @@ impl Format {
                     json!({"result":result})
                 }
             };
-            if self.kind == "list" {
+            if matches!(self.kind, "list" | "trash") {
                 for row in value["items"].as_array_mut().ok_or("E_PROTOCOL")? {
                     self.project(row);
                 }
@@ -1491,13 +2032,26 @@ impl Format {
             }
             return output(&format!("{value}\n"));
         }
-        if self.kind == "list" && std::io::stdout().is_terminal() {
+        if matches!(self.kind, "list" | "trash") && std::io::stdout().is_terminal() {
             let page: serde_json::Value = serde_json::from_str(&r.body).safe("E_PROTOCOL")?;
             for row in page["items"].as_array().ok_or("E_PROTOCOL")? {
+                let deadline = row["purgeEligibleAt"]
+                    .as_u64()
+                    .filter(|_| self.kind == "trash")
+                    .map_or_else(String::new, |time| {
+                        format!("  Purge eligible at Unix time {time}")
+                    });
+                let indent = "  ".repeat(row["depth"].as_u64().unwrap_or(0).min(63) as usize);
+                let state = match row["parentState"].as_str() {
+                    Some("trashed") => "  [parent in trash]",
+                    Some("unknown") => "  [unknown parent]",
+                    _ => "",
+                };
                 output(&format!(
-                    "{}  {}\n",
+                    "{indent}{}  {}{}{state}\n",
                     row["date"].as_str().ok_or("E_PROTOCOL")?,
-                    row["id"].as_str().ok_or("E_PROTOCOL")?
+                    row["id"].as_str().ok_or("E_PROTOCOL")?,
+                    deadline,
                 ))?;
             }
             if let Some(cursor) = page["nextCursor"].as_str() {
@@ -1518,12 +2072,52 @@ impl Format {
 
 pub fn diagnostic(code: &str) -> (i32, Option<&'static str>) {
     match code {
+        "E_FORMAT_OUTDATED" => (
+            1,
+            Some(
+                "Update PrivaTale to write or synchronize this account. Local list and show remain available.",
+            ),
+        ),
+        "E_FORMAT_RECORD" => (
+            1,
+            Some("Check the account format record and trusted keys before synchronizing."),
+        ),
+        "E_BACKUP_RECEIPT" => (
+            1,
+            Some("The archive was published. Check status to confirm the last backup receipt."),
+        ),
+        "E_BACKUP_PUBLICATION" => (
+            1,
+            Some("Publication could not be confirmed. Check the output file before trying again."),
+        ),
+        "E_RESTORE_PUBLICATION" => (
+            1,
+            Some(
+                "Profile publication could not be confirmed. Check the new profile before trying again.",
+            ),
+        ),
+        "E_MIGRATION_BACKUP" => (
+            1,
+            Some("Check free space and the private migration copy before retrying."),
+        ),
+        "E_QUERY" => (2, None),
         "E_USAGE" => (2, Some("privatale --help")),
         "E_LOCKED" => (3, Some("privatale unlock")),
         "E_SYNC_UNAVAILABLE" => (4, Some("Check the connection and try again.")),
+        "E_TRASH_REVIEW_REQUIRED" => (1, Some("privatale resolve-sync-review --help")),
+        "E_TRASH_ENTRY_REVIEW_REQUIRED" => (
+            1,
+            Some(
+                "A concurrent deletion or edit needs review. Use `privatale resolve-sync-review` when `privatale sync-reviews` lists the entry.",
+            ),
+        ),
         "E_ACCOUNT_CONFLICT" | "E_STALE_REVISION" | "E_CONFLICT" => {
             (5, Some("Read the current state before retrying."))
         }
+        "E_RESTORE_SAME_ACCOUNT" => (
+            5,
+            Some("Use a different account to link a restored profile."),
+        ),
         "E_SYNC_QUOTA" => (6, Some("Check the account quota.")),
         _ => (1, None),
     }
@@ -1615,6 +2209,19 @@ fn new_password(headless: bool, from_stdin: bool) -> Result<Zeroizing<String>> {
     }
     Ok(pass)
 }
+fn restore_password(from_stdin: bool) -> Result<Zeroizing<String>> {
+    if from_stdin {
+        use std::os::fd::AsFd;
+        // std::io::Stdin buffers past the line boundary. Only read the
+        // password here. The next line is read after pinning memory.
+        let fd = std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .safe("E_INPUT")?;
+        return read_secret(&mut File::from(fd));
+    }
+    new_password(true, false)
+}
 /// Server URL and CA are public; the token is read from an owner-only file.
 fn account_request(
     op: &str,
@@ -1636,6 +2243,32 @@ fn account_request(
     r.ca = String::from_utf8(ca_pem).safe("E_CA")?;
     r.token = token.into();
     Ok(r)
+}
+fn recovery_sink(fd: Option<i32>) -> Result<File> {
+    let Some(fd) = fd else {
+        return OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open("/dev/tty")
+            .safe("E_RECOVERY_OUTPUT");
+    };
+    if fd < 3 {
+        return Err("E_RECOVERY_OUTPUT");
+    };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_ACCMODE == libc::O_RDONLY {
+        return Err("E_RECOVERY_OUTPUT");
+    };
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if dup < 0 {
+        return Err("E_RECOVERY_OUTPUT");
+    };
+    let file = unsafe { File::from_raw_fd(dup) };
+    // An inherited pipe writer in the background agent would prevent EOF.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err("E_RECOVERY_OUTPUT");
+    };
+    Ok(file)
 }
 fn password(from_stdin: bool) -> Result<Zeroizing<String>> {
     secret(from_stdin, "Password: ")
@@ -1669,6 +2302,11 @@ fn secret(from_stdin: bool, prompt: &str) -> Result<Zeroizing<String>> {
         tty.write_all(prompt.as_bytes()).safe("E_TTY")?;
         &mut tty
     };
+    let value = read_secret(reader);
+    drop(echo);
+    value
+}
+fn read_secret(reader: &mut dyn Read) -> Result<Zeroizing<String>> {
     let mut b = Zeroizing::new(Vec::new());
     loop {
         let mut one = [0; 1];
@@ -1682,7 +2320,6 @@ fn secret(from_stdin: bool, prompt: &str) -> Result<Zeroizing<String>> {
             return Err("E_LIMIT");
         }
     }
-    drop(echo);
     if b.last() == Some(&b'\r') {
         b.pop();
     }

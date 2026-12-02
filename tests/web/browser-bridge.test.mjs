@@ -14,13 +14,14 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
+import { cargoArtifact } from './cargo-artifacts.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { webcrypto } from 'node:crypto';
 import { createContext, SourceTextModule } from 'node:vm';
 
-const wasm = await readFile(new URL('../../target/wasm32-unknown-unknown/debug/examples/browser_bridge.wasm', import.meta.url));
+const wasm = await readFile(cargoArtifact('wasm32-unknown-unknown/debug/examples/browser_bridge.wasm'));
 const nonceSource = await readFile(new URL('./nonce.mjs', import.meta.url), 'utf8');
 const source = await readFile(new URL('./crypto.mjs', import.meta.url), 'utf8');
 async function client(crypto = webcrypto) {

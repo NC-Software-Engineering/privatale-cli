@@ -241,6 +241,50 @@ database in protected storage.** This seam alone cannot detect a clone when the
 caller supplies a copied marker, nor does it implement server-sequence or OS
 Keychain detection by itself.
 
+## Recovery copies for numbered migrations
+
+The native store runs registered data migrations in an exclusive transaction
+over `state.db` and its attached `mailbox.db`. It copies the on-disk files,
+syncs them, and checks their identities, pairing, and old schema version after
+opening the copy with the original database key. The state file remains
+SQLCipher-encrypted. The mailbox retains its existing clear routing headers
+and sealed payloads. The copy contains neither key files nor media.
+
+Each affected pair keeps one published copy in `.pre-migration` beside the
+live files. The directory uses mode 0700 and the copied databases and version
+marker use mode 0600. A failure during copying or verification returns
+`E_MIGRATION_BACKUP` before the migration changes either database. Incomplete
+copies in `.pre-migration.pending` are cleaned on retry. The next successful
+profile unlock checks for copies from completed migrations and removes them.
+Applying forget-history or permanent deletion also removes the affected copy.
+`doctor` and `status --json` report availability and source versions without
+displaying paths. The original mailbox waiting-layout fence predates the
+numbered migration registry and uses its existing protocol.
+
+### Recover data from a retained copy
+
+Stop the agent before staging files. Use separate owner-only data, key, and
+runtime directories for an isolated scratch profile. Use a CLI supporting the retained schema and backup v1. The current CLI
+may migrate the disposable scratch pair during recovery. If that migration
+fails, preserve the original pair and report the migration error. Start from the profile's active data
+generation. Copy
+`profile.json`, `recovery.pte`, the affected database pair from
+`.pre-migration`, and the other database pairs and encrypted media needed for
+the desired backup. Each pair belongs in its original relative directory.
+Use both databases from the same copy. Keep the original profile directory
+as it is.
+
+For a profile with an account, leave `account.pte` out of the scratch profile
+and keep the scratch environment offline. Use `profile restore --code-stdin`
+to rebind the copied databases with the existing recovery code. For a
+password-backed profile, also pass `--password-stdin` and provide the
+password line before the code line. Unlock the scratch profile and create a
+backup v1. If backup reports a pending history transition, stop: the copy
+may still contain forgotten material. Resolve the transition on the live
+account before making an archive. Restore that archive into a new profile with the same code. Verify
+the records and attachments from the new profile. The scratch copy is for
+local recovery only.
+
 ## Display HLC
 
 `Entry::edit_at(caller_unix_ms, action)` stages a complete user action and a
@@ -415,3 +459,32 @@ P1 browser suite remains a separate cryptographic regression. CLI, protected
 IPC/key agent, sync endpoints, production migration, server storage and operational
 acceptance remain future work. These prototypes and tests do not by themselves
 close the whole project or certify power-loss/secure-erasure behavior.
+
+### Account format floor
+
+The core supports minimum format **3** for journal parents. Format 2 introduced date intervals and format 1 introduced typed journal bodies. Local journal
+layouts 1 and 2 migrate to layout 3 after unlocking the key ring. The paired
+database copy is verified before never-sent changes are reframed under the
+same exclusive transaction. Previously attempted items retain their exact
+ciphertext for idempotent retry. Layout 4 projects the inclusive start and end days, creation time and document ID into an indexed table in the encrypted state database. Migration backfills the index from the authenticated document snapshots. Layout 5 adds the parent ID, trash state and a direct-child index. Local and replicated edits update these projections in the document transaction. New accounts publish the floor after
+confirming their recovery envelope. The account floor is separate from the
+SQLite schema, the sync envelope version and the backup file version. A
+legacy profile with no saved observation starts at zero. A second store-bound
+sealed observation in the profile preserves the floor if the optional vault
+field is lost. Concurrent crash recovery uses the higher authenticated value. Higher observations are
+sealed under the profile root key, bound to the store identity, and saved in
+the vault before a write or sync can proceed. Offline profiles retain the
+minimum locally. Account linking merges the source minimum into the account
+by authenticated compare-and-set before publishing the new profile. Rotation
+reseals the remembered minimum with the new key. Once a client holds a later
+key, an older key cannot authorize a higher minimum.
+
+On unlock an enrolled device checks the account record. When the connection, authentication or TLS endpoint is unavailable,
+local work uses the remembered minimum. A missing endpoint is tolerated only
+before the first positive floor. A revoked device, a mismatched account, or an
+invalid or rolled-back format record still fences the profile. Sync, key rotation,
+device revocation and module release check again before publishing changes. A client below the minimum reports
+`E_FORMAT_OUTDATED` with an upgrade hint. Local list and show still work.
+A fenced unlock opens the encrypted database read-only and skips migrations.
+An actual incompatible migration raises the minimum after it succeeds.
+Clients predating this mechanism cannot enforce a floor they do not know.
