@@ -58,6 +58,10 @@ jobs:
           python3 scripts/check-secrets.py tree
           python3 scripts/check-secrets.py history
           python3 tests/security/check-scanner.py
+      - name: Current dependency advisories and licenses
+        run: |
+          .tools/bin/cargo-audit audit
+          .tools/bin/cargo-deny check
       - name: Pinned isolated Secret Service test provider
         run: cargo install --locked --version 0.7.1 --root .tools --no-default-features --features native_crypto --bin oo7-daemon oo7-daemon
       - name: P3 local Linux CLI and actual isolated Secret Service
@@ -88,10 +92,6 @@ jobs:
         run: bash scripts/check-p4.sh
       - name: Real browser
         run: node scripts/check-browser.mjs
-      - name: Current dependency advisories and licenses
-        run: |
-          .tools/bin/cargo-audit audit
-          .tools/bin/cargo-deny check
   entropy-control:
     name: glibc vDSO entropy control
     # glibc 2.41+ and Linux 6.11+ are needed for the libc positive control.
