@@ -38,13 +38,29 @@ const LINKS:Projection=Projection{
     populate:project,
 };
 
+// Contact databases also interpret the historical membership register as a link.
+const CONTACT_LINKS: Projection = Projection {
+    version: 2,
+    populate: |store, db, id| project_source(store, db, id, true),
+    ..LINKS
+};
+
 fn project(store: &SyncStore, db: &Connection, id: DocumentId) -> Result<(), Error> {
+    project_source(store, db, id, false)
+}
+
+fn project_source(
+    store: &SyncStore,
+    db: &Connection,
+    id: DocumentId,
+    contacts: bool,
+) -> Result<(), Error> {
     let saved = store.load(id)?.ok_or(Error::InvalidDocument)?;
     db.execute("INSERT INTO backlink_sources VALUES(?1)", [id])
         .map_err(|_| Error::Database)?;
     for target in saved
         .entry
-        .outgoing_links()
+        .outgoing_links_in(contacts)
         .map_err(|_| Error::InvalidDocument)?
     {
         db.execute(
@@ -58,6 +74,17 @@ fn project(store: &SyncStore, db: &Connection, id: DocumentId) -> Result<(), Err
 
 impl SyncStore {
     pub fn backlinks(&self, target: Document, include_trash: bool) -> Result<Vec<Backlink>, Error> {
+        self.backlinks_in(crate::stream_v1::JOURNAL, target, include_trash)
+    }
+
+    pub fn backlinks_in(
+        &self,
+        source_module: &str,
+        target: Document,
+        include_trash: bool,
+    ) -> Result<Vec<Backlink>, Error> {
+        let contacts = source_module == crate::stream_v1::CONTACTS;
+        let index = if contacts { &CONTACT_LINKS } else { &LINKS };
         let readonly = self
             .store
             .db
@@ -69,15 +96,23 @@ impl SyncStore {
                 .unchecked_transaction()
                 .map_err(|_| Error::Database)?
         } else {
-            self.projection(&LINKS)?
+            self.projection(index)?
         };
-        let sql = if readonly {
+        // A read-only lookup inspects missing/invalidated sources and reuses the
+        // indexed candidates from completed batches in the same snapshot.
+        let cold = readonly && !index.matches(&tx)?;
+        let sql = if cold {
             "SELECT id FROM documents WHERE id NOT IN (SELECT doc FROM sync_retired) ORDER BY id"
+        } else if readonly {
+            "SELECT source FROM backlink_targets WHERE module=?1 AND target=?2
+                 AND source NOT IN (SELECT doc FROM sync_retired)
+             UNION SELECT id FROM documents WHERE id NOT IN (SELECT id FROM backlink_sources)
+                 AND id NOT IN (SELECT doc FROM sync_retired) ORDER BY 1"
         } else {
             "SELECT source FROM backlink_targets WHERE module=?1 AND target=?2 AND source NOT IN (SELECT doc FROM sync_retired) ORDER BY source"
         };
         let mut statement = tx.prepare(sql).map_err(|_| Error::Database)?;
-        let mut rows = if readonly {
+        let mut rows = if cold {
             statement.query([])
         } else {
             statement.query(params![target.module(), target.id()])
@@ -91,7 +126,7 @@ impl SyncStore {
             if (!include_trash && deleted)
                 || (readonly
                     && !entry
-                        .outgoing_links()
+                        .outgoing_links_in(contacts)
                         .map_err(|_| Error::InvalidDocument)?
                         .contains(&target))
             {
@@ -121,7 +156,7 @@ pub fn backlinks_across<'a>(
 ) -> Result<Vec<(Document, Option<TargetState>)>, Error> {
     let mut result = Vec::new();
     for (label, store) in stores {
-        for link in store.backlinks(target, include_trash)? {
+        for link in store.backlinks_in(label, target, include_trash)? {
             result.push((
                 Document::new(label, link.id).map_err(|_| Error::InvalidIdentity)?,
                 link.state,

@@ -28,7 +28,10 @@ ROOT = Path(__file__).resolve().parents[2] / "test-vectors/export-json-v1"
 ID = re.compile("[0-9a-f]{32}")
 MODULES = {"journal", "tags", "contacts", "finance", "test-record", "test-record-2", "test-record-3"}
 NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?")
-NUMERIC_TOKEN = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+NUMERIC_TOKEN = re.compile(
+    r"[+-]?(?:0x[0-9a-fA-F]+|0o[0-7]+|(?i:\.(?:inf|nan))|"
+    r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
+)
 
 
 class Invalid(ValueError):
@@ -69,6 +72,14 @@ def reference(value, module=None):
     parts = value.split("/")
     require(len(parts) == 2 and parts[0] in MODULES and module in (None, parts[0]), "id")
     identifier(parts[1])
+
+
+def metadata_reference(uri):
+    require(uri.startswith("privatale:"))
+    try:
+        reference(uri[len("privatale:"):])
+    except Invalid as exc:
+        raise Invalid("value") from exc
 
 
 def array(value):
@@ -171,8 +182,7 @@ def yaml_flow(text):
         except Invalid:
             if NUMERIC_TOKEN.fullmatch(token):
                 return end, "yaml"
-            require(token.startswith("privatale:"))
-            reference(token.removeprefix("privatale:"))
+            metadata_reference(token)
         return end, "scalar"
 
     end, kind = node(0, 0)
@@ -180,9 +190,8 @@ def yaml_flow(text):
 
 
 def metadata(obj):
-    require(isinstance(obj, dict) and len(obj) <= 1024)
-    for key, cell in obj.items():
-        key_name(key)
+    require(isinstance(obj, dict))
+    for cell in obj.values():
         members(cell, "type value")
         kind, val = string(cell["type"]), string(cell["value"])
         require(kind and ":" not in kind and not controls(kind) and len(val.encode()) <= 2**20)
@@ -193,8 +202,7 @@ def metadata(obj):
         elif kind == "date":
             journal_date(val)
         elif kind == "ref":
-            require(val.startswith("privatale:"))
-            reference(val.removeprefix("privatale:"))
+            metadata_reference(val)
         elif kind == "yaml":
             yaml_flow(val)
 
@@ -208,6 +216,58 @@ def versioned(obj, kind):
 
 def unique(values):
     require(len(values) == len(set(values)))
+
+
+# Independently recognize unambiguous inline paragraphs used by the conformance
+# corpus. Use a second CommonMark parser for general documents (code, images,
+# references, HTML, escapes) instead of guessing links from their raw text.
+INLINE = re.compile(r"(!?)\[([\w -]*)\]\(([a-z]+:[a-zA-Z0-9/:-]+)\)")
+PLAIN = re.compile(r"[\w ,.:;-]+")
+
+
+def inline_destinations(source):
+    result = []
+    for line in source.splitlines():
+        if line.startswith((" ", "-", ":")) or line.endswith("  "):
+            break
+        pos = 0
+        while pos < len(line):
+            link = INLINE.match(line, pos)
+            if link:
+                if not link[1]:
+                    result.append(link[3])
+                pos = link.end()
+                continue
+            plain = PLAIN.match(line, pos)
+            if not plain:
+                break
+            pos = plain.end()
+        if pos != len(line):
+            break
+    else:
+        return result
+
+    return None
+
+
+def markdown_targets(source):
+    if "[" not in source and "<" not in source:
+        return []
+    links = inline_destinations(source)
+    if links is None:
+        from markdown_oracle import destinations
+        links = destinations(source)
+    result = []
+    for uri in links:
+        if uri.startswith("privatale:"):
+            target = uri[len("privatale:"):]
+            try:
+                reference(target)
+            except Invalid:
+                continue
+            if target not in result:
+                result.append(target)
+    return result
 
 
 def journal(obj):
@@ -244,7 +304,7 @@ def journal(obj):
         members(link, "ref state")
         reference(link["ref"])
         require(string(link["state"]) in ("active", "trashed", "purged", "unknown"))
-    unique([link["ref"] for link in obj["internalLinks"]])
+    require([link["ref"] for link in obj["internalLinks"]] == markdown_targets(obj["markdown"]))
     for attachment in array(obj["attachments"]):
         members(attachment, "id", "fileName")
         identifier(attachment["id"])
@@ -267,7 +327,7 @@ def manifest(obj):
     files = array(obj["files"])
     record_set = set(records)
     for name in files:
-        match = re.fullmatch(r"([0-9a-f]{32})-([0-9a-f]{32})\.bin", string(name))
+        match = re.fullmatch(r"([0-9a-f]{32})-([0-9a-f]{32})\.bin", name) if type(name) is str else None
         require(match is not None, "id")
         identifier(match[1])
         identifier(match[2])
@@ -300,6 +360,8 @@ def read(path):
     try:
         obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
         require(type(obj) is dict and "kind" in obj, "field")
+        require("schemaVersion" in obj, "field")
+        require(type(obj["schemaVersion"]) is int and obj["schemaVersion"] == 1, "version")
         handlers = {"manifest": manifest, "journal": journal, "bundle": bundle}
         require(type(obj["kind"]) is str and obj["kind"] in handlers)
         handlers[obj["kind"]](obj)

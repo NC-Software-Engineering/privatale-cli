@@ -185,6 +185,16 @@ fn module_stream(c: &Config, a: &Active, label: &str) -> Result<[u8; 16]> {
     Ok(stream)
 }
 
+fn existing_module_dir(p: &Paths, label: &str) -> Result<std::path::PathBuf> {
+    let modules = p.root().join("modules");
+    let path = modules.join(label);
+    if !path.try_exists().safe("E_PATH")? {
+        return Err("E_NOT_FOUND");
+    }
+    privatale_sync::secure::existing_directory(&modules)?;
+    privatale_sync::secure::existing_directory(&path)
+}
+
 fn readonly_module(
     p: &Paths,
     c: &Config,
@@ -192,13 +202,7 @@ fn readonly_module(
     label: &str,
     stream: [u8; 16],
 ) -> Result<SyncStore> {
-    let modules = p.root().join("modules");
-    let path = modules.join(label);
-    if !path.try_exists().safe("E_PATH")? {
-        return Err("E_NOT_FOUND");
-    }
-    privatale_sync::secure::existing_directory(&modules)?;
-    let dir = privatale_sync::secure::existing_directory(&path)?;
+    let dir = existing_module_dir(p, label)?;
     SyncStore::open_read_only(
         &dir,
         &c.module_dbkey(&a.keys, label),
@@ -211,30 +215,64 @@ fn readonly_module(
     .map_err(|e| profile::store_error(e, "E_STORE"))
 }
 
+fn add_backlinks(
+    row: &mut serde_json::Value,
+    fields: &str,
+    lookup: impl FnOnce(bool) -> Result<Vec<serde_json::Value>>,
+) -> Result<()> {
+    let requested = fields.split(',').any(|f| f == "backlinks");
+    if fields.is_empty() || requested {
+        match lookup(requested) {
+            Ok(links) if requested || !links.is_empty() => row["backlinks"] = links.into(),
+            Err(error) if requested => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn journal_backlinks(
     p: &Paths,
     c: &Config,
     a: &Active,
     id: [u8; 16],
+    requested: bool,
 ) -> Result<Vec<serde_json::Value>> {
     use privatale_core::{
         references::Document,
         stream_v1::{self, JOURNAL},
     };
     let target = Document::new(JOURNAL, id).safe("E_ID")?;
+    let rebuild = requested && a.format_block.is_none() && !a.read_only_handle;
     let mut modules = Vec::new();
     for label in stream_v1::modules() {
-        let local = match module_store(p, c, a, label, false) {
+        let local = match module_stream(c, a, label)
+            .and_then(|stream| readonly_module(p, c, a, label, stream))
+        {
             Ok(store) => store,
             Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => continue,
             Err(error) => return Err(error),
         };
-        if local.sync_selected().safe("E_STORE")? || local.is_local() {
-            modules.push((label, local));
+        if a.store.is_local() || local.sync_selected().safe("E_STORE")? {
+            let selected = if rebuild {
+                SyncStore::open_for_index(
+                    &existing_module_dir(p, label)?,
+                    &c.module_dbkey(&a.keys, label),
+                    c.owner,
+                    c.device,
+                    *a.keys.marker(),
+                    BUDGET,
+                    local.stream_id(),
+                )
+                .map_err(|e| profile::store_error(e, "E_STORE"))?
+            } else {
+                local
+            };
+            modules.push((label, selected));
         }
     }
     let readonly;
-    let journal = if a.format_block.is_some() && !a.read_only_handle {
+    let journal = if !rebuild && !a.read_only_handle {
         readonly = SyncStore::open_read_only(
             &p.store(),
             &c.dbkey(&a.keys),
@@ -1475,14 +1513,9 @@ fn dispatch(
             let mut e = journal_entry(a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?)?;
             if r.op == "show-json" {
                 let mut row = journal_metadata(&r.id, &e)?;
-                let requested = r.choice.split(',').any(|f| f == "backlinks");
-                if r.choice.is_empty() || requested {
-                    let backlinks =
-                        journal_backlinks(p, config.as_ref().ok_or("E_PROFILE")?, a, id)?;
-                    if requested || !backlinks.is_empty() {
-                        row["backlinks"] = backlinks.into();
-                    }
-                }
+                add_backlinks(&mut row, &r.choice, |requested| {
+                    journal_backlinks(p, config.as_ref().ok_or("E_PROFILE")?, a, id, requested)
+                })?;
                 if r.choice.split(',').any(|f| f == "text") {
                     e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
                     row["text"] = e.entry.markdown().into();
@@ -2223,6 +2256,29 @@ fn attachment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unavailable_backlinks_preserve_default_show_and_fail_explicit_requests() {
+        let base = serde_json::json!({"id":"record","revision":1});
+        let mut row = base.clone();
+        add_backlinks(&mut row, "", |explicit| {
+            assert!(!explicit);
+            Err("E_RESTORE_REQUIRED")
+        })
+        .unwrap();
+        assert_eq!(row, base);
+        assert_eq!(
+            add_backlinks(&mut row, "id,backlinks", |explicit| {
+                assert!(explicit);
+                Err("E_STORE")
+            }),
+            Err("E_STORE")
+        );
+        add_backlinks(&mut row, "revision", |_| panic!("unrequested lookup")).unwrap();
+        let link = serde_json::json!({"id":"source"});
+        add_backlinks(&mut row, "", |_| Ok(vec![link.clone()])).unwrap();
+        assert_eq!(row["backlinks"][0], link);
+    }
+
     struct Fixture {
         paths: Paths,
         base: std::path::PathBuf,

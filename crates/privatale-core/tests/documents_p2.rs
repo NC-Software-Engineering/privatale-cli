@@ -861,11 +861,36 @@ fn legacy_meta_text_is_never_reinterpreted_as_typed_data() {
             text,
         )
         .unwrap();
+    let long = "q".repeat(65);
+    let keys = ["ns/key", long.as_str()];
+    for key in keys {
+        fixture
+            .get_map("registers")
+            .insert(
+                &format!("meta/{key}/0000000000000002/01010101010101010101010101010101"),
+                text,
+            )
+            .unwrap();
+    }
     let mut entry = Entry::from_snapshot(&packet(&fixture), actor(2, 2), budget()).unwrap();
     assert_eq!(
         entry.metadata_fields().unwrap()["x"],
         Value::new("string", text).unwrap()
     );
+    use privatale_core::export_json::{Export, Record, canonical};
+    let record = Record::from_entry(&entry, 1, None, |_| unreachable!()).unwrap();
+    let encoded = canonical(&record).unwrap();
+    let Export::Record(decoded) = Export::decode(&encoded).unwrap() else {
+        panic!("expected record");
+    };
+    for key in keys {
+        assert_eq!(decoded.meta[key].value, text);
+        assert!(
+            entry
+                .set_metadata(key, &Value::new("string", text).unwrap())
+                .is_err()
+        );
+    }
     entry
         .set_metadata("x", &Value::new("bool", "true").unwrap())
         .unwrap();

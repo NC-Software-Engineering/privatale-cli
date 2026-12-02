@@ -36,6 +36,7 @@ fn historical_journal_exchange() {
         s.mark_sent(&[first.item_id]).unwrap();
         entry.splice(0,0,"later ").unwrap();
         s.local_commit(&entry,Some(first.revision),&A,1).unwrap();
+        assert_eq!(s.search_journal("later").unwrap(), [ID]);
         drop(s);
         fs::rename(f.path(),path.join("original")).unwrap();
         return;

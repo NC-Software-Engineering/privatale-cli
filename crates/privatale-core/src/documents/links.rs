@@ -38,15 +38,26 @@ fn contact_register(id: DocumentId) -> Result<String, Error> {
 
 impl Entry {
     pub fn outgoing_links(&self) -> Result<BTreeSet<Document>, Error> {
+        self.outgoing_links_in(false)
+    }
+
+    pub(crate) fn outgoing_links_in(&self, contacts: bool) -> Result<BTreeSet<Document>, Error> {
         let mut links: BTreeSet<_> = targets(&self.markdown()).into_iter().collect();
         let registers = self.doc.get_map("registers");
         let mut winners = BTreeMap::new();
         for key in registers.keys() {
             let (field, rank) = split_register(&key)?;
-            if field.starts_with("link/")
-                && let Some(Register::Link(doc)) =
-                    Register::parse(field).map_err(|_| Error::InvalidSchema)?
-            {
+            let target = if contacts && let Some(id) = legacy_contact(field) {
+                Some(Document::new(CONTACTS, id).map_err(|_| Error::InvalidSchema)?)
+            } else if field.starts_with("link/") {
+                match Register::parse(field).map_err(|_| Error::InvalidSchema)? {
+                    Some(Register::Link(doc)) => Some(doc),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(doc) = target {
                 let item = winners.entry(doc).or_insert((String::new(), false));
                 if rank > item.0.as_str() {
                     *item = (rank.to_string(), scalar(&registers, &key)? == "true")

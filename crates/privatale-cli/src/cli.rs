@@ -618,14 +618,21 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
     }
     let fmt = Format::new(&a)?;
     if let Action::Export {
-        yes, destination, ..
+        yes,
+        destination,
+        module,
+        ..
     } = &a.command
     {
         if !yes {
             eprintln!("Export writes decrypted journal data. Confirm with --yes.");
             return Err("E_CONFIRM");
         }
-        if !fmt.json {
+        if !fmt.json
+            || module
+                .as_deref()
+                .is_some_and(|label| label != privatale_core::stream_v1::JOURNAL)
+        {
             return Err("E_USAGE");
         }
         if std::fs::symlink_metadata(destination).is_ok() {
@@ -1823,6 +1830,8 @@ fn check(r: &Reply) -> Result<()> {
         return Ok(());
     }
     Err(match r.code.as_str() {
+        "E_EXPORT_UNRESOLVED_TAG" => "E_EXPORT_UNRESOLVED_TAG",
+        "E_OUTPUT" => "E_OUTPUT",
         "E_QUERY" => "E_QUERY",
         "E_USAGE" => "E_USAGE",
         "E_WEAK_PASSWORD" => "E_WEAK_PASSWORD",
@@ -2550,6 +2559,12 @@ mod tests {
             assert!(hint.is_some_and(|h| !h.is_empty()));
         }
         assert_eq!(super::diagnostic("E_INTERNAL"), (1, None));
+    }
+    #[test]
+    fn export_agent_errors_reach_cli() {
+        for code in ["E_OUTPUT", "E_EXPORT_UNRESOLVED_TAG"] {
+            assert_eq!(super::check(&super::Reply::failure(code)), Err(code));
+        }
     }
     #[test]
     fn waiting_limit_is_reported_to_the_caller() {

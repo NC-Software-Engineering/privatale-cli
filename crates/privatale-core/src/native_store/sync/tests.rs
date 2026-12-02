@@ -4684,6 +4684,7 @@ fn journal_migrates_historical_fixture() {
     let mut relay = MemoryRelay::new(O);
     let first_seq = relay.push(before[0].item.clone()).unwrap();
     let mut s = SyncStore::new(Store::open(&live, &K, O, D, M, budget()).unwrap()).unwrap();
+    assert_eq!(s.search_journal("later").unwrap(), [ID]);
     let recovered = Fixture::new();
     let mut dest = recovered.create();
     round_trip_journal_backup(&mut s, &mut dest, 1);
@@ -5342,4 +5343,57 @@ fn backlinks_qualify_sources_with_identical_ids_in_selected_journal_and_contacts
     contact.mark_deleted(20).unwrap();
     contacts.local_commit(&contact, Some(1), &A, 1).unwrap();
     assert!(lookup(&journal, &contacts).is_empty());
+}
+
+#[test]
+fn legacy_contact_backlinks_respect_module_and_unlink_rank_on_read_only_handles() {
+    use crate::{
+        references::Document,
+        stream_v1::{CONTACTS, JOURNAL},
+    };
+    let home = Fixture::new();
+    let mut store = home.create();
+    let target = Document::new(CONTACTS, [9; 16]).unwrap();
+    let mut e = doc(&store);
+    let legacy = format!("contact-{}", "09".repeat(16));
+    e.set_tag(&legacy, true).unwrap();
+    store.local_commit(&e, None, &A, 1).unwrap();
+    let open = || SyncStore::open_read_only(&home.path(), &K, O, D, M, budget(), O).unwrap();
+    assert!(
+        open()
+            .backlinks_in(JOURNAL, target, false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        open().backlinks_in(CONTACTS, target, false).unwrap().len(),
+        1
+    );
+    assert!(!has_table(&store.store.db, "main", "derived_versions").unwrap());
+    assert_eq!(
+        SyncStore::open_for_index(&home.path(), &K, O, D, M, budget(), O)
+            .unwrap()
+            .backlinks_in(CONTACTS, target, false)
+            .unwrap()
+            .len(),
+        1
+    );
+    e.set_contact_link(target.id(), false).unwrap();
+    store.local_commit(&e, Some(1), &A, 1).unwrap();
+    assert!(
+        open()
+            .backlinks_in(CONTACTS, target, false)
+            .unwrap()
+            .is_empty()
+    );
+    e.set_tag(&legacy, true).unwrap();
+    store.local_commit(&e, Some(2), &A, 1).unwrap();
+    assert_eq!(
+        store.backlinks_in(CONTACTS, target, false).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        open().backlinks_in(CONTACTS, target, false).unwrap().len(),
+        1
+    );
 }

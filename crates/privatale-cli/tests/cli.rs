@@ -447,7 +447,11 @@ fn backup_info_reads_external_vector_without_a_profile_and_rejects_damaged_ciphe
         }
     }
     let full = inspect(Some(code));
-    assert!(full.status.success());
+    assert!(
+        full.status.success(),
+        "backup info: {}",
+        String::from_utf8_lossy(&full.stderr)
+    );
     let info: serde_json::Value = serde_json::from_slice(&full.stdout).unwrap();
     assert_eq!(info["createdAt"], -700);
     assert_eq!(info["modules"], serde_json::json!(["contacts", "journal"]));
@@ -891,5 +895,21 @@ fn journal_export_through_cli_and_agent() {
     }
     for dir in [&home.runtime, &home.data, &home.keys] {
         inspect(dir, canary.as_bytes());
+    }
+}
+
+#[test]
+fn export_refuses_modules_without_a_writer_before_profile_access() {
+    let home = Isolated::new();
+    for label in ["contacts", "finance", "tags"] {
+        let output = home
+            .command()
+            .args(["export", "--json", "--yes", "--module", label])
+            .arg(home.root.join("export"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("E_USAGE"));
+        assert!(!home.root.exists());
     }
 }

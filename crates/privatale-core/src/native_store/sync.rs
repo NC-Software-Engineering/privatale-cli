@@ -526,6 +526,36 @@ impl SyncStore {
         )
         .map_err(|_| Error::Database)?;
         super::set_key(&db, key)?;
+        Self::local_view(db, owner, device, marker, budget, stream)
+    }
+
+    /// Open an existing authenticated pair for an explicitly requested index rebuild.
+    /// No module migrations, sync initialization or pending work are run on open.
+    pub fn open_for_index(
+        dir: &Path,
+        key: &[u8; 32],
+        owner: [u8; 16],
+        device: [u8; 16],
+        marker: [u8; 32],
+        budget: Budget,
+        stream: [u8; 16],
+    ) -> Result<Self, Error> {
+        let db = super::keyed(dir, key)?;
+        let view = Self::local_view(db, owner, device, marker, budget, stream)?;
+        super::attach(&view.store.db, dir)?;
+        super::check_mailbox(&view.store.db, "mailbox", owner)?;
+        fence(&view.store.db, owner, view.store.replica)?;
+        Ok(view)
+    }
+
+    fn local_view(
+        db: Connection,
+        owner: [u8; 16],
+        device: [u8; 16],
+        marker: [u8; 32],
+        budget: Budget,
+        stream: [u8; 16],
+    ) -> Result<Self, Error> {
         let identity = super::identity(&db)?;
         if identity.owner != owner || identity.device != device || identity.marker != marker {
             return Err(Error::RestoreRequired);

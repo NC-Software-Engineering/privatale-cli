@@ -295,7 +295,6 @@ impl Record {
         id(&self.created_by)?;
         if self.revision == 0
             || self.copy_of.is_some() != self.copy_of_revision.is_some()
-            || self.meta.len() > 1024
             || self.copy_of.as_deref() == Some(&format!("{JOURNAL}/{}", self.id))
             || self.copy_of_revision == Some(0)
         {
@@ -355,10 +354,7 @@ impl Record {
                 return Err(Error::Value);
             }
         }
-        for (k, v) in &self.meta {
-            if k.is_empty() || k.len() > 64 || k.contains('/') || k.chars().any(char::is_control) {
-                return Err(Error::Value);
-            }
+        for v in self.meta.values() {
             front_matter::Value::new(&v.kind, &v.value).map_err(|_| Error::Value)?;
         }
         Ok(())
@@ -406,10 +402,51 @@ fn check_version(v: &serde_json::Value) -> Result<(), Error> {
     }
     Ok(())
 }
+fn check_id_types(v: &serde_json::Value) -> Result<(), Error> {
+    let check = |value: &serde_json::Value| {
+        if value.is_string() {
+            Ok(())
+        } else {
+            Err(Error::Id)
+        }
+    };
+    match v.get("kind").and_then(|k| k.as_str()) {
+        Some("journal") => {
+            for field in ["id", "createdBy", "parent", "copyOf"] {
+                if let Some(value) = v.get(field) {
+                    check(value)?;
+                }
+            }
+            for (list, field) in [
+                ("tags", "ref"),
+                ("internalLinks", "ref"),
+                ("attachments", "id"),
+            ] {
+                if let Some(rows) = v[list].as_array() {
+                    for value in rows.iter().filter_map(|row| row.get(field)) {
+                        check(value)?;
+                    }
+                }
+            }
+        }
+        Some("manifest") => {
+            for field in ["records", "files"] {
+                if let Some(items) = v[field].as_array() {
+                    for item in items {
+                        check(item)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 impl Export {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let v = unique_json(bytes)?;
         check_version(&v)?;
+        check_id_types(&v)?;
         match v.get("kind").and_then(|v| v.as_str()) {
             Some("journal") => {
                 let r: Record = read(v)?;
@@ -422,10 +459,13 @@ impl Export {
                 Ok(Self::Manifest(m))
             }
             Some("bundle") => {
-                check_version(v.get("manifest").ok_or(Error::Field)?)?;
+                let manifest = v.get("manifest").ok_or(Error::Field)?;
+                check_version(manifest)?;
+                check_id_types(manifest)?;
                 if let Some(entries) = v.get("entries").and_then(|v| v.as_array()) {
                     for entry in entries {
                         check_version(entry)?;
+                        check_id_types(entry)?;
                     }
                 }
                 let b: Bundle = read(v)?;
