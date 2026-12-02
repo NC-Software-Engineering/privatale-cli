@@ -1,0 +1,360 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 NC Software Engineering
+#
+# This file is part of privatale-cli.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, version 3.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+"""Validate the public journal JSON format without calling the product codec."""
+import calendar
+from datetime import date
+import json
+from pathlib import Path
+import re
+import sys
+import unicodedata
+
+
+ROOT = Path(__file__).resolve().parents[2] / "test-vectors/export-json-v1"
+ID = re.compile("[0-9a-f]{32}")
+MODULES = {"journal", "tags", "contacts", "finance", "test-record", "test-record-2", "test-record-3"}
+NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?")
+NUMERIC_TOKEN = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+class Invalid(ValueError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def require(condition, code="value"):
+    if not condition:
+        raise Invalid(code)
+
+
+def unique_pairs(items):
+    result = {}
+    for key, value in items:
+        require(key not in result, "field")
+        result[key] = value
+    return result
+
+
+def members(obj, required, optional=""):
+    require(type(obj) is dict)
+    expected = set(required.split())
+    require(expected <= obj.keys() <= expected.union(optional.split()), "field")
+
+
+def u64(n, minimum=0):
+    require(type(n) is int and minimum <= n < 2**64)
+
+
+def identifier(value):
+    require(isinstance(value, str) and ID.fullmatch(value) and value != "0"*32, "id")
+
+
+def reference(value, module=None):
+    require(isinstance(value, str), "id")
+    parts = value.split("/")
+    require(len(parts) == 2 and parts[0] in MODULES and module in (None, parts[0]), "id")
+    identifier(parts[1])
+
+
+def array(value):
+    require(type(value) is list)
+    return value
+
+
+def string(value):
+    require(type(value) is str)
+    return value
+
+
+def controls(value):
+    return any(unicodedata.category(c) == "Cc" for c in value)
+
+
+def key_name(key):
+    require(key and len(key.encode()) <= 64 and "/" not in key and not controls(key))
+
+
+def date_bounds(text):
+    require(re.fullmatch(r"[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?", text))
+    parts = [int(x) for x in text.split("-")]
+    year = parts[0]
+    month = parts[1] if len(parts) >= 2 else 1
+    try:
+        if len(parts) == 3:
+            day = date(*parts)
+            return day, day
+        end_month = 12 if len(parts) == 1 else month
+        return date(year, month, 1), date(year, end_month, calendar.monthrange(year, end_month)[1])
+    except ValueError as exc:
+        raise Invalid("value") from exc
+
+
+def journal_date(text):
+    parts = string(text).split("/")
+    require(len(parts) in (1, 2))
+    start = date_bounds(parts[0])[0]
+    require(start <= date_bounds(parts[-1])[1])
+
+
+def decimal(text):
+    return NUMBER.fullmatch(text) and text != "-0"
+
+
+def flow_quote(value):
+    # The storage grammar uses short escapes only for newline, CR and tab.
+    escaped = {'"': r'\"', '\\': r'\\', '\n': r'\n', '\r': r'\r', '\t': r'\t'}
+    return '"' + ''.join(escaped.get(c, f"\\u{ord(c):04x}" if controls(c) else c) for c in value) + '"'
+
+
+def yaml_flow(text):
+    """Recognize the canonical *storage* notation. File-level YAML is not involved."""
+    decoder = json.JSONDecoder()
+
+    def quoted(pos):
+        require(pos < len(text) and text[pos] == '"')
+        try:
+            value, end = decoder.raw_decode(text, pos)
+        except ValueError as exc:
+            raise Invalid("value") from exc
+        require(flow_quote(value) == text[pos:end])
+        return value, end
+
+    def node(pos, depth):
+        require(depth <= 32 and pos < len(text))
+        ch = text[pos]
+        if ch == '"':
+            return quoted(pos)[1], "string"
+        if ch in "[{":
+            end_ch = "]" if ch == "[" else "}"
+            pos += 1
+            prev = None
+            if text.startswith(end_ch, pos):
+                return pos+1, "yaml"
+            while True:
+                if ch == "{":
+                    key, pos = quoted(pos)
+                    key_name(key)
+                    require(prev is None or prev < key)
+                    prev = key
+                    require(text.startswith(": ", pos))
+                    pos += 2
+                pos, _kind = node(pos, depth+1)
+                if text.startswith(end_ch, pos):
+                    return pos+1, "yaml"
+                require(text.startswith(", ", pos))
+                pos += 2
+        end = pos
+        while end < len(text) and text[end] not in ",]}":
+            end += 1
+        token = text[pos:end]
+        if token in {"true", "false"} or decimal(token):
+            return end, "scalar"
+        if token == "null":
+            return end, "yaml"
+        try:
+            journal_date(token)
+        except Invalid:
+            if NUMERIC_TOKEN.fullmatch(token):
+                return end, "yaml"
+            require(token.startswith("privatale:"))
+            reference(token.removeprefix("privatale:"))
+        return end, "scalar"
+
+    end, kind = node(0, 0)
+    require(end == len(text) and kind == "yaml")
+
+
+def metadata(obj):
+    require(isinstance(obj, dict) and len(obj) <= 1024)
+    for key, cell in obj.items():
+        key_name(key)
+        members(cell, "type value")
+        kind, val = string(cell["type"]), string(cell["value"])
+        require(kind and ":" not in kind and not controls(kind) and len(val.encode()) <= 2**20)
+        if kind == "bool":
+            require(val in {"true", "false"})
+        elif kind == "number":
+            require(decimal(val))
+        elif kind == "date":
+            journal_date(val)
+        elif kind == "ref":
+            require(val.startswith("privatale:"))
+            reference(val.removeprefix("privatale:"))
+        elif kind == "yaml":
+            yaml_flow(val)
+
+
+def versioned(obj, kind):
+    require(isinstance(obj, dict))
+    require("schemaVersion" in obj and "kind" in obj, "field")
+    require(type(obj["schemaVersion"]) is int and obj["schemaVersion"] == 1, "version")
+    require(obj["kind"] == kind)
+
+
+def unique(values):
+    require(len(values) == len(set(values)))
+
+
+def journal(obj):
+    versioned(obj, "journal")
+    members(obj, "schemaVersion kind id createdAt createdBy revision markdown deleted needsReview tags internalLinks attachments meta",
+            "entryDate parent copyOf copyOfRevision importedFrom sourceInstance sourceId")
+    identifier(obj["id"])
+    identifier(obj["createdBy"])
+    u64(obj["createdAt"])
+    u64(obj["revision"], 1)
+    string(obj["markdown"])
+    require(type(obj["deleted"]) is bool and type(obj["needsReview"]) is bool)
+    if "entryDate" in obj:
+        journal_date(obj["entryDate"])
+    if "parent" in obj:
+        reference(obj["parent"], "journal")
+    require(("copyOf" in obj) == ("copyOfRevision" in obj))
+    if "copyOf" in obj:
+        reference(obj["copyOf"], "journal")
+        require(obj["copyOf"] != "journal/"+obj["id"])
+        u64(obj["copyOfRevision"], 1)
+    origin = {"importedFrom", "sourceInstance", "sourceId"} & obj.keys()
+    require(len(origin) in (0, 3))
+    for k in origin:
+        require(string(obj[k]) and not controls(obj[k]))
+    for tag in array(obj["tags"]):
+        members(tag, "ref name aliases")
+        reference(tag["ref"], "tags")
+        require(tag["name"] is None or type(tag["name"]) is str)
+        aliases = [string(item) for item in array(tag["aliases"])]
+        require(aliases == sorted(set(aliases)))
+    unique([tag["ref"] for tag in obj["tags"]])
+    for link in array(obj["internalLinks"]):
+        members(link, "ref state")
+        reference(link["ref"])
+        require(string(link["state"]) in ("active", "trashed", "purged", "unknown"))
+    unique([link["ref"] for link in obj["internalLinks"]])
+    for attachment in array(obj["attachments"]):
+        members(attachment, "id", "fileName")
+        identifier(attachment["id"])
+        if "fileName" in attachment:
+            name = string(attachment["fileName"])
+            require(name not in ("", ".", "..") and "/" not in name and "\\" not in name and not controls(name))
+    unique([attachment["id"] for attachment in obj["attachments"]])
+    metadata(obj["meta"])
+
+
+def manifest(obj):
+    versioned(obj, "manifest")
+    members(obj, "schemaVersion kind records files omittedEncryptedOnly omittedSensitive")
+    u64(obj["omittedEncryptedOnly"])
+    u64(obj["omittedSensitive"])
+    records = array(obj["records"])
+    for record in records:
+        identifier(record)
+    require(records == sorted(set(records)))
+    files = array(obj["files"])
+    record_set = set(records)
+    for name in files:
+        match = re.fullmatch(r"([0-9a-f]{32})-([0-9a-f]{32})\.bin", string(name))
+        require(match is not None, "id")
+        identifier(match[1])
+        identifier(match[2])
+        require(match[1] in record_set)
+    require(files == sorted(set(files)))
+
+
+def bundle(obj):
+    versioned(obj, "bundle")
+    members(obj, "schemaVersion kind entries manifest files")
+    info = obj["manifest"]
+    manifest(info)
+    available = set()
+    for entry in array(obj["entries"]):
+        journal(entry)
+        for attachment in entry["attachments"]:
+            available.add(entry["id"] + "-" + attachment["id"] + ".bin")
+    require([entry["id"] for entry in obj["entries"]] == info["records"])
+    require(type(obj["files"]) is dict and set(obj["files"]) == set(info["files"]) <= available)
+    for blob in obj["files"].values():
+        require(re.fullmatch("(?:[a-f0-9]{2})*", string(blob)) is not None)
+
+
+def canonical(obj):
+    return (json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+def read(path):
+    raw = path.read_bytes()
+    try:
+        obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+        require(type(obj) is dict and "kind" in obj, "field")
+        handlers = {"manifest": manifest, "journal": journal, "bundle": bundle}
+        require(type(obj["kind"]) is str and obj["kind"] in handlers)
+        handlers[obj["kind"]](obj)
+        require(raw == canonical(obj))
+    except Invalid:
+        raise
+    except (ValueError, RecursionError, UnicodeError) as exc:
+        raise Invalid("value") from exc
+    return obj
+
+
+def check_directory(path):
+    manifest_path = path / "manifest.json"
+    require(manifest_path.is_file() and not manifest_path.is_symlink())
+    info = read(manifest_path)
+    manifest(info)
+    expected = {"manifest.json", *(did+".json" for did in info["records"]), *info["files"]}
+    actual = list(path.iterdir())
+    require({item.name for item in actual} == expected)
+    require(all(item.is_file() and not item.is_symlink() for item in actual))
+    available = set()
+    for did in info["records"]:
+        record = read(path / (did + ".json"))
+        journal(record)
+        require(record["id"] == did)
+        available.update(did+"-"+a["id"]+".bin" for a in record["attachments"])
+    require(set(info["files"]) <= available)
+
+
+def main(args):
+    if args:
+        for name in args:
+            path = Path(name)
+            check_directory(path) if path.is_dir() else read(path)
+        print(f"PASS: {len(args)} canonical export input(s)")
+        return
+    valid = sorted(ROOT.glob("valid-*.json"))
+    invalid = sorted(ROOT.glob("invalid-*.json"))
+    require(valid and invalid)
+    for path in valid:
+        read(path)
+    for path in invalid:
+        expected = path.name.split("-", 2)[1]
+        try:
+            read(path)
+        except Invalid as exc:
+            if exc.code != expected:
+                raise SystemExit(f"{path.name}: expected {expected}, got {exc.code}") from exc
+        else:
+            raise SystemExit(f"{path.name}: expected {expected}, accepted")
+    print(f"PASS: {len(valid)} canonical export vectors, {len(invalid)} expected validation errors")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, Invalid) as exc:
+        raise SystemExit(f"Invalid export: {exc}") from exc
