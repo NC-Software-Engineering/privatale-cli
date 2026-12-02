@@ -625,13 +625,14 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
     } = &a.command
     {
         if !yes {
-            eprintln!("Export writes decrypted journal data. Confirm with --yes.");
+            eprintln!("Export writes decrypted profile data. Confirm with --yes.");
             return Err("E_CONFIRM");
         }
         if !fmt.json
-            || module
-                .as_deref()
-                .is_some_and(|label| label != privatale_core::stream_v1::JOURNAL)
+            || module.as_deref().is_some_and(|label| {
+                label != privatale_core::stream_v1::JOURNAL
+                    && !privatale_core::export_json::modules::LABELS.contains(&label)
+            })
         {
             return Err("E_USAGE");
         }

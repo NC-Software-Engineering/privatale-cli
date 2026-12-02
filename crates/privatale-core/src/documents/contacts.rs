@@ -41,7 +41,7 @@ struct Edit {
 pub type Choices = BTreeMap<String, String>;
 pub type Fields = BTreeMap<Field, Choices>;
 
-fn validate(value: &str) -> Result<()> {
+pub(crate) fn validate(value: &str) -> Result<()> {
     if value.trim().is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
         return Err("E_USAGE");
     }

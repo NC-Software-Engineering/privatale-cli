@@ -901,7 +901,7 @@ fn journal_export_through_cli_and_agent() {
 #[test]
 fn export_refuses_modules_without_a_writer_before_profile_access() {
     let home = Isolated::new();
-    for label in ["contacts", "finance", "tags"] {
+    for label in ["test-record", "unknown"] {
         let output = home
             .command()
             .args(["export", "--json", "--yes", "--module", label])

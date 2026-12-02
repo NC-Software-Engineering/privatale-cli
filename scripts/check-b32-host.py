@@ -1630,6 +1630,24 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(not host.failed)
         return
 
+    def module_export(label, name, attachments=False):
+        oracle = Path(__file__).resolve().parents[1] / "tests/oracles/export_json_v1_oracle.py"
+        folder = root / (name+"-directory")
+        single = root / (name+"-bundle")
+        options = ["--json", "export", "--yes", "--module", label]
+        if attachments:
+            options.append("--attachments")
+        pv("a", *options, folder)
+        pv("a", *options, "--single-file", single)
+        require(run([sys.executable, "-I", oracle, folder, single]).returncode == 0)
+        data = json.loads(single.read_bytes())
+        require(data["manifest"] == json.loads((folder/"manifest.json").read_bytes()))
+        for row in data.get("entriesByModule", {}).get(label, []):
+            require(row == json.loads((folder/label/(row["id"]+".json")).read_bytes()))
+        for name, blob in data["files"].items():
+            require((folder/name).read_bytes() == bytes.fromhex(blob))
+        return data
+
     if contacts:
         host.v2 = True
 
@@ -1717,6 +1735,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             require([(r["id"],r["needsReview"]) for r in contact(device,"list")["items"]] == [(person,True)])
             require(len(host.paths) == before)
         stage("explicit choice with stale review rejected")
+        export = module_export("contacts", "concurrent-contacts")
+        records = {r["id"]: r for r in export["entriesByModule"]["contacts"]}
+        require(records[person]["fields"] == conflict["fields"] and records[person]["needsReview"])
         choices = conflict["fields"]["email"]
         selected = next(key for key,value in choices.items() if value == emails["b"])
         contact("a","set",person,"email",value="stale@example.invalid",error=b"E_CONFLICT")
@@ -1820,6 +1841,10 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             require(row["needsReview"] and row["agreedVersion"]==transfer
                     and {h["value"] for h in row["heads"]}=={"12.00","15.00"})
             balances(device,"10.00")
+        export = module_export("finance", "concurrent-finance")
+        records = {r["id"]: r for r in export["entriesByModule"]["finance"]}
+        require(records[transfer]["heads"] == sorted(tips) and records[transfer]["agreedVersion"] == transfer)
+        require({records[transfer]["versions"][tip]["value"] for tip in tips} == {"12.00", "15.00"})
         fin("a","resolve",transfer,"--choose",tips[0],"--heads",tips[0],error=b"E_CONFLICT")
         fin("a","resolve",transfer,"--choose",tips[0],"--heads",",".join(tips))
         for device in tokens:
@@ -1835,7 +1860,11 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         def attach(device, *args):
             return pv(device,"attachment","--module","finance",*args)
         aid = attach("a","add",expense,receipt).decode().strip()
+        data = module_export("finance", "expense-receipt", attachments=True)
+        require(data["files"]["finance/"+expense+"-"+aid+".bin"] == receipt.read_bytes().hex())
         fin("a","disable")
+        disabled = module_export("finance", "disabled-finance")
+        require(disabled["manifest"]["disabledModules"] == ["finance"] and not disabled.get("entriesByModule"))
         require(json.loads(pv("a","modules-release","finance"))["finance"]["reason"]=="unsent_changes")
         preview=json.loads(pv("a","modules-release","--sizes"))
         require(set(preview)=={"finance"} and preview["finance"]["localBytes"]>receipt.stat().st_size)

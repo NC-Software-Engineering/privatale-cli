@@ -89,7 +89,7 @@ impl Unit {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Header {
     Account {
@@ -135,7 +135,7 @@ impl Header {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Version {
     pub parents: BTreeSet<String>,
@@ -173,17 +173,29 @@ impl Record {
     pub fn read(id: &str, mut fields: BTreeMap<String, String>) -> Result<Self> {
         let header: Header = serde_json::from_str(&fields.remove("header").ok_or("E_FINANCE")?)
             .map_err(|_| "E_FINANCE")?;
+        let versions = fields
+            .into_iter()
+            .map(|(key, data)| {
+                let version = serde_json::from_str(&data).map_err(|_| "E_FINANCE")?;
+                Ok((key, version))
+            })
+            .collect::<Result<_>>()?;
+        Self::from_versions(id, header, versions)
+    }
+
+    pub(crate) fn from_versions(
+        id: &str,
+        header: Header,
+        versions: BTreeMap<String, Version>,
+    ) -> Result<Self> {
         header.validate()?;
-        let mut versions = BTreeMap::new();
-        for (key, data) in fields {
-            crate::references::parse_id(&key).map_err(|_| "E_ID")?;
-            let version: Version = serde_json::from_str(&data).map_err(|_| "E_FINANCE")?;
+        for (key, version) in &versions {
+            crate::references::parse_id(key).map_err(|_| "E_ID")?;
             if header.normalized(&version.value)? != version.value
                 || (key == id) != version.parents.is_empty()
             {
                 return Err("E_FINANCE");
             }
-            versions.insert(key, version);
         }
         if !versions.contains_key(id) {
             return Err("E_FINANCE");

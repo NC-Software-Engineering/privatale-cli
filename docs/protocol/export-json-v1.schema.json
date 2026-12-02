@@ -25,7 +25,7 @@
     },
     "file": {
       "type": "string",
-      "pattern": "^(?!0{32})[0-9a-f]{32}-(?!0{32})[0-9a-f]{32}\\.bin$"
+      "pattern": "^(?:finance/)?(?!0{32})[0-9a-f]{32}-(?!0{32})[0-9a-f]{32}\\.bin$"
     },
     "date": {
       "type": "string",
@@ -332,6 +332,44 @@
         },
         "omittedSensitive": {
           "$ref": "#/$defs/uint"
+        },
+        "modules": {
+          "type": "object",
+          "properties": {
+            "contacts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/id"
+              }
+            },
+            "finance": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/id"
+              }
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/id"
+              }
+            }
+          },
+          "minProperties": 1,
+          "additionalProperties": false
+        },
+        "disabledModules": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "contacts",
+              "finance",
+              "tags",
+              "journal"
+            ]
+          },
+          "uniqueItems": true,
+          "minItems": 1
         }
       },
       "required": [
@@ -371,6 +409,31 @@
         },
         "manifest": {
           "$ref": "#/$defs/manifest"
+        },
+        "entriesByModule": {
+          "type": "object",
+          "properties": {
+            "contacts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/contacts"
+              }
+            },
+            "finance": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/finance"
+              }
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/tags"
+              }
+            }
+          },
+          "minProperties": 1,
+          "additionalProperties": false
         }
       },
       "required": [
@@ -379,6 +442,328 @@
         "entries",
         "files",
         "manifest"
+      ],
+      "additionalProperties": false
+    },
+    "tags": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "tags"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "revision": {
+          "$ref": "#/$defs/positive"
+        },
+        "deleted": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aliasOf": {
+          "type": "string",
+          "pattern": "^tags/(?!0{32})[0-9a-f]{32}$"
+        },
+        "parent": {
+          "type": "string",
+          "pattern": "^tags/(?!0{32})[0-9a-f]{32}$"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "revision",
+        "deleted",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "contacts": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "contacts"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "revision": {
+          "$ref": "#/$defs/positive"
+        },
+        "deleted": {
+          "type": "boolean"
+        },
+        "needsReview": {
+          "type": "boolean"
+        },
+        "fields": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "object",
+              "propertyNames": {
+                "$ref": "#/$defs/id"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minProperties": 1
+            },
+            "email": {
+              "type": "object",
+              "propertyNames": {
+                "$ref": "#/$defs/id"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minProperties": 1
+            },
+            "phone": {
+              "type": "object",
+              "propertyNames": {
+                "$ref": "#/$defs/id"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minProperties": 1
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false
+        },
+        "links": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^contacts/(?!0{32})[0-9a-f]{32}$"
+          },
+          "additionalProperties": {
+            "enum": [
+              "active",
+              "trashed",
+              "purged",
+              "unknown"
+            ]
+          }
+        },
+        "entryDate": {
+          "$ref": "#/$defs/date"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "revision",
+        "deleted",
+        "needsReview",
+        "fields",
+        "links"
+      ],
+      "additionalProperties": false
+    },
+    "finance": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "finance"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "revision": {
+          "$ref": "#/$defs/positive"
+        },
+        "deleted": {
+          "type": "boolean"
+        },
+        "entryDate": {
+          "$ref": "#/$defs/date"
+        },
+        "header": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "account"
+                },
+                "unit": {
+                  "type": "object",
+                  "properties": {
+                    "currency": {
+                      "type": "string",
+                      "pattern": "^[A-Z]{3}$"
+                    },
+                    "scale": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 18
+                    }
+                  },
+                  "required": [
+                    "currency",
+                    "scale"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "kind",
+                "unit"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "posting"
+                },
+                "unit": {
+                  "type": "object",
+                  "properties": {
+                    "currency": {
+                      "type": "string",
+                      "pattern": "^[A-Z]{3}$"
+                    },
+                    "scale": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 18
+                    }
+                  },
+                  "required": [
+                    "currency",
+                    "scale"
+                  ],
+                  "additionalProperties": false
+                },
+                "debit": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^finance/(?!0{32})[0-9a-f]{32}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "credit": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^finance/(?!0{32})[0-9a-f]{32}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "unit",
+                "debit",
+                "credit"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "versions": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "parents": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/id"
+                },
+                "uniqueItems": true
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "parents",
+              "value"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "heads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "uniqueItems": true
+        },
+        "agreedVersion": {
+          "$ref": "#/$defs/id"
+        },
+        "value": {
+          "type": "string"
+        },
+        "needsReview": {
+          "type": "boolean"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tag"
+          },
+          "uniqueItems": true
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/attachment"
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "revision",
+        "deleted",
+        "header",
+        "versions",
+        "heads",
+        "agreedVersion",
+        "value",
+        "needsReview",
+        "tags",
+        "attachments"
       ],
       "additionalProperties": false
     }
@@ -392,6 +777,15 @@
     },
     {
       "$ref": "#/$defs/bundle"
+    },
+    {
+      "$ref": "#/$defs/contacts"
+    },
+    {
+      "$ref": "#/$defs/finance"
+    },
+    {
+      "$ref": "#/$defs/tags"
     }
   ]
 }

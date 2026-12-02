@@ -45,9 +45,10 @@ impl Filters {
                 .as_ref()
                 .zip(self.until.as_ref())
                 .is_some_and(|(s, u)| s > u)
-            || self.module.as_ref().is_some_and(|m| {
-                m != JOURNAL && !crate::stream_v1::modules().any(|label| label == m)
-            })
+            || self
+                .module
+                .as_ref()
+                .is_some_and(|m| m != JOURNAL && !super::modules::LABELS.contains(&m.as_str()))
             || self
                 .tag
                 .as_ref()
@@ -58,7 +59,15 @@ impl Filters {
         Ok(())
     }
     pub fn matches(&self, e: &Entry, catalog: Option<&Catalog>) -> Result<bool, super::Error> {
-        if self.module.as_deref().is_some_and(|s| s != JOURNAL) {
+        self.matches_module(JOURNAL, e, catalog)
+    }
+    pub fn matches_module(
+        &self,
+        label: &str,
+        e: &Entry,
+        catalog: Option<&Catalog>,
+    ) -> Result<bool, super::Error> {
+        if self.module.as_deref().is_some_and(|s| s != label) {
             return Ok(false);
         }
         if self.since.is_some() || self.until.is_some() {
@@ -78,6 +87,9 @@ impl Filters {
 
 /// Directory implementations create private, exclusive files and finish each callback before returning.
 pub trait Directory {
+    fn module_directory(&mut self, _label: &str) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
     fn file(
         &mut self,
         name: &str,
@@ -117,6 +129,15 @@ impl<'a> JournalWriter<'a> {
             catalog,
         })
     }
+    pub fn disable_journal(&mut self) -> io::Result<()> {
+        if !self.manifest.records.is_empty() || self.manifest.omitted_encrypted_only != 0 {
+            return Err(invalid());
+        }
+        if self.manifest.disabled_modules.is_empty() {
+            self.manifest.disabled_modules.push(JOURNAL.into());
+        }
+        Ok(())
+    }
     pub fn entry(
         &mut self,
         e: &Entry,
@@ -125,7 +146,8 @@ impl<'a> JournalWriter<'a> {
             crate::references::Document,
         ) -> Result<crate::references::TargetState, super::Error>,
     ) -> io::Result<()> {
-        if e.kind().map_err(|_| invalid())? != "entry"
+        if !self.manifest.disabled_modules.is_empty()
+            || e.kind().map_err(|_| invalid())? != "entry"
             || !self
                 .filters
                 .matches(e, self.catalog)
@@ -169,33 +191,157 @@ impl<'a> JournalWriter<'a> {
         Ok(())
     }
     pub fn finish(
+        self,
+        attachment: impl FnMut(&str, &mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.finish_with_modules(attachment, |_| Ok(()))
+    }
+
+    pub fn finish_with_modules(
         mut self,
         mut attachment: impl FnMut(&str, &mut dyn Write) -> io::Result<()>,
+        modules: impl FnOnce(&mut ModuleWriter<'_, '_>) -> io::Result<()>,
     ) -> io::Result<()> {
+        if let Output::Single(out) = &mut self.output {
+            out.write_all(b"]")?;
+        }
+        modules(&mut ModuleWriter {
+            selected: self.filters.module.as_deref(),
+            attachments: self.attachments,
+            output: &mut self.output,
+            manifest: &mut self.manifest,
+        })?;
+        if let Output::Single(out) = &mut self.output
+            && !self.manifest.modules.is_empty()
+        {
+            out.write_all(b"}")?;
+        }
+        self.manifest.disabled_modules.sort();
         self.manifest.files.sort();
-        let bytes = canonical(&self.manifest).map_err(|_| invalid())?;
-        match &mut self.output {
-            Output::Directory(dir) => {
-                for name in &self.manifest.files {
-                    dir.file(name, &mut |w| attachment(name, w))?;
-                }
-                dir.file("manifest.json", &mut |w| w.write_all(&bytes))
-            }
-            Output::Single(w) => {
-                w.write_all(b"],\"files\":{")?;
-                for (i, name) in self.manifest.files.iter().enumerate() {
+        if let Output::Single(out) = &mut self.output {
+            out.write_all(b",\"files\":{")?;
+        }
+        for (i, name) in self.manifest.files.iter().enumerate() {
+            match &mut self.output {
+                Output::Directory(dir) => dir.file(name, &mut |w| attachment(name, w))?,
+                Output::Single(out) => {
                     if i > 0 {
-                        w.write_all(b",")?;
+                        out.write_all(b",")?;
                     }
-                    write!(w, "\"{name}\":\"")?;
-                    attachment(name, &mut Hex(*w))?;
-                    w.write_all(b"\"")?;
+                    write!(out, "\"{name}\":\"")?;
+                    attachment(name, &mut Hex(*out))?;
+                    out.write_all(b"\"")?;
                 }
-                w.write_all(b"},\"kind\":\"bundle\",\"manifest\":")?;
-                w.write_all(&bytes[..bytes.len() - 1])?;
-                w.write_all(b",\"schemaVersion\":1}\n")
             }
         }
+        if let Output::Single(out) = &mut self.output {
+            out.write_all(b"}")?;
+        }
+        let bytes = canonical(&self.manifest).map_err(|_| invalid())?;
+        match &mut self.output {
+            Output::Directory(dir) => dir.file("manifest.json", &mut |w| w.write_all(&bytes)),
+            Output::Single(out) => {
+                out.write_all(b",\"kind\":\"bundle\",\"manifest\":")?;
+                out.write_all(&bytes[..bytes.len() - 1])?;
+                out.write_all(b",\"schemaVersion\":1}\n")
+            }
+        }
+    }
+}
+
+pub struct ModuleWriter<'a, 'b> {
+    selected: Option<&'a str>,
+    attachments: bool,
+    output: &'a mut Output<'b>,
+    manifest: &'a mut Manifest,
+}
+
+impl ModuleWriter<'_, '_> {
+    pub fn disabled(&mut self, label: &str) -> io::Result<()> {
+        if self.selected.is_some_and(|module| module != label) {
+            return Ok(());
+        }
+        if !super::modules::LABELS.contains(&label)
+            || self.manifest.modules.contains_key(label)
+            || self.manifest.disabled_modules.iter().any(|m| m == label)
+        {
+            return Err(invalid());
+        }
+        self.manifest.disabled_modules.push(label.into());
+        Ok(())
+    }
+
+    pub fn group(
+        &mut self,
+        label: &str,
+        write_records: impl FnOnce(
+            &mut dyn FnMut(Option<super::modules::ModuleRecord>) -> io::Result<()>,
+        ) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.selected.is_some_and(|module| module != label) {
+            return Ok(());
+        }
+        if !super::modules::LABELS.contains(&label)
+            || self.manifest.disabled_modules.iter().any(|s| s == label)
+            || self
+                .manifest
+                .modules
+                .keys()
+                .last()
+                .is_some_and(|last| last.as_str() >= label)
+        {
+            return Err(invalid());
+        }
+        match self.output {
+            Output::Single(w) => {
+                if self.manifest.modules.is_empty() {
+                    w.write_all(b",\"entriesByModule\":{")?;
+                } else {
+                    w.write_all(b",")?;
+                }
+                write!(w, "\"{label}\":[")?;
+            }
+            Output::Directory(dir) => dir.module_directory(label)?,
+        }
+        let ids = self.manifest.modules.entry(label.to_owned()).or_default();
+        write_records(&mut |record| {
+            let Some(record) = record else {
+                self.manifest.omitted_encrypted_only += 1;
+                return Ok(());
+            };
+            record.validate().map_err(|_| invalid())?;
+            if record.label() != label || ids.last().is_some_and(|id| id.as_str() >= record.id()) {
+                return Err(invalid());
+            }
+            let bytes = canonical(&record).map_err(|_| invalid())?;
+            match self.output {
+                Output::Single(w) => {
+                    if !ids.is_empty() {
+                        w.write_all(b",")?;
+                    }
+                    w.write_all(&bytes[..bytes.len() - 1])?;
+                }
+                Output::Directory(dir) => {
+                    dir.file(&format!("{label}/{}.json", record.id()), &mut |w| {
+                        w.write_all(&bytes)
+                    })?;
+                }
+            }
+            if self.attachments {
+                self.manifest.files.extend(
+                    record
+                        .attachments()
+                        .iter()
+                        .map(|a| format!("{label}/{}-{}.bin", record.id(), a.id)),
+                );
+            }
+            ids.push(record.id().to_owned());
+            Ok(())
+        })?;
+        if let Output::Single(w) = self.output {
+            w.write_all(b"]")?;
+        }
+        Ok(())
     }
 }
 struct Hex<'a>(&'a mut dyn Write);
@@ -222,6 +368,65 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     #[test]
+    fn selected_module_skips_other_groups_before_the_callback() {
+        let filters = Filters {
+            module: Some("contacts".to_owned()),
+            ..Default::default()
+        };
+        let mut single = Vec::new();
+        JournalWriter::new(Output::Single(&mut single), false, &filters, None)
+            .unwrap()
+            .finish_with_modules(
+                |_, _| panic!(),
+                |writer| {
+                    writer.disabled("tags")?;
+                    writer.group("finance", |_| panic!("off-scope records were requested"))?;
+                    writer.group("contacts", |_| Ok(()))
+                },
+            )
+            .unwrap();
+        let super::super::Export::Bundle(bundle) = super::super::Export::decode(&single).unwrap()
+        else {
+            panic!()
+        };
+        assert!(bundle.manifest.disabled_modules.is_empty());
+        assert_eq!(bundle.groups.keys().collect::<Vec<_>>(), ["contacts"]);
+    }
+
+    #[test]
+    fn streams_conflicting_module_vectors_and_financial_receipts() {
+        let bytes =
+            include_bytes!("../../../../test-vectors/export-json-v1/valid-module-bundle.json");
+        let super::super::Export::Bundle(bundle) = super::super::Export::decode(bytes).unwrap()
+        else {
+            panic!()
+        };
+        let mut single = Vec::new();
+        let filters = Filters::default();
+        JournalWriter::new(Output::Single(&mut single), true, &filters, None)
+            .unwrap()
+            .finish_with_modules(
+                |name, out| {
+                    assert_eq!(bundle.files[name], "abcd");
+                    out.write_all(&[0xab, 0xcd])
+                },
+                |writer| {
+                    for (module, rows) in bundle.groups {
+                        writer.group(&module, |emit| {
+                            for row in rows {
+                                emit(Some(row))?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(single, bytes);
+    }
+
+    #[test]
     fn both_streams_reproduce_the_independent_attachment_vector() {
         let bytes = include_bytes!("../../../../test-vectors/export-json-v1/valid-bundle.json");
         let super::super::Export::Bundle(bundle) = super::super::Export::decode(bytes).unwrap()
@@ -231,6 +436,9 @@ mod tests {
         #[derive(Default)]
         struct Dir(BTreeMap<String, Vec<u8>>);
         impl Directory for Dir {
+            fn module_directory(&mut self, _: &str) -> io::Result<()> {
+                Ok(())
+            }
             fn file(
                 &mut self,
                 name: &str,

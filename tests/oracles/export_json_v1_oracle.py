@@ -270,6 +270,26 @@ def markdown_targets(source):
     return result
 
 
+def tags(obj):
+    for tag in array(obj["tags"]):
+        members(tag, "ref name aliases")
+        reference(tag["ref"], "tags")
+        require(tag["name"] is None or type(tag["name"]) is str)
+        aliases = [string(item) for item in array(tag["aliases"])]
+        require(aliases == sorted(set(aliases)))
+    unique([tag["ref"] for tag in obj["tags"]])
+
+
+def attachments(obj):
+    for attachment in array(obj["attachments"]):
+        members(attachment, "id", "fileName")
+        identifier(attachment["id"])
+        if "fileName" in attachment:
+            name = string(attachment["fileName"])
+            require(name not in ("", ".", "..") and "/" not in name and "\\" not in name and not controls(name))
+    unique([attachment["id"] for attachment in obj["attachments"]])
+
+
 def journal(obj):
     versioned(obj, "journal")
     members(obj, "schemaVersion kind id createdAt createdBy revision markdown deleted needsReview tags internalLinks attachments meta",
@@ -293,31 +313,147 @@ def journal(obj):
     require(len(origin) in (0, 3))
     for k in origin:
         require(string(obj[k]) and not controls(obj[k]))
-    for tag in array(obj["tags"]):
-        members(tag, "ref name aliases")
-        reference(tag["ref"], "tags")
-        require(tag["name"] is None or type(tag["name"]) is str)
-        aliases = [string(item) for item in array(tag["aliases"])]
-        require(aliases == sorted(set(aliases)))
-    unique([tag["ref"] for tag in obj["tags"]])
+    tags(obj)
     for link in array(obj["internalLinks"]):
         members(link, "ref state")
         reference(link["ref"])
         require(string(link["state"]) in ("active", "trashed", "purged", "unknown"))
     require([link["ref"] for link in obj["internalLinks"]] == markdown_targets(obj["markdown"]))
-    for attachment in array(obj["attachments"]):
-        members(attachment, "id", "fileName")
-        identifier(attachment["id"])
-        if "fileName" in attachment:
-            name = string(attachment["fileName"])
-            require(name not in ("", ".", "..") and "/" not in name and "\\" not in name and not controls(name))
-    unique([attachment["id"] for attachment in obj["attachments"]])
+    attachments(obj)
     metadata(obj["meta"])
+
+
+EXPORT_MODULES = {"contacts", "finance", "tags"}
+
+
+def finance_history(obj):
+    from graphlib import TopologicalSorter, CycleError
+    hdr = obj["header"]
+    require(type(hdr) is dict and "kind" in hdr, "field")
+    account = hdr["kind"] == "account"
+    require(account or hdr["kind"] == "posting")
+    members(hdr, "kind unit" if account else "kind unit debit credit")
+    members(hdr["unit"], "currency scale")
+    scale = hdr["unit"]["scale"]
+    u64(scale)
+    require(scale <= 18 and re.fullmatch("[A-Z]{3}", string(hdr["unit"]["currency"])))
+    if not account:
+        require(hdr["debit"] != hdr["credit"])
+        for side in ("credit", "debit"):
+            if hdr[side] is not None:
+                reference(hdr[side], "finance")
+    versions = obj["versions"]
+    require(type(versions) is dict and obj["id"] in versions)
+    graph = {}
+    for key, version in versions.items():
+        identifier(key)
+        members(version, "value parents")
+        parents = array(version["parents"])
+        for parent in parents:
+            identifier(parent)
+            require(parent in versions)
+        require(parents == sorted(set(parents)) and (key == obj["id"]) == (not parents))
+        val = string(version["value"])
+        if account:
+            require(val.strip() and len(val.encode()) <= 256 and not controls(val))
+        else:
+            pattern = r"(?:0|[1-9][0-9]*)" + (rf"\.[0-9]{{{scale}}}" if scale else "")
+            require(re.fullmatch(pattern, val) and len(val) <= 40 and 0 < int(val.replace(".", "")) < 2**127)
+        graph[key] = parents
+    for key, parents in graph.items():
+        if len(parents) > 1:
+            require(any(versions[p]["value"] == versions[key]["value"] for p in parents))
+
+    # Each resolution extends the longest shared decision prefix of its parents.
+    ancestors = {}
+    def shared(keys):
+        common, *others = keys
+        for other in others:
+            while common != other:
+                left, right = ancestors[common], ancestors[other]
+                if left[0] >= right[0]:
+                    common = left[1]
+                if right[0] >= left[0]:
+                    other = right[1]
+        return common
+
+    try:
+        for key in TopologicalSorter(graph).static_order():
+            if graph[key]:
+                parent = shared(graph[key])
+                ancestors[key] = (ancestors[parent][0] + 1, parent)
+            else:
+                ancestors[key] = (0, None)
+    except CycleError as exc:
+        raise Invalid("value") from exc
+    heads = sorted(versions.keys() - {p for parents in graph.values() for p in parents})
+    for key in array(obj["heads"]):
+        identifier(key)
+    identifier(obj["agreedVersion"])
+    agreed = shared(heads)
+    require(obj["heads"] == heads and obj["agreedVersion"] == agreed)
+    require(obj["value"] == versions[agreed]["value"] and obj["needsReview"] is (len(heads) > 1))
+
+
+def module_record(obj):
+    label = obj["kind"]
+    require(label in EXPORT_MODULES)
+    versioned(obj, label)
+    base = "schemaVersion kind id revision deleted "
+    require("id" in obj, "field")
+    identifier(obj["id"])
+    if label == "finance":
+        members(obj, base + "header versions heads value agreedVersion needsReview tags attachments", "entryDate")
+        tags(obj)
+        attachments(obj)
+        if "entryDate" in obj:
+            journal_date(obj["entryDate"])
+        finance_history(obj)
+    elif label == "contacts":
+        members(obj, base + "fields links needsReview", "entryDate")
+        if "entryDate" in obj:
+            journal_date(obj["entryDate"])
+        fields = obj["fields"]
+        members(fields, "name", "email phone")
+        ids = set()
+        for choices in fields.values():
+            require(type(choices) is dict and choices)
+            for key, val in choices.items():
+                identifier(key)
+                require(key not in ids and string(val).strip() and len(val.encode()) <= 1024 and not controls(val))
+                ids.add(key)
+        require(obj["needsReview"] is any(len(c) > 1 for c in fields.values()))
+        require(type(obj["links"]) is dict)
+        for target, state in obj["links"].items():
+            reference(target, "contacts")
+            require(state in ("active", "trashed", "purged", "unknown"))
+    else:
+        members(obj, base + "name", "parent aliasOf")
+        name = string(obj["name"])
+        require(name.strip() and len(name.encode()) <= 1024 and not any(controls(c) and not c.isspace() for c in name))
+        for key in ("parent", "aliasOf"):
+            if key in obj:
+                reference(obj[key], "tags")
+        if "aliasOf" in obj:
+            require(obj["aliasOf"] < "tags/" + obj["id"])
+    identifier(obj["id"])
+    u64(obj["revision"], 1)
+    require(type(obj["deleted"]) is bool)
 
 
 def manifest(obj):
     versioned(obj, "manifest")
-    members(obj, "schemaVersion kind records files omittedEncryptedOnly omittedSensitive")
+    members(obj, "schemaVersion kind records files omittedEncryptedOnly omittedSensitive", "disabledModules modules")
+    disabled = array(obj.get("disabledModules", []))
+    require(("disabledModules" not in obj or disabled) and all(type(m) is str and m in EXPORT_MODULES | {"journal"} for m in disabled))
+    require(disabled == sorted(set(disabled)))
+    modules = obj.get("modules", {})
+    require(type(modules) is dict and ("modules" not in obj or modules))
+    for label, ids in modules.items():
+        require(label in EXPORT_MODULES and label not in disabled)
+        for key in array(ids):
+            identifier(key)
+        require(ids == sorted(set(ids)))
     u64(obj["omittedEncryptedOnly"])
     u64(obj["omittedSensitive"])
     records = array(obj["records"])
@@ -325,22 +461,30 @@ def manifest(obj):
         identifier(record)
     require(records == sorted(set(records)))
     files = array(obj["files"])
-    record_set = set(records)
+    require(not records or "journal" not in disabled)
     for name in files:
-        match = re.fullmatch(r"([0-9a-f]{32})-([0-9a-f]{32})\.bin", name) if type(name) is str else None
+        match = re.fullmatch(r"(finance/)?([0-9a-f]{32})-([0-9a-f]{32})\.bin", name) if type(name) is str else None
         require(match is not None, "id")
-        identifier(match[1])
         identifier(match[2])
-        require(match[1] in record_set)
+        identifier(match[3])
+        require(match[2] in (modules.get("finance", []) if match[1] else records))
     require(files == sorted(set(files)))
 
 
 def bundle(obj):
     versioned(obj, "bundle")
-    members(obj, "schemaVersion kind entries manifest files")
+    members(obj, "schemaVersion kind entries manifest files", "entriesByModule")
     info = obj["manifest"]
     manifest(info)
-    available = set()
+    groups = obj.get("entriesByModule", {})
+    modules = info.get("modules", {})
+    require(type(groups) is dict and groups.keys() == modules.keys() and ("entriesByModule" not in obj or groups))
+    for label, rows in groups.items():
+        for row in array(rows):
+            versioned(row, label)
+            module_record(row)
+        require([r["id"] for r in rows] == modules[label])
+    available = {"finance/"+row["id"]+"-"+a["id"]+".bin" for row in groups.get("finance", []) for a in row["attachments"]}
     for entry in array(obj["entries"]):
         journal(entry)
         for attachment in entry["attachments"]:
@@ -363,6 +507,7 @@ def read(path):
         require("schemaVersion" in obj, "field")
         require(type(obj["schemaVersion"]) is int and obj["schemaVersion"] == 1, "version")
         handlers = {"manifest": manifest, "journal": journal, "bundle": bundle}
+        handlers.update(dict.fromkeys(EXPORT_MODULES, module_record))
         require(type(obj["kind"]) is str and obj["kind"] in handlers)
         handlers[obj["kind"]](obj)
         require(raw == canonical(obj))
@@ -378,11 +523,25 @@ def check_directory(path):
     require(manifest_path.is_file() and not manifest_path.is_symlink())
     info = read(manifest_path)
     manifest(info)
-    expected = {"manifest.json", *(did+".json" for did in info["records"]), *info["files"]}
+    expected = {"manifest.json", *(did+".json" for did in info["records"]), *(name for name in info["files"] if "/" not in name)}
+    modules = info.get("modules", {})
+    available = set()
+    for label, ids in modules.items():
+        directory = path / label
+        require(not directory.is_symlink() and directory.is_dir())
+        blobs = {name.split("/")[1] for name in info["files"] if name.startswith(label+"/")}
+        require({f.name for f in directory.iterdir()} == {key+".json" for key in ids} | blobs)
+        require(all(f.is_file() and not f.is_symlink() for f in directory.iterdir()))
+        for key in ids:
+            file = directory / (key+".json")
+            require(file.is_file() and not file.is_symlink())
+            row = read(file)
+            require(row["kind"] == label and row["id"] == key)
+            available.update(label+"/"+key+"-"+a["id"]+".bin" for a in row.get("attachments", []))
+    expected.update(modules)
     actual = list(path.iterdir())
     require({item.name for item in actual} == expected)
-    require(all(item.is_file() and not item.is_symlink() for item in actual))
-    available = set()
+    require(all(item.is_file() and not item.is_symlink() for item in actual if item.name not in modules))
     for did in info["records"]:
         record = read(path / (did + ".json"))
         journal(record)

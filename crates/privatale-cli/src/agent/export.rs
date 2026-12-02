@@ -22,7 +22,7 @@ use privatale_core::{
 };
 use std::{
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::PathBuf,
 };
 
@@ -37,6 +37,7 @@ struct Destination {
     file: fs::File,
     directory: Option<PathBuf>,
     created: Vec<PathBuf>,
+    groups: std::collections::BTreeMap<String, fs::File>,
 }
 impl Destination {
     fn new(fd: Option<OwnedFd>, single: bool) -> Result<Self> {
@@ -62,10 +63,16 @@ impl Destination {
             file,
             directory,
             created: Vec::new(),
+            groups: Default::default(),
         })
     }
     fn create(&mut self, name: &str) -> Result<fs::File> {
-        let path = self.directory.as_ref().ok_or("E_OUTPUT")?.join(name);
+        let path = if let Some((label, name)) = name.split_once('/') {
+            let group = self.groups.get(label).ok_or("E_OUTPUT")?;
+            PathBuf::from(format!("/proc/self/fd/{}", group.as_raw_fd())).join(name)
+        } else {
+            self.directory.as_ref().ok_or("E_OUTPUT")?.join(name)
+        };
         let f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -77,12 +84,38 @@ impl Destination {
     }
 }
 impl Directory for Destination {
+    fn module_directory(&mut self, label: &str) -> io::Result<()> {
+        let path = self
+            .directory
+            .as_ref()
+            .ok_or_else(|| io::Error::other("E_OUTPUT"))?
+            .join(label);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let group = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path);
+        match group {
+            Ok(group) => {
+                self.groups.insert(label.to_owned(), group);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_dir(path);
+                Err(err)
+            }
+        }
+    }
+
     fn file(
         &mut self,
         name: &str,
         write: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<()> {
         if name == "manifest.json" {
+            for group in self.groups.values() {
+                group.sync_all()?;
+            }
             self.file.sync_all()?;
         }
         let mut f = self.create(name).map_err(io::Error::other)?;
@@ -100,14 +133,40 @@ pub(super) fn write(
     let options: Options = serde_json::from_str(&r.body).safe("E_PROTOCOL")?;
     options.filters.validate().safe("E_USAGE")?;
     let mut dest = Destination::new(fd, options.single_file)?;
-    let catalog = tags::local_catalog(p, c, a)?;
+    let catalog =
+        if options.filters.module.as_deref() == Some("contacts") && options.filters.tag.is_none() {
+            None
+        } else {
+            tags::local_catalog(p, c, a)?
+        };
+    let mut modules = Vec::new();
+    for label in privatale_core::export_json::modules::LABELS {
+        if options
+            .filters
+            .module
+            .as_deref()
+            .is_some_and(|m| m != label)
+        {
+            continue;
+        }
+        let store = match module_stream(c, a, label)
+            .and_then(|stream| readonly_module(p, c, a, label, stream))
+        {
+            Ok(store) if store.sync_selected().safe("E_STORE")? => Some(store),
+            Ok(_) | Err("E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => None,
+            Err("E_NOT_FOUND") => continue,
+            Err(e) => return Err(e),
+        };
+        modules.push((label, store));
+    }
     let result = produce(
         &a.store,
         catalog.as_ref(),
         MediaInput {
+            modules: &modules,
             root: &p.root(),
             owner: c.owner,
-            connect: || media_client(p, c, &a.keys, &a.store, false),
+            connect: |store: &SyncStore, module| media_client(p, c, &a.keys, store, module),
         },
         &options,
         &mut dest,
@@ -136,18 +195,52 @@ pub(super) fn write(
         for path in dest.created.iter().rev() {
             let _ = fs::remove_file(path);
         }
+        if let Some(root) = &dest.directory {
+            for label in dest.groups.keys() {
+                let _ = fs::remove_dir(root.join(label));
+            }
+        }
     }
     result.map(|_| Reply::success("saved".into()))
 }
 struct MediaInput<'a, F> {
+    modules: &'a [(&'a str, Option<SyncStore>)],
     root: &'a std::path::Path,
     owner: [u8; 16],
     connect: F,
 }
+fn visit_records(
+    store: &SyncStore,
+    mut visit: impl FnMut(&Entry, u64) -> Result<()>,
+) -> Result<()> {
+    let mut after = None;
+    loop {
+        let ids = store.document_page(after).safe("E_STORE")?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for id in ids {
+            after = Some(id);
+            if store.is_retired(id).safe("E_STORE")? {
+                continue;
+            }
+            let saved = store.load(id).safe("E_STORE")?.ok_or("E_DOCUMENT")?;
+            visit(&saved.entry, saved.revision)?;
+        }
+    }
+}
+
+fn document_error(error: privatale_core::export_json::Error) -> &'static str {
+    match error {
+        privatale_core::export_json::Error::UnresolvedTag => "E_EXPORT_UNRESOLVED_TAG",
+        _ => "E_DOCUMENT",
+    }
+}
+
 fn produce(
     store: &SyncStore,
     catalog: Option<&privatale_core::documents::tags::Catalog>,
-    source: MediaInput<'_, impl Fn() -> Result<MediaClient>>,
+    source: MediaInput<'_, impl Fn(&SyncStore, bool) -> Result<MediaClient>>,
     opt: &Options,
     dest: &mut Destination,
     mut state: impl FnMut(
@@ -161,69 +254,126 @@ fn produce(
     };
     let mut writer =
         JournalWriter::new(output, opt.attachments, &opt.filters, catalog).safe("E_OUTPUT")?;
-    let mut after = None;
-    loop {
-        let ids = store.document_page(after).safe("E_STORE")?;
-        if ids.is_empty() {
-            break;
-        }
-        for id in ids {
-            after = Some(id);
-            if store.is_retired(id).safe("E_STORE")? {
-                continue;
-            }
-            let saved = store.load(id).safe("E_STORE")?.ok_or("E_DOCUMENT")?;
-            writer
-                .entry(&saved.entry, saved.revision, &mut state)
-                .map_err(|e| {
-                    if e.get_ref()
-                        .and_then(|e| e.downcast_ref::<privatale_core::export_json::Error>())
-                        == Some(&privatale_core::export_json::Error::UnresolvedTag)
-                    {
-                        "E_EXPORT_UNRESOLVED_TAG"
-                    } else if e.kind() == io::ErrorKind::InvalidData {
-                        "E_DOCUMENT"
-                    } else {
-                        "E_OUTPUT"
-                    }
-                })?;
-        }
+    let journal = opt.filters.module.as_deref().is_none_or(|m| m == JOURNAL);
+    let enabled = journal && (store.is_local() || store.sync_selected().safe("E_STORE")?);
+    if journal && !enabled {
+        writer.disable_journal().safe("E_DOCUMENT")?;
     }
-    let mut media = None;
-    let mut client = None;
+    if enabled {
+        visit_records(store, |entry, revision| {
+            writer.entry(entry, revision, &mut state).map_err(|e| {
+                if let Some(err) = e
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<privatale_core::export_json::Error>())
+                {
+                    document_error(*err)
+                } else if e.kind() == io::ErrorKind::InvalidData {
+                    "E_DOCUMENT"
+                } else {
+                    "E_OUTPUT"
+                }
+            })
+        })?;
+    }
+    let mut clients = std::collections::BTreeMap::new();
     let mut failure = None;
-    let result = writer.finish(|name, out| {
-        let result = (|| -> Result<()> {
-            if media.is_none() {
-                media = Some(crate::media::Media::open(source.root)?);
+    let result = writer.finish_with_modules(
+        |name, out| {
+            let result = (|| -> Result<()> {
+                let (label, name) = name.split_once('/').unwrap_or((JOURNAL, name));
+                let (store, root) = if label == JOURNAL {
+                    (store, source.root.to_owned())
+                } else {
+                    let selected = source
+                        .modules
+                        .iter()
+                        .find(|(module, _)| *module == label)
+                        .and_then(|(_, store)| store.as_ref())
+                        .ok_or("E_DOCUMENT")?;
+                    (selected, source.root.join("modules").join(label))
+                };
+                let media = crate::media::Media::open(&root)?;
+                let client = clients.entry(label.to_owned()).or_insert(None);
+                let (id, aid) = name
+                    .strip_suffix(".bin")
+                    .and_then(|n| n.split_once('-'))
+                    .ok_or("E_DOCUMENT")?;
+                let id = crate::id(id)?;
+                let m = store
+                    .load(id)
+                    .safe("E_STORE")?
+                    .ok_or("E_DOCUMENT")?
+                    .entry
+                    .attachment(crate::id(aid)?)
+                    .safe("E_DOCUMENT")?
+                    .ok_or("E_DOCUMENT")?;
+                if !media.has(id, m.blob_id) && client.is_none() {
+                    *client = Some((source.connect)(store, label != JOURNAL)?);
+                }
+                media
+                    .export(source.owner, id, &m, client.as_mut(), out)
+                    .map_err(fetch_error)
+            })();
+            result.map_err(|e| {
+                failure = Some(e);
+                io::Error::other(e)
+            })
+        },
+        |writer| {
+            for (label, module) in source.modules {
+                let Some(module) = module else {
+                    writer.disabled(label)?;
+                    continue;
+                };
+                writer.group(label, |emit| {
+                    visit_records(module, |entry, revision| {
+                        if !opt
+                            .filters
+                            .matches_module(label, entry, catalog)
+                            .map_err(document_error)?
+                        {
+                            return Ok(());
+                        }
+                        let record = if entry.privacy().safe("E_DOCUMENT")?.encrypted_only {
+                            None
+                        } else {
+                            Some(
+                                privatale_core::export_json::modules::ModuleRecord::from_entry(
+                                    label,
+                                    entry,
+                                    revision,
+                                    catalog,
+                                    |id| {
+                                        module
+                                            .reference_state(id)
+                                            .map_err(|_| privatale_core::export_json::Error::Value)
+                                    },
+                                )
+                                .map_err(document_error)?,
+                            )
+                        };
+                        emit(record).map_err(|e| {
+                            if e.kind() == io::ErrorKind::InvalidData {
+                                "E_DOCUMENT"
+                            } else {
+                                "E_OUTPUT"
+                            }
+                        })
+                    })
+                    .map_err(io::Error::other)
+                })?;
             }
-            let media = media.as_ref().ok_or("E_MEDIA")?;
-            let (id, aid) = name
-                .strip_suffix(".bin")
-                .and_then(|n| n.split_once('-'))
-                .ok_or("E_DOCUMENT")?;
-            let id = crate::id(id)?;
-            let m = store
-                .load(id)
-                .safe("E_STORE")?
-                .ok_or("E_DOCUMENT")?
-                .entry
-                .attachment(crate::id(aid)?)
-                .safe("E_DOCUMENT")?
-                .ok_or("E_DOCUMENT")?;
-            if !media.has(id, m.blob_id) && client.is_none() {
-                client = Some((source.connect)()?);
-            }
-            media
-                .export(source.owner, id, &m, client.as_mut(), out)
-                .map_err(fetch_error)
-        })();
-        result.map_err(|e| {
-            failure = Some(e);
-            io::Error::other(e)
+            Ok(())
+        },
+    );
+    result.map_err(|error| {
+        failure.unwrap_or(match error.to_string().as_str() {
+            "E_EXPORT_UNRESOLVED_TAG" => "E_EXPORT_UNRESOLVED_TAG",
+            "E_STORE" => "E_STORE",
+            "E_DOCUMENT" => "E_DOCUMENT",
+            _ => "E_OUTPUT",
         })
-    });
-    result.map_err(|_| failure.unwrap_or("E_OUTPUT"))?;
+    })?;
     dest.file.sync_all().safe("E_OUTPUT")
 }
 
@@ -430,9 +580,10 @@ mod tests {
             &store,
             None,
             MediaInput {
+                modules: &[],
                 root: &root,
                 owner,
-                connect: || Err("E_MEDIA_MISSING"),
+                connect: |_: &SyncStore, _| Err("E_MEDIA_MISSING"),
             },
             &opt,
             &mut target,
@@ -458,6 +609,7 @@ mod tests {
             file: bundle_file,
             directory: None,
             created: vec![],
+            groups: Default::default(),
         };
         let opt = Options {
             single_file: true,
@@ -467,9 +619,10 @@ mod tests {
             &store,
             None,
             MediaInput {
+                modules: &[],
                 root: &root,
                 owner,
-                connect: || Err("E_MEDIA_MISSING"),
+                connect: |_: &SyncStore, _| Err("E_MEDIA_MISSING"),
             },
             &opt,
             &mut dest,
@@ -545,9 +698,10 @@ mod tests {
             &store,
             None,
             MediaInput {
+                modules: &[],
                 root: &root,
                 owner,
-                connect: || Err("E_MEDIA_MISSING"),
+                connect: |_: &SyncStore, _| Err("E_MEDIA_MISSING"),
             },
             &opt,
             &mut dest,

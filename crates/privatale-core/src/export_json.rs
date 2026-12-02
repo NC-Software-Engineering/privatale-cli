@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Canonical journal interchange. All IDs are complete, independent of CLI display settings.
+pub mod modules;
 pub mod writer;
 use crate::{
     documents::{self, DocumentId, Entry, front_matter, tags::Catalog},
@@ -120,6 +121,10 @@ pub struct Manifest {
     pub files: Vec<String>,
     pub omitted_encrypted_only: u64,
     pub omitted_sensitive: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modules: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_modules: Vec<String>,
 }
 impl Default for Manifest {
     fn default() -> Self {
@@ -130,6 +135,8 @@ impl Default for Manifest {
             files: Vec::new(),
             omitted_encrypted_only: 0,
             omitted_sensitive: 0,
+            modules: BTreeMap::new(),
+            disabled_modules: Vec::new(),
         }
     }
 }
@@ -139,6 +146,9 @@ pub struct Bundle {
     pub schema_version: u32,
     pub kind: String,
     pub entries: Vec<Record>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(rename = "entriesByModule")]
+    pub groups: BTreeMap<String, Vec<modules::ModuleRecord>>,
     pub files: BTreeMap<String, String>,
     pub manifest: Manifest,
 }
@@ -180,6 +190,88 @@ fn val<T>(r: Result<T, documents::Error>) -> Result<T, Error> {
     r.map_err(|_| Error::Value)
 }
 
+fn entry_tags(entry: &Entry, catalog: Option<&Catalog>) -> Result<Vec<Tag>, Error> {
+    let mut tag_ops = BTreeMap::new();
+    for (id, op) in val(entry.tag_references())? {
+        let canonical = catalog.and_then(|c| c.resolve(id)).unwrap_or(id);
+        let best = tag_ops.entry(canonical).or_insert(op.clone());
+        if op > *best {
+            *best = op;
+        }
+    }
+    for (name, active) in val(entry.tags())? {
+        let Some((catalog, id)) = catalog.and_then(|cat| {
+            cat.named(&documents::tags::name_key(&name).ok()?)
+                .map(|id| (cat, id))
+        }) else {
+            if active {
+                return Err(Error::UnresolvedTag);
+            }
+            continue;
+        };
+        let present = val(documents::tags::Filter::new(&name, Some(catalog)).matches(entry))?;
+        tag_ops.insert(id, (String::new(), present));
+    }
+    let mut tags = Vec::new();
+    for (id, (_, present)) in tag_ops {
+        if present {
+            let name = catalog
+                .and_then(|c| c.tags.get(&id))
+                .map(|t| t.name.clone());
+            let aliases = catalog
+                .into_iter()
+                .flat_map(|c| {
+                    c.tags
+                        .iter()
+                        .filter(move |(k, _)| **k != id && c.resolve(**k) == Some(id))
+                        .map(|(_, t)| t.name.clone())
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            tags.push(Tag {
+                reference: addr(TAGS, id)?,
+                name,
+                aliases,
+            });
+        }
+    }
+    Ok(tags)
+}
+fn validate_tags(tags: &[Tag]) -> Result<(), Error> {
+    let mut seen = BTreeSet::new();
+    for t in tags {
+        address(&t.reference, Some(TAGS))?;
+        if !seen.insert(&t.reference) || !sorted(&t.aliases) {
+            return Err(Error::Value);
+        }
+    }
+    Ok(())
+}
+fn entry_attachments(entry: &Entry) -> Result<Vec<Attachment>, Error> {
+    Ok(val(entry.attachments())?
+        .into_values()
+        .filter(|a| !a.deleted)
+        .map(|a| Attachment {
+            id: full(a.id),
+            file_name: a.file_name,
+        })
+        .collect())
+}
+fn validate_attachments(attachments: &[Attachment]) -> Result<(), Error> {
+    let mut seen = BTreeSet::new();
+    for a in attachments {
+        id(&a.id)?;
+        if !seen.insert(&a.id)
+            || a.file_name
+                .as_deref()
+                .is_some_and(|s| documents::attachment_file_name(s).as_deref() != Some(s))
+        {
+            return Err(Error::Value);
+        }
+    }
+    Ok(())
+}
 impl Record {
     pub fn from_entry(
         entry: &Entry,
@@ -191,51 +283,7 @@ impl Record {
         let source = val(entry.import_origin())?;
         let copy = val(entry.copy_origin())?;
         let date = val(entry.entry_date())?;
-        let mut tag_ops = BTreeMap::new();
-        for (id, op) in val(entry.tag_references())? {
-            let canonical = catalog.and_then(|c| c.resolve(id)).unwrap_or(id);
-            let best = tag_ops.entry(canonical).or_insert(op.clone());
-            if op > *best {
-                *best = op;
-            }
-        }
-        for (name, active) in val(entry.tags())? {
-            let Some((catalog, id)) = catalog.and_then(|cat| {
-                cat.named(&documents::tags::name_key(&name).ok()?)
-                    .map(|id| (cat, id))
-            }) else {
-                if active {
-                    return Err(Error::UnresolvedTag);
-                }
-                continue;
-            };
-            let present = val(documents::tags::Filter::new(&name, Some(catalog)).matches(entry))?;
-            tag_ops.insert(id, (String::new(), present));
-        }
-        let mut tags = Vec::new();
-        for (id, (_, present)) in tag_ops {
-            if present {
-                let name = catalog
-                    .and_then(|c| c.tags.get(&id))
-                    .map(|t| t.name.clone());
-                let aliases = catalog
-                    .into_iter()
-                    .flat_map(|c| {
-                        c.tags
-                            .iter()
-                            .filter(move |(k, _)| **k != id && c.resolve(**k) == Some(id))
-                            .map(|(_, t)| t.name.clone())
-                    })
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                tags.push(Tag {
-                    reference: addr(TAGS, id)?,
-                    name,
-                    aliases,
-                });
-            }
-        }
+        let tags = entry_tags(entry, catalog)?;
         let markdown = entry.markdown();
         let internal_links = documents::links::targets(&markdown)
             .into_iter()
@@ -267,14 +315,7 @@ impl Record {
             source_id: source.map(|o| o.source_id),
             tags,
             internal_links,
-            attachments: val(entry.attachments())?
-                .into_values()
-                .filter(|a| !a.deleted)
-                .map(|a| Attachment {
-                    id: full(a.id),
-                    file_name: a.file_name,
-                })
-                .collect(),
+            attachments: entry_attachments(entry)?,
             meta: val(entry.metadata_fields())?
                 .into_iter()
                 .map(|(k, v)| {
@@ -317,14 +358,8 @@ impl Record {
         {
             return Err(Error::Value);
         }
+        validate_tags(&self.tags)?;
         let mut seen = BTreeSet::new();
-        for t in &self.tags {
-            address(&t.reference, Some(TAGS))?;
-            if !seen.insert(&t.reference) || !sorted(&t.aliases) {
-                return Err(Error::Value);
-            }
-        }
-        seen.clear();
         for l in &self.internal_links {
             address(&l.reference, None)?;
             if !seen.insert(&l.reference)
@@ -344,16 +379,7 @@ impl Record {
         {
             return Err(Error::Value);
         }
-        for a in &self.attachments {
-            id(&a.id)?;
-            if !seen.insert(&a.id)
-                || a.file_name
-                    .as_deref()
-                    .is_some_and(|s| documents::attachment_file_name(s).as_deref() != Some(s))
-            {
-                return Err(Error::Value);
-            }
-        }
+        validate_attachments(&self.attachments)?;
         for v in self.meta.values() {
             front_matter::Value::new(&v.kind, &v.value).map_err(|_| Error::Value)?;
         }
@@ -366,21 +392,44 @@ impl Manifest {
         if !sorted(&self.records) || !sorted(&self.files) {
             return Err(Error::Value);
         }
+        if !sorted(&self.disabled_modules) {
+            return Err(Error::Value);
+        }
+        if self
+            .disabled_modules
+            .iter()
+            .any(|label| label != JOURNAL && !modules::LABELS.contains(&label.as_str()))
+            || (!self.records.is_empty() && self.disabled_modules.iter().any(|m| m == JOURNAL))
+        {
+            return Err(Error::Value);
+        }
+        for (label, ids) in &self.modules {
+            if !modules::LABELS.contains(&label.as_str()) {
+                return Err(Error::Value);
+            }
+            if self.disabled_modules.contains(label) || !sorted(ids) {
+                return Err(Error::Value);
+            }
+            for item in ids {
+                id(item)?;
+            }
+        }
         for s in &self.records {
             id(s)?;
         }
         for s in &self.files {
-            let (doc, attachment) = s
+            let (records, name) = match s.split_once('/') {
+                None => (&self.records, s.as_str()),
+                Some(("finance", name)) => (self.modules.get("finance").ok_or(Error::Value)?, name),
+                _ => return Err(Error::Id),
+            };
+            let (doc, attachment) = name
                 .strip_suffix(".bin")
                 .and_then(|v| v.split_once('-'))
                 .ok_or(Error::Id)?;
             id(doc)?;
             id(attachment)?;
-            if self
-                .records
-                .binary_search_by(|s| s.as_str().cmp(doc))
-                .is_err()
-            {
+            if records.binary_search_by(|s| s.as_str().cmp(doc)).is_err() {
                 return Err(Error::Value);
             }
         }
@@ -389,6 +438,7 @@ impl Manifest {
 }
 
 pub enum Export {
+    Module(Box<modules::ModuleRecord>),
     Record(Box<Record>),
     Manifest(Manifest),
     Bundle(Bundle),
@@ -410,11 +460,52 @@ fn check_id_types(v: &serde_json::Value) -> Result<(), Error> {
             Err(Error::Id)
         }
     };
+    let kind = v["kind"].as_str();
+    if matches!(kind, Some("tags" | "finance" | "contacts"))
+        && let Some(value) = v.get("id")
+    {
+        check(value)?;
+    }
+    if v["kind"] == "tags" {
+        for field in ["aliasOf", "parent"] {
+            if let Some(value) = v.get(field) {
+                check(value)?;
+            }
+        }
+    }
+    if v["kind"] == "finance" {
+        if let Some(heads) = v["heads"].as_array() {
+            for head in heads {
+                check(head)?;
+            }
+        }
+        if let Some(value) = v.get("agreedVersion") {
+            check(value)?;
+        }
+        for field in ["debit", "credit"] {
+            if let Some(value) = v["header"].get(field)
+                && !value.is_null()
+            {
+                check(value)?;
+            }
+        }
+        if let Some(versions) = v["versions"].as_object() {
+            for version in versions.values() {
+                if let Some(parents) = version["parents"].as_array() {
+                    for parent in parents {
+                        check(parent)?;
+                    }
+                }
+            }
+        }
+    }
     match v.get("kind").and_then(|k| k.as_str()) {
-        Some("journal") => {
-            for field in ["id", "createdBy", "parent", "copyOf"] {
-                if let Some(value) = v.get(field) {
-                    check(value)?;
+        Some("journal" | "finance") => {
+            if kind == Some("journal") {
+                for field in ["id", "createdBy", "parent", "copyOf"] {
+                    if let Some(value) = v.get(field) {
+                        check(value)?;
+                    }
                 }
             }
             for (list, field) in [
@@ -430,6 +521,13 @@ fn check_id_types(v: &serde_json::Value) -> Result<(), Error> {
             }
         }
         Some("manifest") => {
+            if let Some(modules) = v["modules"].as_object() {
+                for ids in modules.values().filter_map(|v| v.as_array()) {
+                    for id in ids {
+                        check(id)?;
+                    }
+                }
+            }
             for field in ["records", "files"] {
                 if let Some(items) = v[field].as_array() {
                     for item in items {
@@ -448,6 +546,11 @@ impl Export {
         check_version(&v)?;
         check_id_types(&v)?;
         match v.get("kind").and_then(|v| v.as_str()) {
+            Some("contacts" | "finance" | "tags") => {
+                let record: modules::ModuleRecord = read(v)?;
+                record.validate()?;
+                Ok(Self::Module(Box::new(record)))
+            }
             Some("journal") => {
                 let r: Record = read(v)?;
                 r.validate()?;
@@ -468,12 +571,38 @@ impl Export {
                         check_id_types(entry)?;
                     }
                 }
+                if let Some(groups) = v["entriesByModule"].as_object() {
+                    for rows in groups.values().filter_map(|g| g.as_array()) {
+                        for row in rows {
+                            check_version(row)?;
+                            check_id_types(row)?;
+                        }
+                    }
+                }
                 let b: Bundle = read(v)?;
                 b.manifest.validate()?;
                 if !b.entries.iter().map(|r| &r.id).eq(&b.manifest.records)
                     || !b.files.keys().eq(&b.manifest.files)
                 {
                     return Err(Error::Value);
+                }
+                if !b.groups.keys().eq(b.manifest.modules.keys()) {
+                    return Err(Error::Value);
+                }
+                for (module, rows) in &b.groups {
+                    if !rows
+                        .iter()
+                        .map(|r| r.id())
+                        .eq(b.manifest.modules[module].iter().map(String::as_str))
+                    {
+                        return Err(Error::Value);
+                    }
+                    for row in rows {
+                        if row.label() != module {
+                            return Err(Error::Value);
+                        }
+                        row.validate()?;
+                    }
                 }
                 for r in &b.entries {
                     r.validate()?;
@@ -486,15 +615,25 @@ impl Export {
                     {
                         return Err(Error::Value);
                     }
-                    let (doc, aid) = file
+                    let (label, name) = file.split_once('/').unwrap_or((JOURNAL, file));
+                    let (doc, aid) = name
                         .trim_end_matches(".bin")
                         .split_once('-')
                         .ok_or(Error::Id)?;
-                    let index = b
-                        .entries
-                        .binary_search_by(|r| r.id.as_str().cmp(doc))
-                        .map_err(|_| Error::Value)?;
-                    if !b.entries[index].attachments.iter().any(|a| a.id == aid) {
+                    let attachments = if label == JOURNAL {
+                        let index = b
+                            .entries
+                            .binary_search_by(|r| r.id.as_str().cmp(doc))
+                            .map_err(|_| Error::Value)?;
+                        &b.entries[index].attachments[..]
+                    } else {
+                        let rows = b.groups.get(label).ok_or(Error::Value)?;
+                        let index = rows
+                            .binary_search_by(|r| r.id().cmp(doc))
+                            .map_err(|_| Error::Value)?;
+                        rows[index].attachments()
+                    };
+                    if !attachments.iter().any(|a| a.id == aid) {
                         return Err(Error::Value);
                     }
                 }
@@ -505,6 +644,7 @@ impl Export {
     }
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         match self {
+            Self::Module(record) => canonical(record),
             Self::Record(r) => canonical(r),
             Self::Manifest(m) => canonical(m),
             Self::Bundle(b) => canonical(b),
