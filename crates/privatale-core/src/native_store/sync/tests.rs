@@ -5145,3 +5145,44 @@ fn imported_metadata_converges_and_survives_backup_restore() {
         .unwrap();
     assert_eq!(lookup(&store, "one"), OriginMatches::Existing([7; 16]));
 }
+
+#[test]
+fn versioned_search_recovers_from_partial_build_and_missing_table() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    let e = doc(&store);
+    store.local_commit(&e, None, &A, 1).unwrap();
+    let version = schema_version(&store.store.db, "main").unwrap();
+    // Search-id schema from 0ff32c3, before the date bounds were added.
+    store.store.db.execute_batch("CREATE TABLE journal_search_ids(search_id INTEGER PRIMARY KEY,id BLOB NOT NULL UNIQUE);
+        CREATE VIRTUAL TABLE journal_fts USING fts5(body);").unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+    for damage in [
+        "UPDATE derived_versions SET version=0",
+        "DROP TABLE journal_fts",
+        "UPDATE derived_versions SET ready=0; DELETE FROM journal_fts; DELETE FROM journal_search_ids",
+    ] {
+        store.store.db.execute_batch(damage).unwrap();
+        drop(store);
+        store = f.open();
+        assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+        assert_eq!(schema_version(&store.store.db, "main").unwrap(), version);
+        assert_eq!(
+            store
+                .store
+                .db
+                .query_row(
+                    "SELECT ready FROM derived_versions WHERE name='journal-search'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+    }
+    let dest = Fixture::new();
+    let mut restored = dest.create();
+    round_trip_journal_backup(&mut store, &mut restored, 1);
+    assert!(!has_table(&restored.store.db, "main", "journal_fts").unwrap());
+    assert_eq!(restored.search_journal("SECRET").unwrap(), [ID]);
+}

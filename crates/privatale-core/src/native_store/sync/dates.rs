@@ -19,12 +19,24 @@ use super::*;
 pub use crate::documents::dates::JournalDateKey;
 use crate::documents::dates::order_key;
 
-fn project_origin(db: &Connection, entry: &Entry) -> Result<(), Error> {
+const ORIGINS: Projection = Projection {
+    name:"journal-origins",version:1,objects:&["journal_origins","journal_origins_lookup","invalidate_origin"],
+    create_sql:"CREATE TABLE journal_origins(id BLOB PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                instance TEXT, source TEXT) WITHOUT ROWID;
+                CREATE INDEX journal_origins_lookup ON journal_origins(instance,source) WHERE instance IS NOT NULL;
+                CREATE TRIGGER invalidate_origin AFTER UPDATE ON documents BEGIN DELETE FROM journal_origins WHERE id=old.id; END;",
+    drop_sql:"DROP TRIGGER IF EXISTS invalidate_origin; DROP TABLE IF EXISTS journal_origins;",
+    pending_sql:"SELECT id FROM documents WHERE id NOT IN (SELECT doc FROM sync_retired) AND id NOT IN (SELECT id FROM journal_origins) ORDER BY id LIMIT 64",
+    populate:project_origin,
+};
+
+fn project_origin(store: &SyncStore, db: &Connection, id: DocumentId) -> Result<(), Error> {
+    let entry = store.load(id)?.ok_or(Error::InvalidDocument)?.entry;
     let origin = entry.import_origin().map_err(|_| Error::InvalidDocument)?;
     db.execute(
         "INSERT INTO journal_origins(id,instance,source) VALUES(?1,?2,?3)",
         params![
-            entry.id().as_slice(),
+            id.as_slice(),
             origin.as_ref().map(|o| &o.source_instance),
             origin.as_ref().map(|o| &o.source_id)
         ],
@@ -46,26 +58,7 @@ impl SyncStore {
         source_instance: &str,
         source_id: &str,
     ) -> Result<OriginMatches, Error> {
-        let tx = self
-            .store
-            .db
-            .unchecked_transaction()
-            .map_err(|_| Error::Database)?;
-        fence(&tx, self.store.owner, self.store.replica)?;
-        if !has_table(&tx, "main", "journal_origins")? {
-            tx.execute_batch("CREATE TABLE journal_origins(id BLOB PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
-                instance TEXT, source TEXT) WITHOUT ROWID;
-                CREATE INDEX journal_origins_lookup ON journal_origins(instance,source) WHERE instance IS NOT NULL;
-                CREATE TRIGGER invalidate_origin AFTER UPDATE ON documents BEGIN
-                    DELETE FROM journal_origins WHERE id=old.id; END;").map_err(|_| Error::Database)?;
-        }
-        visit_query(
-            &tx,
-            self.store.replica,
-            self.store.budget,
-            "SELECT id,epoch,snapshot FROM documents WHERE id NOT IN (SELECT doc FROM sync_retired) AND id NOT IN (SELECT id FROM journal_origins) ORDER BY id",
-            project_origin,
-        )?;
+        let tx = self.projection(&ORIGINS)?;
         let ids = tx.prepare("SELECT id FROM journal_origins WHERE instance=?1 AND source=?2 AND id NOT IN (SELECT doc FROM sync_retired) ORDER BY id")
             .map_err(|_| Error::Database)?.query_map(params![source_instance, source_id], |r| r.get(0))
             .map_err(|_| Error::Database)?.collect::<Result<Vec<DocumentId>,_>>().map_err(|_| Error::Database)?;
@@ -211,23 +204,9 @@ fn visit_entries(
     budget: Budget,
     project: fn(&Connection, &Entry) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    visit_query(
-        db,
-        replica,
-        budget,
-        "SELECT id,epoch,snapshot FROM documents ORDER BY id",
-        project,
-    )
-}
-
-fn visit_query(
-    db: &Connection,
-    replica: Replica,
-    budget: Budget,
-    query: &str,
-    project: fn(&Connection, &Entry) -> Result<(), Error>,
-) -> Result<(), Error> {
-    let mut statement = db.prepare(query).map_err(|_| Error::Database)?;
+    let mut statement = db
+        .prepare("SELECT id,epoch,snapshot FROM documents ORDER BY id")
+        .map_err(|_| Error::Database)?;
     let mut rows = statement.query([]).map_err(|_| Error::Database)?;
     while let Some(row) = rows.next().map_err(|_| Error::Database)? {
         let packet = Packet {

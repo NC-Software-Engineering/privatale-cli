@@ -26,6 +26,8 @@ pub(super) use dates::project_date;
 pub use dates::{JournalDateKey, OriginMatches};
 mod entry;
 mod history;
+mod projection;
+use projection::{Projection, SEARCH};
 mod keys;
 mod release;
 mod review;

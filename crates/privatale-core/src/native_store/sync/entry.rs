@@ -957,32 +957,12 @@ pub(super) fn accept_review_epoch(
     set_base(tx, start)
 }
 
-/// Early mappings used an implicit rowid that VACUUM could renumber. Drop an
-/// unsafe projection before a privacy transition can fire its old triggers.
 pub(super) fn discard_legacy_search_projection(db: &Connection) -> Result<(), Error> {
-    if !has_table(db, "main", "journal_search_ids")? {
-        return Ok(());
-    }
-    let stable: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal_search_ids') WHERE name='search_id' AND pk=1)",
-        [], |row| row.get(0),
-    ).map_err(|_|Error::Database)?;
-    let bounded: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal_search_ids') WHERE name='first_day')",[], |r|r.get(0)).map_err(|_|Error::Database)?;
-    let protected = has_table(db, "main", "journal_fts_config")?
-        && db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM journal_fts_config WHERE k='secure-delete' AND v=1)",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
+    if (has_table(db, "main", "journal_search_ids")? || has_table(db, "main", "journal_fts")?)
+        && !SEARCH.matches(db)?
+    {
+        db.execute_batch(SEARCH.drop_sql)
             .map_err(|_| Error::Database)?;
-    if !stable || !protected || !bounded {
-        db.execute_batch(
-            "DROP TRIGGER IF EXISTS invalidate_search_update;
-             DROP TRIGGER IF EXISTS invalidate_search_delete;
-             DROP TABLE IF EXISTS journal_fts; DROP TABLE journal_search_ids;",
-        )
-        .map_err(|_| Error::Database)?;
     }
     Ok(())
 }
@@ -1022,76 +1002,7 @@ impl SyncStore {
         catalog: Option<&crate::documents::tags::Catalog>,
     ) -> Result<Vec<DocumentId>, Error> {
         use crate::documents::{query::Predicate, tags::Filter};
-        let tx = self
-            .store
-            .db
-            .unchecked_transaction()
-            .map_err(|_| Error::Database)?;
-        fence(&tx, self.store.owner, self.store.replica)?;
-        discard_legacy_search_projection(&tx)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS journal_search_ids(search_id INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE, first_day TEXT, last_day TEXT);
-            CREATE VIRTUAL TABLE IF NOT EXISTS journal_fts USING fts5(body);
-            CREATE TRIGGER IF NOT EXISTS invalidate_search_update AFTER UPDATE ON documents BEGIN
-                DELETE FROM journal_fts WHERE rowid=(SELECT rowid FROM journal_search_ids WHERE id=old.id);
-                DELETE FROM journal_search_ids WHERE id=old.id;
-            END;
-            CREATE TRIGGER IF NOT EXISTS invalidate_search_delete AFTER DELETE ON documents BEGIN
-                DELETE FROM journal_fts WHERE rowid=(SELECT rowid FROM journal_search_ids WHERE id=old.id);
-                DELETE FROM journal_search_ids WHERE id=old.id;
-            END;").map_err(|_|Error::Database)?;
-        tx.execute(
-            "INSERT INTO journal_fts(journal_fts,rank) VALUES('secure-delete',1)",
-            [],
-        )
-        .map_err(|_| Error::Database)?;
-        loop {
-            let mut query=tx.prepare("SELECT id FROM documents WHERE id NOT IN (SELECT id FROM journal_search_ids) LIMIT 64").map_err(|_|Error::Database)?;
-            let ids = query
-                .query_map([], |r| r.get::<_, DocumentId>(0))
-                .map_err(|_| Error::Database)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| Error::Database)?;
-            if ids.is_empty() {
-                break;
-            }
-            for id in ids {
-                tx.execute(
-                    "INSERT INTO journal_search_ids(id) VALUES(?1)",
-                    [id.as_slice()],
-                )
-                .map_err(|_| Error::Database)?;
-                let rowid = tx.last_insert_rowid();
-                if let Some(saved) = self.load(id)?
-                    && saved.entry.kind().map_err(|_| Error::InvalidDocument)? == "entry"
-                    && !saved
-                        .entry
-                        .is_deleted()
-                        .map_err(|_| Error::InvalidDocument)?
-                    && !saved
-                        .entry
-                        .privacy()
-                        .map_err(|_| Error::InvalidDocument)?
-                        .encrypted_only
-                {
-                    let date = saved
-                        .entry
-                        .entry_date()
-                        .map_err(|_| Error::InvalidDocument)?;
-                    let (first, last, _, _) = crate::documents::dates::order_key(&date, 0, id)
-                        .map_err(|_| Error::InvalidDocument)?;
-                    tx.execute(
-                        "UPDATE journal_search_ids SET first_day=?1,last_day=?2 WHERE search_id=?3",
-                        params![first, last, rowid],
-                    )
-                    .map_err(|_| Error::Database)?;
-                    tx.execute(
-                        "INSERT INTO journal_fts(rowid,body) VALUES(?1,?2)",
-                        params![rowid, saved.entry.markdown()],
-                    )
-                    .map_err(|_| Error::Database)?;
-                }
-            }
-        }
+        let tx = self.projection(&SEARCH)?;
         let mut sql = String::from("SELECT id FROM journal_search_ids WHERE first_day IS NOT NULL");
         let mut params = Vec::<String>::new();
         let mut positive = Vec::new();
