@@ -131,3 +131,78 @@ pub fn backlinks_across<'a>(
     result.sort_by_key(|(source, _)| *source);
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        documents::{Budget, Entry},
+        native_store::Store,
+    };
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    #[test]
+    fn plaintext_backlink_projection_contains_only_identifiers() {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let base = std::env::temp_dir().join(format!(
+            "privatale-link-index-{:x}",
+            u128::from_be_bytes(nonce)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Temp(base.clone());
+        let budget = Budget {
+            encoded_bytes: 1_000_000,
+            text_bytes: 100_000,
+        };
+        let mut store = SyncStore::new(
+            Store::create(
+                &base.join("source"),
+                &[1; 32],
+                [2; 16],
+                [3; 16],
+                [4; 32],
+                budget,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let id = [5; 16];
+        let target = Document::new("journal", [6; 16]).unwrap();
+        let canary = "UNIQUE BACKLINK BODY SENTINEL";
+        let e = Entry::create(
+            id,
+            1,
+            store.replica(),
+            budget,
+            1,
+            "",
+            &format!("{canary} [link]({})", target.markdown()),
+        )
+        .unwrap();
+        store.local_commit(&e, None, &[7; 32], 1).unwrap();
+        let path = base.join("derived.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE documents(id BLOB PRIMARY KEY)")
+            .unwrap();
+        db.execute("INSERT INTO documents VALUES(?1)", [id])
+            .unwrap();
+        db.execute_batch(LINKS.create_sql).unwrap();
+        project(&store, &db, id).unwrap();
+        let ids: (DocumentId, DocumentId) = db
+            .query_row("SELECT source,target FROM backlink_targets", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(ids, (id, target.id()));
+        drop(db);
+        let bytes = fs::read(path).unwrap();
+        assert!(bytes.starts_with(b"SQLite format 3"));
+        assert!(!bytes.windows(canary.len()).any(|w| w == canary.as_bytes()));
+    }
+}

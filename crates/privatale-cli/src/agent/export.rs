@@ -314,6 +314,23 @@ mod tests {
         original
             .set_metadata("future", &Value::new("x-new", "true").unwrap())
             .unwrap();
+        let cells = [
+            ("note", "string", "true"),
+            ("amount", "number", "4.25"),
+            ("when", "date", "2024-02"),
+            ("ready", "bool", "false"),
+            (
+                "target",
+                "ref",
+                "privatale:journal/01010101010101010101010101010101",
+            ),
+            ("items", "yaml", "[null, 1e3]"),
+        ];
+        for (k, t, v) in cells {
+            original
+                .set_metadata(k, &Value::new(t, v).unwrap())
+                .unwrap();
+        }
         let mut remote = Entry::from_snapshot(
             &original.snapshot().unwrap(),
             Replica {
@@ -472,6 +489,10 @@ mod tests {
             Some(format!("journal/{}", crate::hex(&[1; 16])).as_str())
         );
         assert_eq!(bundle.entries[0].source_id.as_deref(), Some("page"));
+        for (k, t, v) in cells {
+            let cell = &bundle.entries[0].meta[k];
+            assert_eq!((cell.kind.as_str(), cell.value.as_str()), (t, v));
+        }
         assert_eq!(bundle.entries[0].meta["future"].kind, "x-new");
         assert_eq!(bundle.entries[1].internal_links[0].state, "active");
         if with_media {

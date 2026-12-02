@@ -5247,3 +5247,99 @@ fn backlinks_follow_only_visible_ast_and_register_targets_and_rebuild() {
         }]
     );
 }
+
+#[test]
+fn interrupted_search_rebuild_keeps_only_complete_batches() {
+    let fixture = Fixture::new();
+    let mut store = fixture.create();
+    assert!(store.keep_local().unwrap());
+    for n in 1..=65 {
+        let entry = Entry::create(
+            [n; 16],
+            1,
+            store.replica(),
+            budget(),
+            1,
+            "2026-03-01",
+            "original",
+        )
+        .unwrap();
+        store.local_commit(&entry, None, &A, 1).unwrap();
+    }
+    let db = &store.store.db;
+    // The failed snapshot is in the second transaction, after 64 durable rows.
+    let last = [65u8; 16];
+    let snapshot: Vec<u8> = db
+        .query_row("SELECT snapshot FROM documents WHERE id=?1", [last], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    db.execute("UPDATE documents SET snapshot=x'01' WHERE id=?1", [last])
+        .unwrap();
+    assert!(store.search_journal("original").is_err());
+    drop(store);
+    let store = fixture.open();
+    let db = &store.store.db;
+    let progress: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM journal_search_ids), ready
+         FROM derived_versions WHERE name='journal-search'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(progress, (64, 0));
+    db.execute(
+        "UPDATE documents SET snapshot=?1 WHERE id=?2",
+        params![snapshot, last],
+    )
+    .unwrap();
+    assert_eq!(store.search_journal("original").unwrap().len(), 65);
+    let ready: i64 = db
+        .query_row(
+            "SELECT ready FROM derived_versions WHERE name='journal-search'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ready, 1);
+}
+
+#[test]
+fn backlinks_qualify_sources_with_identical_ids_in_selected_journal_and_contacts() {
+    use crate::{
+        references::{Document, TargetState},
+        stream_v1::{CONTACTS, JOURNAL},
+    };
+    let journal_home = Fixture::new();
+    let contact_home = Fixture::new();
+    let mut journal = journal_home.create();
+    let mut contacts = SyncStore::for_stream(
+        Store::create(&contact_home.path(), &K, O, D, M, budget()).unwrap(),
+        [14; 16],
+    )
+    .unwrap();
+    let target = Document::new(CONTACTS, [9; 16]).unwrap();
+    let mut note = doc(&journal);
+    note.update_markdown(&format!("[contact]({})", target.markdown()))
+        .unwrap();
+    journal.local_commit(&note, None, &A, 1).unwrap();
+    let mut contact = doc(&contacts);
+    contact.set_contact_link(target.id(), true).unwrap();
+    contacts.local_commit(&contact, None, &A, 1).unwrap();
+    let lookup = |j: &SyncStore, c: &SyncStore| {
+        crate::native_store::backlinks_across([(JOURNAL, j), (CONTACTS, c)], target, false).unwrap()
+    };
+    let active = Some(TargetState::Active);
+    let linked = (Document::new(CONTACTS, ID).unwrap(), active);
+    assert_eq!(
+        lookup(&journal, &contacts),
+        [linked, (Document::new(JOURNAL, ID).unwrap(), active)]
+    );
+    note.update_markdown("removed").unwrap();
+    journal.local_commit(&note, Some(1), &A, 1).unwrap();
+    assert_eq!(lookup(&journal, &contacts), [linked]);
+    contact.mark_deleted(20).unwrap();
+    contacts.local_commit(&contact, Some(1), &A, 1).unwrap();
+    assert!(lookup(&journal, &contacts).is_empty());
+}
