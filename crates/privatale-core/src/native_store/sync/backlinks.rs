@@ -25,7 +25,7 @@ pub struct Backlink {
     pub state: Option<TargetState>,
 }
 
-const LINKS:Projection=Projection{
+pub(super) const LINKS:Projection=Projection{
     name:"backlinks", version:1,
     objects:&["backlink_sources","backlink_targets","backlink_by_target","invalidate_backlinks"],
     drop_sql:"DROP TRIGGER IF EXISTS invalidate_backlinks; DROP TABLE IF EXISTS backlink_targets; DROP TABLE IF EXISTS backlink_sources;",
@@ -39,7 +39,7 @@ const LINKS:Projection=Projection{
 };
 
 // Contact databases also interpret the historical membership register as a link.
-const CONTACT_LINKS: Projection = Projection {
+pub(super) const CONTACT_LINKS: Projection = Projection {
     version: 2,
     populate: |store, db, id| project_source(store, db, id, true),
     ..LINKS

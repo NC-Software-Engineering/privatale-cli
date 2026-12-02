@@ -138,6 +138,9 @@ enum Action {
     Status,
     /// Offline profile checks. Logging is opt-in for this invocation.
     Doctor {
+        /// Verify the unlocked profile and its local module stores.
+        #[arg(long, conflicts_with_all=["preview","export","log"])]
+        deep: bool,
         #[arg(long, conflicts_with_all=["preview","export"])]
         log: bool,
         #[arg(long, conflicts_with = "export")]
@@ -1193,12 +1196,26 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
         }
         Action::Lock => fmt.emit(request(&p, Request::new("lock"))?, true),
         Action::Doctor {
+            deep,
             log,
             preview,
             export,
             confirm,
         } => {
             use privatale_sync::secure::existing_directory;
+            if deep {
+                let report = match request(&p, Request::new("doctor-deep")) {
+                    Ok(mut reply) => {
+                        check(&reply)?;
+                        std::mem::take(&mut reply.body)
+                    }
+                    Err("E_AGENT_UNAVAILABLE") => {
+                        serde_json::json!({"status":"unchecked"}).to_string()
+                    }
+                    Err(code) => return Err(code),
+                };
+                return output(&format!("{report}\n"));
+            }
             let runtime = existing_directory(&p.runtime);
             if preview || export.is_some() {
                 runtime?;

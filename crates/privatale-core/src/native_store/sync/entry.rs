@@ -1002,6 +1002,12 @@ impl SyncStore {
         catalog: Option<&crate::documents::tags::Catalog>,
     ) -> Result<Vec<DocumentId>, Error> {
         use crate::documents::{query::Predicate, tags::Filter};
+        if !self.verified_search.get() {
+            if !self.verify_existing_search().unwrap_or(false) {
+                self.rebuild_search.set(true);
+            }
+            self.verified_search.set(true);
+        }
         let tx = self.projection(&SEARCH)?;
         let mut sql = String::from("SELECT id FROM journal_search_ids WHERE first_day IS NOT NULL");
         let mut params = Vec::<String>::new();

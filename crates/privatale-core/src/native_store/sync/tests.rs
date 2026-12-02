@@ -5397,3 +5397,90 @@ fn legacy_contact_backlinks_respect_module_and_unlink_rank_on_read_only_handles(
         1
     );
 }
+
+#[test]
+fn deep_doctor_checks_local_data_and_rebuilds_search_only_on_next_query() {
+    use crate::documents::{AttachmentSpec, FileKey};
+    let f = Fixture::new();
+    let mut store = f.create();
+    let mut e = doc(&store);
+    let blob = [17; 16];
+    e.add_attachment(&AttachmentSpec {
+        id: [16; 16],
+        blob_id: blob,
+        mime: "text/plain".into(),
+        size: 3,
+        created_at: 1,
+        caption: "attachment-canary".into(),
+        file_key: FileKey::new(K),
+    })
+    .unwrap();
+    let commit = store.local_commit(&e, None, &A, 1).unwrap();
+    let orphan = [18; 16];
+    let track = BTreeSet::from([(ID, orphan)]);
+    let missing = store.deep_report("journal", &f.path(), track, |_, _| Ok(None));
+    let hex = |id| format!("{:032x}", u128::from_be_bytes(id));
+    assert_eq!(missing.ids["key_version_missing"], [hex(commit.item_id)]);
+    assert_eq!(missing.ids["blob_missing"], [hex(blob)]);
+    assert_eq!(missing.ids["blob_orphan"], [hex(orphan)]);
+    store.add_key(1, &A).unwrap();
+    let bad = f.0.join("synthetic-content");
+    fs::write(&bad, b"bad").unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+    store
+        .store
+        .db
+        .execute("UPDATE journal_fts SET body='different'", [])
+        .unwrap();
+    let report = store.deep_report("journal", &f.path(), Default::default(), |_, _| {
+        Ok(Some(BackupBlobFile {
+            file: fs::File::open(&bad).unwrap(),
+            sha256: None,
+        }))
+    });
+    assert_eq!(report.ids["blob_invalid"], [hex(blob)]);
+    assert_eq!(report.counts["search_rebuild"], 1);
+    assert!(!report.counts.contains_key("queue_invalid"));
+    assert_eq!(
+        store
+            .store
+            .db
+            .query_row("SELECT body FROM journal_fts", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "different"
+    );
+    assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+    store
+        .store
+        .db
+        .execute("UPDATE journal_fts_content SET c0='shadow canary'", [])
+        .unwrap();
+    let pages = database_integrity(&f.path(), &K);
+    assert_eq!(pages[0].integrity_check, IntegrityStatus::SearchRebuild);
+    assert_eq!(
+        store
+            .deep_report("journal", &f.path(), Default::default(), |_, _| Ok(None))
+            .counts["search_rebuild"],
+        1
+    );
+    drop(store);
+    let mut store = f.open();
+    store.add_key(1, &A).unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+    let invalid = store.deep_report("contacts", &f.path(), Default::default(), |_, _| Ok(None));
+    assert_eq!(invalid.ids["descriptor_invalid"], [hex(ID)]);
+    store
+        .store
+        .db
+        .execute("UPDATE documents SET snapshot=x'ff'", [])
+        .unwrap();
+    let damaged = store.deep_report("journal", &f.path(), Default::default(), |_, _| Ok(None));
+    assert_eq!(damaged.ids["document_invalid"], [hex(ID)]);
+    for report in [missing, report, invalid, damaged] {
+        let json = serde_json::to_string(&report).unwrap();
+        for secret in ["SECRET", "attachment-canary", f.0.to_str().unwrap()] {
+            assert!(!json.contains(secret));
+        }
+    }
+}

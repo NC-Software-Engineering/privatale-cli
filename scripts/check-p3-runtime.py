@@ -349,6 +349,15 @@ def migration_backups(run, stop, pid, data, document):
     run("contacts", "enable")
     disposable = run("add", "--date", "2026-01-03",
                      payload=b"synthetic migration purge target").stdout.decode().strip()
+    deep = report("doctor", "--deep")
+    require(deep["status"] == "checked" and {"contacts", "journal"} <= deep["modules"].keys(),
+            "deep doctor inspects journal and installed contacts")
+    require(deep["modules"]["journal"]["checks"]["documents"] > 0 and
+            deep["modules"]["journal"]["databases"][0]["cipherIntegrityCheck"] == "ok" and
+            "synthetic migration purge target" not in json.dumps(deep),
+            "deep doctor verifies encrypted state without content")
+    run("lock")
+    require(report("doctor", "--deep") == {"status": "unchecked"}, "locked deep doctor reads no data")
     stop()
 
     pending = store / ".pre-migration.pending"

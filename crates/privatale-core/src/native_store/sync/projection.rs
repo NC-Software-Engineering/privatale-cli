@@ -61,6 +61,7 @@ impl SyncStore {
         &self,
         index: &Projection,
     ) -> Result<rusqlite::Transaction<'_>, Error> {
+        let mut force = index.name == SEARCH.name && self.rebuild_search.get();
         loop {
             let tx = self
                 .store
@@ -69,7 +70,7 @@ impl SyncStore {
                 .map_err(|_| Error::Database)?;
             fence(&tx, self.store.owner, self.store.replica)?;
             tx.execute_batch("CREATE TABLE IF NOT EXISTS derived_versions(name TEXT PRIMARY KEY, version INTEGER NOT NULL, ready INTEGER NOT NULL) WITHOUT ROWID").map_err(|_|Error::Database)?;
-            if !index.matches(&tx)? {
+            if force || !index.matches(&tx)? {
                 tx.execute_batch(index.drop_sql)
                     .map_err(|_| Error::Database)?;
                 tx.execute_batch(index.create_sql)
@@ -93,6 +94,9 @@ impl SyncStore {
                     [index.name],
                 )
                 .map_err(|_| Error::Database)?;
+                if force {
+                    self.rebuild_search.set(false);
+                }
                 return Ok(tx);
             }
             tx.execute(
@@ -104,6 +108,10 @@ impl SyncStore {
                 (index.populate)(self, &tx, id)?;
             }
             tx.commit().map_err(|_| Error::Database)?;
+            if force {
+                self.rebuild_search.set(false);
+                force = false;
+            }
         }
     }
 }

@@ -614,8 +614,10 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
                             Err("E_BUSY") => Ok(Reply::success("running".into())),
                             Err(code) => Err(code),
                         }
-                    } else if matches!(request.op.as_str(), "doctor" | "doctor-preview")
-                        && request.version == 1
+                    } else if matches!(
+                        request.op.as_str(),
+                        "doctor" | "doctor-preview" | "doctor-deep"
+                    ) && request.version == 1
                         && fd.is_none()
                     {
                         doctor(p, c.as_ref(), active.as_ref(), &request)
@@ -695,6 +697,7 @@ fn call_with(p: &Paths, request: &Request, fd: Option<std::os::fd::BorrowedFd>) 
         | "attachment-add"
         | "attachment-get"
         | "export-json"
+        | "doctor-deep"
         | "resolve-sync-review" => Some(3600),
         _ => Some(120),
     };
@@ -720,12 +723,103 @@ fn now_ms() -> Result<u64> {
         .try_into()
         .safe("E_CLOCK")
 }
+fn deep_doctor(p: &Paths, c: &Config, a: &Active) -> Result<Reply> {
+    use privatale_core::native_store::{Error as StoreError, IntegrityStatus, database_integrity};
+    use serde_json::json;
+    let mut modules = serde_json::Map::new();
+    for label in privatale_core::stream_v1::document_modules() {
+        let journal = label == privatale_core::stream_v1::JOURNAL;
+        let (root, dir, key, stream) = if journal {
+            (p.root(), p.store(), c.dbkey(&a.keys), c.owner)
+        } else {
+            let dir = match existing_module_dir(p, label) {
+                Ok(dir) => dir,
+                Err("E_NOT_FOUND") => continue,
+                Err(_) => {
+                    modules.insert(label.to_owned(), json!({"status":"store_unreadable"}));
+                    continue;
+                }
+            };
+            (
+                dir.clone(),
+                dir,
+                c.module_dbkey(&a.keys, label),
+                privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label),
+            )
+        };
+        let pages = database_integrity(&dir, &key);
+        let mut row = json!({"databases":pages});
+        let status = if pages.iter().any(|db| {
+            !matches!(
+                db.integrity_check,
+                IntegrityStatus::Ok | IntegrityStatus::SearchRebuild
+            ) || db.cipher_integrity_check == IntegrityStatus::Failed
+        }) {
+            "database_failed"
+        } else {
+            let result = (|| -> Result<_> {
+                let mut module;
+                let store = if journal && !a.read_only_handle {
+                    &a.store
+                } else {
+                    module = SyncStore::open_read_only(
+                        &dir,
+                        &key,
+                        c.owner,
+                        c.device,
+                        *a.keys.marker(),
+                        BUDGET,
+                        stream,
+                    )
+                    .safe("E_STORE")?;
+                    a.ring.install(&mut module, a.keys.amk())?;
+                    &module
+                };
+                let media = crate::media::Media::existing(&root)?;
+                let inventory = media
+                    .as_ref()
+                    .map(|m| m.completed_blobs())
+                    .transpose()?
+                    .unwrap_or_default();
+                Ok(
+                    store.deep_report(label, &dir, inventory, |doc, blob| match &media {
+                        Some(media) => media
+                            .open_backup_blob(doc, blob)
+                            .map_err(|_| StoreError::Io),
+                        None => Ok(None),
+                    }),
+                )
+            })();
+            match result {
+                Ok(report) => {
+                    let ok = report.counts.is_empty();
+                    row["checks"] = json!(report);
+                    if ok { "ok" } else { "findings" }
+                }
+                Err(code) => code,
+            }
+        };
+        row["status"] = json!(status);
+        modules.insert(label.to_owned(), row);
+    }
+    Ok(Reply::success(
+        json!({"status":"checked","modules":modules}).to_string(),
+    ))
+}
 fn doctor(
     p: &Paths,
     config: Option<&Config>,
     active: Option<&Active>,
     r: &Request,
 ) -> Result<Reply> {
+    if r.op == "doctor-deep" {
+        let (Some(a), Some(c)) = (active, config) else {
+            return Ok(Reply::success(
+                serde_json::json!({"status":"unchecked"}).to_string(),
+            ));
+        };
+        return deep_doctor(&link::effective(p)?, c, a);
+    }
     if r.op == "doctor-preview" {
         return Ok(Reply::success(
             active
@@ -2279,6 +2373,22 @@ mod tests {
         assert_eq!(row["backlinks"][0], link);
     }
 
+    #[test]
+    fn locked_deep_doctor_finishes_before_opening_any_path() {
+        let missing = std::env::temp_dir().join(crate::hex(&crate::uuid().unwrap()));
+        let paths = Paths {
+            data: missing.clone(),
+            vault: missing.clone(),
+            runtime: missing.clone(),
+            profile: "test".into(),
+        };
+        let result = doctor(&paths, None, None, &Request::new("doctor-deep")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&result.body).unwrap(),
+            serde_json::json!({"status":"unchecked"})
+        );
+        assert!(!missing.exists());
+    }
     struct Fixture {
         paths: Paths,
         base: std::path::PathBuf,

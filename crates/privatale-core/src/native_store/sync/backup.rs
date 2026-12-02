@@ -92,6 +92,14 @@ fn verify_media(
     Ok(SelectedFile { stamp, digest })
 }
 
+pub(super) fn check_local_media(
+    blob: &mut BackupBlobFile,
+    owner: [u8; 16],
+    doc: DocumentId,
+    metadata: &AttachmentMetadata,
+) -> bool {
+    verify_media(blob, owner, doc, metadata).is_ok()
+}
 struct SelectedFile {
     stamp: FileStamp,
     digest: [u8; 32],

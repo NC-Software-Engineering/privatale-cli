@@ -702,6 +702,9 @@ fn new_peer(old: u64) -> Result<u64, Error> {
     }
     Err(Error::EntropyUnavailable)
 }
+mod integrity;
+pub use integrity::{DatabaseIntegrity, IntegrityStatus, database_integrity};
+
 fn check_paths(dir: &Path) -> Result<(), Error> {
     if !dir.is_absolute() {
         return Err(Error::UnsafePath);

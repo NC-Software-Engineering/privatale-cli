@@ -23,9 +23,11 @@ mod backlinks;
 mod backup;
 pub use backlinks::{Backlink, backlinks_across};
 mod dates;
+mod doctor;
 pub use backup::{BackupBlobFile, SqlBackupSource};
 pub(super) use dates::project_date;
 pub use dates::{JournalDateKey, OriginMatches};
+pub use doctor::DeepReport;
 mod entry;
 mod history;
 mod projection;
@@ -342,6 +344,8 @@ enum ReadPosition {
 }
 
 pub struct SyncStore {
+    rebuild_search: std::cell::Cell<bool>,
+    verified_search: std::cell::Cell<bool>,
     stream: [u8; 16],
     store: Store,
     /// AMK versions other than the caller's current one (CONF-13).
@@ -588,6 +592,8 @@ impl SyncStore {
             stream,
             store,
             keys: BTreeMap::new(),
+            rebuild_search: Default::default(),
+            verified_search: Default::default(),
         })
     }
     pub fn new(store: Store) -> Result<Self, Error> {
@@ -886,6 +892,8 @@ impl SyncStore {
             store,
             stream,
             keys: BTreeMap::new(),
+            rebuild_search: Default::default(),
+            verified_search: Default::default(),
         })
     }
     /// [`Checkpoint::open`] with every AMK version this store holds: a
