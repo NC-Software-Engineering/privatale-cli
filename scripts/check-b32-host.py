@@ -2028,6 +2028,12 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         journal(p, [first, second])
     require(pv("a", "show", second) == pv("b", "show", second) and not host.failed)
 
+    def require_no_module_exchange(offset):
+        # The selected journal discovers the inherited tags catalog at account scope.
+        requests = zip(host.methods[offset:], host.paths[offset:], strict=True)
+        require(all((method, path) == ("GET", "/sync/v2/streams")
+                    for method, path in requests if "/v2/" in path))
+
     stage("disabled module survives agent restart with an unsent edit")
     def saved(p):
         return json.loads(pv(p, "test-record-show", original))
@@ -2045,8 +2051,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     third = record_id("a", "add", "--date", "2026-11-28", stdin=b"Journal while disabled")
     require(json.loads(pv("a", "sync"))["pushed"] == 1)
     require(json.loads(pv("a", "sync"))["pushed"] == 0)
-    paths = host.paths[offset:]
-    require("/sync/v1/push" in paths and not any("/v2/" in path for path in paths))
+    require("/sync/v1/push" in host.paths[offset:])
+    require_no_module_exchange(offset)
     require(pending_state(root, "a") == pending)
     result = json.loads(pv("b", "sync"))
     require(result["main"]["applied"] == 1 and result["modules"]["test-record"]["received"] == 0)
@@ -2112,7 +2118,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     require(pending_state(root, "a") == pending and saved("a")["body"] == "local merged " + baseline)
     offset = len(host.paths)
     pv("a", "sync")
-    require(not any("/v2/" in path for path in host.paths[offset:]))
+    require_no_module_exchange(offset)
     host.expired.clear()
     host.checkpoints.clear()
     pv("a", "test-record-enable")
@@ -2167,7 +2173,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     pv("a", "test-record-add", "2026-11-25", error=b"E_MODULE_RELEASED")
     offset = len(host.paths)
     pv("a", "sync")
-    require(not any("/v2/" in path for path in host.paths[offset:]))
+    require_no_module_exchange(offset)
     require(pv("a", "show", third) == pv("b", "show", third))
     require(saved("b")["body"] == "after cancellation")
 
