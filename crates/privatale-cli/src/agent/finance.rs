@@ -43,14 +43,7 @@ fn show(store: &SyncStore, id: &str) -> Result<Value> {
         .ok_or("E_NOT_FOUND")?;
     s.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
     let rec = Record::read(id, s.entry.module_values().safe("E_DOCUMENT")?)?;
-    let heads: Vec<_> = rec
-        .heads
-        .iter()
-        .map(|h| json!({"id":h,"value":rec.versions[h].value}))
-        .collect();
-    Ok(
-        json!({"id":id,"date":s.entry.entry_date().safe("E_DOCUMENT")?,"revision":s.revision,"header":rec.header,"value":rec.value(),"agreedVersion":rec.agreed,"needsReview":heads.len()>1,"heads":heads}),
-    )
+    Ok(rec.view(id, &s.entry.entry_date().safe("E_DOCUMENT")?, s.revision))
 }
 
 fn balance(store: &SyncStore, account: &str) -> Result<Value> {

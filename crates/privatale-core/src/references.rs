@@ -28,7 +28,7 @@ pub enum Error {
     FieldForbidden,
 }
 
-fn parse_id(text: &str) -> Result<DocumentId, Error> {
+pub(crate) fn parse_id(text: &str) -> Result<DocumentId, Error> {
     if text.is_empty() {
         return Err(Error::MissingPart);
     }

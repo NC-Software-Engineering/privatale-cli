@@ -24,7 +24,9 @@ use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, VersionVector};
 use std::collections::BTreeMap;
 
 mod attachments;
+pub mod contacts;
 pub mod dates;
+pub mod finance;
 pub mod front_matter;
 mod import;
 pub use import::{ImportMetadata, ImportOrigin};
