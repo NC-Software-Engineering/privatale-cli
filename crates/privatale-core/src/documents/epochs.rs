@@ -452,6 +452,12 @@ impl Entry {
         if self.entry_date()? != t.entry_date()? {
             t.set_entry_date(&self.entry_date()?)?;
         }
+        let parent = self.journal_parent()?;
+        if parent != t.journal_parent()? {
+            t.set_journal_parent(parent)?;
+        }
+        self.copy_tag_ids_to(&mut t)?;
+        self.copy_contact_links_to(&mut t)?;
         let tags = t.tags()?;
         for (tag, present) in self.tags()? {
             if tags.get(&tag) != Some(&present) {
@@ -566,6 +572,8 @@ impl Entry {
         if t.markdown() != self.markdown()
             || !same_trash_time
             || t.entry_date()? != self.entry_date()?
+            || t.journal_parent()? != parent
+            || t.tag_references()? != self.tag_references()?
             || t.tags()? != self.tags()?
             || t.privacy()? != self.privacy()?
             || t.is_deleted()? != self.is_deleted()?

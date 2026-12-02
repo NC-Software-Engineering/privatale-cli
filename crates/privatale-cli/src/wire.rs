@@ -39,6 +39,8 @@ pub struct Request {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub module: String,
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     pub body: String,
     pub date: String,
     pub revision: Option<u64>,
@@ -74,6 +76,7 @@ impl Request {
             op: op.into(),
             module: String::new(),
             id: String::new(),
+            parent: None,
             body: String::new(),
             date: String::new(),
             revision: None,

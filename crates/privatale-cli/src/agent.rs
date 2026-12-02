@@ -45,6 +45,7 @@ mod finance;
 pub(crate) mod link;
 mod rebuild;
 mod release;
+pub(crate) mod tags;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn interrupted(_: libc::c_int) {
@@ -123,7 +124,7 @@ fn refresh_format_on<E: crate::sync_v1::client::Exchange>(
         if a.read_only_handle {
             0
         } else {
-            privatale_core::format_v1::JOURNAL_DATES
+            privatale_core::format_v1::CONTACT_LINKS
         },
     ) {
         if !format_unavailable(reason) {
@@ -138,7 +139,40 @@ fn refresh_format_on<E: crate::sync_v1::client::Exchange>(
     Ok(())
 }
 
-fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) -> Result<SyncStore> {
+fn checked_parent(store: &SyncStore, child: Option<[u8; 16]>, text: &str) -> Result<[u8; 16]> {
+    let parent = crate::id(text)?;
+    let first = store
+        .journal_node(parent)
+        .safe("E_STORE")?
+        .ok_or("E_NOT_FOUND")?;
+    if first.deleted {
+        return Err("E_DELETED");
+    }
+    let Some(child) = child else {
+        return Ok(parent);
+    };
+    let mut next = Some(parent);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = next {
+        if id == child {
+            return Err("E_PARENT_CYCLE");
+        }
+        if !seen.insert(id) {
+            break;
+        }
+        next = if id == parent {
+            first.parent
+        } else {
+            store
+                .journal_node(id)
+                .safe("E_STORE")?
+                .and_then(|n| n.parent)
+        };
+    }
+    Ok(parent)
+}
+
+fn module_stream(c: &Config, a: &Active, label: &str) -> Result<[u8; 16]> {
     let stream = privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label);
     if let Some(receipt) = a.store.release_receipt(stream).safe("E_STORE")? {
         return Err(if receipt.remaining_manifest.is_some() {
@@ -147,31 +181,84 @@ fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) ->
             "E_MODULE_RELEASED"
         });
     }
+    Ok(stream)
+}
+
+fn readonly_module(
+    p: &Paths,
+    c: &Config,
+    a: &Active,
+    label: &str,
+    stream: [u8; 16],
+) -> Result<SyncStore> {
     let modules = p.root().join("modules");
-    if a.format_block.is_some() {
-        let path = modules.join(label);
-        if !path.try_exists().safe("E_PATH")? {
-            return Err("E_NOT_FOUND");
-        }
-        privatale_sync::secure::existing_directory(&modules)?;
-        let dir = privatale_sync::secure::existing_directory(&path)?;
-        return SyncStore::open_read_only(
-            &dir,
-            &c.module_dbkey(&a.keys, label),
-            c.owner,
-            c.device,
-            *a.keys.marker(),
-            BUDGET,
-            stream,
-        )
-        .map_err(|e| profile::store_error(e, "E_STORE"));
+    let path = modules.join(label);
+    if !path.try_exists().safe("E_PATH")? {
+        return Err("E_NOT_FOUND");
     }
+    privatale_sync::secure::existing_directory(&modules)?;
+    let dir = privatale_sync::secure::existing_directory(&path)?;
+    SyncStore::open_read_only(
+        &dir,
+        &c.module_dbkey(&a.keys, label),
+        c.owner,
+        c.device,
+        *a.keys.marker(),
+        BUDGET,
+        stream,
+    )
+    .map_err(|e| profile::store_error(e, "E_STORE"))
+}
+
+fn journal_view(p: &Paths, c: &Config, a: &Active, mut body: String) -> Result<String> {
+    use privatale_core::{documents::links, references::TargetState, stream_v1::JOURNAL};
+    use std::{collections::BTreeMap, fmt::Write};
+    let mut groups = BTreeMap::new();
+    for doc in links::targets(&body) {
+        groups
+            .entry(doc.module())
+            .or_insert_with(Vec::new)
+            .push(doc);
+    }
+    // Open at most one other local store at a time. Never fetch linked content.
+    for (label, docs) in groups {
+        let local;
+        let store = if label == JOURNAL {
+            Some(&a.store)
+        } else {
+            local = match module_stream(c, a, label)
+                .and_then(|stream| readonly_module(p, c, a, label, stream))
+            {
+                Ok(store) => Some(store),
+                Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => None,
+                Err(error) => return Err(error),
+            };
+            local.as_ref()
+        };
+        for doc in docs {
+            let state = match store {
+                Some(store) => store.reference_state(doc.id()).safe("E_STORE")?,
+                None => TargetState::Unknown,
+            };
+            write!(body, "\n[{}: {}]", doc, state.as_str()).expect("write to String");
+        }
+    }
+    Ok(body)
+}
+
+fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) -> Result<SyncStore> {
+    let stream = module_stream(c, a, label)?;
+    if a.format_block.is_some() {
+        return readonly_module(p, c, a, label, stream);
+    }
+    let modules = p.root().join("modules");
     if create || modules.try_exists().safe("E_PATH")? {
         privatale_sync::secure::directory(&modules)?;
     }
     let path = modules.join(label);
     let key = c.module_dbkey(&a.keys, label);
-    let raw = if path.try_exists().safe("E_PATH")? {
+    let existing = path.try_exists().safe("E_PATH")?;
+    let raw = if existing {
         let dir = privatale_sync::secure::directory(&path)?;
         Store::open_for_profile(&dir, &key, c.owner, c.device, *a.keys.marker(), BUDGET).map_err(
             |err| match err {
@@ -185,14 +272,33 @@ fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) ->
         return Err("E_NOT_FOUND");
     };
     raw.protect_memory().safe("E_MEMORY")?;
-    let mut store = SyncStore::for_stream(
-        raw,
-        privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label),
-    )
-    .safe("E_STORE")?;
+    let mut store = SyncStore::for_stream(raw, stream).safe("E_STORE")?;
     // An offline profile has no server copy. Do not accumulate a module queue.
     if a.store.is_local() && !store.keep_local().safe("E_STORE")? {
         return Err("E_STORE");
+    }
+    if label == privatale_core::stream_v1::FINANCE {
+        store
+            .migrate_finance_tags(&key, a.keys.amk())
+            .map_err(|e| profile::store_error(e, "E_STORE"))?;
+    }
+    if label == privatale_core::stream_v1::CONTACTS {
+        store
+            .migrate_contacts(&key, a.keys.amk())
+            .map_err(|e| profile::store_error(e, "E_STORE"))?;
+        a.ring.install(&mut store, a.keys.amk())?;
+        let (key, version) = a.ring.current(a.keys.amk());
+        store
+            .normalize_contact_links(key, version)
+            .safe("E_STORE")?;
+    }
+    if !existing
+        && matches!(
+            label,
+            privatale_core::stream_v1::FINANCE | privatale_core::stream_v1::CONTACTS
+        )
+    {
+        privatale_core::native_store::discard_migration_backup(&path).safe("E_STORE")?;
     }
     Ok(store)
 }
@@ -208,7 +314,19 @@ fn sync_module<E: crate::sync_v1::client::Exchange>(
     let module_dir = p.root().join("modules").join(label);
 
     if !module_dir.try_exists().safe("E_PATH")? {
-        return Ok(None);
+        // Materialize the inherited catalogue only once this owner has published tags.
+        if label != privatale_core::stream_v1::TAGS || !tags::required(p, c, a)? {
+            return Ok(None);
+        }
+        let stream = privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label);
+        if !client
+            .stream_progress()
+            .map_err(crate::account::sync_error)?
+            .is_some_and(|streams| streams.contains_key(&stream))
+        {
+            return Ok(None);
+        }
+        rebuild::enable(label, p, c, a)?;
     }
     let mut store = match module_store(p, c, a, label, false) {
         Err("E_RELEASE_IN_PROGRESS" | "E_MODULE_RELEASED") => {
@@ -250,7 +368,21 @@ fn sync_module<E: crate::sync_v1::client::Exchange>(
         _ => "E_MODULE_SYNC",
     });
     client.select_stream(None);
-    result.map(Some)
+    let summary = result?;
+    if label == privatale_core::stream_v1::CONTACTS {
+        let (key, version) = a.ring.current(a.keys.amk());
+        store
+            .normalize_contact_links(key, version)
+            .safe("E_STORE")?;
+    }
+    if label == privatale_core::stream_v1::FINANCE {
+        tags::migrate(p, c, a, Some(&mut store))?;
+    }
+    if label == privatale_core::stream_v1::TAGS {
+        let (key, version) = a.ring.current(a.keys.amk());
+        tags::reconcile(&mut store, key, version)?;
+    }
+    Ok(Some(summary))
 }
 
 fn finish_module(
@@ -573,6 +705,7 @@ fn dispatch(
         && !matches!(
             r.op.as_str(),
             "sync"
+                | "tags"
                 | "contacts"
                 | "finance"
                 | "test-record-show"
@@ -774,29 +907,8 @@ fn dispatch(
         store
             .migrate_journal(&c.dbkey(&keys), keys.amk())
             .map_err(|e| profile::store_error(e, "E_STORE"))?;
-        let required = privatale_core::format_v1::JOURNAL_DATES;
-        let mut format_block = None;
-        if let Some(account) = &account {
-            // An offline account retains its last server observation. Its
-            // migrated layout requests publication again before the next push.
-            if account.pending_recovery.is_none()
-                && profile::format_floor(p, c, &keys)? < required
-                && let Err(e) = crate::account::check_format(p, c, &keys, account, required)
-                && !format_unavailable(e)
-            {
-                format_block = Some(e);
-            }
-        } else {
-            profile::remember_floor(p, c, &keys, required)?;
-        }
-        store
-            .finish_profile_open()
-            .map_err(|error| profile::store_error(error, "E_STORE"))?;
         let mut status = String::from("unlocked");
         for label in privatale_core::stream_v1::modules() {
-            if format_block.is_some() {
-                break;
-            }
             let module = release::Module {
                 dir: &p.root().join("modules").join(label),
                 key: &c.module_dbkey(&keys, label),
@@ -818,15 +930,74 @@ fn dispatch(
             };
             status.push_str(&format!("; {label} {message}"));
         }
-        *active = Some(Active {
-            format_block,
+        let mut unlocked = Active {
+            format_block: None,
             read_only_handle: false,
             store,
             keys,
             ring,
             last: Instant::now(),
             last_trash_check: None,
-        });
+        };
+        let journal_done = tags::migrate(p, c, &mut unlocked, None)?;
+        if !journal_done {
+            status.push_str("; pending tag migration");
+        }
+        for label in [
+            privatale_core::stream_v1::FINANCE,
+            privatale_core::stream_v1::CONTACTS,
+        ] {
+            let result = module_store(p, c, &unlocked, label, false).and_then(|mut module| {
+                if label == privatale_core::stream_v1::FINANCE {
+                    tags::migrate(p, c, &mut unlocked, Some(&mut module))
+                } else {
+                    Ok(true)
+                }
+            });
+            match result {
+                Ok(true) | Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => (),
+                Ok(false) => status.push_str("; finance pending tag migration"),
+                Err(code) => status.push_str(&format!("; {label} unavailable ({code})")),
+            }
+        }
+        let required = privatale_core::format_v1::CONTACT_LINKS;
+        let mut format_block = None;
+        if let Some(account) = &account {
+            // An offline account retains its last server observation. Its
+            // migrated layout requests publication again before the next push.
+            if account.pending_recovery.is_none()
+                && profile::format_floor(p, c, &unlocked.keys)? < required
+                && let Err(e) =
+                    crate::account::check_format(p, c, &unlocked.keys, account, required)
+                && !format_unavailable(e)
+            {
+                format_block = Some(e);
+            }
+        } else {
+            profile::remember_floor(p, c, &unlocked.keys, required)?;
+        }
+        if let Some(reason) = format_block {
+            drop(unlocked.store);
+            unlocked.store = SyncStore::open_read_only(
+                &p.store(),
+                &c.dbkey(&unlocked.keys),
+                c.owner,
+                c.device,
+                *unlocked.keys.marker(),
+                BUDGET,
+                c.owner,
+            )
+            .map_err(|e| profile::store_error(e, "E_STORE"))?;
+            unlocked.read_only_handle = true;
+            status.push_str(&format!("; read-only ({reason})"));
+        } else if journal_done {
+            unlocked
+                .store
+                .finish_profile_open()
+                .map_err(|error| profile::store_error(error, "E_STORE"))?;
+        }
+        unlocked.format_block = format_block;
+        *active = Some(unlocked);
         return Ok(Reply::success(status));
     }
     if !r.password.is_empty()
@@ -842,12 +1013,15 @@ fn dispatch(
     let a = active.as_mut().ok_or("E_LOCKED")?;
     if matches!(
         r.op.as_str(),
-        "add" | "edit" | "edit-date" | "begin-edit" | "begin-new"
+        "add" | "move" | "edit" | "edit-date" | "begin-edit" | "begin-new"
     ) && profile::confirmed(p, config.as_ref().ok_or("E_PROFILE")?, &a.keys)? == Some(false)
     {
         return Err("E_PROFILE_CONFIRM_REQUIRED");
     }
     if r.op == "begin-new" {
+        if let Some(parent) = &r.parent {
+            checked_parent(&a.store, None, parent)?;
+        }
         return Ok(Reply::success(String::new()));
     }
     let label = if r.module.is_empty() {
@@ -863,17 +1037,34 @@ fn dispatch(
                 return Err("E_NO_ACCOUNT");
             }
             let selected = r.op == "journal-enable";
+            if selected {
+                tags::select_dependency(p, config.as_ref().ok_or("E_PROFILE")?, a)?;
+            }
             a.store.set_sync_selected(selected).safe("E_STORE")?;
             Reply::success(if selected { "enabled" } else { "disabled" }.into())
         }
         "contacts" | "contacts-restore-revision" => {
             contacts::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?
         }
+        "tags" => tags::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
         "finance" => finance::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
         "search" => {
+            use privatale_core::documents::query::{Predicate, Query};
             let ids = match r.choice.as_str() {
                 "" => a.store.search_journal(&r.body),
-                "query" if r.body == "date:none" => a.store.search_undated(),
+                "query" => {
+                    let query = Query::parse(&r.body).map_err(|_| "E_QUERY")?;
+                    let catalog = if query
+                        .0
+                        .iter()
+                        .any(|term| matches!(term.predicate, Predicate::Tag(_)))
+                    {
+                        tags::local_catalog(p, config.as_ref().ok_or("E_PROFILE")?, a)?
+                    } else {
+                        None
+                    };
+                    a.store.search_query(&query, catalog.as_ref())
+                }
                 _ => return Err("E_USAGE"),
             }
             .safe("E_STORE")?;
@@ -884,11 +1075,21 @@ fn dispatch(
         }
         "calendar" => {
             let query: crate::calendar::Calendar = serde_json::from_str(&r.body).safe("E_USAGE")?;
-            Reply::success(query.page(&a.store)?)
+            let filter = query
+                .tag
+                .as_deref()
+                .map(|name| tags::filter(p, config.as_ref().ok_or("E_PROFILE")?, a, name))
+                .transpose()?;
+            Reply::success(query.page(&a.store, filter.as_ref())?)
         }
         "trash-list" => {
             let query: crate::calendar::Calendar = serde_json::from_str(&r.body).safe("E_USAGE")?;
-            Reply::success(query.trash_page(&a.store, !a.store.is_local())?)
+            let filter = query
+                .tag
+                .as_deref()
+                .map(|name| tags::filter(p, config.as_ref().ok_or("E_PROFILE")?, a, name))
+                .transpose()?;
+            Reply::success(query.trash_page(&a.store, !a.store.is_local(), filter.as_ref())?)
         }
         "trash-revision" | "trash-restore" => {
             let mut saved = recoverable_entry(&a.store, crate::id(&r.id)?)?;
@@ -1094,8 +1295,12 @@ fn dispatch(
                 &r.body,
             )
             .safe("E_DOCUMENT")?;
+            if let Some(parent) = &r.parent {
+                let parent = checked_parent(&a.store, None, parent)?;
+                e.set_journal_parent(Some(parent)).safe("E_DOCUMENT")?;
+            }
             if !r.choice.is_empty() {
-                e.set_tag(&r.choice, true).safe("E_DOCUMENT")?;
+                tags::set_named(p, config.as_ref().ok_or("E_PROFILE")?, a, &mut e, &r.choice)?;
             }
             e.edit_at(now_ms()?, |_| Ok(())).safe("E_DOCUMENT")?;
             let (amk, v) = a.ring.current(a.keys.amk());
@@ -1195,6 +1400,7 @@ fn dispatch(
         | "begin-edit"
         | "edit"
         | "edit-date"
+        | "move"
         | "rm"
         | "forget"
         | "purge"
@@ -1226,7 +1432,12 @@ fn dispatch(
                     }
                 }
                 a.last = Instant::now();
-                let mut reply = Reply::success(e.entry.markdown());
+                let body = e.entry.markdown();
+                let mut reply = Reply::success(if r.op == "view" {
+                    journal_view(p, config.as_ref().ok_or("E_PROFILE")?, a, body)?
+                } else {
+                    body
+                });
                 reply.revision = Some(e.revision);
                 return Ok(reply);
             }
@@ -1298,7 +1509,22 @@ fn dispatch(
                 a.last = Instant::now();
                 return Ok(Reply::success("purged".into()));
             }
-            if r.op == "edit-date" {
+            if r.op == "move" {
+                if e.entry.is_deleted().safe("E_DOCUMENT")? {
+                    return Err("E_DELETED");
+                }
+                let parent = r
+                    .parent
+                    .as_deref()
+                    .map(|p| checked_parent(&a.store, Some(id), p))
+                    .transpose()?;
+                if e.entry.journal_parent().safe("E_DOCUMENT")? == parent {
+                    return Ok(Reply::success("unchanged".into()));
+                }
+                e.entry
+                    .edit_at(now_ms()?, |e| e.set_journal_parent(parent))
+                    .safe("E_DOCUMENT")?;
+            } else if r.op == "edit-date" {
                 if e.entry.is_deleted().safe("E_DOCUMENT")? {
                     return Err("E_DELETED");
                 }
@@ -1481,6 +1707,7 @@ fn dispatch(
                         engine.keys_only()
                     };
                     if attempt_main && selected && summary.is_ok() {
+                        tags::migrate(p, c, a, None)?;
                         a.last_trash_check = Some(Instant::now());
                     }
                     let mut modules = std::collections::BTreeMap::new();

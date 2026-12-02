@@ -124,6 +124,8 @@ class Handler(BaseHTTPRequestHandler):
             host.bridge.stdin.flush()
             status, payload = json.loads(host.bridge.stdout.readline())
             response = bytes(payload)
+            if self.command == "POST" and path == FORMAT_PATH and status == 200:
+                host.published_format = json.loads(body)["record"]["ciphertext"]
             if (host.crash_before_pull_reply is not None and token == host.b_token
                     and path.startswith("/sync/v2/") and path.endswith("/pull")
                     and status == 200 and json.loads(response)["items"]):
@@ -184,6 +186,10 @@ def pending_state(root, profile):
 
 
 def scenario(root, stack, cli, bridge_path, stage, legacy=None):
+    markdown_links = legacy == "--markdown-links"
+    tree = legacy == "--tree"
+    tree_link = legacy == "--tree-link"
+    tags = legacy == "--tags"
     format_gate = legacy == "--format-gate"
     backup = legacy == "--backup"
     selection = legacy == "--selection"
@@ -202,16 +208,16 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     bench = legacy == "--finance-bench"
     calendar = legacy == "--calendar"
     link_modules = legacy == "--link-modules"
-    link = legacy == "--link" or link_modules
+    link = legacy == "--link" or link_modules or tree_link
     replay = legacy == "--confirm-retry"
-    if format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
+    if markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
     tokens = {p: secrets.token_hex(24) for p in ("a", "b")}
     if format_gate:
         tokens["c"] = secrets.token_hex(24)
-    if integration or backup:
+    if integration or backup or tags:
         tokens["work"] = secrets.token_hex(24)
     for p, token in tokens.items():
         (root / f"{p}.token").write_text(token)
@@ -222,7 +228,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         bridge_env["B32_TEST_QUOTA_FILE"] = str(quota_file)
     bridge = subprocess.Popen([bridge_path, root / "a.token", root / "b.token",
                                *([root / "c.token"] if format_gate else []),
-                               *(["--other-owner",root/"work.token"] if integration or backup else [])],
+                               *(["--other-owner",root/"work.token"] if integration or backup or tags else [])],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
     stack.callback(stop, bridge)
@@ -261,7 +267,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
            "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache"),
            "TMPDIR": str(root / "tmp"), "RUST_MIN_STACK": "262144"}
     commands = {}
-    for p in tokens:
+    for p in [*tokens, *(["local"] if tags else [])]:
         dirs = [root / p / name for name in ("data", "keys", "run")]
         for directory in dirs:
             directory.mkdir(parents=True, mode=0o700)
@@ -278,6 +284,10 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             warning = f"update all devices that use {label}.".encode()
             require((warning in result.stderr) == expect_upgrade_warning)
         if error is None:
+            if (tags or tree or tree_link) and result.returncode:
+                codes = re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)
+                stage(f"CLI {profile} {next(arg for arg in args if arg != '--json')} " +
+                      ",".join(code.decode() for code in codes))
             if backup and result.returncode:
                 codes = re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)
                 stage(f"backup {profile} " + ",".join(code.decode() for code in codes))
@@ -309,7 +319,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
         return child
 
-    agents = {p: start_agent(p) for p in tokens}
+    agents = {p: start_agent(p) for p in commands}
 
     def account(p, action, ca="ca.pem"):
         return ("account", action, "--headless", "--password-stdin",
@@ -368,6 +378,46 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         missing_agent=report()
         require(missing_agent["agent"]=="E_AGENT_UNAVAILABLE" and missing_agent["hints"])
         return
+    if markdown_links:
+        stage("terminal Markdown links across the offline target lifecycle")
+        recovery = offline("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "profile", "confirm", "--code-stdin", stdin=recovery)
+        canary = b"private target text"
+        target = pv("a", "add", stdin=canary).strip()
+        address = b"journal/" + target
+        missing = b"contacts/" + target
+        source = b"[label\x1b](privatale:" + address + b") and [missing](privatale:" + missing + b")"
+        entry = pv("a", "add", stdin=source).strip().decode()
+        original = pv("a", "--json", "show", entry)
+
+        def verify_view(state):
+            # Keep the slave open while reading the bounded synthetic output.
+            master, slave = os.openpty()
+            try:
+                result = run([*commands["a"], "show", entry], stdout=slave)
+                require(result.returncode == 0)
+                os.set_blocking(master, False)
+                output = os.read(master, 4096)
+            finally:
+                os.close(master)
+                os.close(slave)
+            require(b"[" + address + b": " + state + b"]" in output)
+            require(b"[" + missing + b": unknown]" in output)
+            require(canary not in output and b"\x1b" not in output)
+            require(pv("a", "show", entry) == source)
+            require(pv("a", "--json", "show", entry) == original)
+
+        verify_view(b"active")
+        pv("a", "rm", target)
+        verify_view(b"trashed")
+        pv("a", "trash", "restore", target)
+        verify_view(b"active")
+        pv("a", "rm", target)
+        pv("a", "purge", target, "--yes")
+        verify_view(b"purged")
+        require(not host.paths)
+        return
     if search:
         stage("offline FTS5 search with a locked profile, updates and deletion")
         recovery=offline("a")
@@ -377,6 +427,31 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         def hits(text):
             return json.loads(pv("a","--json","search",stdin=text.encode()))["ids"]
         require(hits("old phrase")==[doc])
+        def query(text):
+            return json.loads(pv("a","--json","search","--query",stdin=text.encode()))["ids"]
+        def add(text, *date):
+            return json.loads(pv("a","add","--json",*date,stdin=text.encode()))["id"]
+        period = add("лятна синя ваканция OR NEAR", "--date", "2000/2010")
+        month = add("лятна топла ваканция", "--date", "2005-07")
+        undated = add(f"ваканция [период](privatale:journal/{period})",
+                      "--undated", "--parent", period, "--tag", "Лято")
+        require(query("date:none tag:Лято вакан*") == [undated])
+        require(f"privatale:journal/{period}".encode() in pv("a", "show", undated))
+        require(json.loads(pv("a","list","--json","--tree","--parent",period))["items"][0]["id"] == undated)
+        require(set(query("вакан* лятна date:2005")) == {month,period})
+        require(query('date:2005-06-01 "синя ваканция"') == [period])
+        require(query('ваканция -син* -tag:missing date:2005/2006') == [month])
+        require(query('лятна -"топла ваканция"') == [period])
+        require(query("date:none вакан*") == [undated])
+        require(query("tag:missing") == [] and query("лятна OR NEAR") == [period])
+        require(query("лятна ^") == [] and query("лятна :") == [])
+        require(hits("лятна ваканция") == [] and hits("синя ваканция") == [period])
+        for expr, message in [('я "x', 'UnclosedQuote at byte 3'),
+                              ('я tag:', 'MissingValue at byte 7'),
+                              ('я xyz:x', 'UnknownFilter at byte 3'),
+                              ('я ва*к', 'InvalidWildcard at byte 7')]:
+            result = run([*commands["a"], "search", "--query"], input=expr.encode())
+            require(result.returncode == 2 and message.encode() in result.stderr)
         agents["a"].kill()
         agents["a"].wait(timeout=5)
         agents["a"]=start_agent("a")
@@ -388,9 +463,19 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(run([*commands["a"],"edit",doc],env=dict(env,VISUAL="/bin/sh "+str(editor))).returncode==0)
         require(hits("old")==[] and hits("new term")==[doc])
         pv("a","rm",doc)
-        require(hits("new term")==[])
+        require(hits("new term")==[] and doc not in query("-missing"))
         pv("a","purge",doc,"--yes")
         require(hits("new term")==[] and not host.paths)
+        stage("unavailable contacts leave the independent journal readable")
+        pv("a", "contacts", "enable")
+        pv("a", "contacts", "create", stdin=b"Synthetic")
+        pv("a", "lock")
+        db = root / "a/data/a/modules/contacts/state.db"
+        require(db.is_file() and not (db.parent / ".pre-migration").exists())
+        db.write_bytes(b"damaged synthetic database")
+        report = pv("a", "unlock", "--password-stdin", stdin=password)
+        require(b"contacts unavailable" in report and hits("синя ваканция") == [period])
+        pv("a", "contacts", "list", error=b"E_RESTORE_REQUIRED")
         return
     if calendar:
         stage("calendar across restart and 10,001 same-day records")
@@ -474,13 +559,35 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             offline_codes[p] = recovery
             pv(p,"unlock","--password-stdin",stdin=password)
             pv(p,"profile","confirm","--code-stdin",stdin=recovery)
+        if tree_link:
+            stage("link an offline journal with an undated editor-created child")
+            parent = pv("a", "add", "--date", "2026-11-25", stdin=b"offline parent").decode().strip()
+            editor = root / "write-child.sh"
+            editor.write_text('printf %s "offline child" > "$1"\n')
+            created = run([*commands["a"], "--json", "new", "--undated", "--parent", parent],
+                          env=dict(env, VISUAL="/bin/sh " + str(editor)))
+            require(created.returncode == 0)
+            child = json.loads(created.stdout)["id"]
+            def linked_tree():
+                return json.loads(pv("a", "list", "--json", "--tree",
+                                     "--fields", "id,parent,depth"))["items"]
+            before = linked_tree()
+            require(before == [{"id": parent, "parent": None, "depth": 0},
+                               {"id": child, "parent": parent, "depth": 1}])
+            require(not host.paths)
+            serve()
+            new_code = enroll("a")
+            require(confirm("a", new_code).strip() == b"linked")
+            pv("a", "unlock", "--password-stdin", stdin=password)
+            require(linked_tree() == before and not host.failed)
+            return
         if link_modules:
             pv("a", "finance", "enable")
             pv("a", "contacts", "enable")
             account_id = json.loads(pv("a", "--json", "finance", "account", "Cash", "--currency", "EUR", "--scale", "2"))["id"]
             posting = json.loads(pv("a", "--json", "finance", "income", account_id, "1.25"))["id"]
             person = json.loads(pv("a", "--json", "contacts", "create", stdin=b"Offline Example"))["id"]
-        doc = pv("a","add","--date","2026-11-25",stdin=b"offline text").decode().strip()
+        doc = pv("a","add","--date","2026-11-25",*(["--tag","Работа"] if link_modules else []),stdin=b"offline text").decode().strip()
         # A valid synthetic grayscale PNG large enough to exercise the file path.
         def chunk(kind, body):
             return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
@@ -518,9 +625,21 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(json.loads(pv("a","list"))[0] == before)
         pv("a","attachment","get",doc,aid,"--out",root/"before.png")
         require((root/"before.png").read_bytes()==photo.read_bytes())
+        if link_modules:
+            # Directly link a disposable offline source with no remembered floor,
+            # as on versions predating the account-format record.
+            old_vault = json.loads(vault.read_bytes())
+            old_vault.pop("account_format")
+            vault.write_text(json.dumps(old_vault))
+            (root / "a/data/a/format-floor.pte").unlink()
         require(confirm("a", code).strip()==b"linked")
         active = ".link-" + json.loads(vault.read_bytes())["activeGeneration"]
         offline_root = root / "a/data/a"
+        if link_modules:
+            seal_tool = Path(bridge_path).with_name("b32-format-record")
+            decoded = run([seal_tool, offline_root / active / "a/profile.json", "read",
+                           host.published_format], input=password)
+            require(decoded.returncode == 0 and decoded.stdout.strip() == b"5")
         require({p.name for p in offline_root.glob(".link-*")} == {active})
         require({p.name for p in vault.parent.glob(".link-*")} == {active})
         require(not any((offline_root / n).exists() for n in ("store", "modules", "media", "recovery.pte", "profile.json")))
@@ -552,7 +671,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(first[:2] == retried[:2] and first[2] == "stored" and retried[2] == "duplicate")
         require(host.paths[mark:].count("/sync/v1/snapshot") == 2 and "/sync/v1/push" not in host.paths[mark:])
         stage("link another offline profile to the initialized vault")
-        second = pv("b","add","--date","2026-11-26",stdin=b"second text").decode().strip()
+        second = pv("b","add","--date","2026-11-26",*(["--tag","Работа "] if link_modules else []),stdin=b"second text").decode().strip()
         args = list(account("b","link"))
         args.remove("--headless")
         mark=len(host.paths)
@@ -578,6 +697,13 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             for device in ("a", "b", "a", "b"):
                 pv(device, "sync")
             for device in ("a", "b"):
+                rows = json.loads(pv(device, "list", "--json", "--tag", "Работа"))["items"]
+                require({row["id"] for row in rows} == {doc, second})
+                found = json.loads(pv(device, "search", "--json", "--query", stdin="tag:Работа".encode()))
+                require(set(found["ids"]) == {doc, second})
+                tags_page = json.loads(pv(device, "--json", "tags", "list"))["items"]
+                copies = [row for row in tags_page if row["name"] == "Работа"]
+                require(len(copies) == 2 and sum(row["aliasOf"] is None for row in copies) == 1)
                 people = json.loads(pv(device, "--json", "contacts", "list"))["items"]
                 require([row["id"] for row in people] == [person])
                 contact = json.loads(pv(device, "--json", "contacts", "show", person))
@@ -627,6 +753,193 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
 
+    if tree:
+        host.v2 = True
+        def nodes(device, *args):
+            rows = json.loads(pv(device, "list", "--json", "--tree", *args))["items"]
+            return {r["id"]: (r["parent"], r["parentState"], r["depth"]) for r in rows}
+        def sync(*devices):
+            for device in devices:
+                pv(device, "sync")
+        stage("journal parent assignment and cycle rejection without revision change")
+        top = record_id("a", "add", "--date", "2026-11-25", stdin=b"root")
+        child = record_id("a", "add", "--undated", "--parent", top, stdin=b"child")
+        pv("a", "add", "--parent", "nothex", stdin=b"child", error=b"E_ID")
+        pv("a", "list", "--parent", "nothex", error=b"E_ID")
+        pv("a", "move", child, "--parent", "nothex", error=b"E_ID")
+        editor = root / "parent-preflight.sh"
+        marker = editor.with_suffix(".sh.opened")
+        editor.write_text('touch "$0.opened"\nprintf %s "draft" > "$1"\n')
+        def reject_before_editor(parent, code):
+            result = run([*commands["a"], "new", "--parent", parent],
+                         env=dict(env, VISUAL="/bin/sh " + str(editor)))
+            require(result.returncode != 0 and code in result.stderr.splitlines() and not marker.exists())
+        reject_before_editor("nothex", b"E_ID")
+        reject_before_editor("a" * 32, b"E_NOT_FOUND")
+        pv("a", "rm", top)
+        reject_before_editor(top, b"E_DELETED")
+        pv("a", "trash", "restore", top)
+        flat = pv("a", "list")
+        row, = json.loads(flat)
+        require(row["id"] == top and row["date"] == "2026-11-25" and not row["deleted"]
+                and not row["needsReview"] and isinstance(row["revision"], int)
+                and set(row) == {"id", "date", "deleted", "needsReview", "revision"})
+        pv("a", "move", top, "--parent", child, error=b"E_PARENT_CYCLE")
+        require(pv("a", "list") == flat)
+        require(nodes("a", "--parent", top) == {child: (top, "active", 1)})
+        pv("a", "move", child, "--root")
+        require(nodes("a")[child] == (None, None, 0))
+        sync("a", "b")
+        stage("concurrent journal cycle converges across replicas and backup restore")
+        pv("a", "move", top, "--parent", child)
+        pv("b", "move", child, "--parent", top)
+        sync("a", "b", "a", "b")
+        low, high = sorted([top, child])
+        expected = {low: (None, "active", 0), high: (low, "active", 1)}
+        require(nodes("a") == nodes("b") == expected)
+        for device in ("a", "b"):
+            rows = json.loads(pv(device, "list", "--json", "--tree", "--fields", "id,storedParent"))["items"]
+            require({r["id"]: r["storedParent"] for r in rows} == {low: high, high: low})
+        archive = root / "tree.ptb"
+        pv("a", "backup", "create", "--out", archive)
+        commands["restored"] = [cli, "--profile", "restored", *commands["a"][3:]]
+        pv("restored", "--json", "restore", archive, "--headless", "--password-stdin",
+           "--code-stdin", stdin=password + code)
+        agents["restored"] = start_agent("restored")
+        pv("restored", "unlock", "--password-stdin", stdin=password)
+        require(nodes("restored") == expected)
+        stage("trash, restore and purge preserve the surviving child's reference")
+        pv("a", "rm", low)
+        require(nodes("a") == {high: (None, "trashed", 0)})
+        pv("a", "trash", "restore", low)
+        require(nodes("a") == expected)
+        pv("a", "rm", low)
+        pv("a", "purge", low, "--yes")
+        sync("a", "b", "a", "b")
+        for device in ("a", "b"):
+            require(nodes(device, "--parent", low) == {high: (None, "unknown", 0)})
+        return
+    if tags:
+        host.v2 = True
+        def tag(device, *args, name=None):
+            data = name.encode() if name is not None else b""
+            return json.loads(pv(device, "--json", "tags", *args, stdin=data))
+        def sync(*devices):
+            for device in devices:
+                pv(device, "sync")
+        stage("accountless catalogue, locked profile and unknown ID")
+        local_code = offline("local")
+        pv("local", "unlock", "--password-stdin", stdin=password)
+        pv("local", "profile", "confirm", "--code-stdin", stdin=local_code)
+        mark = len(host.paths)
+        local_id = tag("local", "create", name="Day trip")["id"]
+        require(tag("local", "show", local_id)["name"] == "Day trip")
+        pv("local", "lock")
+        pv("local", "tags", "show", local_id, error=b"E_LOCKED")
+        require(len(host.paths) == mark)
+        stage("late inherited selection and checkpoint with a queued local edit")
+        pv("a", "journal-disable")
+        tracked = tag("b", "create", name="Original")["id"]
+        sync("b", "a")
+        require(tag("a", "show", tracked)["status"] == "unknown")
+        pv("a", "journal-enable")
+        sync("a")
+        require(tag("a", "show", tracked)["name"] == "Original")
+        pv("a", "journal-disable")
+        tag("a", "disable")
+        tag("a", "rename", tracked, name="Unsent")
+        stop(agents["a"])
+        agents["a"] = start_agent("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        require(tag("a", "show", tracked)["name"] == "Unsent")
+        for n in range(203):
+            tag("b", "rename", tracked, name=f"Renamed {n}")
+        outcome = json.loads(pv("b", "sync"))["modules"]["tags"]
+        require(outcome["compacted"] > 0)
+        sync("b")
+        host.expired.clear()
+        host.checkpoints.clear()
+        pv("a", "journal-enable")
+        sync("a", "b", "a")
+        require(host.expired and any(tracked in ids for _, _, ids in host.checkpoints))
+        require(tag("a", "show", tracked) == tag("b", "show", tracked))
+        stage("offline duplicate names, concurrent parent cycles and canonical rename")
+        first = tag("a", "create", name="  Family   trip  ")["id"]
+        second = tag("b", "create", name="Family trip")["id"]
+        require(first != second)
+        tagged = [record_id(d,"add","--tag"," Family  trip ",stdin=b"tagged entry") for d in ("a","b")]
+        winner, alias = sorted([first, second])
+        sync("a", "b", "a", "b")
+        for device in ("a", "b"):
+            require(tag(device, "show", alias)["aliasOf"] == winner)
+        page = tag("a", "list", "--limit", "1")
+        require(len(page["items"]) == 1 and page["nextCursor"] == page["items"][0]["id"])
+        require(tag("a", "list", "--cursor", page["nextCursor"])["items"][0]["id"] > page["nextCursor"])
+        pv("a", "tags", "show", "nothex", error=b"E_ID")
+        before_rename = tag("a", "list")
+        taken = tag("a", "show", tracked)["name"]
+        for source in (winner, alias):
+            pv("a", "tags", "rename", source, stdin=("  " + taken + "  ").encode(),
+               error=b"E_TAG_NAME_TAKEN")
+        require(tag("a", "list") == before_rename)
+        sync("a", "b")
+        require(tag("b", "list") == before_rename)
+        tag("a", "rename", alias, name="Vacation")
+        sync("a", "b")
+        require(tag("b", "show", alias)["name"] == "Vacation")
+        for name in ("Vacation","Family trip"):
+            term = f'tag:"{name}"'
+            for expr, expected in [(term, set(tagged)), (f"entry {term}", set(tagged)),
+                                   (f"entry -{term}", set())]:
+                found = json.loads(pv("b","--json","search","--query",stdin=expr.encode()))["ids"]
+                require(set(found) == expected)
+            rows=json.loads(pv("a","list","--json","--tag",name))["items"]
+            require({r["id"] for r in rows} == set(tagged))
+        tag("a", "move", winner, "--parent", tracked)
+        tag("b", "move", tracked, "--parent", winner)
+        sync("a", "b", "a")
+        for device in ("a", "b"):
+            low, high = sorted([winner,tracked])
+            require(tag(device, "show", low)["parent"] is None)
+            require(tag(device, "show", high)["parent"] == low)
+        stage("restore the catalogue and its aliases from an encrypted backup")
+        archive = root / "tags.ptb"
+        pv("b", "backup", "create", "--out", archive)
+        commands["restored"] = [cli, "--profile", "restored", *commands["b"][3:]]
+        report = json.loads(pv("restored", "--json", "restore", archive, "--headless",
+                               "--password-stdin", "--code-stdin", stdin=password + code))
+        require(report["restored"] and "tags" in report["modules"])
+        agents["restored"] = start_agent("restored")
+        pv("restored", "unlock", "--password-stdin", stdin=password)
+        require(tag("restored", "show", alias) == tag("b", "show", alias))
+        stage("dependent modules, owner isolation, purge and fresh identity")
+        pv("a", "tags", "disable", error=b"E_MODULE_REQUIRED")
+        pv("a", "journal-disable")
+        pv("a", "finance", "enable")
+        pv("a", "tags", "disable", error=b"E_MODULE_REQUIRED")
+        require(json.loads(pv("a","modules-release","tags"))["tags"]["reason"] == "E_MODULE_REQUIRED")
+        work_code = pv("work", *account("work", "create"), stdin=password)
+        pv("work", "unlock", "--password-stdin", stdin=password)
+        pv("work", "account", "confirm", "--code-stdin", stdin=work_code)
+        sync("work")
+        require(tag("work", "show", winner)["status"] == "unknown")
+        tag("a","delete",winner)
+        tag("a","purge",winner,"--yes")
+        sync("a","b")
+        require(tag("b","show",winner)["status"] == "unknown")
+        require(tag("b","show",alias)["status"] == "unknown")
+        fresh = tag("b", "create", name="Vacation")["id"]
+        require(fresh not in (winner, alias))
+        sync("b", "a")
+        pv("a", "finance", "disable")
+        tag("a", "disable")
+        released = json.loads(pv("a", "modules-release", "--sync", "tags"))
+        require(released["tags"]["status"] == "released")
+        require(tag("a", "show", fresh)["status"] == "unknown")
+        pv("a", "journal-enable")
+        require(tag("a", "show", fresh)["name"] == "Vacation")
+        require(not host.failed)
+        return
     if format_gate:
         stage("open a pre-gate vault with the exact fields from 0ff32c3")
         pv("a", "lock")
@@ -683,7 +996,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         status, initial = exchange_format("GET")
         require(status == 200 and initial["revision"] == 1 and initial["record"]["keyVersion"] == 1)
         decoded = run([seal_tool, profile_path, "read", initial["record"]["ciphertext"]], input=password)
-        require(decoded.returncode == 0 and decoded.stdout.strip() == b"2")
+        require(decoded.returncode == 0 and decoded.stdout.strip() == b"5")
         # The wrapper supplies an older-capability build to exercise the
         # transition before the synthetic writer raises it a second time.
         zero_cli = os.environ.get("PRIVATALE_TEST_FORMAT_ZERO_CLI")
@@ -1306,6 +1619,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             contact("a","link",person,other)
             exchange("a","b")
             require(contact("b","show",person)["links"]=={other:"available"})
+            require(contact("b","list","--tag","contact-"+other)["items"] == [])
             contact("b","unlink",person,other)
             exchange("b","a")
             require(contact("a","show",person)["links"]=={})
@@ -1975,6 +2289,12 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
+    if sys.argv[3:] in (["--tree"], ["--tree-link"], ["--markdown-links"]):
+        print("PASS: " + sys.argv[3])
+        return 0
+    if sys.argv[3:] == ["--tags"]:
+        print("PASS: offline tags, aliases, parent cycles, checkpoint recovery, dependent selection and owner isolation")
+        return 0
     if sys.argv[3:] == ["--format-gate"]:
         print("PASS: authenticated account format, CAS conflict, read-only clients and durable floor")
         return 0

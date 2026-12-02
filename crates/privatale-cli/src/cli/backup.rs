@@ -112,6 +112,9 @@ impl BackupStage for Inspect {
 // the modules with their own record contracts need an additional projection.
 fn valid_module_document(doc: &Document, entry: &privatale_core::documents::Entry) -> bool {
     match doc.module.as_str() {
+        privatale_core::stream_v1::TAGS => {
+            privatale_core::documents::tags::Tag::read(entry).is_ok()
+        }
         privatale_core::stream_v1::CONTACTS => agent::contacts::valid_backup_entry(entry),
         privatale_core::stream_v1::FINANCE => entry
             .module_values()

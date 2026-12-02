@@ -100,6 +100,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
         return Err(reason);
     }
     if matches!(cmd, Command::Enable) {
+        tags::select_dependency(p, c, a)?;
         rebuild::enable(FINANCE, p, c, a)?;
         return Ok(Reply::success(json!({"enabled":true}).to_string()));
     }
@@ -114,8 +115,14 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
         }
         Command::Show { id } => show(&store, &id)?,
         Command::List(query) => {
+            let filter = query
+                .tag
+                .as_deref()
+                .map(|name| tags::filter(p, c, a, name))
+                .transpose()?;
             let mut page: Value =
-                serde_json::from_str(&query.module_page(&store)?).safe("E_PROTOCOL")?;
+                serde_json::from_str(&query.module_page(&store, filter.as_ref())?)
+                    .safe("E_PROTOCOL")?;
             for row in page["items"].as_array_mut().ok_or("E_PROTOCOL")? {
                 row["needsReview"] =
                     show(&store, row["id"].as_str().ok_or("E_PROTOCOL")?)?["needsReview"].clone();
@@ -208,7 +215,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
             )
             .safe("E_DOCUMENT")?;
             if !r.choice.is_empty() {
-                entry.set_tag(&r.choice, true).safe("E_DOCUMENT")?;
+                tags::set_named(p, c, a, &mut entry, &r.choice)?;
             }
             entry
                 .append_module_values(&[

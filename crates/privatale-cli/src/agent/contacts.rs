@@ -157,10 +157,9 @@ pub(super) fn view(store: &SyncStore, id: &str, entry: &Entry) -> Result<Value> 
     }
     let fields = fields(entry)?;
     let mut links = BTreeMap::new();
-    for (tag, present) in entry.tags().safe("E_DOCUMENT")? {
-        if present && let Some(target) = tag.strip_prefix("contact-") {
-            links.insert(target.to_owned(), target_status(store, target)?);
-        }
+    for target in entry.contact_links().safe("E_DOCUMENT")? {
+        let target = crate::hex(&target);
+        links.insert(target.clone(), target_status(store, &target)?);
     }
     Ok(
         json!({"id":id,"deleted":false,"links":links,"needsReview":fields.values().any(|choices|choices.len()>1),"fields":fields}),
@@ -211,7 +210,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
         }
         Command::List(query) => {
             let mut page: Value =
-                serde_json::from_str(&query.module_page(&store)?).safe("E_PROTOCOL")?;
+                serde_json::from_str(&query.module_page(&store, None)?).safe("E_PROTOCOL")?;
             for row in page["items"].as_array_mut().ok_or("E_PROTOCOL")? {
                 let id = row["id"].as_str().ok_or("E_PROTOCOL")?;
                 let saved = store
@@ -254,7 +253,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                     .mark_deleted(now_ms()? / 1000)
                     .safe("E_DOCUMENT")?,
                 Command::Link { target, .. } | Command::Unlink { target, .. } => {
-                    crate::id(target)?;
+                    let target_id = crate::id(target)?;
                     let add = matches!(cmd, Command::Link { .. });
                     if target == id {
                         return Err("E_USAGE");
@@ -264,7 +263,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                     }
                     saved
                         .entry
-                        .set_tag(&format!("contact-{target}"), add)
+                        .set_contact_link(target_id, add)
                         .safe("E_DOCUMENT")?;
                 }
                 _ => unreachable!(),

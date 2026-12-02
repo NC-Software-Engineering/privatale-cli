@@ -237,6 +237,15 @@ pub(super) fn group(
             continue;
         }
         let listing = matches!(mode, "list" | "sizes");
+        if label == privatale_core::stream_v1::TAGS && tags::required(p, c, a)? {
+            if !selected.is_empty() {
+                results.insert(
+                    label.into(),
+                    serde_json::json!({"status":"skipped","reason":"E_MODULE_REQUIRED"}),
+                );
+            }
+            continue;
+        }
         let mut result = match group_member(p, c, a, label, !listing, mode == "sync-one") {
             Ok(Some(status)) => serde_json::json!({"status":status}),
             Ok(None) if selected.is_empty() => continue,

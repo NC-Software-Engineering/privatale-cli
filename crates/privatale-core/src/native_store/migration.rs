@@ -89,8 +89,10 @@ pub(super) fn journal_layout(
     key: &[u8; 32],
     apply: impl Fn(&Connection) -> Result<(), Error>,
     dates: impl Fn(&Connection) -> Result<(), Error>,
+    parents: impl Fn(&Connection) -> Result<(), Error>,
+    tags: impl Fn(&Connection) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    if schema_version(db, "main")? == 4 {
+    if schema_version(db, "main")? == 6 {
         return Ok(());
     }
     let dir = store_dir(db)?.to_owned();
@@ -109,7 +111,41 @@ pub(super) fn journal_layout(
             to: 4,
             apply: &dates,
         },
+        Step {
+            from: 4,
+            to: 5,
+            apply: &parents,
+        },
+        Step {
+            from: 5,
+            to: 6,
+            apply: &tags,
+        },
     ];
+    open_with_steps(db, &dir, key, &expected, &steps, copy_database)?;
+    Ok(())
+}
+
+pub(super) const CONTACTS_LAYOUT: u32 = 7;
+
+/// Contacts previously used only the base store or the waiting-queue layout.
+pub(super) fn contacts_layout(
+    db: &mut Connection,
+    key: &[u8; 32],
+    build: impl Fn(&Connection) -> Result<(), Error>,
+) -> Result<(), Error> {
+    match schema_version(db, "main")? {
+        n if n == i64::from(CONTACTS_LAYOUT) => return Ok(()),
+        1 | 2 => (),
+        _ => return Err(Error::InvalidSchema),
+    }
+    let dir = store_dir(db)?.to_owned();
+    let expected = identity(db)?;
+    let steps = [1, 2].map(|from| Step {
+        from,
+        to: CONTACTS_LAYOUT,
+        apply: &build,
+    });
     open_with_steps(db, &dir, key, &expected, &steps, copy_database)?;
     Ok(())
 }

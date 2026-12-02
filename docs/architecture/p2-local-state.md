@@ -462,11 +462,11 @@ close the whole project or certify power-loss/secure-erasure behavior.
 
 ### Account format floor
 
-The core supports minimum format **2** for journal date intervals. Format 1 introduced typed journal bodies. Local journal
+The core supports minimum format **3** for journal parents. Format 2 introduced date intervals and format 1 introduced typed journal bodies. Local journal
 layouts 1 and 2 migrate to layout 3 after unlocking the key ring. The paired
 database copy is verified before never-sent changes are reframed under the
 same exclusive transaction. Previously attempted items retain their exact
-ciphertext for idempotent retry. Layout 4 projects the inclusive start and end days, creation time and document ID into an indexed table in the encrypted state database. Migration backfills the index from the authenticated document snapshots. Local and replicated edits update the index in the document transaction. New accounts publish the floor after
+ciphertext for idempotent retry. Layout 4 projects the inclusive start and end days, creation time and document ID into an indexed table in the encrypted state database. Migration backfills the index from the authenticated document snapshots. Layout 5 adds the parent ID, trash state and a direct-child index. Local and replicated edits update these projections in the document transaction. New accounts publish the floor after
 confirming their recovery envelope. The account floor is separate from the
 SQLite schema, the sync envelope version and the backup file version. A
 legacy profile with no saved observation starts at zero. A second store-bound

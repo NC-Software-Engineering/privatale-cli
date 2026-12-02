@@ -427,7 +427,7 @@ pub(super) fn run(
         &tc,
         &sk,
         &account,
-        source_floor.max(privatale_core::format_v1::JOURNAL_DATES),
+        source_floor.max(privatale_core::format_v1::CONTACT_LINKS),
     )?;
     drop(pending);
     drop(ring);

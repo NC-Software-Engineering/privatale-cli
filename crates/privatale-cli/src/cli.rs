@@ -62,6 +62,11 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Manage the shared tag catalogue.
+    Tags {
+        #[command(subcommand)]
+        action: crate::agent::tags::Command,
+    },
     /// Manage contacts and review concurrent edits.
     Contacts {
         #[command(subcommand)]
@@ -132,6 +137,8 @@ enum Action {
         undated: bool,
         #[arg(long)]
         tag: Option<String>,
+        #[arg(long)]
+        parent: Option<String>,
     },
     /// Create a journal entry in your trusted $VISUAL or $EDITOR.
     New {
@@ -141,10 +148,12 @@ enum Action {
         undated: bool,
         #[arg(long)]
         tag: Option<String>,
+        #[arg(long)]
+        parent: Option<String>,
     },
     /// Search the unlocked local journal for a phrase read from standard input.
     Search {
-        /// Interpret date:none as an undated-entry filter.
+        /// Combine words, quoted phrases, prefixes, exclusions, tag and date filters.
         #[arg(long)]
         query: bool,
     },
@@ -152,8 +161,20 @@ enum Action {
     List {
         #[command(flatten)]
         query: crate::calendar::Calendar,
+        #[arg(long)]
+        tree: bool,
+        #[arg(long)]
+        parent: Option<String>,
         #[arg(long, conflicts_with_all = ["since","until"])]
         undated: bool,
+    },
+    /// Move an entry below another journal entry or back to the root.
+    Move {
+        id: String,
+        #[arg(long, required_unless_present = "root", conflicts_with = "root")]
+        parent: Option<String>,
+        #[arg(long)]
+        root: bool,
     },
     /// Print a journal entry by ID.
     Show { id: String },
@@ -895,6 +916,24 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             start(&p, 900)?;
             fmt.emit(request(&p, r)?, true)
         }
+        Action::Tags { action } => {
+            use crate::agent::tags::Command;
+            let mut r = Request::new("tags");
+            if matches!(action, Command::Create { .. } | Command::Rename { .. }) {
+                r.body = input()?.trim_end_matches(['\r', '\n']).to_owned();
+            }
+            r.choice = serde_json::to_string(&action).safe("E_PROTOCOL")?;
+            let reply = request(&p, r)?;
+            if matches!(action, Command::Show { .. }) && !fmt.json {
+                check(&reply)?;
+                let tag: serde_json::Value =
+                    serde_json::from_str(&reply.body).safe("E_PROTOCOL")?;
+                if tag["status"] == "unknown" {
+                    return output("Unknown tag\n");
+                }
+            }
+            fmt.emit(reply, true)
+        }
         Action::Contacts { action } => {
             use crate::agent::contacts::Command;
             let mut r = Request::new("contacts");
@@ -1226,18 +1265,39 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
         ),
         Action::Search { query } => {
             let mut r = Request::new("search");
+            let input = input()?;
             if query {
                 r.choice = "query".into();
-            }
-            r.body = input()?.trim().to_owned();
-            if r.body.is_empty() || r.body.len() > 1024 || r.body.chars().any(char::is_control) {
-                return Err("E_USAGE");
+                let text = input
+                    .strip_suffix("\r\n")
+                    .or_else(|| input.strip_suffix('\n'))
+                    .unwrap_or(&input);
+                if let Err(error) = privatale_core::documents::query::Query::parse(text) {
+                    eprintln!("E_QUERY {:?} at byte {}", error.kind, error.position);
+                    return Err("E_QUERY");
+                }
+                r.body = text.to_owned();
+            } else {
+                r.body = input.trim().to_owned();
+                if r.body.is_empty() || r.body.len() > 1024 || r.body.chars().any(char::is_control)
+                {
+                    return Err("E_USAGE");
+                }
             }
             fmt.emit(request(&p, r)?, true)
         }
-        Action::List { mut query, undated } => {
+        Action::List {
+            mut query,
+            undated,
+            tree,
+            parent,
+        } => {
+            query.tree = tree;
+            query.parent = parent;
             query.undated = undated;
-            let legacy = !undated
+            let legacy = !tree
+                && query.parent.is_none()
+                && !undated
                 && query.since.is_none()
                 && query.until.is_none()
                 && query.limit.is_none()
@@ -1292,7 +1352,12 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 fmt.emit(reply, false)
             }
         }
-        Action::Add { date, tag, undated } => {
+        Action::Add {
+            date,
+            tag,
+            undated,
+            parent,
+        } => {
             let body = input()?;
             add(
                 &fmt,
@@ -1300,10 +1365,18 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 &body,
                 date.or_else(|| undated.then(String::new)),
                 tag,
+                parent,
             )
         }
-        Action::New { date, tag, undated } => {
-            check(&request(&p, Request::new("begin-new"))?)?;
+        Action::New {
+            date,
+            tag,
+            undated,
+            parent,
+        } => {
+            let mut begin = Request::new("begin-new");
+            begin.parent.clone_from(&parent);
+            check(&request(&p, begin)?)?;
             let body = editor(&p, "")?;
             add(
                 &fmt,
@@ -1311,6 +1384,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 &body,
                 date.or_else(|| undated.then(String::new)),
                 tag,
+                parent,
             )
         }
         Action::Edit { id, date, undated } => {
@@ -1328,6 +1402,9 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             update.body = edited.to_string();
             update.revision = current.revision;
             fmt.emit(request(&p, update)?, true)
+        }
+        Action::Move { id, parent, .. } => {
+            revised_with(&fmt, &p, "", "move", id, |r| r.parent = parent)
         }
         Action::Rm { id } => revised(&fmt, &p, "rm", id),
         Action::Trash {
@@ -1625,8 +1702,10 @@ fn add(
     body: &str,
     date: Option<String>,
     tag: Option<String>,
+    parent: Option<String>,
 ) -> Result<()> {
     let mut r = Request::new("add");
+    r.parent = parent;
     r.choice = tag.unwrap_or_default();
     r.body = body.to_owned();
     r.date = match date {
@@ -1643,6 +1722,7 @@ fn check(r: &Reply) -> Result<()> {
         return Ok(());
     }
     Err(match r.code.as_str() {
+        "E_QUERY" => "E_QUERY",
         "E_USAGE" => "E_USAGE",
         "E_WEAK_PASSWORD" => "E_WEAK_PASSWORD",
         "E_EXISTS" => "E_EXISTS",
@@ -1717,6 +1797,11 @@ fn check(r: &Reply) -> Result<()> {
         "E_KEY_MISSING" => "E_KEY_MISSING",
         "E_KEY_WRAP" => "E_KEY_WRAP",
         "E_RECOVERY_KEY" => "E_RECOVERY_KEY",
+        "E_PARENT_CYCLE" => "E_PARENT_CYCLE",
+        "E_ID" => "E_ID",
+        "E_TAG_NAME_TAKEN" => "E_TAG_NAME_TAKEN",
+        "E_TAG_CYCLE" => "E_TAG_CYCLE",
+        "E_MODULE_REQUIRED" => "E_MODULE_REQUIRED",
         "E_DEVICE_ID" => "E_DEVICE_ID",
         "E_REVOKE_SELF" => "E_REVOKE_SELF",
         "E_ATTACHMENT" => "E_ATTACHMENT",
@@ -1758,6 +1843,20 @@ impl Format {
     fn new(args: &Args) -> Result<Self> {
         let (kind, allowed): (_, &[&str]) = match &args.command {
             Action::Add { .. } | Action::New { .. } => ("write", &["id", "saved"]),
+            Action::List { tree: true, .. } => (
+                "list",
+                &[
+                    "id",
+                    "date",
+                    "revision",
+                    "deleted",
+                    "needsReview",
+                    "parent",
+                    "parentState",
+                    "storedParent",
+                    "depth",
+                ],
+            ),
             Action::List { .. } => (
                 "list",
                 &["id", "date", "revision", "deleted", "needsReview"],
@@ -1778,6 +1877,20 @@ impl Format {
             Action::Show { .. } => (
                 "record",
                 &["id", "date", "revision", "deleted", "needsReview", "text"],
+            ),
+            Action::Tags { .. } => (
+                "record",
+                &[
+                    "id",
+                    "status",
+                    "name",
+                    "aliasOf",
+                    "parent",
+                    "enabled",
+                    "purged",
+                    "items",
+                    "nextCursor",
+                ],
             ),
             Action::Contacts { action } => match action {
                 crate::agent::contacts::Command::List(_) => (
@@ -1928,8 +2041,14 @@ impl Format {
                     .map_or_else(String::new, |time| {
                         format!("  Purge eligible at Unix time {time}")
                     });
+                let indent = "  ".repeat(row["depth"].as_u64().unwrap_or(0).min(63) as usize);
+                let state = match row["parentState"].as_str() {
+                    Some("trashed") => "  [parent in trash]",
+                    Some("unknown") => "  [unknown parent]",
+                    _ => "",
+                };
                 output(&format!(
-                    "{}  {}{}\n",
+                    "{indent}{}  {}{}{state}\n",
                     row["date"].as_str().ok_or("E_PROTOCOL")?,
                     row["id"].as_str().ok_or("E_PROTOCOL")?,
                     deadline,
@@ -1981,6 +2100,7 @@ pub fn diagnostic(code: &str) -> (i32, Option<&'static str>) {
             1,
             Some("Check free space and the private migration copy before retrying."),
         ),
+        "E_QUERY" => (2, None),
         "E_USAGE" => (2, Some("privatale --help")),
         "E_LOCKED" => (3, Some("privatale unlock")),
         "E_SYNC_UNAVAILABLE" => (4, Some("Check the connection and try again.")),

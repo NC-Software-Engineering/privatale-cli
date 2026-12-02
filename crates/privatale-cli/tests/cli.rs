@@ -53,7 +53,9 @@ struct Isolated {
 
 impl Isolated {
     fn new() -> Self {
-        let name = format!("privatale-offline-module-{}", std::process::id());
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let name = format!("privatale-offline-module-{:x}", u64::from_be_bytes(nonce));
         let root = std::env::temp_dir().join(&name);
         let runtime = std::path::Path::new("/dev/shm").join(&name);
         let _ = std::fs::remove_dir_all(&root);
@@ -636,6 +638,7 @@ fn verify_and_restore_preview_on_an_empty_machine_leave_the_tree_unchanged() {
 
 #[derive(Clone, Copy)]
 enum BackupChange {
+    LegacyTags,
     Document,
     Blob,
     UnknownDocument,
@@ -686,6 +689,35 @@ fn changed_backup(change: BackupChange) -> Vec<u8> {
     let mut modules: Vec<String> = labels.split('|').map(String::from).collect();
     let mut module = "journal";
     match change {
+        BackupChange::LegacyTags => {
+            use privatale_core::documents::{Budget, Entry, Packet, Replica};
+            let packet = Packet {
+                doc_id: unhex(doc_id).try_into().unwrap(),
+                epoch: epoch.parse().unwrap(),
+                bytes: snapshot,
+            };
+            let mut entry = Entry::from_snapshot(
+                &packet,
+                Replica {
+                    device_id: [91; 16],
+                    peer_id: 989,
+                },
+                Budget {
+                    text_bytes: 1_000_000,
+                    encoded_bytes: 4_000_000,
+                },
+            )
+            .unwrap();
+            for name in [
+                "Работа",
+                "работа",
+                "работа ",
+                "0123456789abcdef0123456789abcdef",
+            ] {
+                entry.set_tag(name, true).unwrap();
+            }
+            snapshot = entry.snapshot().unwrap().bytes;
+        }
         BackupChange::Document => snapshot[0] ^= 1,
         BackupChange::Blob => *ciphertext.last_mut().unwrap() ^= 1,
         BackupChange::UnknownDocument => {
@@ -734,4 +766,46 @@ fn changed_backup(change: BackupChange) -> Vec<u8> {
     let keys = writer_keys(&unhex(code).try_into().unwrap(), &code_id).unwrap();
     backup_v1::encode_native(&mut archive, &mut fixture, &code_id, &keys).unwrap();
     archive
+}
+
+#[test]
+fn legacy_tag_backup_restores_catalogue_before_first_write() {
+    let home = Isolated::new();
+    let tmp = BackupTestDir::new();
+    let archive = tmp.0.join("old.ptb");
+    std::fs::write(&archive, changed_backup(BackupChange::LegacyTags)).unwrap();
+    let password = "Synthetic tag restore password";
+    let inputs = format!("{password}\n{}\n", backup_cells()[0]);
+    run(
+        &home,
+        &[
+            "--profile",
+            "default",
+            "restore",
+            "--headless",
+            "--password-stdin",
+            "--code-stdin",
+            archive.to_str().unwrap(),
+        ],
+        &inputs,
+    );
+    run(&home, &["agent", "start"], "");
+    run(&home, &["unlock", "--password-stdin"], password);
+    let tags = json_line(&run(&home, &["--json", "tags", "list"], ""));
+    let names: std::collections::BTreeSet<_> = tags["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for name in ["Работа", "работа", "0123456789abcdef0123456789abcdef"] {
+        assert!(names.contains(name));
+        let found = json_line(&run(
+            &home,
+            &["--json", "search", "--query"],
+            &format!("tag:{name}"),
+        ));
+        assert_eq!(found["ids"], serde_json::json!([backup_cells()[6]]));
+    }
+    assert!(!names.contains("работа "));
 }

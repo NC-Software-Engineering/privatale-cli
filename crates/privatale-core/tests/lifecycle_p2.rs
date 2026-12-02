@@ -903,6 +903,8 @@ fn own_epoch_carries_later_text_metadata_and_attachment_edits() {
     d.mark_deleted(200).unwrap();
     d.add_attachment(&spec(11)).unwrap();
     d.set_attachment_caption([11; 16], "new caption").unwrap();
+    d.set_tag_id([5; 16], true).unwrap();
+    d.set_tag_id([4; 16], false).unwrap();
     let mut installed = fork(&epoch, 2);
     d.carry_onto(&base, &mut epoch).unwrap();
     assert_eq!(epoch.epoch(), d.epoch() + 1);
@@ -915,12 +917,69 @@ fn own_epoch_carries_later_text_metadata_and_attachment_edits() {
     );
     // A device that installed the epoch as stored takes the carried change.
     installed.apply(&epoch.snapshot().unwrap()).unwrap();
+    assert_eq!(
+        installed.tag_references().unwrap(),
+        d.tag_references().unwrap()
+    );
     assert_eq!(installed.markdown(), d.markdown());
     assert!(installed.is_deleted().unwrap());
     assert!(installed.attachment([11; 16]).unwrap().is_some());
     // Only onto this device's own later epoch of the same record.
     let mut same = fork(&d, 1);
     assert_eq!(d.carry_onto(&base, &mut same), Err(Error::WrongEpoch));
+}
+
+#[test]
+fn mixed_tag_registers_respect_late_removals_and_aliases() {
+    use privatale_core::documents::tags::{Catalog, Filter, Tag};
+    let id = [1; 16];
+    let catalog = Catalog::new(
+        [
+            (
+                id,
+                Tag {
+                    name: "Trip".into(),
+                    parent: None,
+                    alias_of: None,
+                },
+            ),
+            (
+                [2; 16],
+                Tag {
+                    name: "Travel".into(),
+                    parent: None,
+                    alias_of: Some(id),
+                },
+            ),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let filter = Filter::new("Trip", Some(&catalog));
+    let mut d = entry();
+    d.set_tag_id(id, true).unwrap();
+    d.set_tag(" Travel ", false).unwrap();
+    assert!(!filter.matches(&d).unwrap());
+    d.set_tag("Travel", true).unwrap();
+    assert!(filter.matches(&d).unwrap());
+    d.set_tag_id(id, false).unwrap();
+    assert!(!filter.matches(&d).unwrap());
+}
+
+#[test]
+fn own_epoch_replays_moves_between_parents_and_to_root() {
+    for parent in [Some([6; 16]), None] {
+        let mut d = entry();
+        d.set_journal_parent(Some([5; 16])).unwrap();
+        let base = d.recovery_base();
+        let mut epoch = fork(&d, 1);
+        epoch.forget_history().unwrap();
+        let mut peer = fork(&epoch, 2);
+        d.set_journal_parent(parent).unwrap();
+        d.carry_onto(&base, &mut epoch).unwrap();
+        peer.apply(&epoch.snapshot().unwrap()).unwrap();
+        assert_eq!(peer.journal_parent().unwrap(), parent);
+    }
 }
 
 /// Н18: carried edits near the text budget never pass it on the way: a

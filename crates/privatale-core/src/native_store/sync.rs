@@ -629,7 +629,86 @@ impl SyncStore {
                 Ok(())
             },
             |db| dates::build(db, replica, budget),
+            |db| dates::build_parents(db, replica, budget),
+            |db| dates::build_pending_tags(db, replica, budget),
         )
+    }
+
+    /// Upgrade an authenticated finance store without reframing its existing outbox.
+    pub fn migrate_finance_tags(
+        &mut self,
+        db_key: &[u8; 32],
+        root: &[u8; 32],
+    ) -> Result<(), Error> {
+        if self.stream
+            != crate::stream_v1::module_id(root, &self.store.owner, crate::stream_v1::FINANCE)
+        {
+            return Err(Error::WrongOwner);
+        }
+        let replica = self.store.replica;
+        let budget = self.store.budget;
+        migration::journal_layout(
+            &mut self.store.db,
+            db_key,
+            |_| Ok(()),
+            |db| dates::build(db, replica, budget),
+            |db| dates::build_parents(db, replica, budget),
+            |db| dates::build_pending_tags(db, replica, budget),
+        )
+    }
+
+    pub fn migrate_contacts(&mut self, db_key: &[u8; 32], root: &[u8; 32]) -> Result<(), Error> {
+        if self.stream
+            != crate::stream_v1::module_id(root, &self.store.owner, crate::stream_v1::CONTACTS)
+        {
+            return Err(Error::WrongOwner);
+        }
+        let replica = self.store.replica;
+        let budget = self.store.budget;
+        migration::contacts_layout(&mut self.store.db, db_key, |db| {
+            dates::build_contact_links(db, replica, budget)
+        })
+    }
+
+    /// The normal commit atomically enqueues the conversion and clears its
+    /// pending row. If the bounded outbox is full, sync can drain it first.
+    pub fn normalize_contact_links(&mut self, key: &[u8; 32], version: u32) -> Result<bool, Error> {
+        loop {
+            let id: Option<DocumentId> = self
+                .store
+                .db
+                .query_row(
+                    "SELECT id FROM pending_contact_links ORDER BY id LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| Error::Database)?;
+            let Some(id) = id else { return Ok(true) };
+            let mut item = self.load(id)?.ok_or(Error::InvalidDocument)?;
+            item.entry
+                .migrate_contact_links()
+                .map_err(|_| Error::InvalidDocument)?;
+            match self.local_commit(&item.entry, Some(item.revision), key, version) {
+                Ok(_) => (),
+                Err(Error::QueueFull) => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    pub fn pending_tag_names(&self) -> Result<Vec<DocumentId>, Error> {
+        self.store
+            .db
+            .prepare("SELECT id FROM pending_tag_names ORDER BY id LIMIT 64")
+            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+            .map_err(|_| Error::Database)
+    }
+
+    pub fn finish_tag_names(&self, id: DocumentId, revision: u64) -> Result<(), Error> {
+        self.store.db.execute("DELETE FROM pending_tag_names WHERE id=?1 AND EXISTS(SELECT 1 FROM documents WHERE id=?1 AND revision=?2)",
+            params![id.as_slice(),revision.to_be_bytes().as_slice()]).map_err(|_|Error::Database)?;
+        Ok(())
     }
 
     pub fn stream_id(&self) -> [u8; 16] {

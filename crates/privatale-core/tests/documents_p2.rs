@@ -549,3 +549,129 @@ fn markdown_only_https_and_mailto_are_confirmation_candidates() {
         assert_eq!(targets, vec![&LinkTarget::Blocked], "{url}: {nodes:?}");
     }
 }
+
+#[test]
+fn markdown_internal_targets_follow_the_ast_and_preserve_source() {
+    use privatale_core::{documents::links::targets, references::Document};
+    let first = Document::new("journal", [1; 16]).unwrap();
+    let second = Document::new("journal", [2; 16]).unwrap();
+    let hidden = Document::new("journal", [3; 16]).unwrap().markdown();
+    let source = format!(
+        "[one]({}) and [two][r] and [again]({})\r\n\r\n[r]: {}\r\n\r\n`[code]({hidden})` ![image]({hidden}) ![[alt]({hidden})](img)\n\n```\n[fenced]({hidden})\n```\n",
+        first.markdown(),
+        first.markdown(),
+        second.markdown()
+    );
+    let entry = seed(&source);
+    let ast = Markdown::new(&source);
+    assert_eq!(targets(&entry.markdown()), [first, second]);
+    assert!(
+        ast.nodes()
+            .contains(&Node::Open(Element::Link(LinkTarget::Internal(first))))
+    );
+    assert_eq!(entry.markdown(), source);
+    for url in [
+        format!("{}#x", first.markdown()),
+        format!("privatale:future/{}", "01".repeat(16)),
+        "privatale:journal/bad".into(),
+        "attachment:example".into(),
+    ] {
+        let input = format!("[x]({url})");
+        assert!(targets(&input).is_empty());
+        assert!(
+            Markdown::new(&input)
+                .nodes()
+                .contains(&Node::Open(Element::Link(LinkTarget::Blocked)))
+        );
+    }
+}
+
+#[test]
+fn markdown_path_table_is_reversible_and_only_maps_listed_destinations() {
+    use privatale_core::{
+        documents::links::{LinkPaths, PathError},
+        references::Document,
+    };
+    let a = Document::new("journal", [1; 16]).unwrap();
+    let b = Document::new("journal", [2; 16]).unwrap();
+    let entries = [
+        (a, "../2025/Първи запис.md".to_string()),
+        (b, "second.md".to_string()),
+    ];
+    let paths = LinkPaths::new(entries.clone()).unwrap();
+    for (doc, path) in entries {
+        let url = doc.markdown();
+        assert_eq!(paths.export(&url), path);
+        assert_eq!(paths.import(&path), url);
+    }
+    for value in [
+        "missing.md",
+        "https://example.invalid",
+        "privatale:journal/unknown",
+        "privatale:journal/03030303030303030303030303030303",
+    ] {
+        assert_eq!(paths.export(value), value);
+        assert_eq!(paths.import(value), value);
+    }
+    assert!(matches!(
+        LinkPaths::new([(a, "a.md".into()), (a, "b.md".into())]),
+        Err(PathError::DuplicateDocument)
+    ));
+    assert!(matches!(
+        LinkPaths::new([(a, "a.md".into()), (b, "a.md".into())]),
+        Err(PathError::DuplicatePath)
+    ));
+    for invalid in [
+        "/abs", "//host", "file:x", "a#frag", "a?b", "a\\b", "a\nb", "",
+    ] {
+        assert!(matches!(
+            LinkPaths::new([(a, invalid.into())]),
+            Err(PathError::NotRelative)
+        ));
+    }
+}
+
+#[test]
+fn independently_migrated_tag_registers_resolve_through_one_alias() {
+    use privatale_core::documents::tags::{Catalog, Tag};
+    use std::collections::BTreeMap;
+    let mut original = seed("source");
+    original.set_tag(" Work ", true).unwrap();
+    let mut a = fork(&original, 2, 2);
+    let mut b = fork(&original, 3, 3);
+    let v = original.version();
+    for (entry, id) in [(&mut a, [4; 16]), (&mut b, [5; 16])] {
+        entry
+            .migrate_tag_names(&BTreeMap::from([(" Work ".into(), id)]))
+            .unwrap();
+    }
+    let da = a.changes_since(&v).unwrap();
+    let db = b.changes_since(&v).unwrap();
+    a.apply(&db).unwrap();
+    b.apply(&da).unwrap();
+    let catalog = Catalog::new(
+        [[4; 16], [5; 16]]
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    Tag {
+                        name: "Work".into(),
+                        parent: None,
+                        alias_of: None,
+                    },
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+    for entry in [&a, &b] {
+        assert!(entry.tags().unwrap().is_empty());
+        let refs = entry.tag_references().unwrap();
+        assert_eq!(refs.len(), 2);
+        for (id, (_, present)) in refs {
+            assert!(present);
+            assert_eq!(catalog.resolve(id), Some([4; 16]));
+        }
+    }
+}

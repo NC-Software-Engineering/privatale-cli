@@ -166,22 +166,55 @@ impl RestoreStage for Import {
         drop(self.store.take());
         let keys = self.stage.keys();
         let config = self.stage.config();
-        self.open_store("journal", false)
-            .and_then(|mut store| {
-                store
-                    .migrate_journal(&config.dbkey(keys), keys.amk())
-                    .map_err(|e| crate::profile::store_error(e, "E_STORE"))
-            })
-            .map_err(Error::Stage)?;
-        // This generation has never been published. Its intermediate schema
-        // is not a recovery point for the user.
-        privatale_core::native_store::discard_migration_backup(&self.stage.paths().store())
-            .map_err(|e| Error::Stage(crate::profile::store_error(e, "E_STORE")))?;
+        for label in ["journal", privatale_core::stream_v1::FINANCE] {
+            if label != "journal" && !manifest.modules.iter().any(|m| m == label) {
+                continue;
+            }
+            let mut store = self.open_store(label, false).map_err(Error::Stage)?;
+            let migration = if label == "journal" {
+                store.migrate_journal(&config.dbkey(keys), keys.amk())
+            } else {
+                store.migrate_finance_tags(&config.module_dbkey(keys, label), keys.amk())
+            };
+            migration.map_err(|e| Error::Stage(crate::profile::store_error(e, "E_STORE")))?;
+            if !store
+                .pending_tag_names()
+                .safe("E_STORE")
+                .map_err(Error::Stage)?
+                .is_empty()
+            {
+                let tags = privatale_core::stream_v1::TAGS;
+                let create = !self.media_root(tags).try_exists().map_err(Error::Io)?;
+                let mut catalogue = self.open_store(tags, create).map_err(Error::Stage)?;
+                crate::agent::tags::migrate_store(&mut store, &mut catalogue, keys.amk(), 1)
+                    .map_err(Error::Stage)?;
+            }
+            let dir = if label == "journal" {
+                self.stage.paths().store()
+            } else {
+                self.media_root(label)
+            };
+            privatale_core::native_store::discard_migration_backup(&dir)
+                .map_err(|e| Error::Stage(crate::profile::store_error(e, "E_STORE")))?;
+        }
+        let contacts = privatale_core::stream_v1::CONTACTS;
+        if manifest.modules.iter().any(|label| label == contacts) {
+            let mut store = self.open_store(contacts, false).map_err(Error::Stage)?;
+            store
+                .migrate_contacts(&config.module_dbkey(keys, contacts), keys.amk())
+                .map_err(|e| Error::Stage(crate::profile::store_error(e, "E_STORE")))?;
+            store
+                .normalize_contact_links(keys.amk(), 1)
+                .safe("E_STORE")
+                .map_err(Error::Stage)?;
+            privatale_core::native_store::discard_migration_backup(&self.media_root(contacts))
+                .map_err(|e| Error::Stage(crate::profile::store_error(e, "E_STORE")))?;
+        }
         crate::profile::remember_floor(
             self.stage.paths(),
             config,
             keys,
-            privatale_core::format_v1::JOURNAL_DATES,
+            privatale_core::format_v1::CONTACT_LINKS,
         )
         .map_err(Error::Stage)?;
         self.stage.publish().map_err(Error::Stage)?;

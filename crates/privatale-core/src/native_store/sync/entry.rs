@@ -959,6 +959,7 @@ pub(super) fn discard_legacy_search_projection(db: &Connection) -> Result<(), Er
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal_search_ids') WHERE name='search_id' AND pk=1)",
         [], |row| row.get(0),
     ).map_err(|_|Error::Database)?;
+    let bounded: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal_search_ids') WHERE name='first_day')",[], |r|r.get(0)).map_err(|_|Error::Database)?;
     let protected = has_table(db, "main", "journal_fts_config")?
         && db
             .query_row(
@@ -967,7 +968,7 @@ pub(super) fn discard_legacy_search_projection(db: &Connection) -> Result<(), Er
                 |row| row.get::<_, bool>(0),
             )
             .map_err(|_| Error::Database)?;
-    if !stable || !protected {
+    if !stable || !protected || !bounded {
         db.execute_batch(
             "DROP TRIGGER IF EXISTS invalidate_search_update;
              DROP TRIGGER IF EXISTS invalidate_search_delete;
@@ -979,44 +980,40 @@ pub(super) fn discard_legacy_search_projection(db: &Connection) -> Result<(), Er
 }
 
 impl SyncStore {
-    pub fn search_undated(&self) -> Result<Vec<DocumentId>, Error> {
-        let mut ids = Vec::new();
-        let mut after = None;
-        loop {
-            let batch = self.journal_date_page(after.as_ref(), None, None, Some(true), false)?;
-            if batch.is_empty() {
-                break;
-            }
-            for key in batch {
-                let id = key.3;
-                after = Some(key);
-                if let Some(saved) = self.load(id)?
-                    && !saved
-                        .entry
-                        .is_deleted()
-                        .map_err(|_| Error::InvalidDocument)?
-                    && !saved
-                        .entry
-                        .privacy()
-                        .map_err(|_| Error::InvalidDocument)?
-                        .encrypted_only
-                {
-                    ids.push(id);
-                    if ids.len() == 100 {
-                        return Ok(ids);
-                    }
-                }
-            }
-        }
-        Ok(ids)
-    }
-
     /// Local journal search. Only unlocked SQLCipher state holds the disposable
     /// projection. Document commits invalidate changed rows in the same transaction.
     pub fn search_journal(&self, phrase: &str) -> Result<Vec<DocumentId>, Error> {
         if phrase.trim().is_empty() || phrase.len() > 1024 || phrase.chars().any(char::is_control) {
             return Err(Error::InvalidDocument);
         }
+        use crate::documents::query::{Predicate, Query, Term};
+        self.search_query(
+            &Query(vec![Term {
+                negated: false,
+                predicate: Predicate::Phrase(phrase.into()),
+            }]),
+            None,
+        )
+    }
+
+    /// Return visible undated journal entries.
+    pub fn search_undated(&self) -> Result<Vec<DocumentId>, Error> {
+        use crate::documents::query::{Predicate, Query, Term};
+        self.search_query(
+            &Query(vec![Term {
+                negated: false,
+                predicate: Predicate::Date(None),
+            }]),
+            None,
+        )
+    }
+
+    pub fn search_query(
+        &self,
+        query: &crate::documents::query::Query,
+        catalog: Option<&crate::documents::tags::Catalog>,
+    ) -> Result<Vec<DocumentId>, Error> {
+        use crate::documents::{query::Predicate, tags::Filter};
         let tx = self
             .store
             .db
@@ -1024,7 +1021,7 @@ impl SyncStore {
             .map_err(|_| Error::Database)?;
         fence(&tx, self.store.owner, self.store.replica)?;
         discard_legacy_search_projection(&tx)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS journal_search_ids(search_id INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE);
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS journal_search_ids(search_id INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE, first_day TEXT, last_day TEXT);
             CREATE VIRTUAL TABLE IF NOT EXISTS journal_fts USING fts5(body);
             CREATE TRIGGER IF NOT EXISTS invalidate_search_update AFTER UPDATE ON documents BEGIN
                 DELETE FROM journal_fts WHERE rowid=(SELECT rowid FROM journal_search_ids WHERE id=old.id);
@@ -1060,11 +1057,6 @@ impl SyncStore {
                     && saved.entry.kind().map_err(|_| Error::InvalidDocument)? == "entry"
                     && !saved
                         .entry
-                        .entry_date()
-                        .map_err(|_| Error::InvalidDocument)?
-                        .is_empty()
-                    && !saved
-                        .entry
                         .is_deleted()
                         .map_err(|_| Error::InvalidDocument)?
                     && !saved
@@ -1073,6 +1065,17 @@ impl SyncStore {
                         .map_err(|_| Error::InvalidDocument)?
                         .encrypted_only
                 {
+                    let date = saved
+                        .entry
+                        .entry_date()
+                        .map_err(|_| Error::InvalidDocument)?;
+                    let (first, last, _, _) = crate::documents::dates::order_key(&date, 0, id)
+                        .map_err(|_| Error::InvalidDocument)?;
+                    tx.execute(
+                        "UPDATE journal_search_ids SET first_day=?1,last_day=?2 WHERE search_id=?3",
+                        params![first, last, rowid],
+                    )
+                    .map_err(|_| Error::Database)?;
                     tx.execute(
                         "INSERT INTO journal_fts(rowid,body) VALUES(?1,?2)",
                         params![rowid, saved.entry.markdown()],
@@ -1081,13 +1084,78 @@ impl SyncStore {
                 }
             }
         }
-        let quoted = format!("\"{}\"", phrase.replace('"', "\"\""));
-        let mut q=tx.prepare("SELECT i.id FROM journal_fts JOIN journal_search_ids i ON i.rowid=journal_fts.rowid WHERE journal_fts MATCH ?1 ORDER BY i.id LIMIT 100").map_err(|_|Error::Database)?;
-        let results = q
-            .query_map([quoted], |r| r.get::<_, DocumentId>(0))
-            .map_err(|_| Error::Database)?
-            .collect::<Result<Vec<_>, _>>()
+        let mut sql = String::from("SELECT id FROM journal_search_ids WHERE first_day IS NOT NULL");
+        let mut params = Vec::<String>::new();
+        let mut positive = Vec::new();
+        let mut negative = Vec::new();
+        let mut tags = Vec::new();
+        let mut undated = false;
+        for term in &query.0 {
+            match &term.predicate {
+                Predicate::Tag(name) => tags.push((term.negated, Filter::new(name, catalog))),
+                Predicate::Date(None) => undated = true,
+                Predicate::Date(Some(range)) => {
+                    sql.push_str(" AND last_day >= ? AND first_day <= ?");
+                    params.push(range.start.clone());
+                    params.push(range.end.clone());
+                }
+                Predicate::Word(text) | Predicate::Phrase(text) | Predicate::Prefix(text) => {
+                    let mut literal = format!("\"{}\"", text.replace('"', "\"\""));
+                    if matches!(term.predicate, Predicate::Prefix(_)) {
+                        literal.push('*');
+                    }
+                    if term.negated {
+                        negative.push(literal);
+                    } else {
+                        positive.push(literal);
+                    }
+                }
+            }
+        }
+        sql.push_str(if undated {
+            " AND first_day = '~'"
+        } else {
+            " AND first_day <> '~'"
+        });
+        if !positive.is_empty() {
+            sql.push_str(
+                " AND search_id IN (SELECT rowid FROM journal_fts WHERE journal_fts MATCH ?)",
+            );
+            params.push(positive.join(" AND "));
+        }
+        if !negative.is_empty() {
+            sql.push_str(
+                " AND search_id NOT IN (SELECT rowid FROM journal_fts WHERE journal_fts MATCH ?)",
+            );
+            params.push(negative.join(" OR "));
+        }
+        sql.push_str(" ORDER BY id");
+        let mut q = tx.prepare(&sql).map_err(|_| Error::Database)?;
+        let rows = q
+            .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                r.get::<_, DocumentId>(0)
+            })
             .map_err(|_| Error::Database)?;
+        let mut results = Vec::new();
+        'candidates: for row in rows {
+            let id = row.map_err(|_| Error::Database)?;
+            if !tags.is_empty() {
+                let item = self.load(id)?.ok_or(Error::InvalidDocument)?;
+                for (negated, tag) in &tags {
+                    if tag
+                        .matches(&item.entry)
+                        .map_err(|_| Error::InvalidDocument)?
+                        == *negated
+                    {
+                        continue 'candidates;
+                    }
+                }
+            }
+            results.push(id);
+            if results.len() == 100 {
+                break;
+            }
+        }
         drop(q);
         tx.commit().map_err(|_| Error::Database)?;
         Ok(results)
@@ -1262,6 +1330,17 @@ impl SyncStore {
 
     pub fn load(&self, id: DocumentId) -> Result<Option<StoredEntry>, Error> {
         self.store.load(id)
+    }
+    /// Look up a document within this open owner/module store. A caller with no
+    /// local store for the module has no observations and reports Unknown.
+    pub fn reference_state(&self, id: DocumentId) -> Result<crate::references::TargetState, Error> {
+        let deleted = self
+            .load(id)?
+            .map(|saved| saved.entry.is_deleted())
+            .transpose()
+            .map_err(|_| Error::InvalidDocument)?;
+        let retired = deleted.is_none() && self.is_retired(id)?;
+        Ok(crate::references::TargetState::from_local(deleted, retired))
     }
     /// The blob of every file attached to the record, removed attachments
     /// included. None: no such record here.

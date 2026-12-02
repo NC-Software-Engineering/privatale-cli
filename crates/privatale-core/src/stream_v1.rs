@@ -30,11 +30,14 @@ pub(crate) const JOURNAL_CODEC: ModuleCodec = ModuleCodec {
 };
 
 pub const CONTACTS: &str = "contacts";
+pub const TAGS: &str = "tags";
 pub const FINANCE: &str = "finance";
 
 // PTT1 followed by type, schema and rules (network byte order).
 pub(crate) const TEST_RECORD_HEADER: &[u8; 10] = b"PTT1\x00\x01\x00\x01\x00\x01";
-pub(crate) const FINANCE_HEADER: &[u8; 10] = b"PTT1\x00\x02\x00\x01\x00\x01";
+pub(crate) const FINANCE_HEADER: &[u8; 10] = b"PTT1\x00\x02\x00\x01\x00\x02";
+
+pub(crate) const CONTACTS_HEADER: &[u8; 10] = b"PTT1\x00\x03\x00\x01\x00\x02";
 
 // Builds without local storage enumerate module labels but do not parse envelopes.
 #[cfg_attr(not(feature = "native-store"), allow(dead_code))]
@@ -57,6 +60,13 @@ pub(crate) fn codecs() -> impl Iterator<Item = (&'static str, ModuleCodec)> {
         })
         .chain([
             (
+                TAGS,
+                ModuleCodec {
+                    header: b"PTT1\x00\x05\x00\x01\x00\x01",
+                    accepts_legacy: false,
+                },
+            ),
+            (
                 FINANCE,
                 ModuleCodec {
                     header: FINANCE_HEADER,
@@ -66,7 +76,7 @@ pub(crate) fn codecs() -> impl Iterator<Item = (&'static str, ModuleCodec)> {
             (
                 CONTACTS,
                 ModuleCodec {
-                    header: b"PTT1\x00\x03\x00\x01\x00\x01",
+                    header: CONTACTS_HEADER,
                     accepts_legacy: false,
                 },
             ),
@@ -75,6 +85,11 @@ pub(crate) fn codecs() -> impl Iterator<Item = (&'static str, ModuleCodec)> {
 
 pub fn modules() -> impl Iterator<Item = &'static str> {
     codecs().map(|(label, _)| label)
+}
+
+/// All addressable document streams, including the owner's main journal.
+pub fn document_modules() -> impl Iterator<Item = &'static str> {
+    std::iter::once(JOURNAL).chain(modules())
 }
 
 /// Stable across rotations: always supply version one of the account master key.

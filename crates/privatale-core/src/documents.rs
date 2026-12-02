@@ -25,6 +25,10 @@ use std::collections::BTreeMap;
 
 mod attachments;
 pub mod dates;
+pub mod links;
+pub mod query;
+pub mod tags;
+pub mod tree;
 pub use dates::valid_date;
 mod epochs;
 mod hlc;
@@ -401,7 +405,12 @@ impl Entry {
         }
         // Retained register ranks also participate: a stale/restored actor clock
         // must never make a causally later metadata edit lose to an old rank.
-        for key in self.doc.get_map("registers").keys() {
+        for key in self
+            .doc
+            .get_map("registers")
+            .keys()
+            .chain(self.doc.get_map("tagReferences").keys())
+        {
             let (_, rank) = split_register(key.as_str())?;
             max = max.max(u64::from_str_radix(&rank[..16], 16).map_err(|_| Error::InvalidSchema)?);
         }
@@ -422,6 +431,10 @@ impl Entry {
             .map_err(|_| Error::Crdt)
     }
     fn register(&self, field: &str) -> Result<String, Error> {
+        self.optional_register(field)?.ok_or(Error::InvalidSchema)
+    }
+
+    fn optional_register(&self, field: &str) -> Result<Option<String>, Error> {
         let map = self.doc.get_map("registers");
         let mut winner: Option<(String, String)> = None;
         for key in map.keys() {
@@ -430,7 +443,7 @@ impl Entry {
                 winner = Some((rank.to_owned(), scalar(&map, key.as_str())?));
             }
         }
-        winner.map(|(_, value)| value).ok_or(Error::InvalidSchema)
+        Ok(winner.map(|(_, value)| value))
     }
     fn validate(&self) -> Result<(), Error> {
         if self
@@ -469,13 +482,17 @@ impl Entry {
         }
         if self.kind()? == "entry" {
             dates::interval(&self.entry_date()?)?;
+            self.journal_parent()?;
             if !matches!(self.register("deleted")?.as_str(), "true" | "false") {
                 return Err(Error::InvalidSchema);
             }
         }
         for key in self.doc.get_map("registers").keys() {
             let (field, _) = split_register(key.as_str())?;
-            if field.starts_with("tag/")
+            if field.starts_with("link/") {
+                crate::references::Register::parse(field).map_err(|_| Error::InvalidSchema)?;
+            }
+            if (field.starts_with("tag/") || field.starts_with("link/"))
                 && !matches!(
                     scalar(&self.doc.get_map("registers"), key.as_str())?.as_str(),
                     "true" | "false"
@@ -484,6 +501,7 @@ impl Entry {
                 return Err(Error::InvalidSchema);
             }
         }
+        self.tag_references()?;
         self.modified_at()?;
         self.validate_attachments()?;
         self.validate_activity()?;

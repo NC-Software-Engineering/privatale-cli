@@ -3048,7 +3048,7 @@ fn an_open_store_stops_writing_when_the_layout_versions_stop_agreeing() {
         )
     };
     let before = state(&s);
-    for (main, mailbox) in [(1, 2), (2, 1), (5, 5)] {
+    for (main, mailbox) in [(1, 2), (2, 1), (99, 99)] {
         set_versions(&f, main, mailbox);
         let mut d = s.load(ID).unwrap().unwrap();
         d.entry.splice(0, 0, "x").unwrap();
@@ -3067,7 +3067,7 @@ fn an_open_store_stops_writing_when_the_layout_versions_stop_agreeing() {
         assert_eq!(state(&s), before, "{main}/{mailbox}");
     }
     // The transport sees only the mailbox file; an unknown layout stops it.
-    set_versions(&f, 5, 5);
+    set_versions(&f, 99, 99);
     assert_eq!(
         transport.receive(&Delivery {
             seq: 2,
@@ -4360,6 +4360,10 @@ fn journal_search_rebuilds_early_projection_and_respects_privacy_after_vacuum() 
         .unwrap();
     store.local_commit(&entry, Some(revision), &A, 1).unwrap();
     assert!(store.search_journal("SECRET").unwrap().is_empty());
+    for text in ["-missing", "-tag:missing", "date:none", "SECRET"] {
+        let query = crate::documents::query::Query::parse(text).unwrap();
+        assert!(store.search_query(&query, None).unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -4817,4 +4821,212 @@ fn dated_layout_backfills_old_rows_and_keeps_both_cursor_orders() {
             .3,
         [2; 16]
     );
+}
+
+#[test]
+fn journal_parent_layout_backfills_v4_without_changing_revisions() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    let replica = store.replica();
+    dates::build(&store.store.db, replica, budget()).unwrap();
+    set_versions(&f, 4, 4);
+    let mut old = Entry::create(ID, 1, replica, budget(), 100, "2026-01-01", "old").unwrap();
+    store.local_commit(&old, None, &A, 1).unwrap();
+    let revision = store.load(ID).unwrap().unwrap().revision;
+    store.migrate_journal(&K, &A).unwrap();
+    assert_eq!(versions(&store), (6, 6));
+    assert_eq!(migration_backup_version(&f.path()).unwrap(), Some(4));
+    assert_eq!(store.load(ID).unwrap().unwrap().revision, revision);
+    assert_eq!(store.journal_node(ID).unwrap().unwrap().parent, None);
+    let parent = [19; 16];
+    old.set_journal_parent(Some(parent)).unwrap();
+    store.local_commit(&old, Some(revision), &A, 1).unwrap();
+    old.set_journal_parent(None).unwrap();
+    assert!(store.local_commit(&old, Some(revision), &A, 1).is_err());
+    assert_eq!(
+        store.journal_node(ID).unwrap().unwrap().parent,
+        Some(parent)
+    );
+}
+
+#[test]
+fn reference_source_is_byte_identical_through_target_lifecycle() {
+    use crate::references::{Document, TargetState::*};
+    let f = Fixture::new();
+    let mut store = f.create();
+    assert!(store.keep_local().unwrap());
+    let source_id = [9; 16];
+    let address = Document::new(crate::stream_v1::JOURNAL, ID).unwrap();
+    let markdown = format!("[target]({})", address.markdown());
+    let source = Entry::create(source_id, 1, store.replica(), budget(), 1, "", &markdown).unwrap();
+    store.local_commit(&source, None, &A, 1).unwrap();
+    let stored_source = |s: &SyncStore| row(&s.store.db, source_id).unwrap().unwrap();
+    let original = stored_source(&store);
+    let canary = "synthetic-only-reference-target-canary";
+    let check = |s: &SyncStore, expected| {
+        assert_eq!(s.reference_state(address.id()).unwrap(), expected);
+        let source = stored_source(s);
+        assert_eq!(source, original);
+        assert!(
+            !source
+                .1
+                .windows(canary.len())
+                .any(|bytes| bytes == canary.as_bytes())
+        );
+        assert_eq!(
+            s.load(source_id).unwrap().unwrap().entry.markdown(),
+            markdown
+        );
+    };
+    check(&store, Unknown);
+    let mut target = Entry::create(ID, 1, store.replica(), budget(), 1, "", canary).unwrap();
+    let rev = store.local_commit(&target, None, &A, 1).unwrap().revision;
+    check(&store, Active);
+    target.mark_deleted(2).unwrap();
+    let rev = store
+        .local_commit(&target, Some(rev), &A, 1)
+        .unwrap()
+        .revision;
+    check(&store, Trashed);
+    target.restore().unwrap();
+    target.splice(0, canary.len(), "current").unwrap();
+    let rev = store
+        .local_commit(&target, Some(rev), &A, 1)
+        .unwrap()
+        .revision;
+    check(&store, Active);
+    store.forget_history(ID, rev, &A, 1).unwrap();
+    check(&store, Active);
+    let mut saved = store.load(ID).unwrap().unwrap();
+    saved.entry.mark_deleted(3).unwrap();
+    let rev = store
+        .local_commit(&saved.entry, Some(saved.revision), &A, 1)
+        .unwrap()
+        .revision;
+    store.purge_confirmed(ID, rev, &A, 1, 4, false).unwrap();
+    drop(store);
+    check(&f.open(), Purged);
+}
+
+#[test]
+fn tagged_queue_survives_layout_migration_and_late_legacy_delta() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    let mut entry = doc(&store);
+    entry.set_tag("Work ", true).unwrap();
+    store.local_commit(&entry, None, &A, 1).unwrap();
+    let mut old_device = remote(&entry);
+    let base = old_device.version();
+    old_device.set_tag("Work ", false).unwrap();
+    let delta = old_device.changes_since(&base).unwrap();
+
+    store.migrate_journal(&K, &A).unwrap();
+    assert_eq!(
+        LockedMailbox::open(&f.path(), O)
+            .unwrap()
+            .queued()
+            .unwrap()
+            .len(),
+        1
+    );
+    let names = BTreeMap::from([("Work ".to_owned(), [33; 16])]);
+    for present in [true, false] {
+        assert_eq!(store.pending_tag_names().unwrap(), [ID]);
+        let mut item = store.load(ID).unwrap().unwrap();
+        item.entry.migrate_tag_names(&names).unwrap();
+        assert!(item.entry.tags().unwrap().is_empty());
+        assert_eq!(item.entry.tag_references().unwrap()[&[33; 16]].1, present);
+        let done = store
+            .local_commit(&item.entry, Some(item.revision), &A, 1)
+            .unwrap();
+        store.finish_tag_names(ID, done.revision).unwrap();
+        assert!(store.pending_tag_names().unwrap().is_empty());
+        if present {
+            f.transport().receive(&delivery(&delta, 1)).unwrap();
+            assert_eq!(store.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+        }
+    }
+    assert_eq!(
+        LockedMailbox::open(&f.path(), O)
+            .unwrap()
+            .queued()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn legacy_contact_links_preserve_queue_and_apply_late_unlinks_after_restart() {
+    use crate::stream_v1::{self, CONTACTS};
+    let f = Fixture::new();
+    let stream = stream_v1::module_id(&A, &O, CONTACTS);
+    let key = stream_v1::item_base(&A, &O, &stream);
+    let raw = Store::create(&f.path(), &K, O, D, M, budget()).unwrap();
+    let mut store = SyncStore::for_stream(raw, stream).unwrap();
+    let target = [32; 16];
+    let legacy = "contact-not-an-id".to_owned();
+    let name = format!("contact-{:032x}", u128::from_be_bytes(target));
+    let mut e = doc(&store);
+    e.set_tag(&name, true).unwrap();
+    e.set_tag(&legacy, true).unwrap(); // not a canonical address
+    store.local_commit(&e, None, &A, 1).unwrap();
+    // Reproduce the on-disk unsent item emitted by a rules-v1 client.
+    let mut original = outbox(&f).remove(0);
+    let mut body = keys::open_item(&key, &original.context, &original.ciphertext).unwrap();
+    assert_eq!(&body[..10], stream_v1::CONTACTS_HEADER);
+    body[9] = 1;
+    original.ciphertext = keys::seal_item(&key, &original.context, &body).unwrap();
+    store
+        .store
+        .db
+        .execute(
+            "UPDATE mailbox.outbox SET ciphertext=?1 WHERE item=?2",
+            params![&original.ciphertext, original.context.item_id.as_slice()],
+        )
+        .unwrap();
+    let base = e.recovery_base();
+    let mut epoch = remote(&e);
+    epoch.forget_history().unwrap();
+    let mut other = remote(&e);
+    let version = other.version();
+    other.set_tag(&name, false).unwrap();
+    let delta = other.changes_since(&version).unwrap();
+    store.migrate_contacts(&K, &A).unwrap();
+    drop(store);
+    let raw = Store::open(&f.path(), &K, O, D, M, budget()).unwrap();
+    let mut store = SyncStore::for_stream(raw, stream).unwrap();
+    assert!(store.normalize_contact_links(&A, 1).unwrap());
+    assert_eq!(outbox(&f)[0].ciphertext, original.ciphertext);
+    assert_eq!(outbox(&f).len(), 2);
+    let migrated = store.load(ID).unwrap().unwrap().entry;
+    assert_eq!(migrated.contact_links().unwrap(), [target].into());
+    migrated.carry_onto(&base, &mut epoch).unwrap();
+    assert_eq!(epoch.contact_links().unwrap(), [target].into());
+    assert!(!epoch.tags().unwrap().contains_key(&name));
+    assert!(!migrated.tags().unwrap().contains_key(&name));
+    assert!(migrated.tags().unwrap()[&legacy]);
+    assert!(migrated.tag_references().unwrap().is_empty());
+    let mut late = delivery(&delta, 1);
+    let body = [b"PTT1\x00\x03\x00\x01\x00\x01".as_slice(), &delta.bytes].concat();
+    late.item.ciphertext = keys::seal_item(&key, &late.item.context, &body).unwrap();
+    f.transport().receive(&late).unwrap();
+    assert_eq!(store.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
+    assert!(
+        store
+            .load(ID)
+            .unwrap()
+            .unwrap()
+            .entry
+            .contact_links()
+            .unwrap()
+            .is_empty()
+    );
+    for _ in 0..2 {
+        assert!(store.normalize_contact_links(&A, 1).unwrap());
+        let item = store.load(ID).unwrap().unwrap();
+        assert!(item.entry.contact_links().unwrap().is_empty());
+        assert!(!item.entry.tags().unwrap().contains_key(&name));
+        assert_eq!(outbox(&f).len(), 3);
+    }
 }

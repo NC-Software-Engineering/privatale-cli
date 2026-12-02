@@ -66,7 +66,7 @@ pub fn reconcile<E: Exchange>(
         if remote < remembered || (older_key && remote > remembered) {
             return Err(Error::Invalid);
         }
-        if remote >= publish && !older_key {
+        if remote > format_v1::SUPPORTED || (remote >= publish && !older_key) {
             return Ok(remote);
         }
         let (key, version) = ring.current(root);
@@ -152,6 +152,44 @@ mod tests {
             reconcile(&mut client, &owner, &root, &mut ring, 2, 0),
             Err(Error::Invalid)
         ));
+    }
+    #[test]
+    fn raised_floor_between_observation_and_publication_blocks_older_writer() {
+        let shared = Shared::new();
+        let owner = [3; 16];
+        let root = [8; 32];
+        shared.0.lock().unwrap().issue_session(owner, "reader");
+        let mut client = Client::new(shared, Zeroizing::new("reader".into()), [4; 16], owner);
+        let mut ring = Ring::default();
+        assert_eq!(
+            reconcile(&mut client, &owner, &root, &mut ring, 0, 0).unwrap(),
+            0
+        );
+        let future = format_v1::SUPPORTED + 1;
+        reconcile(&mut client, &owner, &root, &mut ring, 0, future).unwrap();
+        let revision = client.account_format().unwrap().revision;
+        let newly_seen = reconcile(
+            &mut client,
+            &owner,
+            &root,
+            &mut ring,
+            0,
+            format_v1::SUPPORTED,
+        )
+        .unwrap();
+        assert_eq!(writable(newly_seen), Err("E_FORMAT_OUTDATED"));
+        ring.insert(2, &[9; 32]);
+        let observed = reconcile(
+            &mut client,
+            &owner,
+            &root,
+            &mut ring,
+            future,
+            format_v1::SUPPORTED,
+        )
+        .unwrap();
+        assert_eq!(writable(observed), Err("E_FORMAT_OUTDATED"));
+        assert_eq!(client.account_format().unwrap().revision, revision);
     }
     #[test]
     fn simultaneous_publishers_keep_the_higher_authenticated_floor() {

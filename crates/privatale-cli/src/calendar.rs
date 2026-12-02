@@ -27,6 +27,12 @@ pub(crate) struct Calendar {
     #[arg(skip)]
     #[serde(default)]
     pub undated: bool,
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     #[arg(long)]
     pub since: Option<String>,
     #[arg(long)]
@@ -39,16 +45,23 @@ pub(crate) struct Calendar {
     pub limit: Option<u16>,
 }
 
+use privatale_core::documents::tags::Filter;
+
 impl Calendar {
-    pub fn page(&self, store: &SyncStore) -> Result<String> {
-        self.metadata_page(store, false, false, false)
+    pub fn page(&self, store: &SyncStore, filter: Option<&Filter>) -> Result<String> {
+        self.metadata_page(store, false, false, false, filter)
     }
 
-    pub fn trash_page(&self, store: &SyncStore, account: bool) -> Result<String> {
-        self.metadata_page(store, true, account, false)
+    pub fn trash_page(
+        &self,
+        store: &SyncStore,
+        account: bool,
+        filter: Option<&Filter>,
+    ) -> Result<String> {
+        self.metadata_page(store, true, account, false, filter)
     }
 
-    pub fn module_page(&self, store: &SyncStore) -> Result<String> {
+    pub fn module_page(&self, store: &SyncStore, filter: Option<&Filter>) -> Result<String> {
         if self.undated
             || self.since.iter().chain(&self.until).any(|s| !valid_date(s))
             || self
@@ -58,7 +71,7 @@ impl Calendar {
         {
             return Err("E_USAGE");
         }
-        self.metadata_page(store, false, false, true)
+        self.metadata_page(store, false, false, true, filter)
     }
 
     fn metadata_page(
@@ -67,7 +80,12 @@ impl Calendar {
         trash: bool,
         account: bool,
         module: bool,
+        filter: Option<&Filter>,
     ) -> Result<String> {
+        if (self.tree || self.parent.is_some()) && (module || trash) {
+            return Err("E_USAGE");
+        }
+        let filter_parent = self.parent.as_deref().map(crate::id).transpose()?;
         let limit = usize::from(self.limit.unwrap_or(100));
         let bound = |v: &str| interval(v).ok().flatten().ok_or("E_USAGE");
         let since = self
@@ -90,19 +108,20 @@ impl Calendar {
                 .is_some_and(|c| c.split('/').count() == 2);
         let mut after = self.cursor.as_deref().map(parse_cursor).transpose()?;
         let mut selected = Vec::new();
-        let undated = if trash && !self.undated {
+        let undated = if (trash || self.tree || filter_parent.is_some()) && !self.undated {
             None
         } else {
             Some(self.undated)
         };
         'pages: loop {
             let batch = store
-                .journal_date_page(
+                .journal_date_page_filtered(
                     after.as_ref(),
                     since.as_deref(),
                     until.as_deref(),
                     undated,
                     legacy,
+                    filter_parent,
                 )
                 .safe("E_STORE")?;
             if batch.is_empty() {
@@ -113,12 +132,20 @@ impl Calendar {
                 let saved = store.load(key.3).safe("E_STORE")?.ok_or("E_STORE")?;
                 let date = saved.entry.entry_date().safe("E_DOCUMENT")?;
                 let id = crate::hex(&key.3);
-                if let Some(tag) = &self.tag
-                    && saved.entry.tags().safe("E_DOCUMENT")?.get(tag) != Some(&true)
+                if let Some(f) = filter {
+                    if !f.matches(&saved.entry).safe("E_DOCUMENT")? {
+                        continue;
+                    }
+                } else if let Some(tag) = &self.tag
+                    && (privatale_core::references::legacy_contact_tag(tag).is_some()
+                        || saved.entry.tags().safe("E_DOCUMENT")?.get(tag) != Some(&true))
                 {
                     continue;
                 }
                 let deleted = saved.entry.is_deleted().safe("E_DOCUMENT")?;
+                if (self.tree || filter_parent.is_some()) && deleted {
+                    continue;
+                }
                 if trash && !deleted {
                     continue;
                 }
@@ -156,9 +183,51 @@ impl Calendar {
         } else {
             None
         };
-        let items: Vec<_> = selected.into_iter().map(|(_, row)| row).collect();
+        let items = if self.tree {
+            tree_page(store, selected)?
+        } else {
+            selected.into_iter().map(|(_, row)| row).collect()
+        };
         Ok(serde_json::json!({"items":items,"nextCursor":next}).to_string())
     }
+}
+
+fn tree_page(
+    store: &SyncStore,
+    selected: Vec<(JournalDateKey, serde_json::Value)>,
+) -> Result<Vec<serde_json::Value>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut rows: BTreeMap<_, _> = selected
+        .into_iter()
+        .map(|(key, row)| (key.3, row))
+        .collect();
+    let visible: BTreeSet<_> = rows.keys().copied().collect();
+    let mut nodes = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    for &id in &visible {
+        let mut next = Some(id);
+        while let Some(id) = next {
+            if !visited.insert(id) {
+                break;
+            }
+            let Some(node) = store.journal_node(id).safe("E_STORE")? else {
+                break;
+            };
+            nodes.insert(id, node);
+            next = node.parent;
+        }
+    }
+    privatale_core::documents::tree::page(&nodes, &visible)
+        .into_iter()
+        .map(|item| {
+            let mut row = rows.remove(&item.id).ok_or("E_STORE")?;
+            row["parent"] = item.parent.map(|p| crate::hex(&p)).into();
+            row["depth"] = item.depth.into();
+            row["storedParent"] = nodes[&item.id].parent.map(|p| crate::hex(&p)).into();
+            row["parentState"] = item.parent_state.map(|s| s.as_str()).into();
+            Ok(row)
+        })
+        .collect()
 }
 
 fn cursor((start, end, created, id): &JournalDateKey) -> String {

@@ -786,7 +786,7 @@ fn attach(db: &Connection, dir: &Path) -> Result<(), Error> {
 /// "everything up to here is applied" and could make the server delete an
 /// item this device has only stored. That build refuses 2.
 fn known_schema(version: i64) -> bool {
-    (1..=4).contains(&version)
+    (1..=7).contains(&version)
 }
 fn schema_version(db: &Connection, schema: &str) -> Result<i64, Error> {
     // schema is an internal constant, never a caller-controlled SQL identifier.
@@ -1257,7 +1257,7 @@ mod tests {
         store.commit(&doc, None, &AMK, 1, 1).unwrap();
         drop(store);
         LockedMailbox::open(&b.db(), OWNER).unwrap();
-        raise(5);
+        raise(99);
         assert!(matches!(
             Store::open(&b.db(), &DB_KEY, OWNER, DEVICE, MARKER, budget()),
             Err(Error::InvalidSchema)

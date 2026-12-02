@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let tx = db.transaction()?;
     tx.execute_batch(
-        "DROP TABLE journal_dates; PRAGMA main.user_version=3; PRAGMA mailbox.user_version=3;",
+        "DROP TABLE IF EXISTS pending_tag_names; DROP TABLE journal_dates; PRAGMA main.user_version=3; PRAGMA mailbox.user_version=3;",
     )?;
     tx.commit()?;
     Ok(())

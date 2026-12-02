@@ -412,4 +412,19 @@ overlaps June 2005. A year begins on January 1 and ends on December 31.
 A month ends on its last calendar day. Pages sort by start, end, creation time
 and document ID. Pass the returned opaque cursor to fetch the next page.
 Full dates retain their original text and JSON fields. Use `list --undated`
-or supply `date:none` on standard input to `search --query` to find undated entries.
+or supply `date:none` on standard input to `search --query` to find undated entries. See the [query grammar](search-query-v1.md) for combined text, tag and date filters.
+
+### Journal subentries
+
+Use `add --parent ID` or `new --parent ID` to create a child. Use
+`move ID --parent PARENT` to move it, or `move ID --root` to detach it.
+A move checks the current revision. A local cycle returns `E_PARENT_CYCLE`
+and preserves that revision.
+
+`list --tree` includes dated and undated entries. Each page shows parents
+before children, orders siblings by document ID, and resolves ancestors outside the page. Display depth is
+limited to 64 levels. `list --parent ID` selects direct children, including
+children whose stored parent has since been purged. Combine the two options
+to see the displayed parent, stored parent ID (`storedParent`), depth, and parent state in JSON. A trashed or
+missing parent leaves its children visible at the root. Restoring the parent
+reattaches them. A concurrent cycle is broken for display at the smallest ID.

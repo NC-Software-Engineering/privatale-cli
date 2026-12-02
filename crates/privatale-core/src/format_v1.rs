@@ -25,7 +25,10 @@ use chacha20poly1305::{
 
 pub const TYPED_JOURNAL: u32 = 1;
 pub const JOURNAL_DATES: u32 = 2;
-pub const SUPPORTED: u32 = JOURNAL_DATES;
+pub const JOURNAL_TREE: u32 = 3;
+pub const TAG_REFERENCES: u32 = JOURNAL_TREE + 1;
+pub const CONTACT_LINKS: u32 = TAG_REFERENCES + 1;
+pub const SUPPORTED: u32 = CONTACT_LINKS;
 pub const RECORD_BYTES: usize = 24 + 4 + 16;
 
 #[derive(Debug, PartialEq, Eq)]

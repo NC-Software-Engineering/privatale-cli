@@ -40,6 +40,8 @@ pub mod native_store;
 pub mod record;
 #[cfg(feature = "documents")]
 pub mod recovery_v1;
+#[cfg(feature = "documents")]
+pub mod references;
 pub mod stream_v1;
 pub mod sync_item_v1;
 

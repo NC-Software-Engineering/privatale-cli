@@ -43,10 +43,69 @@ fn insert(db: &Connection, entry: &Entry) -> Result<(), Error> {
 }
 
 pub(in crate::native_store) fn project_date(db: &Connection, entry: &Entry) -> Result<(), Error> {
-    if schema_version(db, "main")? == 4 {
+    let schema = schema_version(db, "main")?;
+    if schema == i64::from(migration::CONTACTS_LAYOUT) {
+        return project_contact_links(db, entry);
+    }
+    if schema >= 4 {
         insert(db, entry)?;
+        if schema == 6 {
+            queue_legacy_tags(db, entry)?;
+        }
+        if schema >= 5 {
+            project_parent(db, entry)?;
+        }
     }
     Ok(())
+}
+
+fn project_contact_links(db: &Connection, entry: &Entry) -> Result<(), Error> {
+    let sql = if entry
+        .has_legacy_contact_links()
+        .map_err(|_| Error::InvalidDocument)?
+    {
+        "INSERT OR IGNORE INTO pending_contact_links VALUES(?1)"
+    } else {
+        "DELETE FROM pending_contact_links WHERE id=?1"
+    };
+    db.execute(sql, [entry.id().as_slice()])
+        .map_err(|_| Error::Database)?;
+    Ok(())
+}
+
+pub(super) fn build_contact_links(
+    db: &Connection,
+    replica: Replica,
+    budget: Budget,
+) -> Result<(), Error> {
+    db.execute_batch("CREATE TABLE pending_contact_links(id BLOB PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE) WITHOUT ROWID;").map_err(|_|Error::Database)?;
+    visit_entries(db, replica, budget, project_contact_links)
+}
+
+fn queue_legacy_tags(db: &Connection, entry: &Entry) -> Result<(), Error> {
+    if entry.kind().map_err(|_| Error::InvalidDocument)? == "entry"
+        && entry
+            .tags()
+            .map_err(|_| Error::InvalidDocument)?
+            .keys()
+            .any(|name| crate::documents::tags::name_key(name).is_ok())
+    {
+        db.execute(
+            "INSERT OR IGNORE INTO pending_tag_names VALUES(?1)",
+            [entry.id().as_slice()],
+        )
+        .map_err(|_| Error::Database)?;
+    }
+    Ok(())
+}
+
+pub(super) fn build_pending_tags(
+    db: &Connection,
+    replica: Replica,
+    budget: Budget,
+) -> Result<(), Error> {
+    db.execute_batch("CREATE TABLE pending_tag_names(id BLOB PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE) WITHOUT ROWID;").map_err(|_|Error::Database)?;
+    visit_entries(db, replica, budget, queue_legacy_tags)
 }
 
 pub(super) fn build(db: &Connection, replica: Replica, budget: Budget) -> Result<(), Error> {
@@ -56,6 +115,43 @@ pub(super) fn build(db: &Connection, replica: Replica, budget: Budget) -> Result
         CREATE INDEX journal_date_order ON journal_dates(start,end,created,id);",
     )
     .map_err(|_| Error::Database)?;
+    visit_entries(db, replica, budget, insert)
+}
+
+fn project_parent(db: &Connection, entry: &Entry) -> Result<(), Error> {
+    if entry.kind().map_err(|_| Error::InvalidDocument)? == "entry" {
+        let parent = entry.journal_parent().map_err(|_| Error::InvalidDocument)?;
+        let deleted = entry.is_deleted().map_err(|_| Error::InvalidDocument)?;
+        db.execute(
+            "UPDATE journal_dates SET parent=?1, trashed=?2 WHERE id=?3",
+            params![
+                parent.as_ref().map(|id| id.as_slice()),
+                deleted,
+                entry.id().as_slice()
+            ],
+        )
+        .map_err(|_| Error::Database)?;
+    }
+    Ok(())
+}
+
+pub(super) fn build_parents(
+    db: &Connection,
+    replica: Replica,
+    budget: Budget,
+) -> Result<(), Error> {
+    db.execute_batch("ALTER TABLE journal_dates ADD COLUMN parent BLOB CHECK(parent IS NULL OR length(parent)=16);
+        ALTER TABLE journal_dates ADD COLUMN trashed INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX journal_children ON journal_dates(parent,start,end,created,id);").map_err(|_| Error::Database)?;
+    visit_entries(db, replica, budget, project_parent)
+}
+
+fn visit_entries(
+    db: &Connection,
+    replica: Replica,
+    budget: Budget,
+    project: fn(&Connection, &Entry) -> Result<(), Error>,
+) -> Result<(), Error> {
     let mut statement = db
         .prepare("SELECT id,epoch,snapshot FROM documents ORDER BY id")
         .map_err(|_| Error::Database)?;
@@ -68,12 +164,52 @@ pub(super) fn build(db: &Connection, replica: Replica, budget: Budget) -> Result
         };
         let entry =
             Entry::from_snapshot(&packet, replica, budget).map_err(|_| Error::InvalidDocument)?;
-        insert(db, &entry)?;
+        project(db, &entry)?;
     }
     Ok(())
 }
 
 impl SyncStore {
+    pub fn journal_node(
+        &self,
+        id: DocumentId,
+    ) -> Result<Option<crate::documents::tree::Node>, Error> {
+        use crate::documents::tree::Node;
+        if (5..=6).contains(&schema_version(&self.store.db, "main")?) {
+            return self
+                .store
+                .db
+                .query_row(
+                    "SELECT parent,trashed FROM journal_dates WHERE id=?1",
+                    [id.as_slice()],
+                    |r| {
+                        Ok(Node {
+                            parent: r.get(0)?,
+                            deleted: r.get(1)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|_| Error::Database);
+        }
+        let Some(saved) = self.load(id)? else {
+            return Ok(None);
+        };
+        if saved.entry.kind().map_err(|_| Error::InvalidDocument)? != "entry" {
+            return Ok(None);
+        }
+        Ok(Some(Node {
+            parent: saved
+                .entry
+                .journal_parent()
+                .map_err(|_| Error::InvalidDocument)?,
+            deleted: saved
+                .entry
+                .is_deleted()
+                .map_err(|_| Error::InvalidDocument)?,
+        }))
+    }
+
     pub fn journal_date_page(
         &self,
         after: Option<&JournalDateKey>,
@@ -82,7 +218,21 @@ impl SyncStore {
         undated: Option<bool>,
         legacy_order: bool,
     ) -> Result<Vec<JournalDateKey>, Error> {
-        if !has_table(&self.store.db, "main", "journal_dates")? {
+        self.journal_date_page_filtered(after, since, until, undated, legacy_order, None)
+    }
+
+    pub fn journal_date_page_filtered(
+        &self,
+        after: Option<&JournalDateKey>,
+        since: Option<&str>,
+        until: Option<&str>,
+        undated: Option<bool>,
+        legacy_order: bool,
+        parent: Option<DocumentId>,
+    ) -> Result<Vec<JournalDateKey>, Error> {
+        if !has_table(&self.store.db, "main", "journal_dates")?
+            || (parent.is_some() && schema_version(&self.store.db, "main")? < 5)
+        {
             // Read-only unlock may precede the migration. Keep only a page in memory.
             let mut selected = BTreeSet::new();
             let mut id = None;
@@ -94,6 +244,12 @@ impl SyncStore {
                 id = Some(last);
                 for id in batch {
                     if let Some(saved) = self.load(id)?
+                        && (parent.is_none()
+                            || saved
+                                .entry
+                                .journal_parent()
+                                .map_err(|_| Error::InvalidDocument)?
+                                == parent)
                         && let Some(mut key) = date_key(&saved.entry)?
                         && (!legacy_order || key.0 == key.1 && key.0 != "~")
                         && undated.is_none_or(|u| u == (key.0 == "~"))
@@ -128,7 +284,12 @@ impl SyncStore {
              AND (?6 IS NULL OR start<=?6) AND (?7 IS NULL OR (start='~')=?7)
              ORDER BY start,end,created,id LIMIT 64"
         };
-        let mut stmt = self.store.db.prepare(sql).map_err(|_| Error::Database)?;
+        let sql = if parent.is_some() {
+            sql.replace("WHERE ", "WHERE parent=?8 AND ")
+        } else {
+            sql.replace("WHERE ", "WHERE ?8 IS NULL AND ")
+        };
+        let mut stmt = self.store.db.prepare(&sql).map_err(|_| Error::Database)?;
         stmt.query_map(
             params![
                 start,
@@ -137,7 +298,8 @@ impl SyncStore {
                 id.as_slice(),
                 since,
                 until,
-                undated
+                undated,
+                parent.as_ref().map(|id| id.as_slice())
             ],
             |r| {
                 Ok((
