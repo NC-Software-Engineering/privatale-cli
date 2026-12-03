@@ -1846,6 +1846,9 @@ fn dispatch(
             }
             registration?;
             a.ring.device_secret = account.device_secret.map(zeroize::Zeroizing::new);
+            a.ring.recovery_recipient = account
+                .recovery_public
+                .map(|pk| (account.recovery_envelope, pk));
             match r.op.as_str() {
                 "test-record-check-release"
                 | "test-record-begin-release"
@@ -1966,6 +1969,7 @@ fn dispatch(
                         crate::sync_engine::Failure::MigrationBackup => "E_MIGRATION_BACKUP",
                         crate::sync_engine::Failure::WaitingLimit => "E_WAITING_LIMIT",
                         crate::sync_engine::Failure::MissingKey => "E_KEY_MISSING",
+                        crate::sync_engine::Failure::RecoveryRecipientMissing => "E_RECOVERY_KEY",
                         crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
                         crate::sync_engine::Failure::Media => "E_MEDIA",
                     });

@@ -60,7 +60,7 @@ belong to state. Mailbox tables track ordered outgoing items, delivery and
 deduplication, verification/quarantine, parked items, holds and in-flight
 snapshots. These tables preserve protocol decisions across restart. Optional
 state includes module binding and selection, compaction counters, retry state,
-diagnostic results and release progress. A module uses the same document table
+diagnostic results and release progress. The [optional table DDL](../../test-vectors/storage-v1/schemas/optional.sql) gives their columns and constraints. A module uses the same document table
 and its own stream's record codec.
 
 | Paired version | Meaning |
@@ -82,7 +82,12 @@ rows. The unlocked reader recreates a missing or obsolete projection and fills
 it from documents in transactions of up to 64 sources. Contact backlinks use
 version 2 for historical link spelling. These indexes can be discarded,
 do not enter logical backup or JSON export, and do not require a migration
-copy. Text indexing applies the document privacy and sensitive-field rules.
+copy. A missing source row is pending lazy indexing. Deep diagnostics compare
+completed rows and flag damaged structures, stale content and orphaned rows.
+For an absent attachment whose blob ID already appears in the synchronized
+document base, the report increments `blobsNotCached`. This counter describes
+local availability. It does not check the server. An absent blob without that
+reference is reported as `blob_missing`. Text indexing applies the document privacy and sensitive-field rules.
 
 Before a registered data migration, each affected pair publishes one verified
 copy under `.pre-migration/{state.db,mailbox.db,version}`. Files keep their

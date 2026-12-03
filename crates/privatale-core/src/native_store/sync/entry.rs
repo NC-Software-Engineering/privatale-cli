@@ -147,6 +147,14 @@ pub(super) fn base(
     replica: Replica,
     budget: Budget,
 ) -> Result<Option<crate::documents::RecoveryBase>, Error> {
+    Ok(base_entry(db, id, replica, budget)?.map(|entry| entry.recovery_base()))
+}
+pub(super) fn base_entry(
+    db: &Connection,
+    id: DocumentId,
+    replica: Replica,
+    budget: Budget,
+) -> Result<Option<Entry>, Error> {
     let raw: Option<(Vec<u8>, Vec<u8>)> = db
         .query_row(
             "SELECT epoch,snapshot FROM sync_bases WHERE doc=?1",
@@ -165,7 +173,6 @@ pub(super) fn base(
             replica,
             budget,
         )
-        .map(|e| e.recovery_base())
         .map_err(|_| Error::InvalidDocument)
     })
     .transpose()

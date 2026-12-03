@@ -5399,6 +5399,39 @@ fn legacy_contact_backlinks_respect_module_and_unlink_rank_on_read_only_handles(
 }
 
 #[test]
+fn doctor_accepts_lazy_search_and_backlink_rows() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    store.keep_local().unwrap();
+    let target = crate::references::Document::new("journal", ID).unwrap();
+    let first = doc(&store);
+    store.local_commit(&first, None, &A, 1).unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+    assert!(store.backlinks(target, false).unwrap().is_empty());
+    let mut next = Entry::create(
+        [33; 16],
+        1,
+        store.replica(),
+        budget(),
+        1,
+        "2024-01-03",
+        "second",
+    )
+    .unwrap();
+    store.local_commit(&next, None, &A, 1).unwrap();
+    for _ in 0..2 {
+        let report = store.deep_report("journal", &f.path(), Default::default(), |_, _| Ok(None));
+        assert!(report.counts.is_empty(), "{:?}", report.counts);
+        assert!(!store.rebuild_search.get());
+        assert_eq!(store.search_journal("second").unwrap(), [[33; 16]]);
+        store.backlinks(target, false).unwrap();
+        let rev = store.load(next.id()).unwrap().unwrap().revision;
+        next.splice(0, 0, "new ").unwrap();
+        store.local_commit(&next, Some(rev), &A, 1).unwrap();
+    }
+}
+
+#[test]
 fn deep_doctor_checks_local_data_and_rebuilds_search_only_on_next_query() {
     use crate::documents::{AttachmentSpec, FileKey};
     let f = Fixture::new();
@@ -5424,6 +5457,18 @@ fn deep_doctor_checks_local_data_and_rebuilds_search_only_on_next_query() {
     assert_eq!(missing.ids["blob_missing"], [hex(blob)]);
     assert_eq!(missing.ids["blob_orphan"], [hex(orphan)]);
     store.add_key(1, &A).unwrap();
+    // A received attachment can be read on demand after the record syncs.
+    let peer = Fixture::new();
+    let mut receiving = peer.create();
+    receiving.add_key(1, &A).unwrap();
+    peer.transport()
+        .receive(&delivery(&e.snapshot().unwrap(), 1))
+        .unwrap();
+    receiving.apply_next(&A, 1).unwrap();
+    let remote =
+        receiving.deep_report("journal", &peer.path(), Default::default(), |_, _| Ok(None));
+    assert_eq!(remote.blobs_not_cached, 1);
+    assert!(!remote.counts.contains_key("blob_missing"));
     let bad = f.0.join("synthetic-content");
     fs::write(&bad, b"bad").unwrap();
     assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);

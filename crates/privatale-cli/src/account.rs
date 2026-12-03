@@ -458,6 +458,7 @@ pub fn confirm(p: &Paths, c: &Config, k: &Keys, code: &str) -> Result<()> {
         }
         Err(e) => return Err(sync_error(e)),
     }
+    a.recovery_public = Some(recovery_public(&given, c.owner, a.recovery_envelope)?);
     a.pending_recovery = None;
     save(p, c, k, &a)
 }
@@ -718,6 +719,7 @@ pub fn rotate<E: Exchange>(
     let rotation = r.map_err(|e| match e {
         keyring::KeyError::Sync(e) => sync_error(e),
         keyring::KeyError::Missing => "E_KEY_MISSING",
+        keyring::KeyError::RecoveryRecipientMissing => "E_RECOVERY_KEY",
         keyring::KeyError::Crypto => "E_KEY_WRAP",
     })?;
     check_format_on(p, c, k, client, ring, 0)?;

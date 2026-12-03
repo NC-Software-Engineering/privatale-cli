@@ -349,11 +349,15 @@ def migration_backups(run, stop, pid, data, document):
     require(report("status", "--json", "--fields", "migrationBackup")
             == {"migrationBackup": report_without_copy}, "status projects an absent migration copy")
     run("contacts", "enable")
+    run("--json", "search", payload=b"synthetic")
+    run("--json", "--fields", "backlinks", "show", document)
     disposable = run("add", "--date", "2026-01-03",
                      payload=b"synthetic migration purge target").stdout.decode().strip()
     deep = report("doctor", "--deep")
     require(deep["status"] == "checked" and {"contacts", "journal"} <= deep["modules"].keys(),
             "deep doctor inspects journal and installed contacts")
+    require(deep["modules"]["journal"]["status"] == "ok",
+            "a newly added entry can await lazy search and backlink indexing")
     require(deep["modules"]["journal"]["checks"]["documents"] > 0 and
             deep["modules"]["journal"]["databases"][0]["cipherIntegrityCheck"] == "ok" and
             "synthetic migration purge target" not in json.dumps(deep),

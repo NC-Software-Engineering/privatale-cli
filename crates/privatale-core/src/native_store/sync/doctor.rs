@@ -24,6 +24,7 @@ use serde::Serialize;
 pub struct DeepReport {
     pub documents: u64,
     pub blobs: u64,
+    pub blobs_not_cached: u64,
     pub queued: u64,
     pub counts: BTreeMap<&'static str, u64>,
     pub ids: BTreeMap<&'static str, Vec<String>>,
@@ -124,6 +125,7 @@ impl SyncStore {
                     complete = false;
                     continue;
                 };
+                let mut synced_blobs = None;
                 for a in attachments.into_values() {
                     let present = available.remove(&(id, a.blob_id));
                     if a.deleted && !present {
@@ -133,7 +135,31 @@ impl SyncStore {
                     let mut blob = match open(id, a.blob_id) {
                         Ok(Some(blob)) => blob,
                         Ok(None) => {
-                            report.issue("blob_missing", Some(a.blob_id));
+                            // A pulled reference may precede the first local download.
+                            let synced = synced_blobs.get_or_insert_with(|| {
+                                base_entry(db, id, self.store.replica, self.store.budget)
+                                    .and_then(|entry| {
+                                        entry
+                                            .map(|e| {
+                                                e.attachments().map_err(|_| Error::InvalidDocument)
+                                            })
+                                            .transpose()
+                                    })
+                                    .map(|attachments| {
+                                        attachments
+                                            .unwrap_or_default()
+                                            .into_values()
+                                            .map(|a| a.blob_id)
+                                            .collect::<BTreeSet<_>>()
+                                    })
+                            });
+                            match synced {
+                                Ok(ids) if !present && ids.contains(&a.blob_id) => {
+                                    report.blobs_not_cached += 1
+                                }
+                                Err(_) => report.issue("document_invalid", Some(id)),
+                                _ => report.issue("blob_missing", Some(a.blob_id)),
+                            }
                             continue;
                         }
                         Err(_) => {
@@ -182,7 +208,8 @@ impl SyncStore {
             )
             .map_err(|_| Error::Database)?
         {
-            return Ok(false);
+            // A missing source is queued for lazy indexing.
+            return Ok(true);
         }
         let expected = entry
             .outgoing_links_in(contacts)
@@ -245,7 +272,8 @@ impl SyncStore {
             "SELECT i.first_day,i.last_day,f.body FROM journal_search_ids i LEFT JOIN journal_fts f ON f.rowid=i.search_id WHERE i.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
         ).optional().map_err(|_|Error::Database)?;
         let Some((first, last, body)) = row else {
-            return Ok(false);
+            // Inserts and invalidations leave a gap until the next search.
+            return Ok(true);
         };
         let Some(text) = entry
             .projected_text(

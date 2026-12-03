@@ -478,6 +478,9 @@ fn listed_revocation<'de, D: serde::Deserializer<'de>>(
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
+    /// A peer used the ordinary administrative revoke endpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoked_by_other: bool,
     #[serde(
         default,
         deserialize_with = "listed_revocation",

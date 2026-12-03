@@ -87,6 +87,7 @@ struct Doc {
 
 struct Device {
     self_revocation: Option<SelfRevocation>,
+    revoked_by_other: bool,
     session: u64,
     revoked: bool,
     last_seen: u64,
@@ -700,6 +701,7 @@ impl MemoryServer {
                     .take(MAX_LISTED)
                     .map(|(id, d)| DeviceInfo {
                         self_revocation: d.self_revocation.clone(),
+                        revoked_by_other: d.revoked_by_other,
                         device_id: uuid_string(id),
                         status: if d.revoked { "revoked" } else { "active" }.into(),
                         last_seen_at: rfc3339(d.last_seen),
@@ -762,6 +764,9 @@ impl MemoryServer {
                     .devices
                     .get_mut(&target)
                     .ok_or(fail(404, "not_found"))?;
+                if !d.revoked {
+                    d.revoked_by_other = true;
+                }
                 d.revoked = true;
                 Ok(Response {
                     status: 204,
@@ -1178,6 +1183,7 @@ impl MemoryServer {
                     device,
                     Device {
                         self_revocation: None,
+                        revoked_by_other: false,
                         session: sid,
                         revoked: false,
                         last_seen: now,

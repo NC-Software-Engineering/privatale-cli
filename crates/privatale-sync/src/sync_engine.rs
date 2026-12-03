@@ -150,6 +150,7 @@ pub enum Failure {
     Crypto,
     /// An item needs an AMK version with no envelope for this device.
     MissingKey,
+    RecoveryRecipientMissing,
     /// The server saw later items from this device than its local state
     /// knows: a restored or cloned database (CONF-10).
     RestoreRequired,
@@ -311,6 +312,7 @@ impl<E: Exchange> Engine<'_, E> {
             }
             Err(KeyError::Sync(e)) => Err(e.into()),
             Err(KeyError::Crypto) => Err(Failure::Crypto),
+            Err(KeyError::RecoveryRecipientMissing) => Err(Failure::RecoveryRecipientMissing),
         }
     }
 
@@ -860,6 +862,7 @@ impl<E: Exchange> Engine<'_, E> {
         keyring::reconcile_self_revocations(self.ring, self.amk, self.client, self.owner).map_err(
             |e| match e {
                 KeyError::Missing => Failure::MissingKey,
+                KeyError::RecoveryRecipientMissing => Failure::RecoveryRecipientMissing,
                 KeyError::Crypto => Failure::Crypto,
                 KeyError::Sync(e) => e.into(),
             },

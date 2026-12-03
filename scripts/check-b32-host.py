@@ -194,7 +194,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     tree = legacy == "--tree"
     tree_link = legacy == "--tree-link"
     tags = legacy == "--tags"
-    self_revoke = legacy == "--self-revoke"
+    sensitive = legacy == "--sensitive-fields"
+    legacy_recovery = legacy == "--legacy-recovery"
+    self_revoke = legacy == "--self-revoke" or legacy_recovery
     format_gate = legacy == "--format-gate"
     backup = legacy == "--backup"
     selection = legacy == "--selection"
@@ -215,7 +217,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     link_modules = legacy == "--link-modules"
     link = legacy == "--link" or link_modules or tree_link
     replay = legacy == "--confirm-retry"
-    if self_revoke or journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
+    if sensitive or self_revoke or journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -339,6 +341,30 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             return os.read(rd,256)
         finally:
             os.close(rd); os.close(wr)
+    if sensitive:
+        recovery = offline("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "profile", "confirm", "--code-stdin", stdin=recovery)
+        for label in ("contacts", "finance"):
+            pv("a", label, "enable")
+        names = {label: secrets.token_hex(16) for label in ("contacts", "finance")}
+        person = json.loads(pv("a", "--json", "contacts", "create", stdin=names["contacts"].encode()))["id"]
+        account_id = json.loads(pv("a", "--json", "finance", "account", names["finance"],
+                                   "--currency", "EUR", "--scale", "2"))["id"]
+        for label, record in (("contacts", person), ("finance", account_id)):
+            canary = names[label].encode()
+            for command in (("show", record), ("list",)):
+                require(canary not in pv("a", "--json", label, *command))
+                require(canary in pv("a", "--json", label, "--show-sensitive", *command))
+        for reveal in (False, True):
+            dest = root / ("revealed.json" if reveal else "redacted.json")
+            flags = ["--include-sensitive"] if reveal else []
+            pv("a", "export", "--json", "--yes", "--single-file", dest, *flags)
+            raw = dest.read_bytes()
+            require(all((name.encode() in raw) == reveal for name in names.values()))
+            omitted = json.loads(raw)["manifest"]["omittedSensitive"]
+            require(omitted == 0 if reveal else omitted >= 2)
+        return
     if doctor:
         stage("offline doctor with absent, locked and open profile")
         unused = root / "unused"
@@ -774,6 +800,11 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             return revoked["rotation"]
         require(rotation() == "pending")
         record_id("b","add","--date","2026-12-03",stdin=b"first joined-device entry")
+        if legacy_recovery:
+            offset = len(host.paths)
+            pv("b", "sync", error=b"E_RECOVERY_KEY")
+            require("/sync/v1/push" not in host.paths[offset:])
+            pv("b", "profile", "add-recovery", "--code-stdin", stdin=code)
         host.rotation_recipients = []
         offset = len(host.paths)
         pv("b","sync")
@@ -803,6 +834,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         stage("journal backlink over agent IPC")
         row = json.loads(pv("b", "--json", "--fields", "backlinks", "show", target))
         require(row == {"backlinks": [{"id": f"journal/{source}", "state": "active"}]})
+        local = json.loads(pv("b", "doctor", "--deep"))["modules"]["journal"]
+        require(local["status"] == "ok" and local["checks"]["blobsNotCached"] >= 1)
         stage("journal export fetches the authenticated blob")
         offset = len(host.paths)
         destination = root / "export"
@@ -2401,7 +2434,7 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
-    if sys.argv[3:] in (["--self-revoke"], ["--journal-export"], ["--tree"], ["--tree-link"], ["--markdown-links"]):
+    if sys.argv[3:] in (["--self-revoke"], ["--sensitive-fields"], ["--legacy-recovery"], ["--journal-export"], ["--tree"], ["--tree-link"], ["--markdown-links"]):
         print("PASS: " + sys.argv[3])
         return 0
     if sys.argv[3:] == ["--tags"]:

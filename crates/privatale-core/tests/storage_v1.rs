@@ -93,7 +93,7 @@ impl Pair {
     fn new(label: &str, version: u32) -> Self {
         let path = std::env::temp_dir().join(format!(
             "privatale-storage-{}-{label}-{version}",
-            std::process::id()
+            getrandom::u64().unwrap()
         ));
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         let pair = Self(path);
@@ -396,7 +396,71 @@ fn module_layouts_preserve_bound_streams_and_contact_references() {
             .unwrap();
             drop(store);
             check(&pair.open(label));
+            if label == CONTACTS {
+                pair.db().execute_batch("DROP TABLE backlink_targets; DROP TABLE backlink_sources; DROP TABLE derived_versions;").unwrap();
+                check(&pair.open(label));
+            }
             pair.assert_bytes(label, end);
         }
     }
+}
+
+#[test]
+fn tags_layout_advances_on_first_deferred_delivery() {
+    use privatale_core::{
+        native_store::{ApplyResult, Delivery, EncryptedItem, MailboxTransport},
+        sync_item_v1::{self, Kind},
+    };
+    let pair = Pair::new(TAGS, 1);
+    pair.assert_bytes(TAGS, 1);
+    let mut store = pair.open(TAGS);
+    let mut tag = store.load(id(5)).unwrap().unwrap().entry;
+    tag.splice(0, 0, "a").unwrap();
+    let version = tag.version();
+    tag.splice(1, 0, "b").unwrap();
+    let missing_dependency = tag.changes_since(&version).unwrap();
+    let context = sync_item_v1::Context {
+        owner_id: OWNER,
+        doc_id: id(5),
+        item_id: id(101),
+        device_id: DEVICE,
+        key_version: 1,
+        epoch: 1,
+        kind: Kind::Change,
+        covers_up_to_seq: None,
+    };
+    let mut body = b"PTT1\x00\x05\x00\x01\x00\x01".to_vec();
+    body.extend(missing_dependency.bytes);
+    let key = stream_v1::item_base(&KEY, &OWNER, &store.stream_id());
+    let ciphertext = sync_item_v1::seal(&key, &context, &body).unwrap();
+    MailboxTransport::open(&pair.0, OWNER)
+        .unwrap()
+        .receive(&Delivery {
+            seq: 1,
+            item: EncryptedItem {
+                context,
+                ciphertext,
+            },
+        })
+        .unwrap();
+    assert_eq!(store.apply_next(&KEY, 1).unwrap(), ApplyResult::Waiting(1));
+    drop(store);
+    pair.assert_bytes(TAGS, 2);
+    let store = pair.open(TAGS);
+    assert_eq!(store.waiting_items().unwrap(), 1);
+    assert_eq!(
+        Tag::read(&store.load(id(5)).unwrap().unwrap().entry)
+            .unwrap()
+            .name,
+        "work"
+    );
+}
+
+#[test]
+fn optional_store_schema_opens_alongside_the_base_tables() {
+    let pair = Pair::new(JOURNAL, 6);
+    pair.db()
+        .execute_batch(&file("schemas/optional.sql"))
+        .unwrap();
+    pair.assert_bytes(JOURNAL, 6);
 }

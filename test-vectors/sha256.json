@@ -18,6 +18,7 @@
   "storage-v1/schemas/5.sql": "17f50a9a72fcf5f5d81b7afeeea1f9f63adc974795c3e02babc7439ac86dac4c",
   "storage-v1/schemas/6.sql": "75326d7b5743cc079e7d42c9a28576c6d1f367da152545ca4aa50f38d9be89a0",
   "storage-v1/schemas/7.sql": "cd90e213384c28cf44da30201187ea84dbec6e19d8fb206a4cb6fc8dad279af3",
+  "storage-v1/schemas/optional.sql": "c0ad6ae7b7ba7ab6486648ba250998bef05a2daadd3a2428372a09698e7319f1",
   "storage-v1/snapshots/contact-target.hex": "61cd1ce57d1ee682e3c25b9b0a12409db7b5584520d21eb03c17ca4054744b39",
   "storage-v1/snapshots/contact.hex": "54dea9d9c4e8bfce76da003e5d18140b9bc2481af11b15efe3e025f6209f89ca",
   "storage-v1/snapshots/finance-account.hex": "88e3565403f0cafc6e3ecb19ce28c4387390b84e4081fd84f817d3ec03fc4d87",

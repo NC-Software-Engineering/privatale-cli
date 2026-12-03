@@ -168,6 +168,7 @@ pub enum KeyError {
     Sync(SyncError),
     /// No device secret, or no envelope of this device for the version.
     Missing,
+    RecoveryRecipientMissing,
     Crypto,
 }
 
@@ -306,7 +307,7 @@ pub fn revocation_state(
     owner: [u8; 16],
     device: &DeviceInfo,
 ) -> Option<RevocationState> {
-    if device.status != "revoked" && device.self_revocation.is_none() {
+    if device.self_revocation.is_none() && (device.status != "revoked" || device.revoked_by_other) {
         return None;
     }
     let verified = device.self_revocation.as_ref().and_then(|r| {
@@ -353,7 +354,9 @@ pub fn reconcile_self_revocations<E: Exchange>(
         }
     }
     if pending {
-        let recovery = ring.recovery_recipient.ok_or(KeyError::Missing)?;
+        let recovery = ring
+            .recovery_recipient
+            .ok_or(KeyError::RecoveryRecipientMissing)?;
         let version = ring.max().checked_add(1).ok_or(KeyError::Missing)?;
         rotate_listed(ring, root, client, owner, recovery, version, devices)?;
     }
@@ -497,7 +500,7 @@ mod tests {
         for (proof_key, expected) in [
             (Some([5; 32]), Some(RevocationState::Pending)),
             (Some([6; 32]), Some(RevocationState::Unverified)),
-            (None, Some(RevocationState::Unverified)),
+            (None, None),
         ] {
             let server = Shared::new();
             let device = |id: u8, token: &str| {
@@ -524,6 +527,23 @@ mod tests {
             let list = peer.devices().unwrap();
             let revoked = list.iter().find(|d| d.status == "revoked").unwrap();
             assert!(revocation_state(&ring, &root, owner, revoked) == expected);
+            if proof_key.is_none() {
+                let mut legacy = revoked.clone();
+                legacy.revoked_by_other = false;
+                assert!(
+                    revocation_state(&ring, &root, owner, &legacy)
+                        == Some(RevocationState::Unverified)
+                );
+            }
+            if proof_key == Some(root) {
+                let recipient = ring.recovery_recipient.take();
+                assert!(matches!(
+                    reconcile_self_revocations(&mut ring, &root, &mut peer, owner),
+                    Err(KeyError::RecoveryRecipientMissing)
+                ));
+                assert_eq!(ring.max(), 1);
+                ring.recovery_recipient = recipient;
+            }
             for _ in 0..2 {
                 let notices =
                     reconcile_self_revocations(&mut ring, &root, &mut peer, owner).unwrap();
@@ -534,6 +554,9 @@ mod tests {
                         revocation_state(&ring, &root, owner, revoked)
                             == Some(RevocationState::Completed)
                     );
+                } else if proof_key.is_none() {
+                    assert!(notices.is_empty());
+                    assert_eq!(ring.max(), 1);
                 } else {
                     assert_eq!(notices.as_slice(), std::slice::from_ref(&revoked.device_id));
                     assert_eq!(ring.max(), 1);
