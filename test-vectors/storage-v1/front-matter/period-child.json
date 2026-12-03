@@ -1,0 +1,33 @@
+{
+  "input": [
+    ["title", ["quoted", "true"]],
+    ["see", ["plain", "privatale:journal/00000000000000000000000000000001"]],
+    ["season", ["plain", "2024-03"]],
+    ["price", ["plain", "-1.25"]],
+    ["nested", ["seq", [["plain", "null"], ["plain", "007"]]]],
+    ["flag", ["plain", "false"]],
+    ["parent", ["plain", "privatale:journal/00000000000000000000000000000001"]],
+    ["tags", ["seq", [["plain", " work "], ["plain", "work"]]]],
+    ["date", ["quoted", "2024-02/2024-03-01"]],
+    ["id", ["quoted", "00000000000000000000000000000002"]]
+  ],
+  "fields": {
+    "id": "00000000000000000000000000000002",
+    "date": "2024-02/2024-03-01",
+    "tags": ["work"],
+    "parent": "privatale:journal/00000000000000000000000000000001",
+    "meta": {"title": ["string", "true"], "price": ["number", "-1.25"], "flag": ["bool", "false"], "season": ["date", "2024-03"], "see": ["ref", "privatale:journal/00000000000000000000000000000001"], "nested": ["yaml", "[null, 007]"]}
+  },
+  "output": [
+    ["id", ["quoted", "00000000000000000000000000000002"]],
+    ["date", ["quoted", "2024-02/2024-03-01"]],
+    ["tags", ["seq", [["quoted", "work"]]]],
+    ["parent", ["plain", "privatale:journal/00000000000000000000000000000001"]],
+    ["flag", ["plain", "false"]],
+    ["nested", ["seq", [["plain", "null"], ["plain", "007"]]]],
+    ["price", ["plain", "-1.25"]],
+    ["season", ["plain", "2024-03"]],
+    ["see", ["plain", "privatale:journal/00000000000000000000000000000001"]],
+    ["title", ["quoted", "true"]]
+  ]
+}

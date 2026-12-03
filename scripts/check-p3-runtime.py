@@ -416,6 +416,42 @@ def migration_backups(run, stop, pid, data, document):
             "purge removes retained migration copy")
 
 
+def all_module_archive(run, scratch, document, recovery):
+    modules = {"journal", "contacts", "finance", "tags"}
+    run("finance", "enable")
+    account = json.loads(run("--json", "finance", "account", "Cash",
+                             "--currency", "EUR", "--scale", "2").stdout)["id"]
+    person = json.loads(run("--json", "contacts", "create", payload=b"Synthetic person").stdout)["id"]
+    dest = scratch / "all-modules-export"
+    run("export", "--json", str(dest), "--yes")
+    manifest = json.loads((dest / "manifest.json").read_bytes())
+    require(document in manifest["records"] and person in manifest["modules"]["contacts"]
+            and account in manifest["modules"]["finance"] and manifest["modules"]["tags"],
+            "one profile exports journal, contacts, finance and tag records")
+    archive = scratch / "all-modules.ptb"
+    run("backup", "create", "--out", str(archive))
+    info = json.loads(run("--json", "backup", "info", str(archive), "--code-stdin", payload=recovery).stdout)
+    require(set(info["modules"]) == modules, "authenticated backup covers the same four modules")
+    verified = json.loads(run("--json", "backup", "verify", str(archive), "--code-stdin", payload=recovery).stdout)
+    require(verified["verified"] and verified["documentCount"] == info["documentCount"],
+            "all-module backup verifies")
+    restored = "all-modules-restored"
+    run("restore", str(archive), "--headless", "--password-stdin", "--code-stdin",
+        profile=restored, payload=PASSWORD + b"\n" + recovery)
+    try:
+        run("unlock", "--password-stdin", profile=restored, payload=PASSWORD + b"\n")
+        restored_dest = scratch / "restored-all-modules-export"
+        run("export", "--json", str(restored_dest), "--yes", profile=restored)
+        restored_manifest = json.loads((restored_dest / "manifest.json").read_bytes())
+        require(all(restored_manifest[field] == manifest[field] for field in ("records", "modules")),
+                "restored backup contains every exported document ID in its original module")
+    finally:
+        run("agent", "stop", profile=restored)
+    report = json.loads(run("doctor", "--deep").stdout)
+    require(report["status"] == "checked" and all(report["modules"][label]["status"] == "ok"
+            for label in modules), "deep doctor checks the same four module stores")
+
+
 # Four-byte big-endian length followed by exactly that many payload bytes.
 def read_frame(recv, max_length):
     def exact(size):
@@ -731,6 +767,7 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
             require(not error["ok"] and error["code"] == "E_LIMIT" and PASSWORD not in response, "bounded IPC")
         require(run("status").returncode == 0, "agent survives malformed client")
         migration_backups(run, stop, pid, data, document)
+        all_module_archive(run, scratch, document, recovery)
         stop()
         stop("b")
     finally:

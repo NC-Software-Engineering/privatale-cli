@@ -19,6 +19,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 python3 tests/oracles/export_json_v1_oracle.py
+cargo test --locked --offline -p privatale-core --features native-store --test storage_v1
 bash scripts/check-p2-dependencies.sh
 cargo test --locked --offline --workspace --all-features
 node scripts/check-p2-runtime.mjs
