@@ -16,6 +16,8 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! A contact field keeps all concurrent versions until their author explicitly chooses.
 use super::Entry;
+use crate::stream_v1::MODULE_FIELDS;
+use crate::stream_v1::ModuleFields;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,8 +40,19 @@ struct Edit {
     replaces: BTreeSet<String>,
 }
 
-pub type Choices = BTreeMap<String, String>;
-pub type Fields = BTreeMap<Field, Choices>;
+pub type Choices<T = String> = BTreeMap<String, T>;
+pub type Fields<T = String> = BTreeMap<Field, Choices<T>>;
+
+impl Field {
+    pub fn visible(self, rules: &ModuleFields, include_sensitive: bool) -> bool {
+        match self {
+            Self::Name => rules.contact_name,
+            Self::Email => rules.email,
+            Self::Phone => rules.phone,
+        }
+        .visible(include_sensitive)
+    }
+}
 
 pub(crate) fn validate(value: &str) -> Result<()> {
     if value.trim().is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
@@ -102,24 +115,66 @@ pub fn fields(entry: &Entry) -> Result<Fields> {
     Ok(fields)
 }
 
+/// Calendar lists keep their metadata-only shape for ordinary fields.
+pub fn list_summary(entry: &Entry, rules: &ModuleFields, show_sensitive: bool) -> Result<Value> {
+    entry.plaintext_export().map_err(|_| "E_ENCRYPTED_ONLY")?;
+    if entry.is_deleted().map_err(|_| "E_DOCUMENT")? {
+        return Ok(json!({"needsReview":false}));
+    }
+    let mut fields = fields(entry)?;
+    let mut summary = json!({"needsReview":fields.values().any(|choices| choices.len() > 1)});
+    fields.retain(|field, _| !field.visible(rules, false));
+    if !fields.is_empty() {
+        if show_sensitive {
+            summary["fields"] = json!(fields);
+        } else {
+            summary["hiddenSensitive"] =
+                json!(fields.values().map(|choices| choices.len()).sum::<usize>());
+        }
+    }
+    Ok(summary)
+}
+
 pub fn view(
     id: &str,
     entry: &Entry,
+    status: impl FnMut(&str) -> Result<&'static str>,
+) -> Result<Value> {
+    view_with_fields(id, entry, &MODULE_FIELDS, false, status)
+}
+
+pub fn view_with_fields(
+    id: &str,
+    entry: &Entry,
+    rules: &ModuleFields,
+    show_sensitive: bool,
     mut status: impl FnMut(&str) -> Result<&'static str>,
 ) -> Result<Value> {
     entry.plaintext_export().map_err(|_| "E_ENCRYPTED_ONLY")?;
     if entry.is_deleted().map_err(|_| "E_DOCUMENT")? {
         return Ok(json!({"id":id,"deleted":true,"needsReview":false}));
     }
-    let fields = fields(entry)?;
+    let mut fields = fields(entry)?;
+    let needs_review = fields.values().any(|choices| choices.len() > 1);
+    let mut hidden = 0;
+    fields.retain(|field, choices| {
+        let visible = field.visible(rules, show_sensitive);
+        if !visible {
+            hidden += choices.len();
+        }
+        visible
+    });
     let mut links = BTreeMap::new();
     for target in entry.contact_links().map_err(|_| "E_DOCUMENT")? {
         let target = super::hex(&target);
         links.insert(target.clone(), status(&target)?);
     }
-    Ok(
-        json!({"id":id,"deleted":false,"links":links,"needsReview":fields.values().any(|choices|choices.len()>1),"fields":fields}),
-    )
+    let mut view =
+        json!({"id":id,"deleted":false,"links":links,"needsReview":needs_review,"fields":fields});
+    if hidden > 0 {
+        view["hiddenSensitive"] = json!(hidden);
+    }
+    Ok(view)
 }
 
 #[cfg(test)]

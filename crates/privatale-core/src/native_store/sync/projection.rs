@@ -16,6 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Rebuildable indexes share a version registry inside the encrypted store.
 use super::*;
+use crate::stream_v1::MODULE_FIELDS;
 
 pub(super) struct Projection {
     pub name: &'static str,
@@ -142,16 +143,14 @@ fn project_search(store: &SyncStore, tx: &Connection, id: DocumentId) -> Result<
     .map_err(|_| Error::Database)?;
     let rowid = tx.last_insert_rowid();
     if let Some(saved) = store.load(id)?
-        && saved.entry.kind().map_err(|_| Error::InvalidDocument)? == "entry"
-        && !saved
+        && let Some(text) = saved
             .entry
-            .is_deleted()
+            .projected_text(
+                crate::stream_v1::JOURNAL,
+                &MODULE_FIELDS,
+                crate::documents::TextAudience::LocalSearch,
+            )
             .map_err(|_| Error::InvalidDocument)?
-        && !saved
-            .entry
-            .privacy()
-            .map_err(|_| Error::InvalidDocument)?
-            .encrypted_only
     {
         let date = saved
             .entry
@@ -166,7 +165,7 @@ fn project_search(store: &SyncStore, tx: &Connection, id: DocumentId) -> Result<
         .map_err(|_| Error::Database)?;
         tx.execute(
             "INSERT INTO journal_fts(rowid,body) VALUES(?1,?2)",
-            params![rowid, saved.entry.markdown()],
+            params![rowid, text],
         )
         .map_err(|_| Error::Database)?;
     }

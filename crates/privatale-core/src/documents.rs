@@ -23,6 +23,8 @@
 use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, VersionVector};
 use std::collections::BTreeMap;
 
+mod projection;
+pub use projection::TextAudience;
 mod attachments;
 pub mod contacts;
 pub mod dates;

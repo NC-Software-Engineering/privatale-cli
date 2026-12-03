@@ -16,6 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Projection of a single atomic posting and its immutable corrections.
 type Result<T> = std::result::Result<T, &'static str>;
+use crate::stream_v1::MODULE_FIELDS;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -103,12 +104,24 @@ pub enum Header {
 }
 
 impl Header {
+    pub fn value_visible(
+        &self,
+        rules: &crate::stream_v1::ModuleFields,
+        include_sensitive: bool,
+    ) -> bool {
+        match self {
+            Self::Account { .. } => rules.account_name,
+            Self::Posting { .. } => rules.amount,
+        }
+        .visible(include_sensitive)
+    }
+
     pub fn unit(&self) -> &Unit {
         match self {
             Self::Account { unit } | Self::Posting { unit, .. } => unit,
         }
     }
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         self.unit().validate()?;
         if let Self::Posting { debit, credit, .. } = self {
             if debit == credit {
@@ -137,9 +150,9 @@ impl Header {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Version {
+pub struct Version<T = String> {
     pub parents: BTreeSet<String>,
-    pub value: String,
+    pub value: T,
 }
 
 pub struct Record {
@@ -169,6 +182,63 @@ fn meet<'a>(
     Ok(a)
 }
 
+pub(crate) fn history<T: PartialEq>(
+    id: &str,
+    versions: &BTreeMap<String, Version<T>>,
+) -> Result<(BTreeSet<String>, String)> {
+    if !versions.contains_key(id)
+        || versions
+            .iter()
+            .any(|(key, v)| (key == id) != v.parents.is_empty())
+    {
+        return Err("E_FINANCE");
+    }
+    let mut pending = BTreeMap::new();
+    let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (key, v) in versions {
+        pending.insert(key.as_str(), v.parents.len());
+        for parent in &v.parents {
+            if !versions.contains_key(parent) {
+                return Err("E_FINANCE");
+            }
+            children.entry(parent).or_default().push(key);
+        }
+        if v.parents.len() > 1 && !v.parents.iter().any(|p| versions[p].value == v.value) {
+            return Err("E_FINANCE");
+        }
+    }
+    let mut tree = BTreeMap::new();
+    let mut ready = vec![id];
+    let mut heads = BTreeSet::new();
+    while let Some(key) = ready.pop() {
+        let mut parents = versions[key].parents.iter().map(String::as_str);
+        let common = parents
+            .next()
+            .map(|first| parents.try_fold(first, |a, b| meet(a, b, &tree)))
+            .transpose()?;
+        let depth = common.map_or(0, |p| tree[p].0 + 1);
+        tree.insert(key, (depth, common));
+        if let Some(next) = children.get(key) {
+            for child in next {
+                let left = pending.get_mut(child).ok_or("E_FINANCE")?;
+                *left -= 1;
+                if *left == 0 {
+                    ready.push(child);
+                }
+            }
+        } else {
+            heads.insert(key.to_owned());
+        }
+    }
+    if tree.len() != versions.len() {
+        return Err("E_FINANCE");
+    }
+    let mut tips = heads.iter().map(String::as_str);
+    let first = tips.next().ok_or("E_FINANCE")?;
+    let agreed = tips.try_fold(first, |a, b| meet(a, b, &tree))?.to_owned();
+    Ok((heads, agreed))
+}
+
 impl Record {
     pub fn read(id: &str, mut fields: BTreeMap<String, String>) -> Result<Self> {
         let header: Header = serde_json::from_str(&fields.remove("header").ok_or("E_FINANCE")?)
@@ -191,58 +261,11 @@ impl Record {
         header.validate()?;
         for (key, version) in &versions {
             crate::references::parse_id(key).map_err(|_| "E_ID")?;
-            if header.normalized(&version.value)? != version.value
-                || (key == id) != version.parents.is_empty()
-            {
+            if header.normalized(&version.value)? != version.value {
                 return Err("E_FINANCE");
             }
         }
-        if !versions.contains_key(id) {
-            return Err("E_FINANCE");
-        }
-        let mut pending = BTreeMap::new();
-        let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (key, v) in &versions {
-            pending.insert(key.as_str(), v.parents.len());
-            for parent in &v.parents {
-                if !versions.contains_key(parent) {
-                    return Err("E_FINANCE");
-                }
-                children.entry(parent).or_default().push(key);
-            }
-            if v.parents.len() > 1 && !v.parents.iter().any(|p| versions[p].value == v.value) {
-                return Err("E_FINANCE");
-            }
-        }
-        let mut tree = BTreeMap::new();
-        let mut ready = vec![id];
-        let mut heads = BTreeSet::new();
-        while let Some(key) = ready.pop() {
-            let mut parents = versions[key].parents.iter().map(String::as_str);
-            let common = parents
-                .next()
-                .map(|first| parents.try_fold(first, |a, b| meet(a, b, &tree)))
-                .transpose()?;
-            let depth = common.map_or(0, |p| tree[p].0 + 1);
-            tree.insert(key, (depth, common));
-            if let Some(next) = children.get(key) {
-                for child in next {
-                    let left = pending.get_mut(child).ok_or("E_FINANCE")?;
-                    *left -= 1;
-                    if *left == 0 {
-                        ready.push(child);
-                    }
-                }
-            } else {
-                heads.insert(key.to_owned());
-            }
-        }
-        if tree.len() != versions.len() {
-            return Err("E_FINANCE");
-        }
-        let mut tips = heads.iter().map(String::as_str);
-        let first = tips.next().ok_or("E_FINANCE")?;
-        let agreed = tips.try_fold(first, |a, b| meet(a, b, &tree))?.to_owned();
+        let (heads, agreed) = history(id, &versions)?;
         Ok(Self {
             header,
             versions,
@@ -252,13 +275,68 @@ impl Record {
     }
 
     pub fn view(&self, id: &str, date: &str, revision: u64) -> serde_json::Value {
+        self.view_with_fields(id, date, revision, &MODULE_FIELDS, false)
+    }
+
+    pub fn view_with_fields(
+        &self,
+        id: &str,
+        date: &str,
+        revision: u64,
+        rules: &crate::stream_v1::ModuleFields,
+        show_sensitive: bool,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        let visible = self.header.value_visible(rules, show_sensitive);
+        let mut view = self.project_values(visible);
+        view["id"] = json!(id);
+        view["date"] = json!(date);
+        view["revision"] = json!(revision);
+        view["header"] = json!(self.header);
+        view["needsReview"] = json!(self.heads.len() > 1);
+        view["agreedVersion"] = json!(self.agreed);
+        view
+    }
+
+    pub fn list_summary(
+        &self,
+        rules: &crate::stream_v1::ModuleFields,
+        show_sensitive: bool,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        let mut summary = if self.header.value_visible(rules, false) {
+            json!({})
+        } else {
+            self.project_values(show_sensitive)
+        };
+        if !show_sensitive {
+            summary.as_object_mut().expect("object").remove("heads");
+        }
+        summary["needsReview"] = json!(self.heads.len() > 1);
+        summary
+    }
+
+    fn project_values(&self, visible: bool) -> serde_json::Value {
         use serde_json::json;
         let heads: Vec<_> = self
             .heads
             .iter()
-            .map(|h| json!({"id":h,"value":self.versions[h].value}))
+            .map(|h| {
+                if visible {
+                    json!({"id":h,"value":self.versions[h].value})
+                } else {
+                    json!({"id":h})
+                }
+            })
             .collect();
-        json!({"id":id,"date":date,"revision":revision,"header":self.header,"value":self.value(),"agreedVersion":self.agreed,"needsReview":heads.len()>1,"heads":heads})
+        let mut view = json!({"heads":heads});
+        if visible {
+            view["value"] = json!(self.value());
+        } else {
+            view["hiddenSensitive"] =
+                json!(heads.len() + usize::from(!self.heads.contains(&self.agreed)));
+        }
+        view
     }
 
     pub fn value(&self) -> &str {
@@ -374,5 +452,56 @@ mod tests {
             concurrent.resolution(&concurrent.heads, &id(5)).unwrap(),
         );
         assert_eq!(Record::read(&root, fields).unwrap().value(), "15.00");
+    }
+}
+
+#[cfg(test)]
+mod sensitive_tests {
+    use super::*;
+    use crate::stream_v1::{FieldDescriptor, ModuleFields};
+
+    #[test]
+    fn sensitive_amount_hides_the_agreed_and_competing_values() {
+        let rules = ModuleFields {
+            amount: FieldDescriptor { sensitive: true },
+            ..Default::default()
+        };
+        let id = format!("{:032x}", 1);
+        let header = Header::Posting {
+            unit: Unit {
+                currency: "EUR".into(),
+                scale: 2,
+            },
+            debit: None,
+            credit: Some(format!("{:032x}", 99)),
+        };
+        let versions = [
+            ("12.34", BTreeSet::new()),
+            ("23.45", BTreeSet::from([id.clone()])),
+            ("34.56", BTreeSet::from([id.clone()])),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (value, parents))| {
+            (
+                format!("{:032x}", i + 1),
+                Version {
+                    parents,
+                    value: value.into(),
+                },
+            )
+        })
+        .collect();
+        let record = Record::from_versions(&id, header, versions).unwrap();
+        let hidden = record.view_with_fields(&id, "", 1, &rules, false);
+        assert_eq!(hidden["hiddenSensitive"], 3);
+        assert!(hidden.get("value").is_none());
+        for head in hidden["heads"].as_array().unwrap() {
+            assert!(head.get("value").is_none());
+        }
+        assert_eq!(
+            record.view_with_fields(&id, "", 1, &rules, true),
+            record.view(&id, "", 1)
+        );
     }
 }

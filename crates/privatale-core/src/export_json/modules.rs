@@ -17,6 +17,7 @@
 //! Module projections used by both export forms and the public decoder.
 use super::{Error, address, full, header, id};
 use crate::documents::{contacts, finance, tags};
+use crate::stream_v1::MODULE_FIELDS;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -47,7 +48,7 @@ pub enum ModuleRecord {
         needs_review: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         entry_date: Option<String>,
-        fields: contacts::Fields,
+        fields: contacts::Fields<Option<String>>,
         links: BTreeMap<String, String>,
     },
     Finance {
@@ -60,10 +61,11 @@ pub enum ModuleRecord {
         tags: Vec<super::Tag>,
         attachments: Vec<super::Attachment>,
         header: finance::Header,
-        versions: BTreeMap<String, finance::Version>,
+        versions: BTreeMap<String, finance::Version<Option<String>>>,
         heads: Vec<String>,
         agreed_version: String,
-        value: String,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        value: Option<String>,
         needs_review: bool,
     },
 }
@@ -76,6 +78,26 @@ impl ModuleRecord {
         entry: &crate::documents::Entry,
         revision: u64,
         catalog: Option<&tags::Catalog>,
+        state: impl FnMut(crate::documents::DocumentId) -> Result<crate::references::TargetState, Error>,
+    ) -> Result<Self, Error> {
+        Self::from_entry_with_fields(
+            label,
+            entry,
+            revision,
+            catalog,
+            &MODULE_FIELDS,
+            false,
+            state,
+        )
+    }
+
+    pub fn from_entry_with_fields(
+        label: &str,
+        entry: &crate::documents::Entry,
+        revision: u64,
+        catalog: Option<&tags::Catalog>,
+        rules: &crate::stream_v1::ModuleFields,
+        include_sensitive: bool,
         mut state: impl FnMut(
             crate::documents::DocumentId,
         ) -> Result<crate::references::TargetState, Error>,
@@ -120,13 +142,26 @@ impl ModuleRecord {
                     deleted,
                     links,
                     needs_review: fields.values().any(|v| v.len() > 1),
-                    fields,
+                    fields: fields
+                        .into_iter()
+                        .map(|(field, choices)| {
+                            let visible = field.visible(rules, include_sensitive);
+                            (
+                                field,
+                                choices
+                                    .into_iter()
+                                    .map(|(id, v)| (id, visible.then_some(v)))
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
                 })
             }
             "finance" => {
                 let record = finance::Record::read(&id, super::val(entry.module_values())?)
                     .map_err(|_| Error::Value)?;
-                let value = record.value().to_owned();
+                let visible = record.header.value_visible(rules, include_sensitive);
+                let value = visible.then(|| record.value().to_owned());
                 let mut header = record.header;
                 if let finance::Header::Posting { debit, credit, .. } = &mut header {
                     for account in debit.iter_mut().chain(credit) {
@@ -143,7 +178,19 @@ impl ModuleRecord {
                     deleted,
                     entry_date: (!date.is_empty()).then_some(date),
                     header,
-                    versions: record.versions,
+                    versions: record
+                        .versions
+                        .into_iter()
+                        .map(|(id, v)| {
+                            (
+                                id,
+                                finance::Version {
+                                    parents: v.parents,
+                                    value: visible.then_some(v.value),
+                                },
+                            )
+                        })
+                        .collect(),
                     needs_review: record.heads.len() > 1,
                     heads: record.heads.into_iter().collect(),
                     agreed_version: record.agreed,
@@ -151,6 +198,20 @@ impl ModuleRecord {
                 })
             }
             _ => Err(Error::Value),
+        }
+    }
+
+    pub fn omitted_sensitive(&self) -> u64 {
+        match self {
+            Self::Contacts { fields, .. } => fields
+                .values()
+                .flat_map(|choices| choices.values())
+                .filter(|v| v.is_none())
+                .count() as u64,
+            Self::Finance { versions, .. } => {
+                versions.values().filter(|v| v.value.is_none()).count() as u64
+            }
+            Self::Tags { .. } => 0,
         }
     }
 
@@ -243,12 +304,19 @@ impl ModuleRecord {
                 }
                 let mut versions = std::collections::BTreeSet::new();
                 for choices in fields.values() {
-                    if choices.is_empty() {
+                    if choices.is_empty()
+                        || (choices.values().any(Option::is_none)
+                            && choices.values().any(Option::is_some))
+                    {
                         return Err(Error::Value);
                     }
                     for (key, value) in choices {
                         id(key)?;
-                        if !versions.insert(key) || contacts::validate(value).is_err() {
+                        if !versions.insert(key)
+                            || value
+                                .as_ref()
+                                .is_some_and(|v| contacts::validate(v).is_err())
+                        {
                             return Err(Error::Value);
                         }
                     }
@@ -282,7 +350,16 @@ impl ModuleRecord {
                         *account = account.split_once('/').ok_or(Error::Id)?.1.to_owned();
                     }
                 }
+                local_header.validate().map_err(|_| Error::Value)?;
                 for (key, version) in versions {
+                    if version.value.is_some() != value.is_some() {
+                        return Err(Error::Value);
+                    }
+                    if let Some(v) = &version.value
+                        && local_header.normalized(v).as_ref() != Ok(v)
+                    {
+                        return Err(Error::Value);
+                    }
                     id(key)?;
                     for parent in &version.parents {
                         id(parent)?;
@@ -292,12 +369,11 @@ impl ModuleRecord {
                 for head in heads {
                     id(head)?;
                 }
-                let record =
-                    finance::Record::from_versions(self.id(), local_header, versions.clone())
-                        .map_err(|_| Error::Value)?;
-                if *agreed_version != record.agreed
-                    || value != record.value()
-                    || !heads.iter().eq(&record.heads)
+                let (expected_heads, expected_agreed) =
+                    finance::history(self.id(), versions).map_err(|_| Error::Value)?;
+                if *agreed_version != expected_agreed
+                    || *value != versions[&expected_agreed].value
+                    || !heads.iter().eq(&expected_heads)
                     || *needs_review != (heads.len() > 1)
                 {
                     return Err(Error::Value);

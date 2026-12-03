@@ -516,7 +516,10 @@
                 "$ref": "#/$defs/id"
               },
               "additionalProperties": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "minLength": 1
               },
               "minProperties": 1
@@ -527,7 +530,10 @@
                 "$ref": "#/$defs/id"
               },
               "additionalProperties": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "minLength": 1
               },
               "minProperties": 1
@@ -538,7 +544,10 @@
                 "$ref": "#/$defs/id"
               },
               "additionalProperties": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "minLength": 1
               },
               "minProperties": 1
@@ -709,7 +718,10 @@
                 "uniqueItems": true
               },
               "value": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -730,7 +742,10 @@
           "$ref": "#/$defs/id"
         },
         "value": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "needsReview": {
           "type": "boolean"

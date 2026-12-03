@@ -18,6 +18,7 @@
 use super::*;
 use privatale_core::documents::contacts::{self, fields};
 use privatale_core::stream_v1::CONTACTS;
+use privatale_core::stream_v1::MODULE_FIELDS;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -126,6 +127,11 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
     let mut store = module_store(p, c, a, CONTACTS, false)?;
     a.ring.install(&mut store, a.keys.amk())?;
     let (amk, v) = a.ring.current(a.keys.amk());
+    let read_view = |id: &str, entry: &Entry| {
+        contacts::view_with_fields(id, entry, &MODULE_FIELDS, r.show_sensitive, |target| {
+            target_status(&store, target)
+        })
+    };
     let result = match cmd {
         Command::Enable => unreachable!(),
         Command::Disable => {
@@ -160,7 +166,11 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                     .load(crate::id(id)?)
                     .safe("E_STORE")?
                     .ok_or("E_NOT_FOUND")?;
-                row["needsReview"] = view(&store, id, &saved.entry)?["needsReview"].clone();
+                let summary =
+                    contacts::list_summary(&saved.entry, &MODULE_FIELDS, r.show_sensitive)?;
+                row.as_object_mut()
+                    .ok_or("E_PROTOCOL")?
+                    .extend(summary.as_object().ok_or("E_PROTOCOL")?.clone());
             }
             page
         }
@@ -169,7 +179,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                 .load(crate::id(&id)?)
                 .safe("E_STORE")?
                 .ok_or("E_NOT_FOUND")?;
-            view(&store, &id, &saved.entry)?
+            read_view(&id, &saved.entry)?
         }
         Command::Restore { id } => {
             let mut saved = super::recoverable_entry(&store, crate::id(&id)?)?;

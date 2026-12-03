@@ -1638,7 +1638,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         if attachments:
             options.append("--attachments")
         pv("a", *options, folder)
-        pv("a", *options, "--single-file", single)
+        pv("a", *options, "--include-sensitive", "--single-file", single)
         require(run([sys.executable, "-I", oracle, folder, single]).returncode == 0)
         data = json.loads(single.read_bytes())
         require(data["manifest"] == json.loads((folder/"manifest.json").read_bytes()))
@@ -1707,6 +1707,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         for device in ("a", "b", "a"):
             pv(device, "sync")
         merged = contact("a", "show", person)
+        require(contact("a","show",person,"--show-sensitive") == merged)
+        listed = contact("a","list","--show-sensitive")["items"]
+        require(listed == contact("a","list")["items"])
         require(merged == contact("b", "show", person) and not merged["needsReview"])
         require(list(merged["fields"]["email"].values()) == [email]
                 and list(merged["fields"]["phone"].values()) == [phone])
@@ -1841,6 +1844,10 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             require(row["needsReview"] and row["agreedVersion"]==transfer
                     and {h["value"] for h in row["heads"]}=={"12.00","15.00"})
             balances(device,"10.00")
+        require(fin("a","show",transfer,"--show-sensitive") == fin("a","show",transfer))
+        require(fin("a","balance",left,"--show-sensitive") == fin("a","balance",left))
+        listed = fin("a","list","--show-sensitive")["items"]
+        require(listed == fin("a","list")["items"])
         export = module_export("finance", "concurrent-finance")
         records = {r["id"]: r for r in export["entriesByModule"]["finance"]}
         require(records[transfer]["heads"] == sorted(tips) and records[transfer]["agreedVersion"] == transfer)

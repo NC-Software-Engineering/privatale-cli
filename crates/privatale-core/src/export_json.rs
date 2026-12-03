@@ -586,7 +586,14 @@ impl Export {
                 {
                     return Err(Error::Value);
                 }
-                if !b.groups.keys().eq(b.manifest.modules.keys()) {
+                if !b.groups.keys().eq(b.manifest.modules.keys())
+                    || b.groups
+                        .values()
+                        .flatten()
+                        .map(modules::ModuleRecord::omitted_sensitive)
+                        .sum::<u64>()
+                        != b.manifest.omitted_sensitive
+                {
                     return Err(Error::Value);
                 }
                 for (module, rows) in &b.groups {

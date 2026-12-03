@@ -310,6 +310,7 @@ impl ModuleWriter<'_, '_> {
                 return Ok(());
             };
             record.validate().map_err(|_| invalid())?;
+            self.manifest.omitted_sensitive += record.omitted_sensitive();
             if record.label() != label || ids.last().is_some_and(|id| id.as_str() >= record.id()) {
                 return Err(invalid());
             }

@@ -353,6 +353,10 @@ def finance_history(obj):
             identifier(parent)
             require(parent in versions)
         require(parents == sorted(set(parents)) and (key == obj["id"]) == (not parents))
+        require((version["value"] is None) == (obj["value"] is None))
+        if version["value"] is None:
+            graph[key] = parents
+            continue
         val = string(version["value"])
         if account:
             require(val.strip() and len(val.encode()) <= 256 and not controls(val))
@@ -418,9 +422,10 @@ def module_record(obj):
         ids = set()
         for choices in fields.values():
             require(type(choices) is dict and choices)
+            require(all(v is None for v in choices.values()) or all(v is not None for v in choices.values()))
             for key, val in choices.items():
                 identifier(key)
-                require(key not in ids and string(val).strip() and len(val.encode()) <= 1024 and not controls(val))
+                require(key not in ids and (val is None or (string(val).strip() and len(val.encode()) <= 1024 and not controls(val))))
                 ids.add(key)
         require(obj["needsReview"] is any(len(c) > 1 for c in fields.values()))
         require(type(obj["links"]) is dict)
@@ -471,6 +476,14 @@ def manifest(obj):
     require(files == sorted(set(files)))
 
 
+def omitted_sensitive(row):
+    if row["kind"] == "contacts":
+        return sum(v is None for choices in row["fields"].values() for v in choices.values())
+    if row["kind"] == "finance":
+        return sum(version["value"] is None for version in row["versions"].values())
+    return 0
+
+
 def bundle(obj):
     versioned(obj, "bundle")
     members(obj, "schemaVersion kind entries manifest files", "entriesByModule")
@@ -484,6 +497,7 @@ def bundle(obj):
             versioned(row, label)
             module_record(row)
         require([r["id"] for r in rows] == modules[label])
+    require(sum(omitted_sensitive(r) for rows in groups.values() for r in rows) == info["omittedSensitive"])
     available = {"finance/"+row["id"]+"-"+a["id"]+".bin" for row in groups.get("finance", []) for a in row["attachments"]}
     for entry in array(obj["entries"]):
         journal(entry)
@@ -526,6 +540,7 @@ def check_directory(path):
     expected = {"manifest.json", *(did+".json" for did in info["records"]), *(name for name in info["files"] if "/" not in name)}
     modules = info.get("modules", {})
     available = set()
+    hidden = 0
     for label, ids in modules.items():
         directory = path / label
         require(not directory.is_symlink() and directory.is_dir())
@@ -536,8 +551,10 @@ def check_directory(path):
             file = directory / (key+".json")
             require(file.is_file() and not file.is_symlink())
             row = read(file)
+            hidden += omitted_sensitive(row)
             require(row["kind"] == label and row["id"] == key)
             available.update(label+"/"+key+"-"+a["id"]+".bin" for a in row.get("attachments", []))
+    require(hidden == info["omittedSensitive"])
     expected.update(modules)
     actual = list(path.iterdir())
     require({item.name for item in actual} == expected)

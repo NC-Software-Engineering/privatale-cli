@@ -47,3 +47,14 @@ order. Journal-only outputs retain their original encoding.
 * `tags` records carry the original `name` and optional tag references
   `parent` and `aliasOf`. An alias retains its own document identity and
   name; `aliasOf` names the canonical tag.
+
+
+### Sensitive module fields
+
+By default, every exported version of a sensitive field has a JSON null value.
+Version IDs, parent IDs, heads and conflict status remain available. Within
+one contact field or financial record, all versions share the same visibility.
+For finance the agreed `value` follows its version. The manifest counts each
+redacted version once in `omittedSensitive`, including historical financial
+versions. Supply `--include-sensitive` to export the values. The contact and
+finance rules shipped in this version mark all existing fields public.

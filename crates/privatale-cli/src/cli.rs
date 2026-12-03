@@ -71,6 +71,9 @@ enum Action {
         attachments: bool,
         #[arg(long)]
         single_file: bool,
+        /// Include module field values marked sensitive in the plaintext export.
+        #[arg(long)]
+        include_sensitive: bool,
         #[arg(long)]
         since: Option<String>,
         #[arg(long)]
@@ -87,11 +90,17 @@ enum Action {
     },
     /// Manage contacts and review concurrent edits.
     Contacts {
+        /// Reveal sensitive values in read commands.
+        #[arg(long, global = true)]
+        show_sensitive: bool,
         #[command(subcommand)]
         action: crate::agent::contacts::Command,
     },
     /// Manage accounts and transfers and review concurrent corrections.
     Finance {
+        /// Reveal sensitive values in read commands.
+        #[arg(long, global = true)]
+        show_sensitive: bool,
         #[command(subcommand)]
         action: crate::finance::Command,
         #[arg(long)]
@@ -995,9 +1004,16 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             fmt.emit(reply, true)
         }
-        Action::Contacts { action } => {
+        Action::Contacts {
+            action,
+            show_sensitive,
+        } => {
             use crate::agent::contacts::Command;
             let mut r = Request::new("contacts");
+            if show_sensitive && !matches!(action, Command::Show { .. } | Command::List(_)) {
+                return Err("E_USAGE");
+            }
+            r.show_sensitive = show_sensitive;
             if matches!(&action, Command::Create | Command::Set { .. }) {
                 r.body = input()?.trim_end_matches(['\r', '\n']).to_owned();
             }
@@ -1016,7 +1032,12 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             fmt.emit(request(&p, r)?, true)
         }
-        Action::Finance { action, date, tag } => {
+        Action::Finance {
+            action,
+            date,
+            tag,
+            show_sensitive,
+        } => {
             use crate::finance::Command;
             if (date.is_some() || tag.is_some())
                 && !matches!(
@@ -1030,6 +1051,15 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 return Err("E_USAGE");
             }
             let mut r = Request::new("finance");
+            if show_sensitive
+                && !matches!(
+                    action,
+                    Command::Show { .. } | Command::List(_) | Command::Balance { .. }
+                )
+            {
+                return Err("E_USAGE");
+            }
+            r.show_sensitive = show_sensitive;
             r.choice = tag.unwrap_or_default();
             r.date = match date {
                 Some(d) => d,
@@ -1409,6 +1439,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             yes: _,
             attachments,
             single_file,
+            include_sensitive,
             since,
             until,
             tag,
@@ -1416,6 +1447,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
         } => {
             use std::os::{fd::AsFd, unix::fs::DirBuilderExt};
             let options = agent::export::Options {
+                include_sensitive,
                 attachments,
                 single_file,
                 filters: privatale_core::export_json::writer::Filters {
@@ -2040,27 +2072,52 @@ impl Format {
                     "nextCursor",
                 ],
             ),
-            Action::Contacts { action } => match action {
+            Action::Contacts { action, .. } => match action {
                 crate::agent::contacts::Command::List(_) => (
                     "list",
-                    &["id", "date", "revision", "needsReview", "deleted"],
+                    &[
+                        "id",
+                        "date",
+                        "revision",
+                        "fields",
+                        "hiddenSensitive",
+                        "needsReview",
+                        "deleted",
+                    ],
                 ),
                 crate::agent::contacts::Command::Restore { .. } => ("record", &["id", "deleted"]),
                 crate::agent::contacts::Command::Enable
                 | crate::agent::contacts::Command::Disable => ("record", &["enabled"]),
                 _ => (
                     "record",
-                    &["id", "fields", "needsReview", "links", "deleted"],
+                    &[
+                        "id",
+                        "fields",
+                        "hiddenSensitive",
+                        "needsReview",
+                        "links",
+                        "deleted",
+                    ],
                 ),
             },
             Action::Finance { action, .. } => match action {
                 crate::finance::Command::List(_) => (
                     "list",
-                    &["id", "date", "revision", "deleted", "needsReview"],
+                    &[
+                        "id",
+                        "date",
+                        "revision",
+                        "deleted",
+                        "needsReview",
+                        "heads",
+                        "value",
+                        "hiddenSensitive",
+                    ],
                 ),
-                crate::finance::Command::Balance { .. } => {
-                    ("record", &["account", "balance", "currency", "scale"])
-                }
+                crate::finance::Command::Balance { .. } => (
+                    "record",
+                    &["account", "balance", "hiddenSensitive", "currency", "scale"],
+                ),
                 crate::finance::Command::Enable | crate::finance::Command::Disable => {
                     ("record", &["enabled"])
                 }
@@ -2074,6 +2131,7 @@ impl Format {
                         "value",
                         "agreedVersion",
                         "heads",
+                        "hiddenSensitive",
                         "needsReview",
                     ],
                 ),
@@ -2195,8 +2253,13 @@ impl Format {
                     Some("unknown") => "  [unknown parent]",
                     _ => "",
                 };
+                let details = ["fields", "value", "heads"]
+                    .iter()
+                    .filter_map(|key| row.get(key))
+                    .map(|value| format!("  {value}"))
+                    .collect::<String>();
                 output(&format!(
-                    "{indent}{}  {}{}{state}\n",
+                    "{indent}{}  {}{}{state}{details}\n",
                     row["date"].as_str().ok_or("E_PROTOCOL")?,
                     row["id"].as_str().ok_or("E_PROTOCOL")?,
                     deadline,

@@ -280,6 +280,92 @@ fn multiple_modules_and_missing_blob_round_trip() {
     round_trip(&mut source);
 }
 
+#[test]
+fn sensitive_field_survives_backup_and_stays_out_of_restricted_text() {
+    use privatale_core::documents::{Packet, TextAudience, contacts};
+    use privatale_core::stream_v1::{CONTACTS, FieldDescriptor, ModuleFields};
+
+    let rules = ModuleFields {
+        email: FieldDescriptor { sensitive: true },
+        ..Default::default()
+    };
+    let mut entry = Entry::create(DOC_ID, EPOCH, actor(), budget(), 120, "", "").unwrap();
+    let canary = "sensitive-email-canary";
+    for (id, field, value) in [
+        (2, contacts::Field::Name, "Public"),
+        (3, contacts::Field::Email, canary),
+    ] {
+        contacts::append(
+            &mut entry,
+            &format!("{id:032x}"),
+            field,
+            value,
+            Default::default(),
+        )
+        .unwrap();
+    }
+    let mut source = Source::empty();
+    let packet = entry.snapshot().unwrap();
+    source.manifest.modules.insert(0, CONTACTS.into());
+    source.manifest.documents.push(Document {
+        module: CONTACTS.into(),
+        id: DOC_ID,
+        epoch: EPOCH,
+        size: packet.bytes.len() as u64,
+    });
+    source.snapshots.push(packet.bytes);
+    struct ContactRestore(Option<Packet>);
+    impl RestoreStage for ContactRestore {
+        type Output = Packet;
+        type BlobWriter = io::Sink;
+        fn document(&mut self, doc: &Document, entry: &Entry) -> Result<(), Error> {
+            assert_eq!(doc.module, CONTACTS);
+            self.0 = Some(entry.snapshot().unwrap());
+            Ok(())
+        }
+        fn open_blob(&mut self, _: &Blob) -> Result<io::Sink, Error> {
+            unreachable!("fixture has no blobs")
+        }
+        fn finish_blob(&mut self, _: &Blob, _: io::Sink) -> Result<(), Error> {
+            unreachable!("fixture has no blobs")
+        }
+        fn commit(self, _: Manifest) -> Result<Packet, Error> {
+            self.0.ok_or(Error::Source)
+        }
+    }
+    let packet = restore(
+        archive(&mut source).as_slice(),
+        &CODE,
+        budget(),
+        |doc, entry| doc.module == CONTACTS && contacts::fields(entry).is_ok(),
+        |_| Ok(ContactRestore(None)),
+    )
+    .unwrap();
+    let restored = Entry::from_snapshot(&packet, actor(), budget()).unwrap();
+    for doc in [&entry, &restored] {
+        let view = |show| {
+            contacts::view_with_fields("contact", doc, &rules, show, |_| unreachable!()).unwrap()
+        };
+        assert_eq!(view(false)["hiddenSensitive"], 1);
+        assert!(view(false)["fields"].get("email").is_none());
+        assert!(view(true).to_string().contains(canary));
+        let list = |include| contacts::list_summary(doc, &rules, include).unwrap();
+        assert_eq!(
+            list(false),
+            serde_json::json!({"needsReview":false,"hiddenSensitive":1})
+        );
+        assert!(list(true)["fields"]["email"].to_string().contains(canary));
+        for audience in [TextAudience::Ai, TextAudience::LocalSearch] {
+            assert_eq!(
+                doc.projected_text(CONTACTS, &rules, audience)
+                    .unwrap()
+                    .as_deref(),
+                Some("Public")
+            );
+        }
+    }
+}
+
 fn rejected(bytes: &[u8], code: &[u8; 32]) -> Error {
     let stage = Stage::default();
     let published = stage.published.clone();

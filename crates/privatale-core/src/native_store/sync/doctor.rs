@@ -16,6 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Read-only checks on an unlocked stream. Only fixed codes and identifiers leave this module.
 use super::*;
+use crate::stream_v1::MODULE_FIELDS;
 use serde::Serialize;
 
 #[derive(Default, Serialize)]
@@ -246,21 +247,22 @@ impl SyncStore {
         let Some((first, last, body)) = row else {
             return Ok(false);
         };
-        if entry.kind().map_err(|_| Error::InvalidDocument)? != "entry"
-            || entry.is_deleted().map_err(|_| Error::InvalidDocument)?
-            || entry
-                .privacy()
-                .map_err(|_| Error::InvalidDocument)?
-                .encrypted_only
-        {
+        let Some(text) = entry
+            .projected_text(
+                crate::stream_v1::JOURNAL,
+                &MODULE_FIELDS,
+                crate::documents::TextAudience::LocalSearch,
+            )
+            .map_err(|_| Error::InvalidDocument)?
+        else {
             return Ok(body.is_none() && first.is_none() && last.is_none());
-        }
+        };
         let date = entry.entry_date().map_err(|_| Error::InvalidDocument)?;
         let (start, end, _, _) =
             crate::documents::dates::order_key(&date, 0, id).map_err(|_| Error::InvalidDocument)?;
         Ok(first.as_ref() == Some(&start)
             && last.as_ref() == Some(&end)
-            && body.as_deref() == Some(entry.markdown().as_str()))
+            && body.as_deref() == Some(text.as_str()))
     }
 
     fn check_queue(&self, dir: &Path, report: &mut DeepReport) -> Result<(), Error> {

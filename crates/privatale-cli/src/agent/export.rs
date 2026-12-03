@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use super::*;
+use privatale_core::stream_v1::MODULE_FIELDS;
 use privatale_core::{
     export_json::writer::{Directory, Filters, JournalWriter, Output},
     references::TargetState,
@@ -30,6 +31,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub(crate) struct Options {
     pub attachments: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_sensitive: bool,
     pub single_file: bool,
     pub filters: Filters,
 }
@@ -338,11 +341,13 @@ fn produce(
                             None
                         } else {
                             Some(
-                                privatale_core::export_json::modules::ModuleRecord::from_entry(
+                                privatale_core::export_json::modules::ModuleRecord::from_entry_with_fields(
                                     label,
                                     entry,
                                     revision,
                                     catalog,
+                                    &MODULE_FIELDS,
+                                    opt.include_sensitive,
                                     |id| {
                                         module
                                             .reference_state(id)
@@ -389,6 +394,12 @@ mod tests {
     };
     use std::{os::unix::fs::DirBuilderExt, path::Path};
 
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
     fn assert_no_plaintext(path: &Path, needle: &[u8]) {
         for item in fs::read_dir(path).unwrap() {
             let item = item.unwrap();
@@ -406,6 +417,98 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_versions_are_filtered_before_writing_files() {
+        use privatale_core::documents::contacts;
+        use privatale_core::export_json::modules::ModuleRecord;
+        use privatale_core::stream_v1::{CONTACTS, FieldDescriptor, ModuleFields};
+
+        let base = std::env::temp_dir().join(format!(
+            "privatale-sensitive-{}",
+            crate::hex(&crate::uuid().unwrap())
+        ));
+        let _cleanup = Temp(base.clone());
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let id = crate::uuid().unwrap();
+        let mut contact = Entry::create(
+            id,
+            1,
+            Replica {
+                device_id: [1; 16],
+                peer_id: 1,
+            },
+            BUDGET,
+            0,
+            "",
+            "",
+        )
+        .unwrap();
+        let canary = crate::hex(&crate::uuid().unwrap());
+        for (field, val) in [
+            (contacts::Field::Name, "Public"),
+            (contacts::Field::Email, canary.as_str()),
+            (contacts::Field::Email, "second private version"),
+        ] {
+            contacts::append(
+                &mut contact,
+                &crate::hex(&crate::uuid().unwrap()),
+                field,
+                val,
+                Default::default(),
+            )
+            .unwrap();
+        }
+        let rules = ModuleFields {
+            email: FieldDescriptor { sensitive: true },
+            ..Default::default()
+        };
+        for include in [false, true] {
+            let folder = base.join(if include { "included" } else { "filtered" });
+            fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
+            let mut dest =
+                Destination::new(Some(fs::File::open(&folder).unwrap().into()), false).unwrap();
+            let record = ModuleRecord::from_entry_with_fields(
+                CONTACTS,
+                &contact,
+                1,
+                None,
+                &rules,
+                include,
+                |_| unreachable!(),
+            )
+            .unwrap();
+            JournalWriter::new(
+                Output::Directory(&mut dest),
+                false,
+                &Filters::default(),
+                None,
+            )
+            .unwrap()
+            .finish_with_modules(
+                |_, _| unreachable!(),
+                |modules| modules.group(CONTACTS, |emit| emit(Some(record))),
+            )
+            .unwrap();
+            let manifest = fs::read(folder.join("manifest.json")).unwrap();
+            let Export::Manifest(m) = Export::decode(&manifest).unwrap() else {
+                panic!("expected manifest")
+            };
+            assert_eq!(m.omitted_sensitive, if include { 0 } else { 2 });
+            let record = fs::read_to_string(
+                folder
+                    .join(CONTACTS)
+                    .join(format!("{}.json", crate::hex(&id))),
+            )
+            .unwrap();
+            assert!(Export::decode(record.as_bytes()).is_ok());
+            assert!(record.contains("Public"));
+            assert_eq!(record.contains(&canary), include);
+            if !include {
+                assert_no_plaintext(&folder, canary.as_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn encrypted_profile_exports_equivalent_private_outputs() {
         profile_export(false);
     }
@@ -418,12 +521,6 @@ mod tests {
             "privatale-export-{}",
             crate::hex(&crate::uuid().unwrap())
         ));
-        struct Temp(PathBuf);
-        impl Drop for Temp {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
         let _cleanup = Temp(base.clone());
         let dir = |p: &Path| fs::DirBuilder::new().mode(0o700).create(p).unwrap();
         dir(&base);
@@ -567,6 +664,7 @@ mod tests {
         let mut target =
             Destination::new(Some(fs::File::open(&folder).unwrap().into()), false).unwrap();
         let opt = Options {
+            include_sensitive: false,
             attachments: true,
             single_file: false,
             filters: Filters::default(),
