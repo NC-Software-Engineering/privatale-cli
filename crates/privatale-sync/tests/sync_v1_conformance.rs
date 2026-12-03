@@ -41,7 +41,7 @@ fn reference_server_passes_every_scenario() {
         failed.len(),
         results.len()
     );
-    assert_eq!(results.len(), 40);
+    assert_eq!(results.len(), 41);
 }
 
 /// A server may expire an access token after minutes, and a slow store makes

@@ -453,8 +453,37 @@ pub struct DeviceRequest {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SelfRevocation {
+    pub key_version: u32,
+    pub proof: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SelfRevokeRequest {
+    pub device_id: String,
+    pub self_revocation: SelfRevocation,
+}
+
+// A malformed optional server receipt has no authority. Keep the device in
+// the list so a revoked row without usable evidence can be reported.
+fn listed_revocation<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<SelfRevocation>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
+    #[serde(
+        default,
+        deserialize_with = "listed_revocation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub self_revocation: Option<SelfRevocation>,
     pub device_id: String,
     pub status: String,
     pub last_seen_at: String,
@@ -494,6 +523,8 @@ pub struct BlobStartRequest {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DevicesResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<String>,
     pub devices: Vec<DeviceInfo>,
 }
 

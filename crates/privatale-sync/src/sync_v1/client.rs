@@ -762,11 +762,44 @@ impl<E: Exchange> Client<E> {
     }
 
     pub fn devices(&mut self) -> Result<Vec<DeviceInfo>, SyncError> {
-        let target = format!("/devices/v1?{}", self.device_query());
-        let r: DevicesResponse = self
-            .call("GET", &target, None::<&()>, 200)?
-            .ok_or(SyncError::Protocol)?;
-        Ok(r.devices)
+        let base = format!("/devices/v1?{}", self.device_query());
+        let mut target = base.clone();
+        let mut devices = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
+        loop {
+            let page: DevicesResponse = self
+                .call("GET", &target, None::<&()>, 200)?
+                .ok_or(SyncError::Protocol)?;
+            for d in &page.devices {
+                let id = parse_uuid(&d.device_id).map_err(|_| SyncError::Protocol)?;
+                if !ids.insert(id) {
+                    return Err(SyncError::Protocol);
+                }
+            }
+            devices.extend(page.devices);
+            let Some(after) = page.next_after else {
+                return Ok(devices);
+            };
+            if devices.last().is_none_or(|d| d.device_id != after)
+                || target == format!("{base}&after={after}")
+            {
+                return Err(SyncError::Protocol);
+            }
+            target = format!("{base}&after={after}");
+        }
+    }
+
+    pub fn self_revoke(&mut self, amk: &[u8; 32], version: u32) -> Result<(), SyncError> {
+        let proof = crate::keyring::self_revocation_proof(amk, version, self.owner, self.device);
+        let req = SelfRevokeRequest {
+            device_id: uuid_string(&self.device),
+            self_revocation: SelfRevocation {
+                key_version: version,
+                proof: b64_encode(&*proof),
+            },
+        };
+        self.call::<()>("POST", "/devices/v1/self-revoke", Some(&req), 204)
+            .map(|_| ())
     }
 
     pub fn revoke(&mut self, device: [u8; 16]) -> Result<(), SyncError> {

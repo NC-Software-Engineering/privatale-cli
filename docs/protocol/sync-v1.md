@@ -355,6 +355,24 @@ the way:
 - `POST /devices/v1/{id}/revoke` with `{"deviceId": "<caller>"}` revokes another
   device of the owner. Response `204`, or `404 not_found` for an unknown device.
   A device cannot revoke itself (`400 invalid_request`).
+- `POST /devices/v1/self-revoke` takes
+  `{"deviceId":"<caller>","selfRevocation":{"keyVersion":n,"proof":"<base64>"}}`.
+  The caller derives 32 proof bytes with HKDF-SHA256 from AMK version n,
+  absent salt, and info consisting of ASCII `privatale/self-revoke/v1`, a zero
+  byte, owner UUID bytes, caller UUID bytes and n as little-endian uint32.
+  The server checks length and version (the latest recovery envelope version,
+  initially 1). A stale version returns `409 envelope_conflict`. It atomically
+  stores the opaque receipt and revokes the bound device, returning 204.
+  Subsequent requests from that session, including enrollment, return
+  `403 device_revoked`. Listing devices includes the stored `selfRevocation`.
+  On a full device page with further rows the response supplies `nextAfter`,
+  the last UUID in the page. Continue with `&after=<nextAfter>`.
+  Before a sync upload, including the first after joining, the client checks
+  revoked device receipts against authenticated keys. A valid proof at the
+  current version requires rotation to n+1 under §6.1. A verified later AMK
+  satisfies that receipt, including after restart or concurrent rotation.
+  A missing or unverifiable receipt produces a notice and cannot authorize
+  rotation. The local devices view reports pending, completed or unverified.
 - `PUT /keys/v1/envelopes` with
   `{"deviceId", "envelopes": [{"envelopeId", "keyVersion", "recipientType": "device|recovery", "recipientId", "ciphertext"}]}`
   and 1..=64 envelopes with distinct ids and a decoded `ciphertext` of at most

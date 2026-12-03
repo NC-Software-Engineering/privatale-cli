@@ -77,7 +77,9 @@ impl Drop for Account {
 
 impl Account {
     pub fn ring(&self) -> Ring {
-        Ring::new(&self.keys, self.device_secret)
+        let mut ring = Ring::new(&self.keys, self.device_secret);
+        ring.recovery_recipient = self.recovery_public.map(|pk| (self.recovery_envelope, pk));
+        ring
     }
 }
 

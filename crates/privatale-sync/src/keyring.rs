@@ -23,7 +23,7 @@
 //! Later versions live here and in the sealed account file.
 use crate::sync_v1::{
     client::{Client, Exchange, SyncError},
-    wire::{Envelope, b64_decode, b64_encode, parse_uuid, uuid_string},
+    wire::{DeviceInfo, Envelope, b64_decode, b64_encode, parse_uuid, uuid_string},
 };
 use privatale_core::{amk_v1, native_store::SyncStore};
 use std::collections::BTreeMap;
@@ -34,6 +34,7 @@ pub const RECOVERY: u8 = 2;
 
 #[derive(Default)]
 pub struct Ring {
+    pub recovery_recipient: Option<([u8; 16], [u8; 32])>,
     newer: BTreeMap<u32, Zeroizing<[u8; 32]>>,
     /// This device's X25519 private key for device envelopes.
     pub device_secret: Option<Zeroizing<[u8; 32]>>,
@@ -44,6 +45,7 @@ pub struct Ring {
 impl Ring {
     pub fn new(newer: &[(u32, [u8; 32])], device_secret: Option<[u8; 32]>) -> Self {
         Self {
+            recovery_recipient: None,
             newer: newer
                 .iter()
                 .filter(|(v, _)| *v >= 2)
@@ -102,6 +104,19 @@ pub fn key_proof(
     info.extend(owner);
     info.extend(device);
     info.extend(public_key);
+    info.extend(version.to_le_bytes());
+    amk_v1::hkdf_key(amk, None, &info)
+}
+
+pub fn self_revocation_proof(
+    amk: &[u8; 32],
+    version: u32,
+    owner: [u8; 16],
+    device: [u8; 16],
+) -> Zeroizing<[u8; 32]> {
+    let mut info = b"privatale/self-revoke/v1\0".to_vec();
+    info.extend(owner);
+    info.extend(device);
     info.extend(version.to_le_bytes());
     amk_v1::hkdf_key(amk, None, &info)
 }
@@ -278,6 +293,73 @@ pub fn rotate<E: Exchange>(
     rotate_to(ring, root, client, owner, recovery, next)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RevocationState {
+    Pending,
+    Completed,
+    Unverified,
+}
+
+pub fn revocation_state(
+    ring: &Ring,
+    root: &[u8; 32],
+    owner: [u8; 16],
+    device: &DeviceInfo,
+) -> Option<RevocationState> {
+    if device.status != "revoked" && device.self_revocation.is_none() {
+        return None;
+    }
+    let verified = device.self_revocation.as_ref().and_then(|r| {
+        let id = parse_uuid(&device.device_id).ok()?;
+        let key = ring.get(root, r.key_version)?;
+        let proof = b64_decode(&r.proof).ok()?;
+        proof_matches(
+            &self_revocation_proof(key, r.key_version, owner, id),
+            &proof,
+        )
+        .then_some(r.key_version)
+    });
+    Some(match verified {
+        Some(v) if device.status == "revoked" && v == ring.max() => RevocationState::Pending,
+        Some(_) if device.status == "revoked" => RevocationState::Completed,
+        _ => RevocationState::Unverified,
+    })
+}
+
+/// Check the authenticated account version before the round's first upload.
+/// Concurrent readers target the same deterministic successor envelopes.
+pub fn reconcile_self_revocations<E: Exchange>(
+    ring: &mut Ring,
+    root: &[u8; 32],
+    client: &mut Client<E>,
+    owner: [u8; 16],
+) -> Result<Vec<String>, KeyError> {
+    let devices = client.devices()?;
+    if devices
+        .iter()
+        .filter_map(|d| d.self_revocation.as_ref())
+        .any(|r| r.key_version >= ring.max())
+        && ring.device_secret.is_some()
+    {
+        fetch(ring, root, client, owner)?;
+    }
+    let mut pending = false;
+    let mut warnings = Vec::new();
+    for d in &devices {
+        match revocation_state(ring, root, owner, d) {
+            Some(RevocationState::Pending) => pending = true,
+            Some(RevocationState::Unverified) => warnings.push(d.device_id.clone()),
+            _ => {}
+        }
+    }
+    if pending {
+        let recovery = ring.recovery_recipient.ok_or(KeyError::Missing)?;
+        let version = ring.max().checked_add(1).ok_or(KeyError::Missing)?;
+        rotate_listed(ring, root, client, owner, recovery, version, devices)?;
+    }
+    Ok(warnings)
+}
+
 /// One rotation attempt to `version`; on a concurrent winner its AMK is
 /// adopted. Public for tests of that race.
 pub fn rotate_to<E: Exchange>(
@@ -285,8 +367,21 @@ pub fn rotate_to<E: Exchange>(
     root: &[u8; 32],
     client: &mut Client<E>,
     owner: [u8; 16],
+    recovery: ([u8; 16], [u8; 32]),
+    version: u32,
+) -> Result<Rotation, KeyError> {
+    let devices = client.devices()?;
+    rotate_listed(ring, root, client, owner, recovery, version, devices)
+}
+
+fn rotate_listed<E: Exchange>(
+    ring: &mut Ring,
+    root: &[u8; 32],
+    client: &mut Client<E>,
+    owner: [u8; 16],
     (recovery_id, recovery_key): ([u8; 16], [u8; 32]),
     version: u32,
+    devices: Vec<DeviceInfo>,
 ) -> Result<Rotation, KeyError> {
     // Every envelope of `version` is sealed with the AMK of `version - 1`.
     if ring.device_secret.is_none() || version != ring.max() + 1 {
@@ -307,8 +402,8 @@ pub fn rotate_to<E: Exchange>(
         )
         .map_err(|_| KeyError::Crypto)
     };
-    for d in client.devices()? {
-        if d.status != "active" {
+    for d in devices {
+        if d.status != "active" || d.self_revocation.is_some() {
             continue;
         }
         let device = parse_uuid(&d.device_id).map_err(|_| KeyError::Sync(SyncError::Protocol))?;
@@ -393,6 +488,59 @@ pub fn join_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_revocation_receipts_drive_only_authenticated_rotations() {
+        use crate::sync_v1::client::Shared;
+        let owner = [3; 16];
+        let root = [5; 32];
+        for (proof_key, expected) in [
+            (Some([5; 32]), Some(RevocationState::Pending)),
+            (Some([6; 32]), Some(RevocationState::Unverified)),
+            (None, Some(RevocationState::Unverified)),
+        ] {
+            let server = Shared::new();
+            let device = |id: u8, token: &str| {
+                server.0.lock().unwrap().issue_session(owner, token);
+                Client::new(
+                    server.clone(),
+                    Zeroizing::new(token.to_owned()),
+                    [id; 16],
+                    owner,
+                )
+            };
+            let mut departed = device(1, "a");
+            let mut peer = device(2, "b");
+            if let Some(k) = proof_key {
+                departed.self_revoke(&k, 1).unwrap();
+            } else {
+                departed.account().unwrap();
+                peer.revoke(departed.device()).unwrap();
+            }
+            let secret = [9; 32];
+            register(&mut peer, owner, &secret, &root, 1).unwrap();
+            let mut ring = Ring::new(&[], Some(secret));
+            ring.recovery_recipient = Some(([4; 16], amk_v1::device_public_key(&[7; 32]).unwrap()));
+            let list = peer.devices().unwrap();
+            let revoked = list.iter().find(|d| d.status == "revoked").unwrap();
+            assert!(revocation_state(&ring, &root, owner, revoked) == expected);
+            for _ in 0..2 {
+                let notices =
+                    reconcile_self_revocations(&mut ring, &root, &mut peer, owner).unwrap();
+                if proof_key == Some(root) {
+                    assert!(notices.is_empty());
+                    assert_eq!(ring.max(), 2);
+                    assert!(
+                        revocation_state(&ring, &root, owner, revoked)
+                            == Some(RevocationState::Completed)
+                    );
+                } else {
+                    assert_eq!(notices.as_slice(), std::slice::from_ref(&revoked.device_id));
+                    assert_eq!(ring.max(), 1);
+                }
+            }
+        }
+    }
 
     #[test]
     fn envelope_ids_are_deterministic_uuid_v8_and_bound_to_every_input() {

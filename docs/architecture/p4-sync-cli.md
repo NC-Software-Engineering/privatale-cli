@@ -361,7 +361,7 @@ its media quota, until the record is purged.
 
 ## Checks
 
-`bash scripts/check-p4.sh` runs the contract (40 scenarios) against the
+`bash scripts/check-p4.sh` runs the contract (41 scenarios) against the
 in-memory reference server (once more with every access token refused after
 64 requests: a real server expires tokens after minutes and a slow store must
 not turn a long scenario into a `401`, so a long scenario renews its session;

@@ -2004,14 +2004,25 @@ fn dispatch(
                         .map_err(crate::account::sync_error)?
                         .into_iter()
                         .map(|d| {
-                            serde_json::json!({
+                            let mut row = serde_json::json!({
                                 "id": d.device_id,
                                 "status": d.status,
                                 "lastSeenAt": d.last_seen_at,
                                 "stale": d.stale,
                                 "key": d.public_key.is_some(),
                                 "this": d.device_id == me,
-                            })
+                            });
+                            use privatale_sync::keyring::{RevocationState, revocation_state};
+                            if let Some(state) =
+                                revocation_state(&a.ring, a.keys.amk(), c.owner, &d)
+                            {
+                                row["rotation"] = serde_json::json!(match state {
+                                    RevocationState::Pending => "pending",
+                                    RevocationState::Completed => "completed",
+                                    RevocationState::Unverified => "unverified",
+                                });
+                            }
+                            row
                         })
                         .collect();
                     Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?)

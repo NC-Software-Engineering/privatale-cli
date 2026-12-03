@@ -249,6 +249,7 @@ pub fn run_each<H: Harness>(h: &mut H, mut report: impl FnMut(&'static str, &Out
         backlog_pages_by_limit,
         batch_and_request_limits,
         owner_isolation_and_auth,
+        self_revocation_binds_the_session,
         revoked_device_cannot_write,
         snapshot_compacts_after_write,
         concurrent_snapshots_keep_larger_cover,
@@ -505,6 +506,43 @@ fn owner_isolation_and_auth<H: Harness>(h: &mut H) -> Outcome {
     ensure!(
         twin.pull(0, 1).err() == Some(SyncError::DeviceMismatch),
         "device shared across sessions"
+    );
+    Ok(())
+}
+
+fn self_revocation_binds_the_session<H: Harness>(h: &mut H) -> Outcome {
+    let mut device_a = device(h, 0);
+    let mut peer = device(h, 0);
+    let id = device_a.device();
+    let amk = [37; 32];
+    device_a
+        .self_revoke(&amk, 1)
+        .map_err(|e| format!("self revoke: {e:?}"))?;
+    ensure!(
+        device_a.enrollment() == Err(SyncError::DeviceRevoked),
+        "revoked session enrolled"
+    );
+    ensure!(
+        device_a.devices() == Err(SyncError::DeviceRevoked),
+        "revoked session read devices"
+    );
+    let list = peer.devices().map_err(|e| format!("{e:?}"))?;
+    let row = list
+        .iter()
+        .find(|d| d.device_id == uuid_string(&id))
+        .ok_or("missing device")?;
+    let proof = row.self_revocation.as_ref().ok_or("missing proof")?;
+    ensure!(
+        row.status == "revoked"
+            && proof.key_version == 1
+            && proof.proof
+                == b64_encode(&*crate::keyring::self_revocation_proof(
+                    &amk,
+                    1,
+                    owner_bytes(0),
+                    id
+                )),
+        "wrong self-revocation receipt"
     );
     Ok(())
 }

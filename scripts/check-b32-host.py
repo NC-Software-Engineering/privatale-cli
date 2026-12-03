@@ -124,6 +124,9 @@ class Handler(BaseHTTPRequestHandler):
             host.bridge.stdin.flush()
             status, payload = json.loads(host.bridge.stdout.readline())
             response = bytes(payload)
+            if path == "/keys/v1/envelopes" and self.command == "PUT" and hasattr(host,"rotation_recipients"):
+                host.rotation_recipients.extend(e["recipientId"] for e in json.loads(body)["envelopes"]
+                                                if e["keyVersion"] == 2 and e["recipientType"] == "device")
             if self.command == "POST" and path == FORMAT_PATH and status == 200:
                 host.published_format = json.loads(body)["record"]["ciphertext"]
             if (host.crash_before_pull_reply is not None and token == host.b_token
@@ -191,6 +194,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     tree = legacy == "--tree"
     tree_link = legacy == "--tree-link"
     tags = legacy == "--tags"
+    self_revoke = legacy == "--self-revoke"
     format_gate = legacy == "--format-gate"
     backup = legacy == "--backup"
     selection = legacy == "--selection"
@@ -211,7 +215,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     link_modules = legacy == "--link-modules"
     link = legacy == "--link" or link_modules or tree_link
     replay = legacy == "--confirm-retry"
-    if journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
+    if self_revoke or journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -736,6 +740,14 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         agents["a"] = start_agent("a")
         pv("a", "unlock", "--password-stdin", stdin=password)
     pv("a", "account", "confirm", "--code-stdin", stdin=code)
+    if self_revoke:
+        stage("last device revokes its bound session through the client API")
+        helper = Path(bridge_path).with_name("b32-format-record")
+        profile = root / "a/data/a/profile.json"
+        result = run([helper, profile, "self-revoke", f"https://127.0.0.1:{host.server_port}",
+                      root / "ca.pem", root / "a.token"], input=password)
+        require(result.returncode == 0)
+        pv("a","sync",error=b"E_SYNC_DEVICE")
     stage("CA validation with unrelated root")
     pv("b", *account("b", "join", "other.pem"), "--code-stdin",
        stdin=password + code, error=b"E_SYNC_TLS")
@@ -754,6 +766,27 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
 
+    if self_revoke:
+        stage("joining device rotates once before its first upload")
+        def rotation():
+            rows = json.loads(pv("b","devices"))
+            revoked, = [r for r in rows if r["status"] == "revoked"]
+            return revoked["rotation"]
+        require(rotation() == "pending")
+        record_id("b","add","--date","2026-12-03",stdin=b"first joined-device entry")
+        host.rotation_recipients = []
+        offset = len(host.paths)
+        pv("b","sync")
+        calls = list(zip(host.methods[offset:], host.paths[offset:]))
+        require(calls.index(("PUT","/keys/v1/envelopes")) < calls.index(("POST","/sync/v1/push")))
+        b_config = json.loads((root / "b/data/b/profile.json").read_bytes())
+        require(host.rotation_recipients == [str(uuid.UUID(bytes=bytes(b_config["device"])))])
+        require(rotation() == "completed")
+        offset = len(host.paths)
+        pv("b","sync")
+        require(("PUT","/keys/v1/envelopes") not in zip(host.methods[offset:],host.paths[offset:]))
+        require(not host.failed)
+        return
     if journal_export:
         stage("journal export on a second device with uncached attachment")
         marker = secrets.token_hex(24).encode()
@@ -2368,7 +2401,7 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
-    if sys.argv[3:] in (["--journal-export"], ["--tree"], ["--tree-link"], ["--markdown-links"]):
+    if sys.argv[3:] in (["--self-revoke"], ["--journal-export"], ["--tree"], ["--tree-link"], ["--markdown-links"]):
         print("PASS: " + sys.argv[3])
         return 0
     if sys.argv[3:] == ["--tags"]:

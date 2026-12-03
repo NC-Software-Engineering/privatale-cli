@@ -16,7 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 //! Produce a future account-format record from a disposable headless fixture.
-//! The only output is ciphertext. No production command can raise the format.
+//! Also exercise the client self-revocation API against the B32 fixture.
 
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -28,6 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[derive(Deserialize)]
     struct Profile {
         owner: [u8; 16],
+        device: [u8; 16],
         store_id: [u8; 16],
         envelope: Vec<u8>,
     }
@@ -49,6 +50,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &profile.envelope,
     )
     .map_err(|_| "fixture password envelope")?;
+    if mode.as_deref() == Some("self-revoke") {
+        use privatale_sync::sync_v1::{client::Client, http::HttpExchange};
+        let server = args
+            .next()
+            .and_then(|s| s.into_string().ok())
+            .ok_or("missing test server")?;
+        let ca = std::fs::read(args.next().ok_or("missing fixture CA")?)?;
+        let token = zeroize::Zeroizing::new(std::fs::read_to_string(
+            args.next().ok_or("missing fixture token")?,
+        )?);
+        let exchange = HttpExchange::new(&server, &ca).map_err(|_| "fixture TLS")?;
+        let mut client = Client::new(exchange, token, profile.device, profile.owner);
+        client
+            .self_revoke(&amk, 1)
+            .map_err(|_| "fixture self-revocation")?;
+        return Ok(());
+    }
     if mode.as_deref() == Some("read") {
         let wire = args
             .next()
