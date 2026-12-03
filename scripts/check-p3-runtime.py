@@ -32,6 +32,8 @@ import sys
 import tempfile
 import time
 
+from linux_pidfd import pidfd_open, pidfd_send_signal
+
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "release/privatale"
 PASSWORD = secrets.token_hex(24).encode()
@@ -234,7 +236,7 @@ def offline_backups(run, args, env, scratch, runtime, data, vault, doc, first_id
                 time.sleep(0.002)
             require(draft.exists(), "restore has written a private draft")
             child, = children.read_text().split()
-            worker = os.pidfd_open(int(child))
+            worker = pidfd_open(int(child))
             try:
                 frontend.kill()
                 frontend.wait(timeout=10)
@@ -458,7 +460,7 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
             process, user, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
             require(user == os.getuid(), "agent peer uid")
             if process not in owned:
-                owned[process] = os.pidfd_open(process)
+                owned[process] = pidfd_open(process)
             return process
 
     def stop(profile="a"):
@@ -525,19 +527,19 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
         ready = scratch / "editor.ready"
         blocker.write_text("from pathlib import Path\nimport time\nPath(__file__).with_name('editor.ready').write_text('ready')\ntime.sleep(60)\n")
         pending = subprocess.Popen(args + ["--profile", "a", "edit", document], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(env, VISUAL="python3 " + str(blocker)))
-        pending_fd = os.pidfd_open(pending.pid)
+        pending_fd = pidfd_open(pending.pid)
         try:
             for _ in range(100):
                 if ready.exists():
                     break
                 time.sleep(.02)
             require(ready.exists(), "actual editor child started")
-            signal.pidfd_send_signal(pending_fd, signal.SIGTERM)
+            pidfd_send_signal(pending_fd, signal.SIGTERM)
             stdout, stderr = pending.communicate(timeout=5)
             require(pending.returncode != 0 and PASSWORD not in stdout + stderr, "interrupted editor refuses save")
         finally:
             if pending.poll() is None:
-                signal.pidfd_send_signal(pending_fd, signal.SIGKILL)
+                pidfd_send_signal(pending_fd, signal.SIGKILL)
                 pending.wait(timeout=5)
             os.close(pending_fd)
         require(run("show", document).stdout == edited, "interrupted editor keeps original")
@@ -704,7 +706,7 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
                     require(stat.S_IMODE(path.stat().st_mode) == 0o600, "file permissions")
         # Abrupt agent kill releases kernel locks; stale socket is safely replaced.
         process = pid()
-        signal.pidfd_send_signal(owned[process], signal.SIGKILL)
+        pidfd_send_signal(owned[process], signal.SIGKILL)
         time.sleep(.1)
         run("agent", "start")
         pid()
@@ -738,7 +740,7 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
                 subprocess.run(args + ["--profile", name, "agent", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, env=env)
         for descriptor in owned.values():
             try:
-                signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+                pidfd_send_signal(descriptor, signal.SIGTERM)
             except ProcessLookupError:
                 pass
             finally:
