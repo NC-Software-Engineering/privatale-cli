@@ -15,7 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Build a disposable layout-3 account fixture from a stopped layout-4
+//! Build a disposable layout-3 account fixture from a stopped layout-8
 //! profile. Only files inside a newly created destination are modified.
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -63,7 +63,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let tx = db.transaction()?;
     tx.execute_batch(
-        "DROP TABLE IF EXISTS pending_tag_names; DROP TABLE journal_dates; PRAGMA main.user_version=3; PRAGMA mailbox.user_version=3;",
+        "DROP TABLE main.mcp_proposal;
+         DROP TABLE main.mcp_audit;
+         DROP TABLE main.mcp_grant;
+         DROP TABLE main.pending_tag_names;
+         DROP TABLE main.journal_dates;
+         PRAGMA main.user_version=3;
+         PRAGMA mailbox.user_version=3;",
     )?;
     tx.commit()?;
     Ok(())

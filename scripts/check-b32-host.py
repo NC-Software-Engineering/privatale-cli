@@ -467,7 +467,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                       ",".join(code.decode() for code in codes))
             if backup and result.returncode:
                 codes = re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)
-                stage(f"backup {profile} " + ",".join(code.decode() for code in codes))
+                stage(f"backup {profile} at scenario line {sys._getframe(1).f_lineno} " + ",".join(code.decode() for code in codes))
             if finance and result.returncode:
                 codes = re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)
                 operation = next((arg for arg in args if arg in ("sync","get","add","balance","enable","disable","modules-release","show","account","transfer","resolve","correct")), "cli")
