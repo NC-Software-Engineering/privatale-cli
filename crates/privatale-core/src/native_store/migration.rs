@@ -87,12 +87,13 @@ pub(super) fn on_open(
 pub(super) fn journal_layout(
     db: &mut Connection,
     key: &[u8; 32],
+    grants: bool,
     apply: impl Fn(&Connection) -> Result<(), Error>,
     dates: impl Fn(&Connection) -> Result<(), Error>,
     parents: impl Fn(&Connection) -> Result<(), Error>,
     tags: impl Fn(&Connection) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    if schema_version(db, "main")? == 6 {
+    if schema_version(db, "main")? == if grants { 8 } else { 6 } {
         return Ok(());
     }
     let dir = store_dir(db)?.to_owned();
@@ -103,7 +104,7 @@ pub(super) fn journal_layout(
         apply: &apply,
     });
     let [one, two] = steps;
-    let steps = [
+    let mut steps = vec![
         one,
         two,
         Step {
@@ -122,8 +123,20 @@ pub(super) fn journal_layout(
             apply: &tags,
         },
     ];
+    if grants {
+        steps.push(Step {
+            from: 6,
+            to: 8,
+            apply: &create_grant_tables,
+        });
+    }
     open_with_steps(db, &dir, key, &expected, &steps, copy_database)?;
     Ok(())
+}
+
+fn create_grant_tables(db: &Connection) -> Result<(), Error> {
+    db.execute_batch(include_str!("grant-schema.sql"))
+        .map_err(|_| Error::Database)
 }
 
 pub(super) const CONTACTS_LAYOUT: u32 = 7;

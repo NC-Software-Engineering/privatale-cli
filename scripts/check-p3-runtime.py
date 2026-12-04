@@ -324,7 +324,7 @@ def migration_backups(run, stop, pid, data, document):
     profile = data / "a"
     store = profile / "store"
     report_without_copy = {"present": False, "versions": []}
-    journal_layout = 6
+    journal_layout = 8
     journal_copy = {"present": True, "versions": [journal_layout]}
 
     def report(*command):

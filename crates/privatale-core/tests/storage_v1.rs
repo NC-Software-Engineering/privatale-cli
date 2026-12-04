@@ -322,10 +322,10 @@ fn journal_layouts_preserve_documents_and_rebuild_indexes() {
         journal(&store, &catalog);
         store.migrate_journal(&KEY, &KEY).unwrap();
         drop(store);
-        pair.assert_bytes(JOURNAL, 6);
+        pair.assert_bytes(JOURNAL, 8);
         assert_eq!(
             privatale_core::native_store::migration_backup_version(&pair.0).unwrap(),
-            (v < 6).then_some(v)
+            Some(v)
         );
         journal(&pair.open(JOURNAL), &catalog);
         pair.db()
@@ -335,7 +335,7 @@ fn journal_layouts_preserve_documents_and_rebuild_indexes() {
             )
             .unwrap();
         journal(&pair.open(JOURNAL), &catalog);
-        pair.assert_bytes(JOURNAL, 6);
+        pair.assert_bytes(JOURNAL, 8);
         assert_eq!(
             pair.db()
                 .query_row(

@@ -29,7 +29,9 @@ pub(super) use dates::project_date;
 pub use dates::{JournalDateKey, OriginMatches};
 pub use doctor::DeepReport;
 mod entry;
+mod grants;
 mod history;
+pub use grants::{AccessAudit, AccessGrant, AccessProposal, AccessTool};
 mod projection;
 use projection::{Projection, SEARCH};
 mod keys;
@@ -613,6 +615,7 @@ impl SyncStore {
         migration::journal_layout(
             &mut self.store.db,
             db_key,
+            true,
             |db| {
                 let mut last = 0i64;
                 loop {
@@ -690,6 +693,7 @@ impl SyncStore {
         migration::journal_layout(
             &mut self.store.db,
             db_key,
+            false,
             |_| Ok(()),
             |db| dates::build(db, replica, budget),
             |db| dates::build_parents(db, replica, budget),

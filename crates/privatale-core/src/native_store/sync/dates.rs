@@ -101,7 +101,7 @@ pub(in crate::native_store) fn project_date(db: &Connection, entry: &Entry) -> R
     }
     if schema >= 4 {
         insert(db, entry)?;
-        if schema == 6 {
+        if matches!(schema, 6 | 8) {
             queue_legacy_tags(db, entry)?;
         }
         if schema >= 5 {

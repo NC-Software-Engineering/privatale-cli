@@ -4839,7 +4839,7 @@ fn journal_parent_layout_backfills_v4_without_changing_revisions() {
     store.local_commit(&old, None, &A, 1).unwrap();
     let revision = store.load(ID).unwrap().unwrap().revision;
     store.migrate_journal(&K, &A).unwrap();
-    assert_eq!(versions(&store), (6, 6));
+    assert_eq!(versions(&store), (8, 8));
     assert_eq!(migration_backup_version(&f.path()).unwrap(), Some(4));
     assert_eq!(store.load(ID).unwrap().unwrap().revision, revision);
     assert_eq!(store.journal_node(ID).unwrap().unwrap().parent, None);
@@ -5528,4 +5528,119 @@ fn deep_doctor_checks_local_data_and_rebuilds_search_only_on_next_query() {
             assert!(!json.contains(secret));
         }
     }
+}
+
+#[test]
+fn grant_scope_privacy_and_unicode_replacement() {
+    use crate::documents::{PrivacyFlag, ai_access::replace_unique};
+    use crate::stream_v1::{JOURNAL, MODULE_FIELDS};
+    let f = Fixture::new();
+    let mut store = f.create();
+    store.migrate_journal(&K, &A).unwrap();
+    let grant = AccessGrant {
+        id: "test".into(),
+        module: JOURNAL.into(),
+        tag: Some([10; 16]),
+        since: Some("2026-01-08".into()),
+        until: Some("2026-02-01".into()),
+        expires: 100,
+        tools: AccessTool::Read.bit(),
+        revoked: false,
+    };
+    store.create_grant(&grant).unwrap();
+    let g = store.access_grant("test").unwrap().unwrap();
+    assert!(g.permits(AccessTool::Read, 99));
+    assert!(!g.permits(AccessTool::Read, 100));
+    assert!(!g.permits(AccessTool::ProposeEdit, 99));
+    let mut e = Entry::create(ID, 1, store.replica(), budget(), 10, "2026-01", "✨Ж aaab").unwrap();
+    assert!(!g.scope().contains(JOURNAL, &e).unwrap());
+    e.set_tag_id([10; 16], true).unwrap();
+    assert!(g.scope().contains(JOURNAL, &e).unwrap());
+    assert!(!g.scope().contains("contacts", &e).unwrap());
+    e.set_entry_date("2026-03").unwrap();
+    assert!(!g.scope().contains(JOURNAL, &e).unwrap());
+    e.set_entry_date("2026-01").unwrap();
+    for find in ["", "absent", "aa"] {
+        assert!(replace_unique(&mut e, find, "oops").is_err());
+        assert_eq!(e.markdown(), "✨Ж aaab");
+    }
+    replace_unique(&mut e, "Ж", "字").unwrap();
+    assert_eq!(
+        g.scope()
+            .read(JOURNAL, &e, &MODULE_FIELDS, false)
+            .unwrap()
+            .as_deref(),
+        Some("✨字 aaab")
+    );
+    for flag in [PrivacyFlag::HiddenFromAi, PrivacyFlag::EncryptedOnly] {
+        e.set_privacy(flag, true).unwrap();
+        assert!(
+            g.scope()
+                .read(JOURNAL, &e, &MODULE_FIELDS, false)
+                .unwrap()
+                .is_none()
+        );
+        e.set_privacy(flag, false).unwrap();
+    }
+    e.mark_deleted(10).unwrap();
+    assert!(!g.scope().contains(JOURNAL, &e).unwrap());
+    assert!(store.revoke_grant("test").unwrap());
+    assert!(
+        !store
+            .access_grant("test")
+            .unwrap()
+            .unwrap()
+            .permits(AccessTool::Read, 99)
+    );
+}
+
+#[test]
+fn grant_proposal_and_document_commit_together() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    s.migrate_journal(&K, &A).unwrap();
+    let g = AccessGrant {
+        id: "test".into(),
+        module: "journal".into(),
+        tag: None,
+        since: None,
+        until: None,
+        expires: 1000,
+        revoked: false,
+        tools: 15,
+    };
+    s.create_grant(&g).unwrap();
+    let e = Entry::create(ID, 1, s.replica(), budget(), 10, "", "original").unwrap();
+    let mut audit = AccessAudit {
+        time: 10,
+        grant: "test".into(),
+        tool: "propose_entry".into(),
+        doc: Some(ID),
+        reason: "fixture".into(),
+        result: "ok".into(),
+    };
+    let n = s.propose(&audit, None, "original").unwrap();
+    assert!(s.load(ID).unwrap().is_none());
+    assert!(s.commit_proposal(n + 1, &e, None, &A, 1).is_err());
+    assert!(s.load(ID).unwrap().is_none());
+    let saved = s.commit_proposal(n, &e, None, &A, 1).unwrap();
+    assert!(s.proposals(None).unwrap().is_empty());
+    assert_eq!(s.proposals(Some(n)).unwrap()[0].status, "accepted");
+    audit.tool = "propose_edit".into();
+    let edit = s.propose(&audit, Some(saved.revision), "patch").unwrap();
+    assert_eq!(s.access_log(Some("test")).unwrap().len(), 2);
+    let mut e = e;
+    e.splice(0, 0, "manual ").unwrap();
+    s.local_commit(&e, Some(saved.revision), &A, 1).unwrap();
+    assert!(
+        s.commit_proposal(edit, &e, Some(saved.revision), &A, 1)
+            .is_err()
+    );
+    assert_eq!(s.proposals(None).unwrap()[0].n, edit);
+    assert!(s.reject_proposal(edit).unwrap());
+    assert!(s.proposals(Some(edit)).unwrap()[0].payload.is_empty());
+    assert_eq!(
+        s.load(ID).unwrap().unwrap().entry.markdown(),
+        "manual original"
+    );
 }

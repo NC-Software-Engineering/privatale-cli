@@ -72,6 +72,7 @@ and its own stream's record codec.
 | 5 | Adds parent and trash columns and child lookup to the calendar layout. |
 | 6 | `pending_tag_names` tracks conversion of legacy tag memberships. Finance uses the same numbered layouts without journal item reframing. |
 | 7 | Contacts branch from layout 1 or 2 and gain `pending_contact_links`. This branch is independent of journal layout 6. |
+| 8 | Journal advances from layout 6 to add device-local grants, audit records and proposals. |
 
 The storage fixtures provide the [numbered SQL steps](../../test-vectors/storage-v1/schemas).
 The calendar, tree and pending migration tables belong to those numbered layouts.
@@ -152,3 +153,17 @@ document migration; conversion to a front-matter node reports an unknown type.
 The [front-matter vectors](../../test-vectors/storage-v1/front-matter) record
 input syntax trees, expected fields and canonical output trees. Explicit
 scalar style distinguishes quoted strings from typed plain scalars.
+
+## Local grant and proposal state
+
+Journal layout 8 migrates layout 6 through the verified pair-copy procedure.
+Finance retains layout 6 and contacts retain layout 7. The encrypted journal
+state holds the grant's allowed module, optional tag and day bounds, expiry,
+tool set and revocation flag. Each audited call records time, grant, tool,
+optional document ID, reason and a fixed result code. The caller supplies the
+reason and can repeat text there. Pending proposals store the proposed text
+and the revision for an edit. Acceptance changes the document, queues its
+change when applicable, clears the proposal payload and marks the proposal
+accepted in one transaction. Rejection clears its payload. The grant, audit
+and proposal tables stay local across sync, JSON export and logical backup.
+See the [layout 8 SQL](../../crates/privatale-core/src/native_store/grant-schema.sql).

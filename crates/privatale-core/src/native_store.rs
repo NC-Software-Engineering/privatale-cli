@@ -440,6 +440,7 @@ impl Store {
             expected,
             &sync::Ring::new(amk, key_version, &Default::default()),
             applied_cursor,
+            None,
             |_| {},
         )
     }
@@ -450,6 +451,7 @@ impl Store {
         expected: Option<u64>,
         keys: &sync::Ring,
         applied_cursor: u64,
+        proposal: Option<i64>,
         mut stage: impl FnMut(Stage),
     ) -> Result<Commit, Error> {
         let key_version = keys.version;
@@ -587,6 +589,15 @@ impl Store {
         )
         .map_err(|_| Error::Database)?;
         stage(Stage::Cursor);
+        if let Some(n) = proposal {
+            let count = tx.execute(
+                "UPDATE mcp_proposal SET status='accepted',payload='' WHERE n=?1 AND doc=?2 AND revision IS ?3 AND status='pending'",
+                params![n, entry.id(), expected.map(u64::to_be_bytes)],
+            ).map_err(|_| Error::Database)?;
+            if count != 1 {
+                return Err(Error::StaleRevision);
+            }
+        }
         tx.commit().map_err(|_| Error::Database)?;
         stage(Stage::Committed);
         Ok(Commit { revision, item_id })
@@ -789,7 +800,7 @@ fn attach(db: &Connection, dir: &Path) -> Result<(), Error> {
 /// "everything up to here is applied" and could make the server delete an
 /// item this device has only stored. That build refuses 2.
 fn known_schema(version: i64) -> bool {
-    (1..=7).contains(&version)
+    (1..=8).contains(&version)
 }
 fn schema_version(db: &Connection, schema: &str) -> Result<i64, Error> {
     // schema is an internal constant, never a caller-controlled SQL identifier.
@@ -1328,6 +1339,7 @@ mod tests {
                 Some(saved.revision),
                 &sync::Ring::new(&AMK, 1, &Default::default()),
                 2,
+                None,
                 |stage| {
                     if stage == wanted {
                         fs::write(dir.parent().unwrap().join("ready"), b"ready").unwrap();

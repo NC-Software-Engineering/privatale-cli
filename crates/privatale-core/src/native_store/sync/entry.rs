@@ -1321,6 +1321,7 @@ impl SyncStore {
             expected,
             &Ring::new(amk, version, &self.keys).in_stream(self.stream),
             self.store.cursor()?,
+            None,
             |_| {},
         )
     }
