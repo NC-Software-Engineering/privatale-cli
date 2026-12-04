@@ -317,10 +317,29 @@ fn call(
         let mut rows = Vec::new();
         let indexed_query = query.as_ref().filter(|_| g.module == JOURNAL);
         let candidates = match indexed_query {
-            Some(q) => store.search_query(q, catalog.as_ref()),
+            Some(q) => store.search_query_where(q, catalog.as_ref(), |id| {
+                let Some(item) = store.load(id)? else {
+                    return Ok(false);
+                };
+                g.scope()
+                    .contains(&g.module, &item.entry)
+                    .map_err(|_| privatale_core::native_store::Error::InvalidDocument)
+            }),
             None => store.document_ids(100_000),
         }
         .safe("E_STORE")?;
+        // A module query searches only the projected fields visible to this grant.
+        // Match with the same SQLite FTS5 tokenizer as the journal.
+        let fts = if query.is_some() && indexed_query.is_none() {
+            let db = rusqlite::Connection::open_in_memory().safe("E_STORE")?;
+            db.execute_batch(
+                "PRAGMA temp_store=MEMORY; CREATE VIRTUAL TABLE body USING fts5(text)",
+            )
+            .safe("E_STORE")?;
+            Some(db)
+        } else {
+            None
+        };
         for id in candidates {
             let Some(item) = store.load(id).safe("E_STORE")? else {
                 continue;
@@ -332,9 +351,8 @@ fn call(
             else {
                 continue;
             };
-            if indexed_query.is_none()
-                && let Some(q) = &query
-                && !matches_query(q, &item.entry, &text, catalog.as_ref())?
+            if let (Some(db), Some(q)) = (&fts, &query)
+                && !matches_query(db, q, &item.entry, &text, catalog.as_ref())?
             {
                 continue;
             }
@@ -347,6 +365,9 @@ fn call(
                 .filter_map(|(id, _)| catalog.as_ref()?.tags.get(&id).map(|t| t.name.clone()))
                 .collect::<Vec<_>>();
             rows.push(json!({"reference":format!("{}/{}",g.module,crate::hex(&id)), "date":item.entry.entry_date().safe("E_DOCUMENT")?,"tags":tags}));
+            if query.is_some() && rows.len() == 100 {
+                break;
+            }
         }
         return Ok(Outcome::View(json!(rows)));
     }
@@ -386,31 +407,86 @@ fn call(
     })
 }
 
-fn matches_query(q: &Query, e: &Entry, text: &str, catalog: Option<&Catalog>) -> Result<bool> {
-    let lower = text.to_lowercase();
+fn matches_query(
+    fts: &rusqlite::Connection,
+    q: &Query,
+    e: &Entry,
+    text: &str,
+    catalog: Option<&Catalog>,
+) -> Result<bool> {
+    let date = dates::interval(&e.entry_date().safe("E_DOCUMENT")?).safe("E_DOCUMENT")?;
+    let undated =
+        q.0.iter()
+            .any(|term| matches!(term.predicate, Predicate::Date(None)));
+    if date.is_none() != undated {
+        return Ok(false);
+    }
+    fts.execute("DELETE FROM body", []).safe("E_STORE")?;
+    fts.execute("INSERT INTO body(rowid,text) VALUES(1,?)", [text])
+        .safe("E_STORE")?;
     for term in &q.0 {
         let found = match &term.predicate {
             Predicate::Tag(name) => Filter::new(name, catalog).matches(e).safe("E_DOCUMENT")?,
-            Predicate::Date(range) => {
-                let date =
-                    dates::interval(&e.entry_date().safe("E_DOCUMENT")?).safe("E_DOCUMENT")?;
-                match (date, range) {
-                    (None, None) => true,
-                    (Some(d), Some(r)) => d.overlaps(Some(&r.start), Some(&r.end)),
-                    _ => false,
-                }
+            Predicate::Date(range) => match (&date, range) {
+                (None, None) => true,
+                (Some(d), Some(r)) => d.overlaps(Some(&r.start), Some(&r.end)),
+                _ => false,
+            },
+            predicate => {
+                let literal = predicate.fts_literal().ok_or("E_QUERY")?;
+                fts.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM body WHERE body MATCH ?)",
+                    [literal],
+                    |r| r.get(0),
+                )
+                .safe("E_STORE")?
             }
-            Predicate::Phrase(s) => lower.contains(&s.to_lowercase()),
-            Predicate::Word(s) => lower
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|w| w == s.to_lowercase()),
-            Predicate::Prefix(s) => lower
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|w| w.starts_with(&s.to_lowercase())),
         };
         if found == term.negated {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn module_query_uses_fts_tokens_only_in_the_granted_projection() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE body USING fts5(text)")
+            .unwrap();
+        let entry = Entry::create(
+            [3; 16],
+            1,
+            privatale_core::documents::Replica {
+                device_id: [4; 16],
+                peer_id: 4,
+            },
+            BUDGET,
+            10,
+            "",
+            "private canary",
+        )
+        .unwrap();
+        for (query, expected) in [
+            (r#"date:none "green kite""#, true),
+            (r#"date:none "een kit""#, false),
+            ("date:none gr* -canary", true),
+            ("gr*", false),
+        ] {
+            assert_eq!(
+                matches_query(
+                    &db,
+                    &Query::parse(query).unwrap(),
+                    &entry,
+                    "Green, kite",
+                    None
+                )
+                .unwrap(),
+                expected
+            );
+        }
+    }
 }

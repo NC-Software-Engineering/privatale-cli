@@ -5644,3 +5644,27 @@ fn grant_proposal_and_document_commit_together() {
         "manual original"
     );
 }
+
+#[test]
+fn scoped_search_applies_visibility_before_result_limit() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    for n in 1..=101 {
+        let entry = Entry::create(
+            [n; 16],
+            1,
+            store.replica(),
+            budget(),
+            10,
+            "2026-01-02",
+            "sample",
+        )
+        .unwrap();
+        store.local_commit(&entry, None, &A, 1).unwrap();
+    }
+    let query = crate::documents::query::Query::parse("sample").unwrap();
+    let rows = store
+        .search_query_where(&query, None, |id| Ok(id[0] == 101))
+        .unwrap();
+    assert_eq!(rows, [[101; 16]]);
+}

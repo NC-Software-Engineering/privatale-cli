@@ -1008,6 +1008,16 @@ impl SyncStore {
         query: &crate::documents::query::Query,
         catalog: Option<&crate::documents::tags::Catalog>,
     ) -> Result<Vec<DocumentId>, Error> {
+        self.search_query_where(query, catalog, |_| Ok(true))
+    }
+
+    /// Apply a reader's scope before the ordinary 100-result bound.
+    pub fn search_query_where(
+        &self,
+        query: &crate::documents::query::Query,
+        catalog: Option<&crate::documents::tags::Catalog>,
+        mut visible: impl FnMut(DocumentId) -> Result<bool, Error>,
+    ) -> Result<Vec<DocumentId>, Error> {
         use crate::documents::{query::Predicate, tags::Filter};
         if !self.verified_search.get() {
             if !self.verify_existing_search().unwrap_or(false) {
@@ -1031,11 +1041,8 @@ impl SyncStore {
                     params.push(range.start.clone());
                     params.push(range.end.clone());
                 }
-                Predicate::Word(text) | Predicate::Phrase(text) | Predicate::Prefix(text) => {
-                    let mut literal = format!("\"{}\"", text.replace('"', "\"\""));
-                    if matches!(term.predicate, Predicate::Prefix(_)) {
-                        literal.push('*');
-                    }
+                predicate => {
+                    let literal = predicate.fts_literal().ok_or(Error::InvalidDocument)?;
                     if term.negated {
                         negative.push(literal);
                     } else {
@@ -1082,6 +1089,9 @@ impl SyncStore {
                         continue 'candidates;
                     }
                 }
+            }
+            if !visible(id)? {
+                continue;
             }
             results.push(id);
             if results.len() == 100 {

@@ -268,10 +268,10 @@ def mcp_scenario(stack, root, base, env, pv, stage):
         socket_path = Path(base[base.index("--runtime-dir") + 1]) / "a.sock"
         require(socket_path.is_socket())
         if os.geteuid() == 0:
-            status = subprocess.run([sys.executable, "-I", "-c", probe, str(socket_path)],
+            status = subprocess.run(["/usr/bin/python3", "-I", "-c", probe, str(socket_path)],
                                     user=65534, group=65534, extra_groups=[], timeout=5)
         else:
-            status = subprocess.run(["sudo", "-n", "-u", "nobody", "--", sys.executable,
+            status = subprocess.run(["sudo", "-n", "-u", "nobody", "--", "/usr/bin/python3",
                                      "-I", "-c", probe, str(socket_path)], timeout=5)
         require(status.returncode == 0)
         print("PASS: MCP descriptor and foreign-UID inspection")
