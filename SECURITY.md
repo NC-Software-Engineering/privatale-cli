@@ -78,3 +78,13 @@ declared omissions keep their document references and remain unavailable
 until that content is supplied separately.
 
 After a confirmed account link, the client removes the superseded offline store and its media. An interrupted cleanup resumes on unlock. External backups and filesystem snapshots have their own retention.
+
+### Readable exports and field visibility
+
+JSON export writes plaintext to an owner-only destination. Adding
+`--attachments` writes decrypted attachment bytes. Encrypted-only entries are
+omitted and sensitive versions are redacted unless the user selects
+`--include-sensitive`. Local module views require `--show-sensitive` to reveal
+those fields. Logical backup preserves the protected data for recovery.
+Store the recovery code separately from the archive and confirm it during
+profile setup. The Linux CLI and agent are tested on Linux x86_64.
