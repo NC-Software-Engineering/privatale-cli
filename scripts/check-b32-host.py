@@ -803,6 +803,21 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             posting = json.loads(pv("a", "--json", "finance", "income", account_id, "1.25"))["id"]
             person = json.loads(pv("a", "--json", "contacts", "create", stdin=b"Offline Example"))["id"]
         doc = pv("a","add","--date","2026-11-25",*(["--tag","Работа"] if link_modules else []),stdin=b"offline text").decode().strip()
+        grant = pv("a", "mcp", "grant", "--module", "journal", "--tools", "read,propose_entry",
+                   "--expires", "1h", "--yes").decode().strip()
+        require(pv("a", "show", doc, "--grant", grant, stdin=b"offline access") == b"offline text")
+        require(b"offline access" in pv("a", "mcp", "log", "--grant", grant))
+        setup = {"protocolVersion": "2025-03-26", "capabilities": {},
+                 "clientInfo": {"name": "link-test", "version": "1"}}
+        proposal = {"name": "propose_entry", "arguments": {
+            "reason": "before link", "markdown": "pending offline proposal"}}
+        requests = [("initialize", setup), ("tools/call", proposal)]
+        messages = b"".join(json.dumps({"jsonrpc": "2.0", "id": n, "method": method,
+                                        "params": params}).encode() + b"\n"
+                            for n, (method, params) in enumerate(requests, 1))
+        replies = pv("a", "mcp", "serve", "--grant", grant, stdin=messages).splitlines()
+        require(len(replies) == 2 and not json.loads(replies[1])["result"].get("isError"))
+        require(len(json.loads(pv("a", "mcp", "proposals"))) == 1)
         # A valid synthetic grayscale PNG large enough to exercise the file path.
         def chunk(kind, body):
             return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
@@ -866,6 +881,15 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         pv("a","unlock","--password-stdin",stdin=password)
         pv("a", "profile", "verify-recovery", "--code-stdin", stdin=offline_codes["a"], error=b"E_RECOVERY_CODE")
         pv("a", "profile", "verify-recovery", "--code-stdin", stdin=code)
+        require(json.loads(pv("a", "mcp", "proposals")) == [])
+        require(json.loads(pv("a", "mcp", "grants")) == [])
+        require(json.loads(pv("a", "mcp", "log", "--grant", grant)) == [])
+        pv("a", "show", doc, "--grant", grant, stdin=b"after link", error=b"E_GRANT")
+        linked_backup = root / "linked.ptb"
+        pv("a", "backup", "create", "--out", linked_backup)
+        pv("a", "backup", "verify", linked_backup, "--code-stdin", stdin=code)
+        pv("a", "backup", "verify", linked_backup, "--code-stdin",
+           stdin=offline_codes["a"], error=b"E_BACKUP_AUTH")
         require(not json.loads(pv("a", "--json", "status"))["recoveryMissing"])
         require(json.loads(pv("a","list"))[0] == before)
         pv("a","attachment","get",doc,aid,"--out",root/"after.png")
@@ -1379,6 +1403,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         network = len(host.paths)
         originals = {}
         for device in ("a", "b"):
+            require((root / device / "data" / device / "recovery.pte").is_file())
             # Same account and recovery code, independent local vault receipts.
             require(json.loads(pv(device, "--json", "status"))["lastBackupAt"] is None)
             doc = record_id(device, "add", "--date", "2026-11-30", stdin=b"synthetic account entry")

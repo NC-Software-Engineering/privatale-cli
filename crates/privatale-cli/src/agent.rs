@@ -2535,6 +2535,19 @@ mod tests {
         confirm.code = reply.body.clone();
         dispatch(&f.paths, &mut cfg, &mut active, &confirm, None).unwrap();
         let a = active.as_mut().unwrap();
+        let frame = std::fs::read(f.paths.root().join("recovery.pte")).unwrap();
+        let config = Config::read(&f.paths).unwrap();
+        let raw_config = std::fs::read(f.paths.config()).unwrap();
+        for secret in [a.keys.amk(), a.keys.marker()] {
+            for bytes in [&frame, &raw_config, &config.envelope] {
+                assert!(!bytes.windows(secret.len()).any(|part| part == secret));
+                assert!(
+                    !bytes
+                        .windows(64)
+                        .any(|part| part == crate::hex(secret).as_bytes())
+                );
+            }
+        }
         let id = crate::uuid().unwrap();
         let mut e = Entry::create(
             id,

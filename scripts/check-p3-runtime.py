@@ -15,6 +15,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """Real local Linux clients/agents, synthetic data only, no live keyring/network."""
+import fcntl
 import hashlib
 import json
 import os
@@ -30,6 +31,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 from linux_pidfd import pidfd_open, pidfd_send_signal
@@ -513,12 +515,46 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
 
     try:
         # Explicit backend, no implicit credential fallback, passwords never argv.
+        init = ["profile", "init", "--headless", "--password-stdin"]
+        refused = subprocess.run([*args, "--profile", "no-output", *init],
+                                 input=PASSWORD + b"\n", capture_output=True, env=env,
+                                 start_new_session=True, timeout=30)
+        require(refused.returncode and b"E_RECOVERY_OUTPUT" in refused.stderr.splitlines()
+                and not (data / "no-output" / "profile.json").exists(), "init requires a code channel")
+
+        run("agent", "start", profile="tty")
+        pid("tty")
+        master, slave = os.openpty()
+        try:
+            def controlling_tty():
+                os.setsid()
+                fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            created = subprocess.run([*args, "--profile", "tty", *init], input=PASSWORD + b"\n",
+                                     capture_output=True, env=env, pass_fds=(slave,),
+                                     preexec_fn=controlling_tty, timeout=120)
+            require(created.returncode == 0 and created.stdout == b"created\n", "TTY init result")
+            os.set_blocking(master, False)
+            terminal = os.read(master, 8192).splitlines()
+            require(len(terminal) == 2 and b"Losing the code" in terminal[0]
+                    and re.fullmatch(rb"[0-9a-f]{4}(?:-[0-9a-f]{4}){15}", terminal[1])
+                    and terminal[1] not in created.stderr, "single TTY warning and code")
+        finally:
+            os.close(slave)
+            os.close(master)
+        stop("tty")
+
         rd,wr=os.pipe()
         try:
             channel=("--recovery-code-fd",str(wr))
             run("profile","init","--headless","--password-stdin",*channel,payload=b"password1234\n",pass_fds=(wr,),success=False)
-            run("profile","init","--headless","--password-stdin",*channel,payload=PASSWORD+b"\n",pass_fds=(wr,))
+            created = run("--json", *init, *channel, payload=PASSWORD+b"\n", pass_fds=(wr,))
             recovery=os.read(rd,256)
+            require(json.loads(created.stdout) == {"result": "created"}
+                    and re.fullmatch(rb"[0-9a-f]{4}(?:-[0-9a-f]{4}){15}\n", recovery)
+                    and b"Losing the code" in created.stderr
+                    and recovery.strip() not in created.stderr, "separate code channel for JSON init")
+            require(stat.S_IMODE((data / "a/recovery.pte").stat().st_mode) == 0o600,
+                    "headless recovery file permissions")
             run("profile","init",*channel,profile="ss",pass_fds=(wr,),success=False)
         finally:
             os.close(rd); os.close(wr)
@@ -537,7 +573,22 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
         blocked = run("backup", "create", "--out", str(blocked_backup), success=False)
         require(b"E_PROFILE_CONFIRM_REQUIRED" in blocked.stderr.splitlines() and not blocked_backup.exists(),
                 "unconfirmed offline profile cannot publish a backup")
-        run("profile","confirm","--code-stdin",payload=recovery)
+        for command in [("add",), ("new",), ("edit", "ab" * 16)]:
+            denied = run(*command, payload=BODY, success=False, extra={"VISUAL": "/bin/false"})
+            require(b"E_PROFILE_CONFIRM_REQUIRED" in denied.stderr.splitlines(),
+                    "confirmation required for " + command[0])
+        canary = recovery.strip()
+        confirm_args = [*args, "--profile", "a", "profile", "confirm", "--code-stdin"]
+        with subprocess.Popen(confirm_args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env) as client:
+            require(canary not in Path(f"/proc/{client.pid}/cmdline").read_bytes()
+                    and all(canary not in os.fsencode(key + "=" + value) for key, value in env.items()),
+                    "recovery code absent from confirmation argv and launch environment")
+            stdout, stderr = client.communicate(recovery, timeout=120)
+            require(client.returncode == 0 and canary not in stdout + stderr, "silent confirmation code")
+        wrong = run("profile", "verify-recovery", "--code-stdin", payload=canary + b"x\n", success=False)
+        for result in (wrong, run("doctor", "--log"), run("doctor", "--preview")):
+            require(canary not in result.stdout + result.stderr, "no recovery code in diagnostics or errors")
         document = run("add", "--date", "2026-11-12", payload=BODY).stdout.decode().strip()
         require(len(document) == 32 and document[12] == "4" and document[16] in "89ab", "CSPRNG UUIDv4")
         require(run("show", document).stdout == BODY, "exact Markdown")
@@ -743,6 +794,7 @@ with tempfile.TemporaryDirectory(prefix="privatale-p3-case-") as scratch, tempfi
                 if path.is_file():
                     content = path.read_bytes()
                     require(BODY not in content and edited not in content and PASSWORD not in content, "no persistent plaintext/key password")
+                    require(canary not in content, "no recovery code in persistent files")
                     require(stat.S_IMODE(path.stat().st_mode) == 0o600, "file permissions")
         # Abrupt agent kill releases kernel locks; stale socket is safely replaced.
         process = pid()

@@ -227,7 +227,7 @@ impl SyncStore {
         id: DocumentId,
     ) -> Result<Option<crate::documents::tree::Node>, Error> {
         use crate::documents::tree::Node;
-        if (5..=6).contains(&schema_version(&self.store.db, "main")?) {
+        if matches!(schema_version(&self.store.db, "main")?, 5 | 6 | 8) {
             return self
                 .store
                 .db

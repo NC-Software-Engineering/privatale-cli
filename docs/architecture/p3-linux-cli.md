@@ -510,3 +510,8 @@ profile to end access for current sessions. The stdio client talks to the
 same-user agent over the private Unix socket. A shell process running as the
 profile owner can also invoke ordinary CLI commands without a grant. Content
 returned to an AI application is subject to that application's handling.
+
+Before linking an offline profile to an account, review its MCP audit history
+and accept or reject outstanding proposals. After link confirmation, the new
+profile has an empty audit history and proposal list. Previously accepted edits
+are in the linked journal. Issue fresh grants for the account profile.

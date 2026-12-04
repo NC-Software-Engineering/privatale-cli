@@ -4848,6 +4848,12 @@ fn journal_parent_layout_backfills_v4_without_changing_revisions() {
     store.local_commit(&old, Some(revision), &A, 1).unwrap();
     old.set_journal_parent(None).unwrap();
     assert!(store.local_commit(&old, Some(revision), &A, 1).is_err());
+    // Looking up the projected parent must not deserialize the document.
+    store
+        .store
+        .db
+        .execute("UPDATE documents SET snapshot=X'00' WHERE id=?1", [ID])
+        .unwrap();
     assert_eq!(
         store.journal_node(ID).unwrap().unwrap().parent,
         Some(parent)

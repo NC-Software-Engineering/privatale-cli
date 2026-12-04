@@ -166,4 +166,7 @@ and the revision for an edit. Acceptance changes the document, queues its
 change when applicable, clears the proposal payload and marks the proposal
 accepted in one transaction. Rejection clears its payload. The grant, audit
 and proposal tables stay local across sync, JSON export and logical backup.
+Account linking creates a journal for the account owner. Its grant, audit and
+proposal tables start empty. Successful link confirmation retires the offline
+generation, including those tables. Accepted edits travel with the documents.
 See the [layout 8 SQL](../../crates/privatale-core/src/native_store/grant-schema.sql).
