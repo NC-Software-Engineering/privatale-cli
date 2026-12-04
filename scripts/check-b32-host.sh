@@ -41,7 +41,7 @@ if [[ ${1:-} == --privatecon ]]; then binary=privatecon; fi
 target=${CARGO_TARGET_DIR:-"$repo/target"}
 profile=debug
 build_flags=()
-if [[ ${1:-} == --sensitive-fields || ${1:-} == --self-revoke || ${1:-} == --markdown-links || ${1:-} == --tree || ${1:-} == --tags || ${1:-} == --calendar || ${1:-} == --format-gate || ${1:-} == --backup || ${1:-} == --link-modules || ${1:-} == --finance || ${1:-} == --finance-bench || ${1:-} == --contacts || ${1:-} == --contact-links || ${1:-} == --privatecon || ${1:-} == --integration || ${1:-} == --schedule || ${1:-} == --throttle || ${1:-} == --doctor || ${1:-} == --memlock || ${1:-} == --search ]]; then
+if [[ ${1:-} == --mcp || ${1:-} == --sensitive-fields || ${1:-} == --self-revoke || ${1:-} == --markdown-links || ${1:-} == --tree || ${1:-} == --tags || ${1:-} == --calendar || ${1:-} == --format-gate || ${1:-} == --backup || ${1:-} == --link-modules || ${1:-} == --finance || ${1:-} == --finance-bench || ${1:-} == --contacts || ${1:-} == --contact-links || ${1:-} == --privatecon || ${1:-} == --integration || ${1:-} == --schedule || ${1:-} == --throttle || ${1:-} == --doctor || ${1:-} == --memlock || ${1:-} == --search ]]; then
     profile=release
     build_flags+=(--release)
 fi

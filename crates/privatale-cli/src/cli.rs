@@ -15,7 +15,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Minimal Linux local client. Passwords use TTY or explicitly selected stdin.
+mod access;
 mod backup;
+mod mcp;
 mod restore;
 
 use crate::{
@@ -62,6 +64,11 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Manage scoped access and proposals, or serve MCP over stdio.
+    Mcp {
+        #[command(subcommand)]
+        action: access::Action,
+    },
     /// Export the journal as plaintext JSON into a new destination.
     Export {
         destination: PathBuf,
@@ -183,12 +190,18 @@ enum Action {
     },
     /// Search the unlocked local journal for a phrase read from standard input.
     Search {
+        #[arg(long, requires = "reason_fd")]
+        grant: Option<String>,
+        #[arg(long, requires = "grant")]
+        reason_fd: Option<i32>,
         /// Combine words, quoted phrases, prefixes, exclusions, tag and date filters.
         #[arg(long)]
         query: bool,
     },
     /// List journal entries, optionally filtered by date or tag.
     List {
+        #[arg(long, conflicts_with_all=["tree","parent","undated","since","until","tag","limit","cursor"])]
+        grant: Option<String>,
         #[command(flatten)]
         query: crate::calendar::Calendar,
         #[arg(long)]
@@ -207,14 +220,24 @@ enum Action {
         root: bool,
     },
     /// Print a journal entry by ID.
-    Show { id: String },
-    /// Edit a journal entry in your trusted editor.
+    Show {
+        id: String,
+        #[arg(long)]
+        grant: Option<String>,
+    },
+    /// Edit in your trusted editor, or apply a revision-checked JSON find/replace from stdin.
     Edit {
         id: String,
         #[arg(long, conflicts_with = "undated")]
         date: Option<String>,
         #[arg(long)]
         undated: bool,
+        #[arg(long, requires_all = ["replace", "if_revision"], conflicts_with_all = ["date", "undated"])]
+        find: bool,
+        #[arg(long, requires = "find")]
+        replace: bool,
+        #[arg(long, requires = "find")]
+        if_revision: Option<u64>,
     },
     /// Move a journal entry to the trash.
     Rm { id: String },
@@ -554,6 +577,17 @@ fn paths(a: &Args) -> Result<Paths> {
     };
     if matches!(
         a.command,
+        Action::Mcp {
+            action: access::Action::Serve { .. }
+        }
+    ) {
+        p.validate_name()?;
+        p.runtime = privatale_sync::secure::existing_directory(&p.runtime)?;
+        secure::tmpfs(&p.runtime)?;
+        return Ok(p);
+    }
+    if matches!(
+        a.command,
         Action::Doctor { .. }
             | Action::Sync { scheduled: true }
             | Action::Restore { .. }
@@ -611,7 +645,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             return Err("E_USAGE");
         }
     };
-    if let Action::Show { id } = &mut a.command {
+    if let Action::Show { id, grant: None } = &mut a.command {
         if id.contains('/') {
             let doc = id
                 .parse::<privatale_core::references::Document>()
@@ -727,6 +761,27 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
     }
     let p = paths(&a)?;
     match a.command {
+        Action::Mcp { action } => access::manage(&p, action, a.json),
+        Action::Search {
+            grant: Some(grant),
+            reason_fd: Some(fd),
+            ..
+        } => access::scoped(
+            &p,
+            &grant,
+            "find",
+            None,
+            Some(input()?.trim_end().to_owned()),
+            Some(fd),
+            a.json,
+        ),
+        Action::List {
+            grant: Some(grant), ..
+        } => access::scoped(&p, &grant, "find", None, None, None, a.json),
+        Action::Show {
+            id,
+            grant: Some(grant),
+        } => access::scoped(&p, &grant, "read", Some(id), None, None, a.json),
         Action::Backup {
             action:
                 backup::Action::Create {
@@ -1368,7 +1423,9 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             )?,
             true,
         ),
-        Action::Search { query } => {
+        Action::Search {
+            query, grant: None, ..
+        } => {
             let mut r = Request::new("search");
             let input = input()?;
             if query {
@@ -1391,7 +1448,9 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             fmt.emit(request(&p, r)?, true)
         }
+        Action::Search { .. } => Err("E_USAGE"),
         Action::List {
+            grant: None,
             mut query,
             undated,
             tree,
@@ -1488,7 +1547,7 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             fmt.emit(Reply::success("saved".into()), true)
         }
-        Action::Show { id } => {
+        Action::Show { id, grant: None } => {
             if fmt.json {
                 let mut r = Request::new("show-json");
                 r.id = id;
@@ -1541,7 +1600,22 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 parent,
             )
         }
-        Action::Edit { id, date, undated } => {
+        Action::Edit {
+            id,
+            date,
+            undated,
+            find,
+            if_revision,
+            ..
+        } => {
+            if find {
+                crate::id(&id)?;
+                let mut r = Request::new("edit-replace");
+                r.id = id;
+                r.revision = if_revision;
+                r.body = input()?.to_string();
+                return fmt.emit(request(&p, r)?, true);
+            }
             if let Some(value) = date.or_else(|| undated.then(String::new)) {
                 return revised_with(&fmt, &p, "", "edit-date", id, |r| r.date = value);
             }
@@ -1894,7 +1968,11 @@ fn check(r: &Reply) -> Result<()> {
         "E_SECRET_SERVICE" => "E_SECRET_SERVICE",
         "E_ALREADY_UNLOCKED" => "E_ALREADY_UNLOCKED",
         "E_STALE_REVISION" => "E_STALE_REVISION",
+        "E_GRANT" => "E_GRANT",
+        "E_REASON" => "E_REASON",
+        "E_PROPOSAL" => "E_PROPOSAL",
         "E_DELETED" => "E_DELETED",
+        "E_FIND_MATCH" => "E_FIND_MATCH",
         "E_NOT_FOUND" => "E_NOT_FOUND",
         "E_PURGED" => "E_PURGED",
         "E_ENCRYPTED_ONLY" => "E_ENCRYPTED_ONLY",

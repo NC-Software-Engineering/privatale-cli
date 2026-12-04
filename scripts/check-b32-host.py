@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import secrets
 import shutil
 import signal
@@ -188,7 +189,176 @@ def pending_state(root, profile):
                 db.execute("SELECT floor FROM transport WHERE id=1").fetchone())
 
 
+def mcp_scenario(stack, root, base, env, pv, stage):
+    def cli(*args, **kwargs):
+        return pv("a", *args, **kwargs)
+
+    def serve(grant):
+        child = subprocess.Popen([*base, "mcp", "serve", "--grant", grant], cwd=root,
+                                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, bufsize=1)
+        stack.callback(stop, child)
+        seq = 0
+
+        def rpc(method, params=None, error=None):
+            nonlocal seq
+            seq += 1
+            child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": seq, "method": method,
+                                          "params": params or {}}) + "\n")
+            child.stdin.flush()
+            require(select.select([child.stdout], [], [], 10)[0])
+            reply = json.loads(child.stdout.readline())
+            require(reply["id"] == seq and reply["jsonrpc"] == "2.0")
+            if error is not None:
+                if "result" in reply:
+                    require(reply["result"].get("isError") is True
+                            and reply["result"]["content"][0]["text"] == error)
+                else:
+                    require(reply["error"]["message"] == error)
+                return None
+            return reply["result"]
+
+        rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                           "clientInfo": {"name": "synthetic", "version": "1"}})
+        def call(name, args, error=None):
+            reply = rpc("tools/call", {"name": name, "arguments": args}, error)
+            return reply["content"][0]["text"] if reply else None
+        return child, rpc, call
+
+    tag = json.loads(cli("tags", "create", "--json", stdin=b"synthetic"))["id"]
+    marker = secrets.token_hex(18)
+    body = ("# Grant example\n\nBlue kite " + marker).encode()
+    doc = cli("add", "--tag", "synthetic", "--date", "2026-01-03", stdin=body).decode().strip()
+    outside = cli("add", "--date", "2026-01-03", stdin=b"Blue kite").decode().strip()
+    cli("add", "--tag", "synthetic", "--date", "2026-02-01", stdin=b"Blue kite")
+    trashed = cli("add", "--tag", "synthetic", "--date", "2026-01-03", stdin=b"Blue kite").decode().strip()
+    cli("rm", trashed)
+    required = ["--module", "journal", "--tag", tag, "--since", "2026-01-01",
+                "--until", "2026-01-31", "--expires", "1h"]
+    for key in ["--module", "--expires", "--tools"]:
+        options = [*required, "--tools", "read"]
+        i = options.index(key)
+        del options[i:i + 2]
+        cli("mcp", "grant", *options, "--yes", error=b"E_USAGE")
+    grant = cli("mcp", "grant", *required, "--tools", "find,read,propose_entry,propose_edit", "--yes").decode().strip()
+    child, rpc, call = serve(grant)
+    tools = rpc("tools/list")["tools"]
+    require({t["name"] for t in tools} == {"find", "read", "propose_entry", "propose_edit"})
+    # Production agents and clients set PR_SET_DUMPABLE=0. On a regular host,
+    # reading another process's descriptor symlinks requires a privileged
+    # observer even when both processes belong to this test user.
+    if os.geteuid() == 0 or os.environ.get("PRIVATALE_TEST_MCP_PROC") == "1":
+        stage("MCP process descriptors, network sockets and foreign UID")
+        prefix = [] if os.geteuid() == 0 else ["sudo", "-n", "--"]
+        def observe(*args):
+            return subprocess.check_output([*prefix, *args], text=True, timeout=5)
+        proc = Path("/proc") / str(child.pid)
+        fds = observe("ls", "-1", str(proc / "fd")).split()
+        targets = {observe("readlink", str(proc / "fd" / fd)).strip() for fd in fds}
+        network = set()
+        for table in ("tcp", "tcp6", "udp", "udp6"):
+            for row in observe("cat", str(proc / "net" / table)).splitlines()[1:]:
+                network.add("socket:[" + row.split()[9] + "]")
+        require(not targets & network and not any("state.db" in f or "mailbox.db" in f for f in targets))
+        require(all(not f.startswith("socket:[") for f in targets))
+        probe = ("import errno,socket,sys\ns=socket.socket(socket.AF_UNIX)\n"
+                 "try: s.connect(sys.argv[1])\n"
+                 "except OSError as e: sys.exit(0 if e.errno==errno.EACCES else 1)\n"
+                 "sys.exit(1)")
+        socket_path = Path(base[base.index("--runtime-dir") + 1]) / "a.sock"
+        require(socket_path.is_socket())
+        if os.geteuid() == 0:
+            status = subprocess.run([sys.executable, "-I", "-c", probe, str(socket_path)],
+                                    user=65534, group=65534, extra_groups=[], timeout=5)
+        else:
+            status = subprocess.run(["sudo", "-n", "-u", "nobody", "--", sys.executable,
+                                     "-I", "-c", probe, str(socket_path)], timeout=5)
+        require(status.returncode == 0)
+        print("PASS: MCP descriptor and foreign-UID inspection")
+    else:
+        print("SKIP: privileged /proc descriptor and foreign-UID inspection")
+    reason = {"reason": "synthetic check"}
+    found = json.loads(call("find", {**reason, "query": '"Blue kite" tag:synthetic'}))
+    require(len(found) == 1 and found[0]["date"] == "2026-01-03"
+            and found[0]["tags"] == ["synthetic"] and doc not in json.dumps(found))
+    n = found[0]["number"]
+    require(call("read", {**reason, "target": n}) == body.decode())
+    require(call("read", {**reason, "target": "journal/" + doc, "mode": "outline"}).startswith("# Grant example"))
+    call("read", {"target": n}, "E_REASON")
+    call("read", {**reason, "target": "journal/" + outside}, "E_GRANT")
+    _, _, second = serve(grant)
+    second("read", {**reason, "target": n}, "E_GRANT")
+    require(cli("show", doc, "--grant", grant, stdin=b"cli reason") == body)
+    cli("show", outside, "--grant", grant, stdin=b"cli reason", error=b"E_GRANT")
+    cli("show", doc, "--grant", grant, error=b"E_REASON")
+    require(len(json.loads(cli("list", "--grant", grant, stdin=b"list reason"))) == 1)
+    rd, wr = os.pipe()
+    try:
+        os.write(wr, b"separate reason"); os.close(wr); wr = -1
+        rows = json.loads(cli("search", "--grant", grant, "--reason-fd", str(rd),
+                              stdin=b'"Blue kite"', pass_fds=(rd,)))
+        require(len(rows) == 1)
+    finally:
+        os.close(rd)
+        if wr >= 0:
+            os.close(wr)
+
+    # Keep a real scoped reader waiting on stdin while inspecting its public
+    # arguments. Write the reason only after the process has started.
+    private_reason = secrets.token_hex(18)
+    waiting = subprocess.Popen([*base, "show", doc, "--grant", grant], cwd=root,
+                               env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+    stack.callback(stop, waiting)
+    cmdline = Path(f"/proc/{waiting.pid}/cmdline").read_bytes()
+    require(grant.encode() in cmdline and private_reason.encode() not in cmdline)
+    shown, _ = waiting.communicate(private_reason.encode(), timeout=10)
+    require(waiting.returncode == 0 and shown == body)
+
+    stage("atomic proposal acceptance, stale revision, denied and audited tools")
+    readonly = cli("mcp", "grant", "--module", "journal", "--tools", "read", "--expires", "1d", "--yes").decode().strip()
+    _, ro, no_write = serve(readonly)
+    require([t["name"] for t in ro("tools/list")["tools"]] == ["read"])
+    no_write("propose_edit", {**reason, "target": "journal/" + doc, "find": "kite", "replace": "sail"}, "E_GRANT")
+    call("propose_edit", {**reason, "target": n, "find": "absent", "replace": "sail"}, "E_FIND_MATCH")
+    patch = {**reason, "target": n, "find": "kite", "replace": "sail"}
+    proposal = json.loads(call("propose_edit", patch))["proposal"]
+    stale = json.loads(call("propose_edit", patch))["proposal"]
+    require(cli("show", doc) == body)
+    cli("mcp", "accept", str(proposal), "--yes")
+    require(cli("show", doc) == body.replace(b"kite", b"sail"))
+    cli("mcp", "accept", str(stale), "--yes", error=b"E_STALE_REVISION")
+    cli("mcp", "reject", str(stale))
+    new = json.loads(call("propose_entry", {**reason, "markdown": "New page", "date": "2026-01-04"}))["proposal"]
+    require(json.loads(call("find", {**reason, "query": "New"})) == [])
+    cli("mcp", "accept", str(new), "--yes")
+    require(len(json.loads(call("find", {**reason, "query": "New"}))) == 1)
+    cli("mcp", "revoke", readonly)
+    no_write("read", {**reason, "target": "journal/" + doc}, "E_GRANT")
+    log = cli("mcp", "log", "--grant", grant)
+    require(marker.encode() not in log and b"E_REASON" in log and b"E_GRANT" in log)
+    state = root / "a/data/a/store/state.db"
+    require(marker.encode() not in state.read_bytes())
+    revision = json.loads(cli("show", doc, "--json", "--fields", "revision"))["revision"]
+    replacement = ("edit", doc, "--find", "--replace", "--if-revision", str(revision))
+    cli(*replacement, stdin=json.dumps({"find": "absent", "replace": "x"}).encode(), error=b"E_FIND_MATCH")
+    cli(*replacement, stdin=json.dumps({"find": "sail", "replace": "glider"}).encode())
+    require(cli("show", doc) == body.replace(b"kite", b"glider"))
+    cli(*replacement, stdin=b'{"find":"glider","replace":"kite"}', error=b"E_STALE_REVISION")
+    expiring = cli("mcp", "grant", "--module", "journal", "--tools", "read",
+                   "--expires", "1s", "--yes").decode().strip()
+    deadline = time.monotonic() + 1.1
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+    cli("show", doc, "--grant", expiring, stdin=b"time check", error=b"E_GRANT")
+    stage("locking invalidates stdio session")
+    cli("lock")
+    call("read", {**reason, "target": n}, "E_LOCKED")
+    require(child.wait(timeout=5) == 0)
+
+
 def scenario(root, stack, cli, bridge_path, stage, legacy=None):
+    mcp = legacy == "--mcp"
     journal_export = legacy == "--journal-export"
     markdown_links = legacy == "--markdown-links"
     tree = legacy == "--tree"
@@ -217,7 +387,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     link_modules = legacy == "--link-modules"
     link = legacy == "--link" or link_modules or tree_link
     replay = legacy == "--confirm-retry"
-    if sensitive or self_revoke or journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
+    if mcp or sensitive or self_revoke or journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -341,6 +511,13 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             return os.read(rd,256)
         finally:
             os.close(rd); os.close(wr)
+    if mcp:
+        recovery = offline("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "profile", "confirm", "--code-stdin", stdin=recovery)
+        stage("journal grant scope and synthetic stdio client")
+        mcp_scenario(stack, root, commands["a"], env, pv, stage)
+        return
     if sensitive:
         recovery = offline("a")
         pv("a", "unlock", "--password-stdin", stdin=password)
@@ -353,6 +530,13 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                                    "--currency", "EUR", "--scale", "2"))["id"]
         for label, record in (("contacts", person), ("finance", account_id)):
             canary = names[label].encode()
+            grant = pv("a", "mcp", "grant", "--module", label, "--tools", "read,find",
+                       "--expires", "1h", "--yes").decode().strip()
+            flags = {"stdin": b"synthetic projection check"}
+            if label == "finance":
+                pv("a", "show", f"{label}/{record}", "--grant", grant, error=b"E_GRANT", **flags)
+            else:
+                require(canary not in pv("a", "show", f"{label}/{record}", "--grant", grant, **flags))
             for command in (("show", record), ("list",)):
                 require(canary not in pv("a", "--json", label, *command))
                 require(canary in pv("a", "--json", label, "--show-sensitive", *command))
@@ -2434,7 +2618,7 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
-    if sys.argv[3:] in (["--self-revoke"], ["--sensitive-fields"], ["--legacy-recovery"], ["--journal-export"], ["--tree"], ["--tree-link"], ["--markdown-links"]):
+    if sys.argv[3:] in (["--mcp"], ["--self-revoke"], ["--sensitive-fields"], ["--legacy-recovery"], ["--journal-export"], ["--tree"], ["--tree-link"], ["--markdown-links"]):
         print("PASS: " + sys.argv[3])
         return 0
     if sys.argv[3:] == ["--tags"]:

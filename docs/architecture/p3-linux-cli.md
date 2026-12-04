@@ -463,3 +463,50 @@ under `.pre-migration`. To recover from that copy, stop the agent, stage the
 matching pair and generation files offline, rebind with the recovery code and
 verify a logical backup before restoring into a fresh profile. Follow the
 [paired recovery procedure](p2-local-state.md#recover-data-from-a-retained-copy).
+
+### Scoped CLI and MCP access
+
+On an unlocked synthetic profile, issue a short-lived grant for the journal.
+Tools are enabled individually. The expiry accepts seconds, minutes, hours or
+days, up to 90 days. Narrow a grant with a tag ID and inclusive ISO day bounds.
+The following example allows a client to read dated January entries and
+propose edits. Add `propose_entry` only when new journal entries are wanted.
+
+```sh
+privatale --profile synthetic mcp grant --module journal --since 2026-01-01 --until 2026-01-31 --expires 1h --tools find,read,propose_edit
+```
+
+Confirm the disclosure prompt in the terminal. For unattended creation supply
+`--yes`. The output is the grant ID. In the MCP client's local stdio server
+configuration use the installed executable and the ID just printed. For example:
+
+```json
+{"mcpServers":{"journal":{"command":"privatale","args":["--profile","synthetic","mcp","serve","--grant","GRANT_ID"]}}}
+```
+
+The client initializes a JSON-RPC session and lists the permitted tools. Every
+call supplies a `reason` of up to 300 characters. For example, call `find`
+with `{"query":"kite","reason":"Locate the sample entry"}`, then pass the
+returned number as `target` to `read` with `mode` set to `full` or `outline`.
+A number belongs to its session. An explicit `journal/docId` is also a target.
+Trashed, hidden-from-AI and encrypted-only documents are excluded. Module
+views use the same sensitive-field policy as restricted CLI reads.
+
+Use `list --grant ID` or `show journal/docId --grant ID` with the reason on
+stdin. For `search --grant ID --reason-fd 3`, supply the query on stdin and
+the reason on an already-open descriptor 3. Use `mcp log --grant ID` to inspect
+accesses. The audit includes the supplied reason, so keep record text out of it.
+
+`propose_edit` takes a target and a unique literal `find` with its `replace`
+text. `propose_entry` takes Markdown and an optional date. Both leave the
+journal unchanged until you review the proposal with `mcp proposals` and
+confirm `mcp accept N`. Concurrent edits invalidate the saved revision.
+Use `mcp reject N` to discard the proposal. Direct revision-checked CLI edits
+use `edit ID --find --replace --if-revision N` with a JSON object containing
+the two strings on stdin. All offsets are Unicode scalar positions.
+
+List grants with `mcp grants`, revoke one with `mcp revoke ID` and lock the
+profile to end access for current sessions. The stdio client talks to the
+same-user agent over the private Unix socket. A shell process running as the
+profile owner can also invoke ordinary CLI commands without a grant. Content
+returned to an AI application is subject to that application's handling.

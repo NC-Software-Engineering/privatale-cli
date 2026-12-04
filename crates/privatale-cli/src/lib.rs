@@ -16,6 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Experimental Linux local CLI and agent. No remote authentication or HTTP transport.
 #![cfg(target_os = "linux")]
+mod access;
 mod account;
 mod agent;
 mod calendar;

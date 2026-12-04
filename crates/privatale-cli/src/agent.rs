@@ -37,6 +37,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+mod access;
 pub(crate) mod allocation;
 mod backup;
 pub(crate) use backup::create_backup;
@@ -70,6 +71,7 @@ pub fn stopping() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 struct Active {
+    unlock_session: String,
     format_block: Option<&'static str>,
     read_only_handle: bool,
     store: SyncStore,
@@ -1058,6 +1060,7 @@ fn dispatch(
             )
             .map_err(|e| profile::store_error(e, "E_STORE"))?;
             *active = Some(Active {
+                unlock_session: crate::hex(&crate::uuid()?),
                 store,
                 keys,
                 ring: account
@@ -1129,6 +1132,7 @@ fn dispatch(
             status.push_str(&format!("; {label} {message}"));
         }
         let mut unlocked = Active {
+            unlock_session: crate::hex(&crate::uuid()?),
             format_block: None,
             read_only_handle: false,
             store,
@@ -1211,7 +1215,7 @@ fn dispatch(
     let a = active.as_mut().ok_or("E_LOCKED")?;
     if matches!(
         r.op.as_str(),
-        "add" | "move" | "edit" | "edit-date" | "begin-edit" | "begin-new"
+        "add" | "mcp" | "move" | "edit" | "edit-replace" | "edit-date" | "begin-edit" | "begin-new"
     ) && profile::confirmed(p, config.as_ref().ok_or("E_PROFILE")?, &a.keys)? == Some(false)
     {
         return Err("E_PROFILE_CONFIRM_REQUIRED");
@@ -1230,6 +1234,7 @@ fn dispatch(
         return Err("E_PROTOCOL");
     };
     let result = match r.op.as_str() {
+        "mcp" => access::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
         "journal-enable" | "journal-disable" => {
             if a.store.is_local() {
                 return Err("E_NO_ACCOUNT");
@@ -1597,6 +1602,7 @@ fn dispatch(
         | "revision"
         | "begin-edit"
         | "edit"
+        | "edit-replace"
         | "edit-date"
         | "move"
         | "rm"
@@ -1736,18 +1742,39 @@ fn dispatch(
                 e.entry
                     .edit_at(now_ms()?, |e| e.set_entry_date(&r.date))
                     .safe("E_DOCUMENT")?;
-            } else if r.op == "edit" {
+            } else if r.op == "edit" || r.op == "edit-replace" {
                 if e.entry.is_deleted().safe("E_DOCUMENT")? {
                     return Err("E_DELETED");
                 }
                 // Explicit external-editor plaintext export respects encrypted-only.
                 e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
-                if r.body == e.entry.markdown() {
+                if r.op == "edit-replace" {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Replacement {
+                        find: String,
+                        replace: String,
+                    }
+                    let patch: Replacement = serde_json::from_str(&r.body).safe("E_USAGE")?;
+                    e.entry
+                        .edit_at(now_ms()?, |entry| {
+                            privatale_core::documents::ai_access::replace_unique(
+                                entry,
+                                &patch.find,
+                                &patch.replace,
+                            )
+                        })
+                        .map_err(|error| match error {
+                            privatale_core::documents::Error::InvalidPosition => "E_FIND_MATCH",
+                            _ => "E_DOCUMENT",
+                        })?;
+                } else if r.body == e.entry.markdown() {
                     return Ok(Reply::success("unchanged".into()));
+                } else {
+                    e.entry
+                        .edit_at(now_ms()?, |e| e.update_markdown(&r.body))
+                        .safe("E_DOCUMENT")?;
                 }
-                e.entry
-                    .edit_at(now_ms()?, |e| e.update_markdown(&r.body))
-                    .safe("E_DOCUMENT")?;
             } else {
                 let stamp = now_ms()?;
                 e.entry
