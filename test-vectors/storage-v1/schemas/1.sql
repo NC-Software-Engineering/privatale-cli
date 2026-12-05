@@ -1,0 +1,36 @@
+CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK(id=1),
+owner BLOB NOT NULL CHECK(length(owner)=16), device BLOB NOT NULL CHECK(length(device)=16),
+marker BLOB NOT NULL CHECK(length(marker)=32), peer BLOB NOT NULL CHECK(length(peer)=8),
+pair_id BLOB NOT NULL CHECK(length(pair_id)=16), cursor BLOB NOT NULL CHECK(length(cursor)=8));
+CREATE TABLE documents (id BLOB PRIMARY KEY CHECK(length(id)=16),
+epoch BLOB NOT NULL CHECK(length(epoch)=8), snapshot BLOB NOT NULL,
+revision BLOB NOT NULL CHECK(length(revision)=8)) WITHOUT ROWID;
+CREATE TABLE mailbox.identity (id INTEGER PRIMARY KEY CHECK(id=1),
+owner BLOB NOT NULL CHECK(length(owner)=16), pair_id BLOB NOT NULL CHECK(length(pair_id)=16));
+CREATE TABLE mailbox.outbox (item BLOB PRIMARY KEY CHECK(length(item)=16),
+doc BLOB NOT NULL CHECK(length(doc)=16), device BLOB NOT NULL CHECK(length(device)=16),
+key_version INTEGER NOT NULL CHECK(key_version>0), epoch BLOB NOT NULL CHECK(length(epoch)=8),
+ciphertext BLOB NOT NULL) WITHOUT ROWID;
+PRAGMA main.user_version=1; PRAGMA mailbox.user_version=1;
+CREATE TABLE sync_control(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,ack_seq BLOB NOT NULL,suspect BLOB);
+CREATE TABLE sync_pending(item BLOB PRIMARY KEY,doc BLOB NOT NULL,revision BLOB NOT NULL,epoch BLOB NOT NULL,snapshot BLOB NOT NULL,acked INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE sync_bases(doc BLOB PRIMARY KEY,epoch BLOB NOT NULL,snapshot BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE sync_retired(doc BLOB PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE sync_notices(token INTEGER PRIMARY KEY AUTOINCREMENT,source BLOB NOT NULL,copy BLOB,old_epoch BLOB NOT NULL,new_epoch BLOB NOT NULL,reason INTEGER NOT NULL,edits BLOB NOT NULL);
+CREATE TABLE mailbox.inbox(seq BLOB PRIMARY KEY,item BLOB UNIQUE NOT NULL,doc BLOB NOT NULL,device BLOB NOT NULL,version INTEGER NOT NULL,kind INTEGER NOT NULL,epoch BLOB NOT NULL,covers BLOB,ciphertext BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE mailbox.handled(seq BLOB PRIMARY KEY,digest BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE mailbox.transport(id INTEGER PRIMARY KEY CHECK(id=1),floor BLOB NOT NULL);
+CREATE TABLE mailbox.outbox_kind(item BLOB PRIMARY KEY,kind INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE mailbox.quarantine(token INTEGER PRIMARY KEY,doc BLOB NOT NULL,item BLOB NOT NULL,device BLOB NOT NULL,version INTEGER NOT NULL,kind INTEGER NOT NULL,epoch BLOB NOT NULL,covers BLOB,ciphertext BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS sync_account(id INTEGER PRIMARY KEY CHECK(id=1)); CREATE TABLE IF NOT EXISTS sync_compaction(doc BLOB PRIMARY KEY,changes INTEGER NOT NULL,bytes INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mailbox.outbox_order(n INTEGER PRIMARY KEY AUTOINCREMENT,item BLOB UNIQUE NOT NULL,base BLOB,sent INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sync_forget(doc BLOB PRIMARY KEY,item BLOB,epoch BLOB,revision BLOB,frontiers BLOB,snapshot BLOB) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mailbox.snapshot_inflight(item BLOB PRIMARY KEY,doc BLOB NOT NULL,device BLOB NOT NULL,version INTEGER NOT NULL,epoch BLOB NOT NULL,covers BLOB NOT NULL,ciphertext BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mailbox.outbox_held(item BLOB PRIMARY KEY) WITHOUT ROWID;
+DELETE FROM mailbox.outbox_held WHERE item NOT IN (SELECT item FROM mailbox.outbox);
+DELETE FROM mailbox.outbox_order WHERE item NOT IN (SELECT item FROM mailbox.outbox);
+CREATE TABLE IF NOT EXISTS mailbox.waiting(n INTEGER PRIMARY KEY AUTOINCREMENT,doc BLOB NOT NULL,seq BLOB UNIQUE,reason INTEGER NOT NULL,origin INTEGER NOT NULL DEFAULT 0,item BLOB,device BLOB,version INTEGER,kind INTEGER NOT NULL,epoch BLOB NOT NULL,covers BLOB,ciphertext BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS mailbox.waiting_doc ON waiting(doc,n);
+CREATE TABLE IF NOT EXISTS sync_checkpoint_pending(n INTEGER PRIMARY KEY,notice INTEGER NOT NULL,owned INTEGER NOT NULL);
+CREATE TABLE mailbox.unverified(seq BLOB PRIMARY KEY,item BLOB NOT NULL,doc BLOB NOT NULL,device BLOB NOT NULL,version INTEGER NOT NULL,kind INTEGER NOT NULL,epoch BLOB NOT NULL,covers BLOB,ciphertext BLOB NOT NULL) WITHOUT ROWID;
+UPDATE mailbox.quarantine SET ciphertext=X'';

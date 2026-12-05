@@ -50,6 +50,8 @@ impl RecoveryBase {
 pub struct CopyIdentity {
     pub id: DocumentId,
     pub created_at: u64,
+    /// Local store revision of the source immediately before recovery.
+    pub source_revision: u64,
 }
 
 /// Exact recovered TEXT operation in old-base Unicode-scalar coordinates.
@@ -107,7 +109,90 @@ pub enum EpochRecovery {
     NeedsReview(RecoveryNotice),
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct ExtensionValue {
+    pub(super) text: String,
+    pub(super) typed: bool,
+}
 impl Entry {
+    /// The immediate source and its local store revision at the time of copying.
+    pub fn copy_origin(&self) -> Result<Option<(DocumentId, u64)>, Error> {
+        let header = self.doc.get_map("identity");
+        if header.get("copyOf").is_none() && header.get("copyOfRevision").is_none() {
+            return Ok(None);
+        }
+        let source = attachments::decode_hex(&scalar(&header, "copyOf")?)
+            .map_err(|_| Error::InvalidIdentity)?;
+        let value = scalar(&header, "copyOfRevision")?;
+        let revision: u64 = value.parse().map_err(|_| Error::InvalidIdentity)?;
+        if revision == 0 || revision.to_string() != value || source == self.id || source == [0; 16]
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(Some((source, revision)))
+    }
+
+    pub(super) fn initialize_copy(&self, copy: &mut Self, revision: u64) -> Result<(), Error> {
+        self.carry_extensions(copy)?;
+        copy.edit(|entry, _| {
+            let header = entry.doc.get_map("identity");
+            header
+                .insert("copyOf", hex(&self.id))
+                .map_err(|_| Error::Crdt)?;
+            header
+                .insert("copyOfRevision", revision.to_string())
+                .map_err(|_| Error::Crdt)
+        })
+    }
+
+    // Only the winning opaque value crosses into the new document. Older
+    // register values can contain content which the user already replaced.
+    pub(super) fn extension_values(&self) -> Result<BTreeMap<String, ExtensionValue>, Error> {
+        let registers = self.doc.get_map("registers");
+        let mut winners = BTreeMap::new();
+        for key in registers.keys() {
+            let (field, rank) = split_register(key.as_str())?;
+            if (field.starts_with("meta/") || field.starts_with("app/"))
+                && winners
+                    .get(field)
+                    .is_none_or(|(old, _): &(String, ExtensionValue)| rank > old.as_str())
+            {
+                winners.insert(
+                    field.to_owned(),
+                    (
+                        rank.to_owned(),
+                        ExtensionValue {
+                            text: scalar(&registers, key.as_str())?,
+                            typed: field.starts_with("meta/") && self.is_typed_metadata(&key),
+                        },
+                    ),
+                );
+            }
+        }
+        Ok(winners
+            .into_iter()
+            .map(|(key, (_, value))| (key, value))
+            .collect())
+    }
+
+    fn carry_extensions(&self, target: &mut Self) -> Result<(), Error> {
+        let mut changes = self.extension_values()?;
+        let existing = target.extension_values()?;
+        changes.retain(|key, value| existing.get(key) != Some(value));
+        if changes.is_empty() {
+            return Ok(());
+        }
+        target.edit(|entry, clock| {
+            for (field, value) in changes {
+                if value.typed {
+                    entry.mark_typed_metadata(&field, clock)?;
+                }
+                entry.write_register(&field, clock, &value.text)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn recovery_base(&self) -> RecoveryBase {
         RecoveryBase {
             id: self.id,
@@ -164,6 +249,8 @@ impl Entry {
             || replacement.kind()? != self.kind()?
             || replacement.created_at != self.created_at
             || replacement.created_by != self.created_by
+            || replacement.copy_origin()? != self.copy_origin()?
+            || replacement.import_origin()? != self.import_origin()?
         {
             return Err(Error::InvalidIdentity);
         }
@@ -206,6 +293,8 @@ impl Entry {
         if replacement.kind()? != self.kind()?
             || replacement.created_at != self.created_at
             || replacement.created_by != self.created_by
+            || replacement.copy_origin()? != self.copy_origin()?
+            || replacement.import_origin()? != self.import_origin()?
         {
             return Err(Error::InvalidIdentity);
         }
@@ -320,6 +409,7 @@ impl Entry {
             &replacement.entry_date()?,
             &inserts,
         )?;
+        self.initialize_copy(&mut copy, copy_identity.source_revision)?;
         let old_privacy = self.privacy()?;
         let new_privacy = replacement.privacy()?;
         if old_privacy.hidden_from_ai || new_privacy.hidden_from_ai {
@@ -478,15 +568,18 @@ impl Entry {
             };
             match t.attachment(id)? {
                 None => {
-                    t.add_attachment(&AttachmentSpec {
-                        id,
-                        blob_id: a.blob_id,
-                        mime: a.mime.clone(),
-                        size: a.size,
-                        created_at: a.created_at,
-                        caption: a.caption.clone(),
-                        file_key: a.file_key.clone(),
-                    })?;
+                    t.add_named_attachment(
+                        &AttachmentSpec {
+                            id,
+                            blob_id: a.blob_id,
+                            mime: a.mime.clone(),
+                            size: a.size,
+                            created_at: a.created_at,
+                            caption: a.caption.clone(),
+                            file_key: a.file_key.clone(),
+                        },
+                        a.file_name.as_deref(),
+                    )?;
                     if a.deleted {
                         t.remove_attachment(id, removed_at()?)?;
                     }
@@ -520,6 +613,7 @@ impl Entry {
             }
             _ => {}
         }
+        self.carry_extensions(&mut t)?;
         if let Some(stamp) = self.modified_at()? {
             t.doc
                 .get_map("modifiedHlc")

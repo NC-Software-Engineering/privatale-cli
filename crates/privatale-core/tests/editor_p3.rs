@@ -59,6 +59,7 @@ fn external_view_diff_does_not_reinsert_unchanged_forgotten_text() {
             Some(&base),
             CopyIdentity {
                 id: [4; 16],
+                source_revision: 7,
                 created_at: 2,
             },
         )

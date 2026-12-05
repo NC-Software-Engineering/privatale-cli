@@ -19,13 +19,21 @@ use super::*;
 use crate::documents::RecoveryReason;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+mod backlinks;
 mod backup;
+pub use backlinks::{Backlink, backlinks_across};
 mod dates;
+mod doctor;
 pub use backup::{BackupBlobFile, SqlBackupSource};
-pub use dates::JournalDateKey;
 pub(super) use dates::project_date;
+pub use dates::{JournalDateKey, OriginMatches};
+pub use doctor::DeepReport;
 mod entry;
+mod grants;
 mod history;
+pub use grants::{AccessAudit, AccessGrant, AccessProposal, AccessTool};
+mod projection;
+use projection::{Projection, SEARCH};
 mod keys;
 mod release;
 mod review;
@@ -338,6 +346,8 @@ enum ReadPosition {
 }
 
 pub struct SyncStore {
+    rebuild_search: std::cell::Cell<bool>,
+    verified_search: std::cell::Cell<bool>,
     stream: [u8; 16],
     store: Store,
     /// AMK versions other than the caller's current one (CONF-13).
@@ -522,6 +532,36 @@ impl SyncStore {
         )
         .map_err(|_| Error::Database)?;
         super::set_key(&db, key)?;
+        Self::local_view(db, owner, device, marker, budget, stream)
+    }
+
+    /// Open an existing authenticated pair for an explicitly requested index rebuild.
+    /// No module migrations, sync initialization or pending work are run on open.
+    pub fn open_for_index(
+        dir: &Path,
+        key: &[u8; 32],
+        owner: [u8; 16],
+        device: [u8; 16],
+        marker: [u8; 32],
+        budget: Budget,
+        stream: [u8; 16],
+    ) -> Result<Self, Error> {
+        let db = super::keyed(dir, key)?;
+        let view = Self::local_view(db, owner, device, marker, budget, stream)?;
+        super::attach(&view.store.db, dir)?;
+        super::check_mailbox(&view.store.db, "mailbox", owner)?;
+        fence(&view.store.db, owner, view.store.replica)?;
+        Ok(view)
+    }
+
+    fn local_view(
+        db: Connection,
+        owner: [u8; 16],
+        device: [u8; 16],
+        marker: [u8; 32],
+        budget: Budget,
+        stream: [u8; 16],
+    ) -> Result<Self, Error> {
         let identity = super::identity(&db)?;
         if identity.owner != owner || identity.device != device || identity.marker != marker {
             return Err(Error::RestoreRequired);
@@ -554,6 +594,8 @@ impl SyncStore {
             stream,
             store,
             keys: BTreeMap::new(),
+            rebuild_search: Default::default(),
+            verified_search: Default::default(),
         })
     }
     pub fn new(store: Store) -> Result<Self, Error> {
@@ -573,6 +615,7 @@ impl SyncStore {
         migration::journal_layout(
             &mut self.store.db,
             db_key,
+            true,
             |db| {
                 let mut last = 0i64;
                 loop {
@@ -650,6 +693,7 @@ impl SyncStore {
         migration::journal_layout(
             &mut self.store.db,
             db_key,
+            false,
             |_| Ok(()),
             |db| dates::build(db, replica, budget),
             |db| dates::build_parents(db, replica, budget),
@@ -852,6 +896,8 @@ impl SyncStore {
             store,
             stream,
             keys: BTreeMap::new(),
+            rebuild_search: Default::default(),
+            verified_search: Default::default(),
         })
     }
     /// [`Checkpoint::open`] with every AMK version this store holds: a

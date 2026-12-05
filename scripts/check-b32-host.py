@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import secrets
 import shutil
 import signal
@@ -68,12 +69,16 @@ def tls_files(root):
         subprocess.run(["openssl", *args], cwd=root, check=True, timeout=15,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    # All subjects are supplied by the fixture. Minimal container images may
+    # ship the openssl executable without its distribution's req defaults.
+    (root / "req.cnf").write_text("[req]\ndistinguished_name=dn\n[dn]\n")
     for name in ("ca", "other"):
-        openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        openssl("req", "-config", "req.cnf", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
                 "-nodes", "-days", "1", "-subj", f"/CN=B32 fixture {name}",
                 "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
                 "-keyout", f"{name}.key", "-out", f"{name}.pem")
-    openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+    openssl("req", "-config", "req.cnf", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
             "-subj", "/CN=127.0.0.1", "-keyout", "leaf.key", "-out", "leaf.csr")
     (root / "leaf.ext").write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
     openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
@@ -124,6 +129,9 @@ class Handler(BaseHTTPRequestHandler):
             host.bridge.stdin.flush()
             status, payload = json.loads(host.bridge.stdout.readline())
             response = bytes(payload)
+            if path == "/keys/v1/envelopes" and self.command == "PUT" and hasattr(host,"rotation_recipients"):
+                host.rotation_recipients.extend(e["recipientId"] for e in json.loads(body)["envelopes"]
+                                                if e["keyVersion"] == 2 and e["recipientType"] == "device")
             if self.command == "POST" and path == FORMAT_PATH and status == 200:
                 host.published_format = json.loads(body)["record"]["ciphertext"]
             if (host.crash_before_pull_reply is not None and token == host.b_token
@@ -143,7 +151,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and path == "/sync/v1/snapshot" and status == 200 and host.watch_initial:
                 reply = json.loads(response)
                 host.initial_replies.append((reply["itemId"], reply["seq"], reply["status"]))
-                if len(host.initial_replies) == 1:
+                if host.lose_initial_reply:
+                    host.lose_initial_reply = False
                     status, response = 503, b'{"error":"contention"}'
             if host.lose_confirm and self.command == "PUT" and path == "/keys/v1/envelopes" and status == 204:
                 host.lose_confirm = False
@@ -160,6 +169,13 @@ class Handler(BaseHTTPRequestHandler):
                 page = json.loads(response)
                 ids = [item["docId"].replace("-", "") for item in page["snapshots"]]
                 host.checkpoints.append((path, page["covers"], ids))
+        if host.watch_initial:
+            # Exclude tokens, query strings, identifiers and request/response bodies.
+            operation = path.rsplit("/", 1)[-1]
+            if operation not in {"snapshot", "pull", "push", "ack", "streams", "devices",
+                                 "account-format", "envelopes", "commit", "checkpoint"}:
+                operation = "other"
+            print(f"B32 initial sync: {self.command} {operation} {status}", flush=True)
         self.send_response(status)
         self.send_header("Content-Length", str(len(response)))
         self.end_headers()
@@ -168,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = exchange
 
 
-class FinanceHandler(Handler):
+class PersistentHandler(Handler):
     protocol_version = "HTTP/1.1"
 
 
@@ -185,11 +201,184 @@ def pending_state(root, profile):
                 db.execute("SELECT floor FROM transport WHERE id=1").fetchone())
 
 
+def mcp_scenario(stack, root, base, env, pv, stage):
+    def cli(*args, **kwargs):
+        return pv("a", *args, **kwargs)
+
+    def serve(grant):
+        child = subprocess.Popen([*base, "mcp", "serve", "--grant", grant], cwd=root,
+                                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, bufsize=1)
+        stack.callback(stop, child)
+        seq = 0
+
+        def rpc(method, params=None, error=None):
+            nonlocal seq
+            seq += 1
+            child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": seq, "method": method,
+                                          "params": params or {}}) + "\n")
+            child.stdin.flush()
+            require(select.select([child.stdout], [], [], 10)[0])
+            reply = json.loads(child.stdout.readline())
+            require(reply["id"] == seq and reply["jsonrpc"] == "2.0")
+            if error is not None:
+                if "result" in reply:
+                    require(reply["result"].get("isError") is True
+                            and reply["result"]["content"][0]["text"] == error)
+                else:
+                    require(reply["error"]["message"] == error)
+                return None
+            return reply["result"]
+
+        rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                           "clientInfo": {"name": "synthetic", "version": "1"}})
+        def call(name, args, error=None):
+            reply = rpc("tools/call", {"name": name, "arguments": args}, error)
+            return reply["content"][0]["text"] if reply else None
+        return child, rpc, call
+
+    tag = json.loads(cli("tags", "create", "--json", stdin=b"synthetic"))["id"]
+    marker = secrets.token_hex(18)
+    body = ("# Grant example\n\nBlue kite " + marker).encode()
+    doc = cli("add", "--tag", "synthetic", "--date", "2026-01-03", stdin=body).decode().strip()
+    outside = cli("add", "--date", "2026-01-03", stdin=b"Blue kite").decode().strip()
+    cli("add", "--tag", "synthetic", "--date", "2026-02-01", stdin=b"Blue kite")
+    trashed = cli("add", "--tag", "synthetic", "--date", "2026-01-03", stdin=b"Blue kite").decode().strip()
+    cli("rm", trashed)
+    required = ["--module", "journal", "--tag", tag, "--since", "2026-01-01",
+                "--until", "2026-01-31", "--expires", "1h"]
+    for key in ["--module", "--expires", "--tools"]:
+        options = [*required, "--tools", "read"]
+        i = options.index(key)
+        del options[i:i + 2]
+        cli("mcp", "grant", *options, "--yes", error=b"E_USAGE")
+    grant = cli("mcp", "grant", *required, "--tools", "find,read,propose_entry,propose_edit", "--yes").decode().strip()
+    child, rpc, call = serve(grant)
+    tools = rpc("tools/list")["tools"]
+    require({t["name"] for t in tools} == {"find", "read", "propose_entry", "propose_edit"})
+    # Production agents and clients set PR_SET_DUMPABLE=0. On a regular host,
+    # reading another process's descriptor symlinks requires a privileged
+    # observer even when both processes belong to this test user.
+    if os.geteuid() == 0 or os.environ.get("PRIVATALE_TEST_MCP_PROC") == "1":
+        stage("MCP process descriptors, network sockets and foreign UID")
+        prefix = [] if os.geteuid() == 0 else ["sudo", "-n", "--"]
+        def observe(*args):
+            return subprocess.check_output([*prefix, *args], text=True, timeout=5)
+        proc = Path("/proc") / str(child.pid)
+        fds = observe("ls", "-1", str(proc / "fd")).split()
+        targets = {observe("readlink", str(proc / "fd" / fd)).strip() for fd in fds}
+        network = set()
+        for table in ("tcp", "tcp6", "udp", "udp6"):
+            for row in observe("cat", str(proc / "net" / table)).splitlines()[1:]:
+                network.add("socket:[" + row.split()[9] + "]")
+        require(not targets & network and not any("state.db" in f or "mailbox.db" in f for f in targets))
+        require(all(not f.startswith("socket:[") for f in targets))
+        probe = ("import errno,socket,sys\ns=socket.socket(socket.AF_UNIX)\n"
+                 "try: s.connect(sys.argv[1])\n"
+                 "except OSError as e: sys.exit(0 if e.errno==errno.EACCES else 1)\n"
+                 "sys.exit(1)")
+        socket_path = Path(base[base.index("--runtime-dir") + 1]) / "a.sock"
+        require(socket_path.is_socket())
+        if os.geteuid() == 0:
+            status = subprocess.run(["/usr/bin/python3", "-I", "-c", probe, str(socket_path)],
+                                    user=65534, group=65534, extra_groups=[], timeout=5)
+        else:
+            status = subprocess.run(["sudo", "-n", "-u", "nobody", "--", "/usr/bin/python3",
+                                     "-I", "-c", probe, str(socket_path)], timeout=5)
+        require(status.returncode == 0)
+        print("PASS: MCP descriptor and foreign-UID inspection")
+    else:
+        print("SKIP: privileged /proc descriptor and foreign-UID inspection")
+    reason = {"reason": "synthetic check"}
+    found = json.loads(call("find", {**reason, "query": '"Blue kite" tag:synthetic'}))
+    require(len(found) == 1 and found[0]["date"] == "2026-01-03"
+            and found[0]["tags"] == ["synthetic"] and doc not in json.dumps(found))
+    n = found[0]["number"]
+    require(call("read", {**reason, "target": n}) == body.decode())
+    require(call("read", {**reason, "target": "journal/" + doc, "mode": "outline"}).startswith("# Grant example"))
+    call("read", {"target": n}, "E_REASON")
+    call("read", {**reason, "target": "journal/" + outside}, "E_GRANT")
+    _, _, second = serve(grant)
+    second("read", {**reason, "target": n}, "E_GRANT")
+    require(cli("show", doc, "--grant", grant, stdin=b"cli reason") == body)
+    cli("show", outside, "--grant", grant, stdin=b"cli reason", error=b"E_GRANT")
+    cli("show", doc, "--grant", grant, error=b"E_REASON")
+    require(len(json.loads(cli("list", "--grant", grant, stdin=b"list reason"))) == 1)
+    rd, wr = os.pipe()
+    try:
+        os.write(wr, b"separate reason"); os.close(wr); wr = -1
+        rows = json.loads(cli("search", "--grant", grant, "--reason-fd", str(rd),
+                              stdin=b'"Blue kite"', pass_fds=(rd,)))
+        require(len(rows) == 1)
+    finally:
+        os.close(rd)
+        if wr >= 0:
+            os.close(wr)
+
+    # Keep a real scoped reader waiting on stdin while inspecting its public
+    # arguments. Write the reason only after the process has started.
+    private_reason = secrets.token_hex(18)
+    waiting = subprocess.Popen([*base, "show", doc, "--grant", grant], cwd=root,
+                               env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+    stack.callback(stop, waiting)
+    cmdline = Path(f"/proc/{waiting.pid}/cmdline").read_bytes()
+    require(grant.encode() in cmdline and private_reason.encode() not in cmdline)
+    shown, _ = waiting.communicate(private_reason.encode(), timeout=10)
+    require(waiting.returncode == 0 and shown == body)
+
+    stage("atomic proposal acceptance, stale revision, denied and audited tools")
+    readonly = cli("mcp", "grant", "--module", "journal", "--tools", "read", "--expires", "1d", "--yes").decode().strip()
+    _, ro, no_write = serve(readonly)
+    require([t["name"] for t in ro("tools/list")["tools"]] == ["read"])
+    no_write("propose_edit", {**reason, "target": "journal/" + doc, "find": "kite", "replace": "sail"}, "E_GRANT")
+    call("propose_edit", {**reason, "target": n, "find": "absent", "replace": "sail"}, "E_FIND_MATCH")
+    patch = {**reason, "target": n, "find": "kite", "replace": "sail"}
+    proposal = json.loads(call("propose_edit", patch))["proposal"]
+    stale = json.loads(call("propose_edit", patch))["proposal"]
+    require(cli("show", doc) == body)
+    cli("mcp", "accept", str(proposal), "--yes")
+    require(cli("show", doc) == body.replace(b"kite", b"sail"))
+    cli("mcp", "accept", str(stale), "--yes", error=b"E_STALE_REVISION")
+    cli("mcp", "reject", str(stale))
+    new = json.loads(call("propose_entry", {**reason, "markdown": "New page", "date": "2026-01-04"}))["proposal"]
+    require(json.loads(call("find", {**reason, "query": "New"})) == [])
+    cli("mcp", "accept", str(new), "--yes")
+    require(len(json.loads(call("find", {**reason, "query": "New"}))) == 1)
+    cli("mcp", "revoke", readonly)
+    no_write("read", {**reason, "target": "journal/" + doc}, "E_GRANT")
+    log = cli("mcp", "log", "--grant", grant)
+    require(marker.encode() not in log and b"E_REASON" in log and b"E_GRANT" in log)
+    state = root / "a/data/a/store/state.db"
+    require(marker.encode() not in state.read_bytes())
+    revision = json.loads(cli("show", doc, "--json", "--fields", "revision"))["revision"]
+    replacement = ("edit", doc, "--find", "--replace", "--if-revision", str(revision))
+    cli(*replacement, stdin=json.dumps({"find": "absent", "replace": "x"}).encode(), error=b"E_FIND_MATCH")
+    cli(*replacement, stdin=json.dumps({"find": "sail", "replace": "glider"}).encode())
+    require(cli("show", doc) == body.replace(b"kite", b"glider"))
+    cli(*replacement, stdin=b'{"find":"glider","replace":"kite"}', error=b"E_STALE_REVISION")
+    expiring = cli("mcp", "grant", "--module", "journal", "--tools", "read",
+                   "--expires", "1s", "--yes").decode().strip()
+    deadline = time.monotonic() + 1.1
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+    cli("show", doc, "--grant", expiring, stdin=b"time check", error=b"E_GRANT")
+    stage("locking invalidates stdio session")
+    cli("lock")
+    call("read", {**reason, "target": n}, "E_LOCKED")
+    require(child.wait(timeout=5) == 0)
+
+
 def scenario(root, stack, cli, bridge_path, stage, legacy=None):
+    mcp = legacy == "--mcp"
+    journal_export = legacy == "--journal-export"
     markdown_links = legacy == "--markdown-links"
     tree = legacy == "--tree"
     tree_link = legacy == "--tree-link"
     tags = legacy == "--tags"
+    sensitive = legacy == "--sensitive-fields"
+    legacy_recovery = legacy == "--legacy-recovery"
+    self_revoke = legacy == "--self-revoke" or legacy_recovery
     format_gate = legacy == "--format-gate"
     backup = legacy == "--backup"
     selection = legacy == "--selection"
@@ -210,7 +399,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     link_modules = legacy == "--link-modules"
     link = legacy == "--link" or link_modules or tree_link
     replay = legacy == "--confirm-retry"
-    if markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
+    if mcp or sensitive or self_revoke or journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
@@ -232,7 +421,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
     stack.callback(stop, bridge)
-    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts or integration or memlock or timer or throttle else Handler))
+    host = stack.enter_context(Host(("127.0.0.1", 0), PersistentHandler if finance or contacts or integration or memlock or timer or throttle or link_modules else Handler))
     host.bridge, host.b_token, host.b_pulls, host.failed = bridge, tokens["b"], [], False
     host.expired, host.checkpoints = [], []
     host.paths = []
@@ -244,6 +433,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     host.crash_after_push = None
     host.watch_initial = False
     host.initial_replies = []
+    host.lose_initial_reply = False
     host.lose_confirm = replay
     host.fail_blob_read = False
     host.fail_stream_list = False
@@ -279,6 +469,16 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     def pv(profile, *args, stdin=b"", error=None, expect_upgrade_warning=None, pass_fds=()):
         result = run([*commands[profile], *args], input=stdin, pass_fds=pass_fds, timeout=600 if bench else 60)
+        succeeded = result.returncode == 0
+        if (error is None and not succeeded) or (error is not None and
+                (succeeded or error not in result.stderr.splitlines())):
+            # The caller line identifies even commands nested in fixture helpers.
+            # Only fixed error codes may leave the synthetic profile.
+            codes = re.findall(rb"^E_[A-Z0-9_]+$", result.stderr, re.M)
+            caller = sys._getframe(1).f_lineno
+            print(f"CLI failure at line {caller}: exit={result.returncode} " +
+                  "expected=" + (error.decode() if error else "success") +
+                  " codes=" + ",".join(code.decode() for code in codes), file=sys.stderr)
         if expect_upgrade_warning is not None:
             label = args[args.index("--module") + 1] if "--module" in args else "test-record"
             warning = f"update all devices that use {label}.".encode()
@@ -290,7 +490,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                       ",".join(code.decode() for code in codes))
             if backup and result.returncode:
                 codes = re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)
-                stage(f"backup {profile} " + ",".join(code.decode() for code in codes))
+                stage(f"backup {profile} at scenario line {sys._getframe(1).f_lineno} " + ",".join(code.decode() for code in codes))
             if finance and result.returncode:
                 codes = re.findall(rb"^E_[A-Z_]+$", result.stderr, re.M)
                 operation = next((arg for arg in args if arg in ("sync","get","add","balance","enable","disable","modules-release","show","account","transfer","resolve","correct")), "cli")
@@ -334,6 +534,44 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             return os.read(rd,256)
         finally:
             os.close(rd); os.close(wr)
+    if mcp:
+        recovery = offline("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "profile", "confirm", "--code-stdin", stdin=recovery)
+        stage("journal grant scope and synthetic stdio client")
+        mcp_scenario(stack, root, commands["a"], env, pv, stage)
+        return
+    if sensitive:
+        recovery = offline("a")
+        pv("a", "unlock", "--password-stdin", stdin=password)
+        pv("a", "profile", "confirm", "--code-stdin", stdin=recovery)
+        for label in ("contacts", "finance"):
+            pv("a", label, "enable")
+        names = {label: secrets.token_hex(16) for label in ("contacts", "finance")}
+        person = json.loads(pv("a", "--json", "contacts", "create", stdin=names["contacts"].encode()))["id"]
+        account_id = json.loads(pv("a", "--json", "finance", "account", names["finance"],
+                                   "--currency", "EUR", "--scale", "2"))["id"]
+        for label, record in (("contacts", person), ("finance", account_id)):
+            canary = names[label].encode()
+            grant = pv("a", "mcp", "grant", "--module", label, "--tools", "read,find",
+                       "--expires", "1h", "--yes").decode().strip()
+            flags = {"stdin": b"synthetic projection check"}
+            if label == "finance":
+                pv("a", "show", f"{label}/{record}", "--grant", grant, error=b"E_GRANT", **flags)
+            else:
+                require(canary not in pv("a", "show", f"{label}/{record}", "--grant", grant, **flags))
+            for command in (("show", record), ("list",)):
+                require(canary not in pv("a", "--json", label, *command))
+                require(canary in pv("a", "--json", label, "--show-sensitive", *command))
+        for reveal in (False, True):
+            dest = root / ("revealed.json" if reveal else "redacted.json")
+            flags = ["--include-sensitive"] if reveal else []
+            pv("a", "export", "--json", "--yes", "--single-file", dest, *flags)
+            raw = dest.read_bytes()
+            require(all((name.encode() in raw) == reveal for name in names.values()))
+            omitted = json.loads(raw)["manifest"]["omittedSensitive"]
+            require(omitted == 0 if reveal else omitted >= 2)
+        return
     if doctor:
         stage("offline doctor with absent, locked and open profile")
         unused = root / "unused"
@@ -588,6 +826,21 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             posting = json.loads(pv("a", "--json", "finance", "income", account_id, "1.25"))["id"]
             person = json.loads(pv("a", "--json", "contacts", "create", stdin=b"Offline Example"))["id"]
         doc = pv("a","add","--date","2026-11-25",*(["--tag","Работа"] if link_modules else []),stdin=b"offline text").decode().strip()
+        grant = pv("a", "mcp", "grant", "--module", "journal", "--tools", "read,propose_entry",
+                   "--expires", "1h", "--yes").decode().strip()
+        require(pv("a", "show", doc, "--grant", grant, stdin=b"offline access") == b"offline text")
+        require(b"offline access" in pv("a", "mcp", "log", "--grant", grant))
+        setup = {"protocolVersion": "2025-03-26", "capabilities": {},
+                 "clientInfo": {"name": "link-test", "version": "1"}}
+        proposal = {"name": "propose_entry", "arguments": {
+            "reason": "before link", "markdown": "pending offline proposal"}}
+        requests = [("initialize", setup), ("tools/call", proposal)]
+        messages = b"".join(json.dumps({"jsonrpc": "2.0", "id": n, "method": method,
+                                        "params": params}).encode() + b"\n"
+                            for n, (method, params) in enumerate(requests, 1))
+        replies = pv("a", "mcp", "serve", "--grant", grant, stdin=messages).splitlines()
+        require(len(replies) == 2 and not json.loads(replies[1])["result"].get("isError"))
+        require(len(json.loads(pv("a", "mcp", "proposals"))) == 1)
         # A valid synthetic grayscale PNG large enough to exercise the file path.
         def chunk(kind, body):
             return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
@@ -651,6 +904,15 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         pv("a","unlock","--password-stdin",stdin=password)
         pv("a", "profile", "verify-recovery", "--code-stdin", stdin=offline_codes["a"], error=b"E_RECOVERY_CODE")
         pv("a", "profile", "verify-recovery", "--code-stdin", stdin=code)
+        require(json.loads(pv("a", "mcp", "proposals")) == [])
+        require(json.loads(pv("a", "mcp", "grants")) == [])
+        require(json.loads(pv("a", "mcp", "log", "--grant", grant)) == [])
+        pv("a", "show", doc, "--grant", grant, stdin=b"after link", error=b"E_GRANT")
+        linked_backup = root / "linked.ptb"
+        pv("a", "backup", "create", "--out", linked_backup)
+        pv("a", "backup", "verify", linked_backup, "--code-stdin", stdin=code)
+        pv("a", "backup", "verify", linked_backup, "--code-stdin",
+           stdin=offline_codes["a"], error=b"E_BACKUP_AUTH")
         require(not json.loads(pv("a", "--json", "status"))["recoveryMissing"])
         require(json.loads(pv("a","list"))[0] == before)
         pv("a","attachment","get",doc,aid,"--out",root/"after.png")
@@ -661,7 +923,11 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         stage("select journal and send one initial snapshot")
         pv("a","journal-enable")
         host.watch_initial = True
+        host.lose_initial_reply = True
         pv("a", "sync", error=b"E_SYNC_UNAVAILABLE")
+        require(not host.lose_initial_reply and len(host.initial_replies) == 1
+                and host.initial_replies[0][2] == "stored")
+        stage("replay the stored journal snapshot after agent restart")
         stop(agents["a"])
         agents["a"] = start_agent("a")
         pv("a", "unlock", "--password-stdin", stdin=password)
@@ -735,6 +1001,14 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         agents["a"] = start_agent("a")
         pv("a", "unlock", "--password-stdin", stdin=password)
     pv("a", "account", "confirm", "--code-stdin", stdin=code)
+    if self_revoke:
+        stage("last device revokes its bound session through the client API")
+        helper = Path(bridge_path).with_name("b32-format-record")
+        profile = root / "a/data/a/profile.json"
+        result = run([helper, profile, "self-revoke", f"https://127.0.0.1:{host.server_port}",
+                      root / "ca.pem", root / "a.token"], input=password)
+        require(result.returncode == 0)
+        pv("a","sync",error=b"E_SYNC_DEVICE")
     stage("CA validation with unrelated root")
     pv("b", *account("b", "join", "other.pem"), "--code-stdin",
        stdin=password + code, error=b"E_SYNC_TLS")
@@ -752,6 +1026,70 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     def journal(p, ids):
         require(sorted(row["id"] for row in json.loads(pv(p, "list"))) == sorted(ids))
+
+    if self_revoke:
+        stage("joining device rotates once before its first upload")
+        def rotation():
+            rows = json.loads(pv("b","devices"))
+            revoked, = [r for r in rows if r["status"] == "revoked"]
+            return revoked["rotation"]
+        require(rotation() == "pending")
+        record_id("b","add","--date","2026-12-03",stdin=b"first joined-device entry")
+        if legacy_recovery:
+            offset = len(host.paths)
+            pv("b", "sync", error=b"E_RECOVERY_KEY")
+            require("/sync/v1/push" not in host.paths[offset:])
+            pv("b", "profile", "add-recovery", "--code-stdin", stdin=code)
+        host.rotation_recipients = []
+        offset = len(host.paths)
+        pv("b","sync")
+        calls = list(zip(host.methods[offset:], host.paths[offset:]))
+        require(calls.index(("PUT","/keys/v1/envelopes")) < calls.index(("POST","/sync/v1/push")))
+        b_config = json.loads((root / "b/data/b/profile.json").read_bytes())
+        require(host.rotation_recipients == [str(uuid.UUID(bytes=bytes(b_config["device"])))])
+        require(rotation() == "completed")
+        offset = len(host.paths)
+        pv("b","sync")
+        require(("PUT","/keys/v1/envelopes") not in zip(host.methods[offset:],host.paths[offset:]))
+        require(not host.failed)
+        return
+    if journal_export:
+        stage("journal export on a second device with uncached attachment")
+        marker = secrets.token_hex(24).encode()
+        target = record_id("a", "add", "--undated", stdin=marker)
+        source = record_id("a", "add", "--undated",
+                           stdin=f"[Target](privatale:journal/{target})".encode())
+        original = root / "example.txt"
+        payload = secrets.token_bytes(80)
+        original.write_bytes(payload)
+        aid = record_id("a", "attachment", "add", target, original)
+        original.unlink()
+        pv("a", "sync")
+        pv("b", "sync")
+        stage("journal backlink over agent IPC")
+        row = json.loads(pv("b", "--json", "--fields", "backlinks", "show", target))
+        require(row == {"backlinks": [{"id": f"journal/{source}", "state": "active"}]})
+        local = json.loads(pv("b", "doctor", "--deep"))["modules"]["journal"]
+        require(local["status"] == "ok" and local["checks"]["blobsNotCached"] >= 1)
+        stage("journal export fetches the authenticated blob")
+        offset = len(host.paths)
+        destination = root / "export"
+        pv("b", "export", "--json", destination, "--yes", "--attachments")
+        requests = zip(host.methods[offset:], host.paths[offset:], strict=True)
+        require(any(method == "GET" and path.startswith("/blobs/v1/") and "/chunks/" in path
+                    for method, path in requests))
+        record = json.loads((destination / f"{target}.json").read_bytes())
+        require(record["attachments"] == [{"id": aid, "fileName": original.name}])
+        require((destination / f"{target}-{aid}.bin").read_bytes() == payload)
+        stage("journal export private modes and plaintext confined to destination")
+        require(destination.stat().st_mode & 0o777 == 0o700)
+        require(all(p.stat().st_mode & 0o777 == 0o600 for p in destination.iterdir()))
+        for path in root.rglob("*"):
+            if destination not in path.parents and path.is_file() and not path.is_symlink():
+                data = path.read_bytes()
+                require(marker not in data and payload not in data)
+        require(not host.failed)
+        return
 
     if tree:
         host.v2 = True
@@ -1092,6 +1430,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         network = len(host.paths)
         originals = {}
         for device in ("a", "b"):
+            require((root / device / "data" / device / "recovery.pte").is_file())
             # Same account and recovery code, independent local vault receipts.
             require(json.loads(pv(device, "--json", "status"))["lastBackupAt"] is None)
             doc = record_id(device, "add", "--date", "2026-11-30", stdin=b"synthetic account entry")
@@ -1593,6 +1932,24 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         require(not host.failed)
         return
 
+    def module_export(label, name, attachments=False):
+        oracle = Path(__file__).resolve().parents[1] / "tests/oracles/export_json_v1_oracle.py"
+        folder = root / (name+"-directory")
+        single = root / (name+"-bundle")
+        options = ["--json", "export", "--yes", "--module", label]
+        if attachments:
+            options.append("--attachments")
+        pv("a", *options, folder)
+        pv("a", *options, "--include-sensitive", "--single-file", single)
+        require(run([sys.executable, "-I", oracle, folder, single]).returncode == 0)
+        data = json.loads(single.read_bytes())
+        require(data["manifest"] == json.loads((folder/"manifest.json").read_bytes()))
+        for row in data.get("entriesByModule", {}).get(label, []):
+            require(row == json.loads((folder/label/(row["id"]+".json")).read_bytes()))
+        for name, blob in data["files"].items():
+            require((folder/name).read_bytes() == bytes.fromhex(blob))
+        return data
+
     if contacts:
         host.v2 = True
 
@@ -1652,6 +2009,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         for device in ("a", "b", "a"):
             pv(device, "sync")
         merged = contact("a", "show", person)
+        require(contact("a","show",person,"--show-sensitive") == merged)
+        listed = contact("a","list","--show-sensitive")["items"]
+        require(listed == contact("a","list")["items"])
         require(merged == contact("b", "show", person) and not merged["needsReview"])
         require(list(merged["fields"]["email"].values()) == [email]
                 and list(merged["fields"]["phone"].values()) == [phone])
@@ -1680,6 +2040,9 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             require([(r["id"],r["needsReview"]) for r in contact(device,"list")["items"]] == [(person,True)])
             require(len(host.paths) == before)
         stage("explicit choice with stale review rejected")
+        export = module_export("contacts", "concurrent-contacts")
+        records = {r["id"]: r for r in export["entriesByModule"]["contacts"]}
+        require(records[person]["fields"] == conflict["fields"] and records[person]["needsReview"])
         choices = conflict["fields"]["email"]
         selected = next(key for key,value in choices.items() if value == emails["b"])
         contact("a","set",person,"email",value="stale@example.invalid",error=b"E_CONFLICT")
@@ -1783,6 +2146,14 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             require(row["needsReview"] and row["agreedVersion"]==transfer
                     and {h["value"] for h in row["heads"]}=={"12.00","15.00"})
             balances(device,"10.00")
+        require(fin("a","show",transfer,"--show-sensitive") == fin("a","show",transfer))
+        require(fin("a","balance",left,"--show-sensitive") == fin("a","balance",left))
+        listed = fin("a","list","--show-sensitive")["items"]
+        require(listed == fin("a","list")["items"])
+        export = module_export("finance", "concurrent-finance")
+        records = {r["id"]: r for r in export["entriesByModule"]["finance"]}
+        require(records[transfer]["heads"] == sorted(tips) and records[transfer]["agreedVersion"] == transfer)
+        require({records[transfer]["versions"][tip]["value"] for tip in tips} == {"12.00", "15.00"})
         fin("a","resolve",transfer,"--choose",tips[0],"--heads",tips[0],error=b"E_CONFLICT")
         fin("a","resolve",transfer,"--choose",tips[0],"--heads",",".join(tips))
         for device in tokens:
@@ -1798,7 +2169,11 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         def attach(device, *args):
             return pv(device,"attachment","--module","finance",*args)
         aid = attach("a","add",expense,receipt).decode().strip()
+        data = module_export("finance", "expense-receipt", attachments=True)
+        require(data["files"]["finance/"+expense+"-"+aid+".bin"] == receipt.read_bytes().hex())
         fin("a","disable")
+        disabled = module_export("finance", "disabled-finance")
+        require(disabled["manifest"]["disabledModules"] == ["finance"] and not disabled.get("entriesByModule"))
         require(json.loads(pv("a","modules-release","finance"))["finance"]["reason"]=="unsent_changes")
         preview=json.loads(pv("a","modules-release","--sizes"))
         require(set(preview)=={"finance"} and preview["finance"]["localBytes"]>receipt.stat().st_size)
@@ -2028,6 +2403,12 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         journal(p, [first, second])
     require(pv("a", "show", second) == pv("b", "show", second) and not host.failed)
 
+    def require_no_module_exchange(offset):
+        # The selected journal discovers the inherited tags catalog at account scope.
+        requests = zip(host.methods[offset:], host.paths[offset:], strict=True)
+        require(all((method, path) == ("GET", "/sync/v2/streams")
+                    for method, path in requests if "/v2/" in path))
+
     stage("disabled module survives agent restart with an unsent edit")
     def saved(p):
         return json.loads(pv(p, "test-record-show", original))
@@ -2045,8 +2426,8 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     third = record_id("a", "add", "--date", "2026-11-28", stdin=b"Journal while disabled")
     require(json.loads(pv("a", "sync"))["pushed"] == 1)
     require(json.loads(pv("a", "sync"))["pushed"] == 0)
-    paths = host.paths[offset:]
-    require("/sync/v1/push" in paths and not any("/v2/" in path for path in paths))
+    require("/sync/v1/push" in host.paths[offset:])
+    require_no_module_exchange(offset)
     require(pending_state(root, "a") == pending)
     result = json.loads(pv("b", "sync"))
     require(result["main"]["applied"] == 1 and result["modules"]["test-record"]["received"] == 0)
@@ -2112,7 +2493,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     require(pending_state(root, "a") == pending and saved("a")["body"] == "local merged " + baseline)
     offset = len(host.paths)
     pv("a", "sync")
-    require(not any("/v2/" in path for path in host.paths[offset:]))
+    require_no_module_exchange(offset)
     host.expired.clear()
     host.checkpoints.clear()
     pv("a", "test-record-enable")
@@ -2167,7 +2548,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     pv("a", "test-record-add", "2026-11-25", error=b"E_MODULE_RELEASED")
     offset = len(host.paths)
     pv("a", "sync")
-    require(not any("/v2/" in path for path in host.paths[offset:]))
+    require_no_module_exchange(offset)
     require(pv("a", "show", third) == pv("b", "show", third))
     require(saved("b")["body"] == "after cancellation")
 
@@ -2289,7 +2670,7 @@ def main():
             trace = trace.tb_next
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
-    if sys.argv[3:] in (["--tree"], ["--tree-link"], ["--markdown-links"]):
+    if sys.argv[3:] in (["--mcp"], ["--self-revoke"], ["--sensitive-fields"], ["--legacy-recovery"], ["--journal-export"], ["--tree"], ["--tree-link"], ["--markdown-links"]):
         print("PASS: " + sys.argv[3])
         return 0
     if sys.argv[3:] == ["--tags"]:

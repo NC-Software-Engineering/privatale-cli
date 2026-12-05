@@ -47,6 +47,21 @@ pub(crate) struct Calendar {
 
 use privatale_core::documents::tags::Filter;
 
+pub(crate) fn add_copy_origin(
+    row: &mut serde_json::Value,
+    entry: &privatale_core::documents::Entry,
+) -> Result<()> {
+    if let Some((source, revision)) = entry.copy_origin().safe("E_DOCUMENT")? {
+        row["copyOf"] =
+            privatale_core::references::Document::new(privatale_core::stream_v1::JOURNAL, source)
+                .safe("E_DOCUMENT")?
+                .to_string()
+                .into();
+        row["copyOfRevision"] = revision.into();
+    }
+    Ok(())
+}
+
 impl Calendar {
     pub fn page(&self, store: &SyncStore, filter: Option<&Filter>) -> Result<String> {
         self.metadata_page(store, false, false, false, filter)
@@ -155,6 +170,9 @@ impl Calendar {
                     saved.entry.review().safe("E_DOCUMENT")?.is_some()
                 };
                 let mut row = serde_json::json!({"id":id,"date":date,"revision":saved.revision,"deleted":deleted,"needsReview":needs_review});
+                if !trash && !module {
+                    add_copy_origin(&mut row, &saved.entry)?;
+                }
                 // Compare at the Unix epoch so an already elapsed deadline
                 // remains visible until synchronization actually purges it.
                 if account

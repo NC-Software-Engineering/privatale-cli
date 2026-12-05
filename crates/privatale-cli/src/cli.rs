@@ -15,7 +15,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Minimal Linux local client. Passwords use TTY or explicitly selected stdin.
+mod access;
 mod backup;
+mod mcp;
 mod restore;
 
 use crate::{
@@ -62,6 +64,32 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Manage scoped access and proposals, or serve MCP over stdio.
+    Mcp {
+        #[command(subcommand)]
+        action: access::Action,
+    },
+    /// Export the journal as plaintext JSON into a new destination.
+    Export {
+        destination: PathBuf,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        attachments: bool,
+        #[arg(long)]
+        single_file: bool,
+        /// Include module field values marked sensitive in the plaintext export.
+        #[arg(long)]
+        include_sensitive: bool,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        module: Option<String>,
+    },
     /// Manage the shared tag catalogue.
     Tags {
         #[command(subcommand)]
@@ -69,11 +97,17 @@ enum Action {
     },
     /// Manage contacts and review concurrent edits.
     Contacts {
+        /// Reveal sensitive values in read commands.
+        #[arg(long, global = true)]
+        show_sensitive: bool,
         #[command(subcommand)]
         action: crate::agent::contacts::Command,
     },
     /// Manage accounts and transfers and review concurrent corrections.
     Finance {
+        /// Reveal sensitive values in read commands.
+        #[arg(long, global = true)]
+        show_sensitive: bool,
         #[command(subcommand)]
         action: crate::finance::Command,
         #[arg(long)]
@@ -120,6 +154,9 @@ enum Action {
     Status,
     /// Offline profile checks. Logging is opt-in for this invocation.
     Doctor {
+        /// Verify the unlocked profile and its local module stores.
+        #[arg(long, conflicts_with_all=["preview","export","log"])]
+        deep: bool,
         #[arg(long, conflicts_with_all=["preview","export"])]
         log: bool,
         #[arg(long, conflicts_with = "export")]
@@ -153,12 +190,18 @@ enum Action {
     },
     /// Search the unlocked local journal for a phrase read from standard input.
     Search {
+        #[arg(long, requires = "reason_fd")]
+        grant: Option<String>,
+        #[arg(long, requires = "grant")]
+        reason_fd: Option<i32>,
         /// Combine words, quoted phrases, prefixes, exclusions, tag and date filters.
         #[arg(long)]
         query: bool,
     },
     /// List journal entries, optionally filtered by date or tag.
     List {
+        #[arg(long, conflicts_with_all=["tree","parent","undated","since","until","tag","limit","cursor"])]
+        grant: Option<String>,
         #[command(flatten)]
         query: crate::calendar::Calendar,
         #[arg(long)]
@@ -177,14 +220,24 @@ enum Action {
         root: bool,
     },
     /// Print a journal entry by ID.
-    Show { id: String },
-    /// Edit a journal entry in your trusted editor.
+    Show {
+        id: String,
+        #[arg(long)]
+        grant: Option<String>,
+    },
+    /// Edit in your trusted editor, or apply a revision-checked JSON find/replace from stdin.
     Edit {
         id: String,
         #[arg(long, conflicts_with = "undated")]
         date: Option<String>,
         #[arg(long)]
         undated: bool,
+        #[arg(long, requires_all = ["replace", "if_revision"], conflicts_with_all = ["date", "undated"])]
+        find: bool,
+        #[arg(long, requires = "find")]
+        replace: bool,
+        #[arg(long, requires = "find")]
+        if_revision: Option<u64>,
     },
     /// Move a journal entry to the trash.
     Rm { id: String },
@@ -524,6 +577,17 @@ fn paths(a: &Args) -> Result<Paths> {
     };
     if matches!(
         a.command,
+        Action::Mcp {
+            action: access::Action::Serve { .. }
+        }
+    ) {
+        p.validate_name()?;
+        p.runtime = privatale_sync::secure::existing_directory(&p.runtime)?;
+        secure::tmpfs(&p.runtime)?;
+        return Ok(p);
+    }
+    if matches!(
+        a.command,
         Action::Doctor { .. }
             | Action::Sync { scheduled: true }
             | Action::Restore { .. }
@@ -568,7 +632,7 @@ pub fn run_contacts() -> Result<()> {
 }
 
 fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: bool) -> Result<()> {
-    let a = match parsed {
+    let mut a = match parsed {
         Ok(a) => a,
         Err(e) => {
             if matches!(
@@ -581,7 +645,47 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             return Err("E_USAGE");
         }
     };
+    if let Action::Show { id, grant: None } = &mut a.command {
+        if id.contains('/') {
+            let doc = id
+                .parse::<privatale_core::references::Document>()
+                .safe("E_ID")?;
+            if doc.module() != privatale_core::stream_v1::JOURNAL {
+                eprintln!(
+                    "Use the {} module command for this reference.",
+                    doc.module()
+                );
+                return Err("E_MODULE_COMMAND");
+            }
+            *id = crate::hex(&doc.id());
+        } else {
+            crate::id(id)?;
+        }
+    }
     let fmt = Format::new(&a)?;
+    if let Action::Export {
+        yes,
+        destination,
+        module,
+        ..
+    } = &a.command
+    {
+        if !yes {
+            eprintln!("Export writes decrypted profile data. Confirm with --yes.");
+            return Err("E_CONFIRM");
+        }
+        if !fmt.json
+            || module.as_deref().is_some_and(|label| {
+                label != privatale_core::stream_v1::JOURNAL
+                    && !privatale_core::export_json::modules::LABELS.contains(&label)
+            })
+        {
+            return Err("E_USAGE");
+        }
+        if std::fs::symlink_metadata(destination).is_ok() {
+            return Err("E_EXISTS");
+        }
+    }
     secure::harden()?;
     // These offline commands never prepare directories or connect to an agent.
     match &a.command {
@@ -657,6 +761,27 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
     }
     let p = paths(&a)?;
     match a.command {
+        Action::Mcp { action } => access::manage(&p, action, a.json),
+        Action::Search {
+            grant: Some(grant),
+            reason_fd: Some(fd),
+            ..
+        } => access::scoped(
+            &p,
+            &grant,
+            "find",
+            None,
+            Some(input()?.trim_end().to_owned()),
+            Some(fd),
+            a.json,
+        ),
+        Action::List {
+            grant: Some(grant), ..
+        } => access::scoped(&p, &grant, "find", None, None, None, a.json),
+        Action::Show {
+            id,
+            grant: Some(grant),
+        } => access::scoped(&p, &grant, "read", Some(id), None, None, a.json),
         Action::Backup {
             action:
                 backup::Action::Create {
@@ -934,9 +1059,16 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             fmt.emit(reply, true)
         }
-        Action::Contacts { action } => {
+        Action::Contacts {
+            action,
+            show_sensitive,
+        } => {
             use crate::agent::contacts::Command;
             let mut r = Request::new("contacts");
+            if show_sensitive && !matches!(action, Command::Show { .. } | Command::List(_)) {
+                return Err("E_USAGE");
+            }
+            r.show_sensitive = show_sensitive;
             if matches!(&action, Command::Create | Command::Set { .. }) {
                 r.body = input()?.trim_end_matches(['\r', '\n']).to_owned();
             }
@@ -955,7 +1087,12 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             fmt.emit(request(&p, r)?, true)
         }
-        Action::Finance { action, date, tag } => {
+        Action::Finance {
+            action,
+            date,
+            tag,
+            show_sensitive,
+        } => {
             use crate::finance::Command;
             if (date.is_some() || tag.is_some())
                 && !matches!(
@@ -969,6 +1106,15 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 return Err("E_USAGE");
             }
             let mut r = Request::new("finance");
+            if show_sensitive
+                && !matches!(
+                    action,
+                    Command::Show { .. } | Command::List(_) | Command::Balance { .. }
+                )
+            {
+                return Err("E_USAGE");
+            }
+            r.show_sensitive = show_sensitive;
             r.choice = tag.unwrap_or_default();
             r.date = match date {
                 Some(d) => d,
@@ -1135,12 +1281,26 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
         }
         Action::Lock => fmt.emit(request(&p, Request::new("lock"))?, true),
         Action::Doctor {
+            deep,
             log,
             preview,
             export,
             confirm,
         } => {
             use privatale_sync::secure::existing_directory;
+            if deep {
+                let report = match request(&p, Request::new("doctor-deep")) {
+                    Ok(mut reply) => {
+                        check(&reply)?;
+                        std::mem::take(&mut reply.body)
+                    }
+                    Err("E_AGENT_UNAVAILABLE") => {
+                        serde_json::json!({"status":"unchecked"}).to_string()
+                    }
+                    Err(code) => return Err(code),
+                };
+                return output(&format!("{report}\n"));
+            }
             let runtime = existing_directory(&p.runtime);
             if preview || export.is_some() {
                 runtime?;
@@ -1263,7 +1423,9 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             )?,
             true,
         ),
-        Action::Search { query } => {
+        Action::Search {
+            query, grant: None, ..
+        } => {
             let mut r = Request::new("search");
             let input = input()?;
             if query {
@@ -1286,7 +1448,9 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             fmt.emit(request(&p, r)?, true)
         }
+        Action::Search { .. } => Err("E_USAGE"),
         Action::List {
+            grant: None,
             mut query,
             undated,
             tree,
@@ -1329,16 +1493,65 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
             }
             output(&format!("{}\n", serde_json::Value::Array(items)))
         }
-        Action::Show { id } => {
-            crate::id(&id)?;
+        Action::Export {
+            destination,
+            yes: _,
+            attachments,
+            single_file,
+            include_sensitive,
+            since,
+            until,
+            tag,
+            module,
+        } => {
+            use std::os::{fd::AsFd, unix::fs::DirBuilderExt};
+            let options = agent::export::Options {
+                include_sensitive,
+                attachments,
+                single_file,
+                filters: privatale_core::export_json::writer::Filters {
+                    since,
+                    until,
+                    tag,
+                    module,
+                },
+            };
+            options.filters.validate().safe("E_USAGE")?;
+            let mut r = Request::new("export-json");
+            r.body = serde_json::to_string(&options).safe("E_PROTOCOL")?;
+            if single_file {
+                let output = NewOutput::open(&destination)?;
+                check(&agent::call_with_fd(&p, &r, output.file.as_fd())?)?;
+                output.publish()?;
+                output.parent.sync_all().safe("E_OUTPUT")?;
+            } else {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&destination)
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            "E_EXISTS"
+                        } else {
+                            "E_OUTPUT"
+                        }
+                    })?;
+                let dir = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(&destination)
+                    .safe("E_OUTPUT")?;
+                if let Err(e) = agent::call_with_fd(&p, &r, dir.as_fd()).and_then(|r| check(&r)) {
+                    let _ = std::fs::remove_dir(&destination);
+                    return Err(e);
+                }
+            }
+            fmt.emit(Reply::success("saved".into()), true)
+        }
+        Action::Show { id, grant: None } => {
             if fmt.json {
                 let mut r = Request::new("show-json");
                 r.id = id;
-                r.choice = if fmt.fields.iter().any(|f| f == "text") {
-                    "text".into()
-                } else {
-                    String::new()
-                };
+                r.choice = fmt.fields.join(",");
                 return fmt.emit(request(&p, r)?, true);
             }
             let terminal = std::io::stdout().is_terminal();
@@ -1387,7 +1600,22 @@ fn run_parsed(parsed: std::result::Result<Args, clap::Error>, contacts_only: boo
                 parent,
             )
         }
-        Action::Edit { id, date, undated } => {
+        Action::Edit {
+            id,
+            date,
+            undated,
+            find,
+            if_revision,
+            ..
+        } => {
+            if find {
+                crate::id(&id)?;
+                let mut r = Request::new("edit-replace");
+                r.id = id;
+                r.revision = if_revision;
+                r.body = input()?.to_string();
+                return fmt.emit(request(&p, r)?, true);
+            }
             if let Some(value) = date.or_else(|| undated.then(String::new)) {
                 return revised_with(&fmt, &p, "", "edit-date", id, |r| r.date = value);
             }
@@ -1516,6 +1744,10 @@ fn attachment(fmt: &Format, p: &Paths, action: AttachmentAction, module: &str) -
             let mut r = Request::new("attachment-add");
             r.module = module.into();
             r.id = record;
+            r.body = file
+                .file_name()
+                .and_then(|s| privatale_core::documents::attachment_file_name(&s.to_string_lossy()))
+                .unwrap_or_default();
             r.mime = mime.unwrap_or_default();
             r.revision = current.revision;
             use std::os::fd::AsFd;
@@ -1722,6 +1954,8 @@ fn check(r: &Reply) -> Result<()> {
         return Ok(());
     }
     Err(match r.code.as_str() {
+        "E_EXPORT_UNRESOLVED_TAG" => "E_EXPORT_UNRESOLVED_TAG",
+        "E_OUTPUT" => "E_OUTPUT",
         "E_QUERY" => "E_QUERY",
         "E_USAGE" => "E_USAGE",
         "E_WEAK_PASSWORD" => "E_WEAK_PASSWORD",
@@ -1734,7 +1968,11 @@ fn check(r: &Reply) -> Result<()> {
         "E_SECRET_SERVICE" => "E_SECRET_SERVICE",
         "E_ALREADY_UNLOCKED" => "E_ALREADY_UNLOCKED",
         "E_STALE_REVISION" => "E_STALE_REVISION",
+        "E_GRANT" => "E_GRANT",
+        "E_REASON" => "E_REASON",
+        "E_PROPOSAL" => "E_PROPOSAL",
         "E_DELETED" => "E_DELETED",
+        "E_FIND_MATCH" => "E_FIND_MATCH",
         "E_NOT_FOUND" => "E_NOT_FOUND",
         "E_PURGED" => "E_PURGED",
         "E_ENCRYPTED_ONLY" => "E_ENCRYPTED_ONLY",
@@ -1853,13 +2091,23 @@ impl Format {
                     "needsReview",
                     "parent",
                     "parentState",
+                    "copyOf",
+                    "copyOfRevision",
                     "storedParent",
                     "depth",
                 ],
             ),
             Action::List { .. } => (
                 "list",
-                &["id", "date", "revision", "deleted", "needsReview"],
+                &[
+                    "id",
+                    "date",
+                    "revision",
+                    "deleted",
+                    "needsReview",
+                    "copyOf",
+                    "copyOfRevision",
+                ],
             ),
             Action::Trash {
                 action: TrashAction::List(_),
@@ -1876,7 +2124,17 @@ impl Format {
             ),
             Action::Show { .. } => (
                 "record",
-                &["id", "date", "revision", "deleted", "needsReview", "text"],
+                &[
+                    "id",
+                    "date",
+                    "revision",
+                    "deleted",
+                    "needsReview",
+                    "backlinks",
+                    "text",
+                    "copyOf",
+                    "copyOfRevision",
+                ],
             ),
             Action::Tags { .. } => (
                 "record",
@@ -1892,27 +2150,52 @@ impl Format {
                     "nextCursor",
                 ],
             ),
-            Action::Contacts { action } => match action {
+            Action::Contacts { action, .. } => match action {
                 crate::agent::contacts::Command::List(_) => (
                     "list",
-                    &["id", "date", "revision", "needsReview", "deleted"],
+                    &[
+                        "id",
+                        "date",
+                        "revision",
+                        "fields",
+                        "hiddenSensitive",
+                        "needsReview",
+                        "deleted",
+                    ],
                 ),
                 crate::agent::contacts::Command::Restore { .. } => ("record", &["id", "deleted"]),
                 crate::agent::contacts::Command::Enable
                 | crate::agent::contacts::Command::Disable => ("record", &["enabled"]),
                 _ => (
                     "record",
-                    &["id", "fields", "needsReview", "links", "deleted"],
+                    &[
+                        "id",
+                        "fields",
+                        "hiddenSensitive",
+                        "needsReview",
+                        "links",
+                        "deleted",
+                    ],
                 ),
             },
             Action::Finance { action, .. } => match action {
                 crate::finance::Command::List(_) => (
                     "list",
-                    &["id", "date", "revision", "deleted", "needsReview"],
+                    &[
+                        "id",
+                        "date",
+                        "revision",
+                        "deleted",
+                        "needsReview",
+                        "heads",
+                        "value",
+                        "hiddenSensitive",
+                    ],
                 ),
-                crate::finance::Command::Balance { .. } => {
-                    ("record", &["account", "balance", "currency", "scale"])
-                }
+                crate::finance::Command::Balance { .. } => (
+                    "record",
+                    &["account", "balance", "hiddenSensitive", "currency", "scale"],
+                ),
                 crate::finance::Command::Enable | crate::finance::Command::Disable => {
                     ("record", &["enabled"])
                 }
@@ -1926,6 +2209,7 @@ impl Format {
                         "value",
                         "agreedVersion",
                         "heads",
+                        "hiddenSensitive",
                         "needsReview",
                     ],
                 ),
@@ -2047,8 +2331,13 @@ impl Format {
                     Some("unknown") => "  [unknown parent]",
                     _ => "",
                 };
+                let details = ["fields", "value", "heads"]
+                    .iter()
+                    .filter_map(|key| row.get(key))
+                    .map(|value| format!("  {value}"))
+                    .collect::<String>();
                 output(&format!(
-                    "{indent}{}  {}{}{state}\n",
+                    "{indent}{}  {}{}{state}{details}\n",
                     row["date"].as_str().ok_or("E_PROTOCOL")?,
                     row["id"].as_str().ok_or("E_PROTOCOL")?,
                     deadline,
@@ -2431,12 +2720,44 @@ mod tests {
         assert_eq!(super::diagnostic("E_INTERNAL"), (1, None));
     }
     #[test]
+    fn export_agent_errors_reach_cli() {
+        for code in ["E_OUTPUT", "E_EXPORT_UNRESOLVED_TAG"] {
+            assert_eq!(super::check(&super::Reply::failure(code)), Err(code));
+        }
+    }
+    #[test]
     fn waiting_limit_is_reported_to_the_caller() {
         assert_eq!(
             super::check(&super::Reply::failure("E_WAITING_LIMIT")),
             Err("E_WAITING_LIMIT")
         );
     }
+    #[test]
+    fn journal_copy_fields_are_selectable_without_changing_the_other_fields() {
+        use super::{Args, Format, Parser};
+        use serde_json::json;
+        for command in [&["list"][..], &["list", "--tree"], &["show", "id"]] {
+            let args = Args::try_parse_from(
+                [
+                    "privatale",
+                    "--json",
+                    "--fields",
+                    "date,revision,copyOf,copyOfRevision",
+                ]
+                .into_iter()
+                .chain(command.iter().copied()),
+            )
+            .unwrap();
+            let mut row = json!({"id":"copy", "date":"2026-11-12", "revision":1,
+                                  "deleted":false, "needsReview":false, "copyOf":"journal/source", "copyOfRevision":7});
+            Format::new(&args).unwrap().project(&mut row);
+            assert_eq!(
+                row,
+                json!({"date":"2026-11-12","revision":1,"copyOf":"journal/source","copyOfRevision":7})
+            );
+        }
+    }
+
     #[test]
     fn sync_review_cli_demands_an_explicit_choice_and_bound_selection() {
         use super::{Action, Args, Parser, SyncReviewChoice};

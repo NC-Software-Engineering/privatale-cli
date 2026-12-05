@@ -2476,6 +2476,10 @@ fn itemless_checkpoint_purge_can_be_resolved_before_its_marker() {
         .unwrap()
         .copy
         .unwrap();
+    assert_eq!(
+        s.load(copy).unwrap().unwrap().entry.copy_origin().unwrap(),
+        Some((ID, review.revision))
+    );
     let purge = delivery_as(
         &Packet {
             doc_id: ID,
@@ -4550,9 +4554,9 @@ fn backup_source_uses_live_rows_and_reports_missing_media() {
 
 /// Use the actual archive encoder, authentication, and offline importer.
 #[cfg(target_os = "linux")]
-fn round_trip_journal_backup(store: &mut SyncStore, dest: &mut SyncStore) {
+fn round_trip_journal_backup(store: &mut SyncStore, dest: &mut SyncStore, count: usize) {
     use crate::backup_v1::{self, Blob, Document, Manifest, RestoreStage};
-    struct JournalTarget<'a>(&'a mut SyncStore);
+    struct JournalTarget<'a>(&'a mut SyncStore, usize);
     impl RestoreStage for JournalTarget<'_> {
         type Output = ();
         type BlobWriter = std::io::Sink;
@@ -4568,7 +4572,7 @@ fn round_trip_journal_backup(store: &mut SyncStore, dest: &mut SyncStore) {
             Err(backup_v1::Error::Source)
         }
         fn commit(self, manifest: Manifest) -> Result<(), backup_v1::Error> {
-            assert_eq!(manifest.documents.len(), 1);
+            assert_eq!(manifest.documents.len(), self.1);
             Ok(())
         }
     }
@@ -4584,7 +4588,7 @@ fn round_trip_journal_backup(store: &mut SyncStore, dest: &mut SyncStore) {
         &code,
         budget(),
         |d, _| d.module == "journal",
-        |_| Ok(JournalTarget(dest)),
+        |_| Ok(JournalTarget(dest, count)),
     )
     .unwrap();
     dest.migrate_journal(&K, &A).unwrap();
@@ -4607,7 +4611,7 @@ fn partial_dates_survive_receive_backup_and_restore() {
         assert_eq!(store.apply_next(&A, 1).unwrap(), ApplyResult::Applied(1));
         let other = Fixture::new();
         let mut restored = other.create();
-        round_trip_journal_backup(&mut store, &mut restored);
+        round_trip_journal_backup(&mut store, &mut restored, 1);
         assert_eq!(
             restored
                 .load(ID)
@@ -4659,7 +4663,7 @@ fn journal_unknown_kind_survives_sync_and_backup_without_entering_views() {
     );
     let new_profile = Fixture::new();
     let mut dest = new_profile.create();
-    round_trip_journal_backup(&mut store, &mut dest);
+    round_trip_journal_backup(&mut store, &mut dest, 1);
     assert_eq!(
         dest.load(ID).unwrap().unwrap().entry.kind().unwrap(),
         "settings"
@@ -4680,9 +4684,10 @@ fn journal_migrates_historical_fixture() {
     let mut relay = MemoryRelay::new(O);
     let first_seq = relay.push(before[0].item.clone()).unwrap();
     let mut s = SyncStore::new(Store::open(&live, &K, O, D, M, budget()).unwrap()).unwrap();
+    assert_eq!(s.search_journal("later").unwrap(), [ID]);
     let recovered = Fixture::new();
     let mut dest = recovered.create();
-    round_trip_journal_backup(&mut s, &mut dest);
+    round_trip_journal_backup(&mut s, &mut dest, 1);
     assert_eq!(
         dest.load(ID).unwrap().unwrap().entry.markdown(),
         "later SECRET"
@@ -4708,7 +4713,7 @@ fn journal_migrates_historical_fixture() {
     assert!(!rolled_back.backup_history_pending(&A).unwrap());
     let restored = Fixture::new();
     let mut restored = restored.create();
-    round_trip_journal_backup(&mut rolled_back, &mut restored);
+    round_trip_journal_backup(&mut rolled_back, &mut restored, 1);
     assert_eq!(
         restored.load(ID).unwrap().unwrap().entry.markdown(),
         "later SECRET"
@@ -4834,7 +4839,7 @@ fn journal_parent_layout_backfills_v4_without_changing_revisions() {
     store.local_commit(&old, None, &A, 1).unwrap();
     let revision = store.load(ID).unwrap().unwrap().revision;
     store.migrate_journal(&K, &A).unwrap();
-    assert_eq!(versions(&store), (6, 6));
+    assert_eq!(versions(&store), (8, 8));
     assert_eq!(migration_backup_version(&f.path()).unwrap(), Some(4));
     assert_eq!(store.load(ID).unwrap().unwrap().revision, revision);
     assert_eq!(store.journal_node(ID).unwrap().unwrap().parent, None);
@@ -4843,6 +4848,12 @@ fn journal_parent_layout_backfills_v4_without_changing_revisions() {
     store.local_commit(&old, Some(revision), &A, 1).unwrap();
     old.set_journal_parent(None).unwrap();
     assert!(store.local_commit(&old, Some(revision), &A, 1).is_err());
+    // Looking up the projected parent must not deserialize the document.
+    store
+        .store
+        .db
+        .execute("UPDATE documents SET snapshot=X'00' WHERE id=?1", [ID])
+        .unwrap();
     assert_eq!(
         store.journal_node(ID).unwrap().unwrap().parent,
         Some(parent)
@@ -5029,4 +5040,637 @@ fn legacy_contact_links_preserve_queue_and_apply_late_unlinks_after_restart() {
         assert!(!item.entry.tags().unwrap().contains_key(&name));
         assert_eq!(outbox(&f).len(), 3);
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn imported_metadata_converges_and_survives_backup_restore() {
+    use crate::documents::{ImportMetadata, ImportOrigin, front_matter::Value};
+    let f = Fixture::new();
+    let mut store = f.create();
+    let setup = |instance: &str, format: &str| ImportMetadata {
+        created_at: 123,
+        origin: ImportOrigin {
+            imported_from: format.into(),
+            source_instance: instance.into(),
+            source_id: "row-9".into(),
+        },
+    };
+    let origin = setup("one", "json");
+    let mut local =
+        Entry::create_imported(ID, 1, store.replica(), budget(), &origin, "", "memo").unwrap();
+    let fields = [
+        ("title", "string", "true"),
+        ("amount", "number", "-12.5"),
+        ("when", "date", "2024-01/2025"),
+        ("visible", "bool", "false"),
+        (
+            "link",
+            "ref",
+            "privatale:journal/01010101010101010101010101010101",
+        ),
+        ("list", "yaml", "[null, \"hello\", 007]"),
+        ("x", "future-v2", "a:b\nvalue"),
+    ];
+    for (key, kind, text) in fields {
+        local
+            .set_metadata(key, &Value::new(kind, text).unwrap())
+            .unwrap();
+    }
+    local.splice(0, 0, "new ").unwrap();
+    store.local_commit(&local, None, &A, 1).unwrap();
+    let lookup = |s: &SyncStore, instance: &str| s.find_import_origin(instance, "row-9").unwrap();
+    let leftover = [99u8; 16];
+    store
+        .store
+        .db
+        .execute(
+            "INSERT INTO documents SELECT ?1,epoch,snapshot,revision FROM documents",
+            [leftover],
+        )
+        .unwrap();
+    store
+        .store
+        .db
+        .execute("INSERT INTO sync_retired VALUES(?1)", [leftover])
+        .unwrap();
+    assert_eq!(lookup(&store, "one"), OriginMatches::Existing(ID));
+    assert_eq!(lookup(&store, "two"), OriginMatches::Missing);
+    for (seq, id, metadata) in [
+        (1, [7; 16], setup("one", "markdown")),
+        (2, [8; 16], setup("two", "json")),
+    ] {
+        let mut incoming = Entry::create_imported(
+            id,
+            1,
+            Replica {
+                device_id: [88; 16],
+                peer_id: 88,
+            },
+            budget(),
+            &metadata,
+            "",
+            "remote",
+        )
+        .unwrap();
+        for (k, v) in local.metadata_fields().unwrap() {
+            incoming.set_metadata(&k, &v).unwrap();
+        }
+        let snapshot = delivery_as(
+            &incoming.snapshot().unwrap(),
+            seq,
+            sync_item_v1::Kind::Snapshot,
+            Some(0),
+        );
+        f.transport().receive(&snapshot).unwrap();
+        assert_eq!(store.apply_next(&A, 1).unwrap(), ApplyResult::Applied(seq));
+    }
+    let dest = Fixture::new();
+    let mut restored = dest.create();
+    round_trip_journal_backup(&mut store, &mut restored, 3);
+    for s in [&store, &restored] {
+        assert_eq!(
+            lookup(s, "one"),
+            OriginMatches::Duplicates(vec![ID, [7; 16]])
+        );
+        assert_eq!(lookup(s, "two"), OriginMatches::Existing([8; 16]));
+        let saved = s.load([7; 16]).unwrap().unwrap().entry;
+        assert_eq!(saved.created_at(), "123");
+        assert_eq!(
+            saved.import_origin().unwrap(),
+            Some(setup("one", "markdown").origin)
+        );
+        assert_eq!(
+            saved.metadata_fields().unwrap(),
+            local.metadata_fields().unwrap()
+        );
+    }
+    store
+        .store
+        .db
+        .execute("INSERT INTO sync_retired VALUES(?1)", [ID])
+        .unwrap();
+    assert_eq!(lookup(&store, "one"), OriginMatches::Existing([7; 16]));
+}
+
+#[test]
+fn versioned_search_recovers_from_partial_build_and_missing_table() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    let e = doc(&store);
+    store.local_commit(&e, None, &A, 1).unwrap();
+    let version = schema_version(&store.store.db, "main").unwrap();
+    // Search-id schema from 0ff32c3, before the date bounds were added.
+    store.store.db.execute_batch("CREATE TABLE journal_search_ids(search_id INTEGER PRIMARY KEY,id BLOB NOT NULL UNIQUE);
+        CREATE VIRTUAL TABLE journal_fts USING fts5(body);").unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+    for damage in [
+        "UPDATE derived_versions SET version=0",
+        "DROP TABLE journal_fts",
+        "UPDATE derived_versions SET ready=0; DELETE FROM journal_fts; DELETE FROM journal_search_ids",
+    ] {
+        store.store.db.execute_batch(damage).unwrap();
+        drop(store);
+        store = f.open();
+        assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+        assert_eq!(schema_version(&store.store.db, "main").unwrap(), version);
+        assert_eq!(
+            store
+                .store
+                .db
+                .query_row(
+                    "SELECT ready FROM derived_versions WHERE name='journal-search'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+    }
+    let dest = Fixture::new();
+    let mut restored = dest.create();
+    round_trip_journal_backup(&mut store, &mut restored, 1);
+    assert!(!has_table(&restored.store.db, "main", "journal_fts").unwrap());
+    assert_eq!(restored.search_journal("SECRET").unwrap(), [ID]);
+}
+
+#[test]
+fn backlinks_follow_only_visible_ast_and_register_targets_and_rebuild() {
+    use crate::{
+        documents::PrivacyFlag,
+        references::{Document, TargetState},
+        stream_v1::CONTACTS,
+    };
+    let f = Fixture::new();
+    let mut store = f.create();
+    let target = Document::new(CONTACTS, [9; 16]).unwrap();
+    let link = format!("[reader]({})", target.markdown());
+    let mut entry = doc(&store);
+    entry
+        .update_markdown(&format!("BACKLINK_TEXT_CANARY {link}"))
+        .unwrap();
+    store.local_commit(&entry, None, &A, 1).unwrap();
+    let expected = vec![Backlink {
+        id: ID,
+        state: Some(TargetState::Active),
+    }];
+    assert_eq!(store.backlinks(target, false).unwrap(), expected);
+    for damage in [
+        "DROP TABLE backlink_targets",
+        "UPDATE derived_versions SET version=0 WHERE name='backlinks'",
+    ] {
+        store.store.db.execute_batch(damage).unwrap();
+        assert_eq!(store.backlinks(target, false).unwrap(), expected);
+    }
+    let payload:Vec<u8>=store.store.db.query_row("SELECT CAST(group_concat(module || hex(source) || hex(target)) AS BLOB) FROM backlink_targets",[],|r|r.get(0)).unwrap();
+    assert!(!payload.windows(7).any(|s| s == b"CANARY "));
+    entry
+        .update_markdown(&format!(
+            "```\n{link}\n```\n\n<div>\n{link}\n</div>\n\n[bad](privatale:nope)"
+        ))
+        .unwrap();
+    store.local_commit(&entry, Some(1), &A, 1).unwrap();
+    assert!(store.backlinks(target, false).unwrap().is_empty());
+    entry.set_contact_link(target.id(), true).unwrap();
+    store.local_commit(&entry, Some(2), &A, 1).unwrap();
+    assert_eq!(store.backlinks(target, false).unwrap(), expected);
+    entry.set_privacy(PrivacyFlag::EncryptedOnly, true).unwrap();
+    store.local_commit(&entry, Some(3), &A, 1).unwrap();
+    assert_eq!(
+        store.backlinks(target, false).unwrap(),
+        [Backlink {
+            id: ID,
+            state: None
+        }]
+    );
+    entry.mark_deleted(10).unwrap();
+    store.local_commit(&entry, Some(4), &A, 1).unwrap();
+    assert!(store.backlinks(target, false).unwrap().is_empty());
+    assert_eq!(
+        store.backlinks(target, true).unwrap(),
+        [Backlink {
+            id: ID,
+            state: None
+        }]
+    );
+}
+
+#[test]
+fn interrupted_search_rebuild_keeps_only_complete_batches() {
+    let fixture = Fixture::new();
+    let mut store = fixture.create();
+    assert!(store.keep_local().unwrap());
+    for n in 1..=65 {
+        let entry = Entry::create(
+            [n; 16],
+            1,
+            store.replica(),
+            budget(),
+            1,
+            "2026-03-01",
+            "original",
+        )
+        .unwrap();
+        store.local_commit(&entry, None, &A, 1).unwrap();
+    }
+    let db = &store.store.db;
+    // The failed snapshot is in the second transaction, after 64 durable rows.
+    let last = [65u8; 16];
+    let snapshot: Vec<u8> = db
+        .query_row("SELECT snapshot FROM documents WHERE id=?1", [last], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    db.execute("UPDATE documents SET snapshot=x'01' WHERE id=?1", [last])
+        .unwrap();
+    assert!(store.search_journal("original").is_err());
+    drop(store);
+    let store = fixture.open();
+    let db = &store.store.db;
+    let progress: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM journal_search_ids), ready
+         FROM derived_versions WHERE name='journal-search'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(progress, (64, 0));
+    db.execute(
+        "UPDATE documents SET snapshot=?1 WHERE id=?2",
+        params![snapshot, last],
+    )
+    .unwrap();
+    assert_eq!(store.search_journal("original").unwrap().len(), 65);
+    let ready: i64 = db
+        .query_row(
+            "SELECT ready FROM derived_versions WHERE name='journal-search'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ready, 1);
+}
+
+#[test]
+fn backlinks_qualify_sources_with_identical_ids_in_selected_journal_and_contacts() {
+    use crate::{
+        references::{Document, TargetState},
+        stream_v1::{CONTACTS, JOURNAL},
+    };
+    let journal_home = Fixture::new();
+    let contact_home = Fixture::new();
+    let mut journal = journal_home.create();
+    let mut contacts = SyncStore::for_stream(
+        Store::create(&contact_home.path(), &K, O, D, M, budget()).unwrap(),
+        [14; 16],
+    )
+    .unwrap();
+    let target = Document::new(CONTACTS, [9; 16]).unwrap();
+    let mut note = doc(&journal);
+    note.update_markdown(&format!("[contact]({})", target.markdown()))
+        .unwrap();
+    journal.local_commit(&note, None, &A, 1).unwrap();
+    let mut contact = doc(&contacts);
+    contact.set_contact_link(target.id(), true).unwrap();
+    contacts.local_commit(&contact, None, &A, 1).unwrap();
+    let lookup = |j: &SyncStore, c: &SyncStore| {
+        crate::native_store::backlinks_across([(JOURNAL, j), (CONTACTS, c)], target, false).unwrap()
+    };
+    let active = Some(TargetState::Active);
+    let linked = (Document::new(CONTACTS, ID).unwrap(), active);
+    assert_eq!(
+        lookup(&journal, &contacts),
+        [linked, (Document::new(JOURNAL, ID).unwrap(), active)]
+    );
+    note.update_markdown("removed").unwrap();
+    journal.local_commit(&note, Some(1), &A, 1).unwrap();
+    assert_eq!(lookup(&journal, &contacts), [linked]);
+    contact.mark_deleted(20).unwrap();
+    contacts.local_commit(&contact, Some(1), &A, 1).unwrap();
+    assert!(lookup(&journal, &contacts).is_empty());
+}
+
+#[test]
+fn legacy_contact_backlinks_respect_module_and_unlink_rank_on_read_only_handles() {
+    use crate::{
+        references::Document,
+        stream_v1::{CONTACTS, JOURNAL},
+    };
+    let home = Fixture::new();
+    let mut store = home.create();
+    let target = Document::new(CONTACTS, [9; 16]).unwrap();
+    let mut e = doc(&store);
+    let legacy = format!("contact-{}", "09".repeat(16));
+    e.set_tag(&legacy, true).unwrap();
+    store.local_commit(&e, None, &A, 1).unwrap();
+    let open = || SyncStore::open_read_only(&home.path(), &K, O, D, M, budget(), O).unwrap();
+    assert!(
+        open()
+            .backlinks_in(JOURNAL, target, false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        open().backlinks_in(CONTACTS, target, false).unwrap().len(),
+        1
+    );
+    assert!(!has_table(&store.store.db, "main", "derived_versions").unwrap());
+    assert_eq!(
+        SyncStore::open_for_index(&home.path(), &K, O, D, M, budget(), O)
+            .unwrap()
+            .backlinks_in(CONTACTS, target, false)
+            .unwrap()
+            .len(),
+        1
+    );
+    e.set_contact_link(target.id(), false).unwrap();
+    store.local_commit(&e, Some(1), &A, 1).unwrap();
+    assert!(
+        open()
+            .backlinks_in(CONTACTS, target, false)
+            .unwrap()
+            .is_empty()
+    );
+    e.set_tag(&legacy, true).unwrap();
+    store.local_commit(&e, Some(2), &A, 1).unwrap();
+    assert_eq!(
+        store.backlinks_in(CONTACTS, target, false).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        open().backlinks_in(CONTACTS, target, false).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn doctor_accepts_lazy_search_and_backlink_rows() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    store.keep_local().unwrap();
+    let target = crate::references::Document::new("journal", ID).unwrap();
+    let first = doc(&store);
+    store.local_commit(&first, None, &A, 1).unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+    assert!(store.backlinks(target, false).unwrap().is_empty());
+    let mut next = Entry::create(
+        [33; 16],
+        1,
+        store.replica(),
+        budget(),
+        1,
+        "2024-01-03",
+        "second",
+    )
+    .unwrap();
+    store.local_commit(&next, None, &A, 1).unwrap();
+    for _ in 0..2 {
+        let report = store.deep_report("journal", &f.path(), Default::default(), |_, _| Ok(None));
+        assert!(report.counts.is_empty(), "{:?}", report.counts);
+        assert!(!store.rebuild_search.get());
+        assert_eq!(store.search_journal("second").unwrap(), [[33; 16]]);
+        store.backlinks(target, false).unwrap();
+        let rev = store.load(next.id()).unwrap().unwrap().revision;
+        next.splice(0, 0, "new ").unwrap();
+        store.local_commit(&next, Some(rev), &A, 1).unwrap();
+    }
+}
+
+#[test]
+fn deep_doctor_checks_local_data_and_rebuilds_search_only_on_next_query() {
+    use crate::documents::{AttachmentSpec, FileKey};
+    let f = Fixture::new();
+    let mut store = f.create();
+    let mut e = doc(&store);
+    let blob = [17; 16];
+    e.add_attachment(&AttachmentSpec {
+        id: [16; 16],
+        blob_id: blob,
+        mime: "text/plain".into(),
+        size: 3,
+        created_at: 1,
+        caption: "attachment-canary".into(),
+        file_key: FileKey::new(K),
+    })
+    .unwrap();
+    let commit = store.local_commit(&e, None, &A, 1).unwrap();
+    let orphan = [18; 16];
+    let track = BTreeSet::from([(ID, orphan)]);
+    let missing = store.deep_report("journal", &f.path(), track, |_, _| Ok(None));
+    let hex = |id| format!("{:032x}", u128::from_be_bytes(id));
+    assert_eq!(missing.ids["key_version_missing"], [hex(commit.item_id)]);
+    assert_eq!(missing.ids["blob_missing"], [hex(blob)]);
+    assert_eq!(missing.ids["blob_orphan"], [hex(orphan)]);
+    store.add_key(1, &A).unwrap();
+    // A received attachment can be read on demand after the record syncs.
+    let peer = Fixture::new();
+    let mut receiving = peer.create();
+    receiving.add_key(1, &A).unwrap();
+    peer.transport()
+        .receive(&delivery(&e.snapshot().unwrap(), 1))
+        .unwrap();
+    receiving.apply_next(&A, 1).unwrap();
+    let remote =
+        receiving.deep_report("journal", &peer.path(), Default::default(), |_, _| Ok(None));
+    assert_eq!(remote.blobs_not_cached, 1);
+    assert!(!remote.counts.contains_key("blob_missing"));
+    let bad = f.0.join("synthetic-content");
+    fs::write(&bad, b"bad").unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+    store
+        .store
+        .db
+        .execute("UPDATE journal_fts SET body='different'", [])
+        .unwrap();
+    let report = store.deep_report("journal", &f.path(), Default::default(), |_, _| {
+        Ok(Some(BackupBlobFile {
+            file: fs::File::open(&bad).unwrap(),
+            sha256: None,
+        }))
+    });
+    assert_eq!(report.ids["blob_invalid"], [hex(blob)]);
+    assert_eq!(report.counts["search_rebuild"], 1);
+    assert!(!report.counts.contains_key("queue_invalid"));
+    assert_eq!(
+        store
+            .store
+            .db
+            .query_row("SELECT body FROM journal_fts", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "different"
+    );
+    assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+    store
+        .store
+        .db
+        .execute("UPDATE journal_fts_content SET c0='shadow canary'", [])
+        .unwrap();
+    let pages = database_integrity(&f.path(), &K);
+    assert_eq!(pages[0].integrity_check, IntegrityStatus::SearchRebuild);
+    assert_eq!(
+        store
+            .deep_report("journal", &f.path(), Default::default(), |_, _| Ok(None))
+            .counts["search_rebuild"],
+        1
+    );
+    drop(store);
+    let mut store = f.open();
+    store.add_key(1, &A).unwrap();
+    assert_eq!(store.search_journal("SECRET").unwrap(), [ID]);
+    let invalid = store.deep_report("contacts", &f.path(), Default::default(), |_, _| Ok(None));
+    assert_eq!(invalid.ids["descriptor_invalid"], [hex(ID)]);
+    store
+        .store
+        .db
+        .execute("UPDATE documents SET snapshot=x'ff'", [])
+        .unwrap();
+    let damaged = store.deep_report("journal", &f.path(), Default::default(), |_, _| Ok(None));
+    assert_eq!(damaged.ids["document_invalid"], [hex(ID)]);
+    for report in [missing, report, invalid, damaged] {
+        let json = serde_json::to_string(&report).unwrap();
+        for secret in ["SECRET", "attachment-canary", f.0.to_str().unwrap()] {
+            assert!(!json.contains(secret));
+        }
+    }
+}
+
+#[test]
+fn grant_scope_privacy_and_unicode_replacement() {
+    use crate::documents::{PrivacyFlag, ai_access::replace_unique};
+    use crate::stream_v1::{JOURNAL, MODULE_FIELDS};
+    let f = Fixture::new();
+    let mut store = f.create();
+    store.migrate_journal(&K, &A).unwrap();
+    let grant = AccessGrant {
+        id: "test".into(),
+        module: JOURNAL.into(),
+        tag: Some([10; 16]),
+        since: Some("2026-01-08".into()),
+        until: Some("2026-02-01".into()),
+        expires: 100,
+        tools: AccessTool::Read.bit(),
+        revoked: false,
+    };
+    store.create_grant(&grant).unwrap();
+    let g = store.access_grant("test").unwrap().unwrap();
+    assert!(g.permits(AccessTool::Read, 99));
+    assert!(!g.permits(AccessTool::Read, 100));
+    assert!(!g.permits(AccessTool::ProposeEdit, 99));
+    let mut e = Entry::create(ID, 1, store.replica(), budget(), 10, "2026-01", "✨Ж aaab").unwrap();
+    assert!(!g.scope().contains(JOURNAL, &e).unwrap());
+    e.set_tag_id([10; 16], true).unwrap();
+    assert!(g.scope().contains(JOURNAL, &e).unwrap());
+    assert!(!g.scope().contains("contacts", &e).unwrap());
+    e.set_entry_date("2026-03").unwrap();
+    assert!(!g.scope().contains(JOURNAL, &e).unwrap());
+    e.set_entry_date("2026-01").unwrap();
+    for find in ["", "absent", "aa"] {
+        assert!(replace_unique(&mut e, find, "oops").is_err());
+        assert_eq!(e.markdown(), "✨Ж aaab");
+    }
+    replace_unique(&mut e, "Ж", "字").unwrap();
+    assert_eq!(
+        g.scope()
+            .read(JOURNAL, &e, &MODULE_FIELDS, false)
+            .unwrap()
+            .as_deref(),
+        Some("✨字 aaab")
+    );
+    for flag in [PrivacyFlag::HiddenFromAi, PrivacyFlag::EncryptedOnly] {
+        e.set_privacy(flag, true).unwrap();
+        assert!(
+            g.scope()
+                .read(JOURNAL, &e, &MODULE_FIELDS, false)
+                .unwrap()
+                .is_none()
+        );
+        e.set_privacy(flag, false).unwrap();
+    }
+    e.mark_deleted(10).unwrap();
+    assert!(!g.scope().contains(JOURNAL, &e).unwrap());
+    assert!(store.revoke_grant("test").unwrap());
+    assert!(
+        !store
+            .access_grant("test")
+            .unwrap()
+            .unwrap()
+            .permits(AccessTool::Read, 99)
+    );
+}
+
+#[test]
+fn grant_proposal_and_document_commit_together() {
+    let f = Fixture::new();
+    let mut s = f.create();
+    s.migrate_journal(&K, &A).unwrap();
+    let g = AccessGrant {
+        id: "test".into(),
+        module: "journal".into(),
+        tag: None,
+        since: None,
+        until: None,
+        expires: 1000,
+        revoked: false,
+        tools: 15,
+    };
+    s.create_grant(&g).unwrap();
+    let e = Entry::create(ID, 1, s.replica(), budget(), 10, "", "original").unwrap();
+    let mut audit = AccessAudit {
+        time: 10,
+        grant: "test".into(),
+        tool: "propose_entry".into(),
+        doc: Some(ID),
+        reason: "fixture".into(),
+        result: "ok".into(),
+    };
+    let n = s.propose(&audit, None, "original").unwrap();
+    assert!(s.load(ID).unwrap().is_none());
+    assert!(s.commit_proposal(n + 1, &e, None, &A, 1).is_err());
+    assert!(s.load(ID).unwrap().is_none());
+    let saved = s.commit_proposal(n, &e, None, &A, 1).unwrap();
+    assert!(s.proposals(None).unwrap().is_empty());
+    assert_eq!(s.proposals(Some(n)).unwrap()[0].status, "accepted");
+    audit.tool = "propose_edit".into();
+    let edit = s.propose(&audit, Some(saved.revision), "patch").unwrap();
+    assert_eq!(s.access_log(Some("test")).unwrap().len(), 2);
+    let mut e = e;
+    e.splice(0, 0, "manual ").unwrap();
+    s.local_commit(&e, Some(saved.revision), &A, 1).unwrap();
+    assert!(
+        s.commit_proposal(edit, &e, Some(saved.revision), &A, 1)
+            .is_err()
+    );
+    assert_eq!(s.proposals(None).unwrap()[0].n, edit);
+    assert!(s.reject_proposal(edit).unwrap());
+    assert!(s.proposals(Some(edit)).unwrap()[0].payload.is_empty());
+    assert_eq!(
+        s.load(ID).unwrap().unwrap().entry.markdown(),
+        "manual original"
+    );
+}
+
+#[test]
+fn scoped_search_applies_visibility_before_result_limit() {
+    let f = Fixture::new();
+    let mut store = f.create();
+    for n in 1..=101 {
+        let entry = Entry::create(
+            [n; 16],
+            1,
+            store.replica(),
+            budget(),
+            10,
+            "2026-01-02",
+            "sample",
+        )
+        .unwrap();
+        store.local_commit(&entry, None, &A, 1).unwrap();
+    }
+    let query = crate::documents::query::Query::parse("sample").unwrap();
+    let rows = store
+        .search_query_where(&query, None, |id| Ok(id[0] == 101))
+        .unwrap();
+    assert_eq!(rows, [[101; 16]]);
 }

@@ -41,12 +41,12 @@ if [[ ${1:-} == --privatecon ]]; then binary=privatecon; fi
 target=${CARGO_TARGET_DIR:-"$repo/target"}
 profile=debug
 build_flags=()
-if [[ ${1:-} == --markdown-links || ${1:-} == --tree || ${1:-} == --tags || ${1:-} == --calendar || ${1:-} == --format-gate || ${1:-} == --backup || ${1:-} == --link-modules || ${1:-} == --finance || ${1:-} == --finance-bench || ${1:-} == --contacts || ${1:-} == --contact-links || ${1:-} == --privatecon || ${1:-} == --integration || ${1:-} == --schedule || ${1:-} == --throttle || ${1:-} == --doctor || ${1:-} == --memlock || ${1:-} == --search ]]; then
+if [[ ${1:-} == --mcp || ${1:-} == --sensitive-fields || ${1:-} == --self-revoke || ${1:-} == --markdown-links || ${1:-} == --tree || ${1:-} == --tags || ${1:-} == --calendar || ${1:-} == --format-gate || ${1:-} == --backup || ${1:-} == --link-modules || ${1:-} == --finance || ${1:-} == --finance-bench || ${1:-} == --contacts || ${1:-} == --contact-links || ${1:-} == --privatecon || ${1:-} == --integration || ${1:-} == --schedule || ${1:-} == --throttle || ${1:-} == --doctor || ${1:-} == --memlock || ${1:-} == --search ]]; then
     profile=release
     build_flags+=(--release)
 fi
 examples=(--example b32-memory-server)
-if [[ ${1:-} == --format-gate || ${1:-} == --link-modules ]]; then examples+=(--example b32-format-record); fi
+if [[ ${1:-} == --sensitive-fields || ${1:-} == --self-revoke || ${1:-} == --format-gate || ${1:-} == --link-modules ]]; then examples+=(--example b32-format-record); fi
 if ! { "$cargo" build "${build_flags[@]}" --locked --target-dir "$target" -p privatale-cli --bin "$binary" &&
        "$cargo" build "${build_flags[@]}" --locked --target-dir "$target" -p privatale-sync "${examples[@]}"; } >/dev/null 2>&1; then
     echo 'FAIL: could not build the host CLI and MemoryServer example' >&2
@@ -70,6 +70,38 @@ if [[ ${1:-} == --format-gate && -z ${PRIVATALE_TEST_FORMAT_ZERO_CLI:-} ]]; then
     "$cargo" build --manifest-path "$fixture/source/Cargo.toml" --locked --offline --release \
         --target-dir "$fixture/build" -p privatale-cli --bin privatale
     export PRIVATALE_TEST_FORMAT_ZERO_CLI="$fixture/build/release/privatale"
+fi
+if [[ ${1:-} == --sensitive-fields ]]; then
+    # Exercise the actual CLI and agent with synthetic field descriptors and a
+    # joined account file lacking the optional recovery recipient.
+    fixture=$(mktemp -d "$target/field-policy.XXXXXX")
+    trap 'rm -rf -- "$fixture"' EXIT
+    mkdir "$fixture/source"
+    cp -R Cargo.toml Cargo.lock rust-toolchain.toml .cargo crates "$fixture/source/"
+    ln -s "$repo/vendor" "$fixture/source/vendor"
+    python3 - "$fixture/source" <<'PYTHON'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1]) / "crates"
+def replace(path, old, new):
+    source = path.read_text()
+    if source.count(old) != 1:
+        raise SystemExit("fixture no longer matches the production source")
+    path.write_text(source.replace(old, new))
+for field in ("contact_name", "account_name"):
+    replace(root / "privatale-core/src/stream_v1.rs", f"{field}: public,",
+            f"{field}: FieldDescriptor {{ sensitive: true }},")
+replace(root / "privatale-cli/src/account.rs",
+        "recovery_public: Some(recovery_public(&secret, owner, envelope_id)?),",
+        "recovery_public: None,")
+PYTHON
+    "$cargo" build --manifest-path "$fixture/source/Cargo.toml" --locked --offline --release \
+        --target-dir "$fixture/build" -p privatale-cli --bin privatale
+    for mode in --sensitive-fields --legacy-recovery; do
+        python3 -I scripts/check-b32-host.py "$fixture/build/release/privatale" \
+            "$target/$profile/examples/b32-memory-server" "$mode"
+    done
+    exit 0
 fi
 python3 -I scripts/check-b32-host.py "$target/$profile/$binary" \
     "$target/$profile/examples/b32-memory-server" "$@"

@@ -98,6 +98,8 @@ pub const COMPACT_BYTES: u64 = 256 * 1024;
 #[derive(Default, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unverified_revocations: Vec<String>,
     pub pushed: u64,
     pub duplicates: u64,
     /// Items the server refused (purged document, stale epoch, ...). A refused
@@ -148,6 +150,7 @@ pub enum Failure {
     Crypto,
     /// An item needs an AMK version with no envelope for this device.
     MissingKey,
+    RecoveryRecipientMissing,
     /// The server saw later items from this device than its local state
     /// knows: a restored or cloned database (CONF-10).
     RestoreRequired,
@@ -309,6 +312,7 @@ impl<E: Exchange> Engine<'_, E> {
             }
             Err(KeyError::Sync(e)) => Err(e.into()),
             Err(KeyError::Crypto) => Err(Failure::Crypto),
+            Err(KeyError::RecoveryRecipientMissing) => Err(Failure::RecoveryRecipientMissing),
         }
     }
 
@@ -854,10 +858,23 @@ impl<E: Exchange> Engine<'_, E> {
         Ok(())
     }
 
+    fn check_revocations(&mut self) -> Result<Vec<String>, Failure> {
+        keyring::reconcile_self_revocations(self.ring, self.amk, self.client, self.owner).map_err(
+            |e| match e {
+                KeyError::Missing => Failure::MissingKey,
+                KeyError::RecoveryRecipientMissing => Failure::RecoveryRecipientMissing,
+                KeyError::Crypto => Failure::Crypto,
+                KeyError::Sync(e) => e.into(),
+            },
+        )
+    }
+
     /// Refresh account keys without reading or writing the paused journal on the server.
     pub fn keys_only(&mut self) -> Result<Summary, Failure> {
+        let unverified_revocations = self.check_revocations()?;
         self.fetch_keys()?;
         Ok(Summary {
+            unverified_revocations,
             cursor: store_err(self.store.cursor())?,
             ..Summary::default()
         })
@@ -872,10 +889,14 @@ impl<E: Exchange> Engine<'_, E> {
         if self.client.stream_id() != self.store.stream_id() {
             return Err(Failure::Store);
         }
+        let unverified_revocations = self.check_revocations()?;
         self.ring
             .install(self.store, self.amk)
             .map_err(|_| Failure::Store)?;
-        let mut s = Summary::default();
+        let mut s = Summary {
+            unverified_revocations,
+            ..Default::default()
+        };
         // An interrupted checkpoint may be followed by ordinary pull rather
         // than another reset. Discard only its provisional reviews first.
         store_err(self.store.begin_checkpoint())?;
@@ -2472,6 +2493,116 @@ mod tests {
         }
         let added = keyring::fetch(&mut b.ring, &AMK, &mut b.client, owner()).unwrap();
         assert_eq!((added, b.version()), (520, 521));
+    }
+
+    #[test]
+    fn self_revocation_rotates_once_before_the_first_push() {
+        use crate::sync_v1::{MemoryHarness, conformance::Harness};
+        struct Observed {
+            server: Shared,
+            departed: [u8; 16],
+            successor_sent: bool,
+        }
+
+        impl Exchange for Observed {
+            fn send(
+                &mut self,
+                method: &str,
+                path: &str,
+                token: &str,
+                body: Option<&[u8]>,
+            ) -> Result<(u16, Vec<u8>), SyncError> {
+                if method == "POST" && path == "/sync/v1/push" {
+                    assert!(self.successor_sent, "push preceded rotation");
+                }
+                let reply = self.server.send(method, path, token, body)?;
+                if method == "PUT" && path == "/keys/v1/envelopes" && reply.0 == 204 {
+                    let request: serde_json::Value = serde_json::from_slice(body.unwrap()).unwrap();
+                    let envelopes = request["envelopes"].as_array().unwrap();
+                    assert_eq!(envelopes.len(), 2, "one active peer plus recovery");
+                    for e in envelopes {
+                        assert_eq!(e["keyVersion"], 2);
+                        assert_ne!(
+                            e["recipientId"],
+                            crate::sync_v1::wire::uuid_string(&self.departed)
+                        );
+                    }
+                    assert!(!self.successor_sent, "receipt triggered a second rotation");
+                    self.successor_sent = true;
+                }
+                Ok(reply)
+            }
+        }
+        // These are journal-only accounts. No attachment repository is needed.
+        for last in [false, true] {
+            let mut host = MemoryHarness::new();
+            let (exchange, token) = host.session(0);
+            let mut departing = Client::new(exchange, token, crate::uuid().unwrap(), owner());
+            let (server, token) = host.session(0);
+            let exchange = Observed {
+                server,
+                departed: departing.device(),
+                successor_sent: false,
+            };
+            let mut peer = Client::new(exchange, token, crate::uuid().unwrap(), owner());
+            if !last {
+                peer.account().unwrap();
+            }
+            departing.self_revoke(&AMK, 1).unwrap();
+            assert_eq!(departing.account(), Err(SyncError::DeviceRevoked));
+            let dir = std::env::temp_dir().join(format!(
+                "privatale-self-revoke-{}",
+                crate::hex(&peer.device())
+            ));
+            let mut store = SyncStore::new(
+                Store::create(
+                    &dir,
+                    &[4; 32],
+                    owner(),
+                    peer.device(),
+                    [3; 32],
+                    crate::profile::BUDGET,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let secret = [9; 32];
+            keyring::register(&mut peer, owner(), &secret, &AMK, 1).unwrap();
+            let mut ring = Ring::new(&[], Some(secret));
+            ring.recovery_recipient = Some((
+                [4; 16],
+                privatale_core::amk_v1::device_public_key(&[7; 32]).unwrap(),
+            ));
+            let entry = Entry::create(
+                crate::uuid().unwrap(),
+                1,
+                store.replica(),
+                crate::profile::BUDGET,
+                1,
+                "2026-12-03",
+                "first upload",
+            )
+            .unwrap();
+            store.local_commit(&entry, None, &AMK, 1).unwrap();
+            let mut engine = Engine {
+                dir: &dir,
+                owner: owner(),
+                store: &mut store,
+                amk: &AMK,
+                ring: &mut ring,
+                client: &mut peer,
+                now: 1_000,
+                purge_trash: false,
+                media: None,
+            };
+            let first = engine.round().unwrap();
+            assert!(first.pushed > 0 && first.unverified_revocations.is_empty());
+            assert_eq!(engine.ring.max(), 2);
+            assert!(engine.round().unwrap().unverified_revocations.is_empty());
+            assert_eq!(engine.ring.max(), 2);
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

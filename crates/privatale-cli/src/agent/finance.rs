@@ -17,6 +17,7 @@
 use super::*;
 use crate::finance::{Command, Header, Record, Unit, Version};
 use privatale_core::stream_v1::FINANCE;
+use privatale_core::stream_v1::MODULE_FIELDS;
 use serde_json::{Value, json};
 
 fn read(store: &SyncStore, id: &str) -> Result<Record> {
@@ -36,25 +37,29 @@ fn account_unit(store: &SyncStore, id: &str) -> Result<Unit> {
     }
 }
 
-fn show(store: &SyncStore, id: &str) -> Result<Value> {
+fn show(store: &SyncStore, id: &str, show_sensitive: bool) -> Result<Value> {
     let s = store
         .load(crate::id(id)?)
         .safe("E_STORE")?
         .ok_or("E_NOT_FOUND")?;
     s.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
     let rec = Record::read(id, s.entry.module_values().safe("E_DOCUMENT")?)?;
-    let heads: Vec<_> = rec
-        .heads
-        .iter()
-        .map(|h| json!({"id":h,"value":rec.versions[h].value}))
-        .collect();
-    Ok(
-        json!({"id":id,"date":s.entry.entry_date().safe("E_DOCUMENT")?,"revision":s.revision,"header":rec.header,"value":rec.value(),"agreedVersion":rec.agreed,"needsReview":heads.len()>1,"heads":heads}),
-    )
+    Ok(rec.view_with_fields(
+        id,
+        &s.entry.entry_date().safe("E_DOCUMENT")?,
+        s.revision,
+        &MODULE_FIELDS,
+        show_sensitive,
+    ))
 }
 
-fn balance(store: &SyncStore, account: &str) -> Result<Value> {
+fn balance(store: &SyncStore, account: &str, show_sensitive: bool) -> Result<Value> {
     let unit = account_unit(store, account)?;
+    if !MODULE_FIELDS.amount.visible(show_sensitive) {
+        return Ok(
+            json!({"account":account,"currency":unit.currency,"scale":unit.scale,"hiddenSensitive":1}),
+        );
+    }
     let mut sum = 0i128;
     let mut last = None;
     loop {
@@ -113,7 +118,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
             store.set_sync_selected(false).safe("E_STORE")?;
             json!({"enabled":false})
         }
-        Command::Show { id } => show(&store, &id)?,
+        Command::Show { id } => show(&store, &id, r.show_sensitive)?,
         Command::List(query) => {
             let filter = query
                 .tag
@@ -124,12 +129,16 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                 serde_json::from_str(&query.module_page(&store, filter.as_ref())?)
                     .safe("E_PROTOCOL")?;
             for row in page["items"].as_array_mut().ok_or("E_PROTOCOL")? {
-                row["needsReview"] =
-                    show(&store, row["id"].as_str().ok_or("E_PROTOCOL")?)?["needsReview"].clone();
+                let id = row["id"].as_str().ok_or("E_PROTOCOL")?;
+                let record = read(&store, id)?;
+                let summary = record.list_summary(&MODULE_FIELDS, r.show_sensitive);
+                row.as_object_mut()
+                    .ok_or("E_PROTOCOL")?
+                    .extend(summary.as_object().ok_or("E_PROTOCOL")?.clone());
             }
             page
         }
-        Command::Balance { account } => balance(&store, &account)?,
+        Command::Balance { account } => balance(&store, &account, r.show_sensitive)?,
         Command::Correct { ref id, .. } | Command::Resolve { ref id, .. } => {
             let mut saved = store
                 .load(crate::id(id)?)
@@ -155,7 +164,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
             store
                 .local_commit(&saved.entry, Some(saved.revision), amk, v)
                 .safe("E_STORE")?;
-            show(&store, id)?
+            show(&store, id, false)?
         }
         cmd => {
             let (header, value) = match cmd {
@@ -227,7 +236,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                 ])
                 .safe("E_DOCUMENT")?;
             store.local_commit(&entry, None, amk, v).safe("E_STORE")?;
-            show(&store, &key)?
+            show(&store, &key, false)?
         }
     };
     Ok(Reply::success(result.to_string()))

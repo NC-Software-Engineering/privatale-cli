@@ -361,7 +361,7 @@ its media quota, until the record is purged.
 
 ## Checks
 
-`bash scripts/check-p4.sh` runs the contract (40 scenarios) against the
+`bash scripts/check-p4.sh` runs the contract (41 scenarios) against the
 in-memory reference server (once more with every access token refused after
 64 requests: a real server expires tokens after minutes and a slow store must
 not turn a long scenario into a `401`, so a long scenario renews its session;
@@ -446,3 +446,23 @@ Exit statuses are 0 for success, 1 for other failures, 2 for usage, 3 for a
 locked profile, 4 for network unavailability, 5 for a conflict and 6 for a
 sync quota refusal. Diagnostics go to stderr. Run `bash scripts/check-b32-host.sh
 --calendar` for the two-agent fixture with 10,001 same-day journal entries.
+
+### Recovery, references and diagnostics
+
+Journal JSON can include `backlinks`. Use `show ID --json --fields backlinks`
+to request a lookup explicitly. Default metadata can omit the field when the
+index is unavailable. Link targets in an exported record carry their local
+state. The manifest's `omittedEncryptedOnly` counts excluded records after
+filtering and `omittedSensitive` counts redacted field versions. Module list
+and show commands accept `--show-sensitive`. Export uses `--include-sensitive`.
+
+The deep doctor report groups results by module. Its local blob counts
+distinguish synchronized references awaiting download (`blobsNotCached`)
+from missing content. A retained migration copy is reported under
+`migrationBackup`. A client below the account's minimum format gets
+`E_FORMAT_OUTDATED` on gated operations.
+
+After device self-revocation a remaining device checks the receipt and rotates
+before pushing. Inspect the devices view for rotation state and the sync
+result's `unverifiedRevocations` for receipts lacking verifiable proof.
+See the [device and key protocol](../protocol/sync-v1.md).

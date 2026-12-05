@@ -4,16 +4,16 @@ Public shared Rust core and Linux CLI for Privatale. The goal is to make the
 cryptography, synchronization, conflict resolution and file policies auditable
 and reusable by web, Android, iOS and future desktop clients.
 
-**Current status: experimental P1 cryptography, P2 local core/storage/sync and
-P3 Linux CLI/agent prototypes, not a production journal.** The preserved
-`privatale-prototype` command/default Cargo target supports the original version
-and Padme measurement. The separate `privatale` binary now provides local profile
-init/restore, unlock/lock/timeout, CRUD, external editor and an independent key
-agent with Secret Service or explicit headless Argon2id. There is **no remote
-login/enrollment, HTTP sync transport or file mirror**. See the exact
-[local CLI/agent commands, security boundaries and limits](docs/architecture/p3-linux-cli.md)
-and [shared local core/store](docs/architecture/p2-local-state.md). Other clients
-are not claimed as integrated. Public source is not a security certification.
+The experimental Linux CLI supports an offline journal, contacts, finances and
+tags. Create a profile with `profile init`, store its recovery code separately,
+unlock it and confirm the code with `profile confirm`. The same profile can
+later link to an account and synchronize. The Linux client and reference
+server are tested together. The shared core also has native/WASM parity tests.
+
+Use a logical backup to restore a profile and JSON export for readable
+interchange. The [Linux CLI guide](docs/architecture/p3-linux-cli.md#commands)
+walks through both on a disposable profile. See the [sync and JSON output
+contract](docs/architecture/p4-sync-cli.md) for account operations.
 
 ## Build and verify
 

@@ -36,6 +36,7 @@ fn actor(n: u8) -> Replica {
 fn copy_id(n: u8) -> CopyIdentity {
     CopyIdentity {
         id: [n; 16],
+        source_revision: 7,
         created_at: 456,
     }
 }
@@ -245,6 +246,20 @@ fn recovery_strict_conflict_copy_keeps_only_real_local_insertions_not_old_visibl
 #[test]
 fn recovery_delete_only_conflict_keeps_intent_without_deleted_characters() {
     let mut a = seed();
+    let mut packet = a.snapshot().unwrap();
+    let fixture = raw(&packet);
+    let registers = fixture.get_map("registers");
+    for (field, clock, value) in [
+        ("meta/x", 1, "obsolete"),
+        ("meta/x", 2, "current"),
+        ("app/demo/name", 3, "opaque"),
+    ] {
+        registers
+            .insert(&format!("{field}/{clock:016x}/{}", "ab".repeat(16)), value)
+            .unwrap();
+    }
+    packet.bytes = fixture.export(ExportMode::Snapshot).unwrap();
+    a = Entry::from_snapshot(&packet, actor(1), budget()).unwrap();
     let mut b = fork(&a, 2);
     let base = b.recovery_base();
     b.splice(SECRET.chars().count() + 1, 4, "").unwrap();
@@ -255,10 +270,54 @@ fn recovery_delete_only_conflict_keeps_intent_without_deleted_characters() {
     else {
         panic!("copy required")
     };
+    let mut copy = *copy;
+    assert_eq!(copy.copy_origin().unwrap(), Some((a.id(), 7)));
+    let mut peer = fork(&copy, 8);
+    let base = peer.recovery_base();
+    let next = copy.forget_history().unwrap();
+    assert!(matches!(
+        peer.recover_epoch(&next, Some(&base), copy_id(44)).unwrap(),
+        EpochRecovery::Installed
+    ));
+    assert_eq!(peer.copy_origin().unwrap(), Some((a.id(), 7)));
+    let registers = raw(&peer.snapshot().unwrap()).get_map("registers");
+    for (field, expected) in [("meta/x/", "current"), ("app/demo/name/", "opaque")] {
+        let keys: Vec<_> = registers
+            .keys()
+            .filter(|key| key.starts_with(field))
+            .collect();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            registers.get(keys[0].as_str()).unwrap().get_deep_value(),
+            expected.into()
+        );
+    }
     assert!(copy.markdown().is_empty());
     assert_eq!(notice.edits.iter().map(|e| e.delete).sum::<usize>(), 4);
     assert!(notice.edits.iter().all(|e| e.insert.is_empty()));
     assert!(!format!("{notice:?}").contains(SECRET));
+}
+
+#[test]
+fn own_epoch_replays_opaque_registers_written_after_the_checkpoint() {
+    let source = seed();
+    let base = source.recovery_base();
+    let mut target = fork(&source, 2);
+    target.forget_history().unwrap();
+    let mut packet = source.snapshot().unwrap();
+    let fixture = raw(&packet);
+    let key = format!("meta/color/0000000000000008/{}", "ab".repeat(16));
+    fixture.get_map("registers").insert(&key, "blue").unwrap();
+    packet.bytes = fixture.export(ExportMode::Snapshot).unwrap();
+    let source = Entry::from_snapshot(&packet, actor(1), budget()).unwrap();
+    source.carry_onto(&base, &mut target).unwrap();
+    let registers = raw(&target.snapshot().unwrap()).get_map("registers");
+    let values: Vec<_> = registers
+        .keys()
+        .filter(|key| key.starts_with("meta/color/"))
+        .map(|key| registers.get(key.as_str()).unwrap().get_deep_value())
+        .collect();
+    assert_eq!(values, vec![loro::LoroValue::from("blue")]);
 }
 
 #[test]
@@ -399,6 +458,7 @@ fn recovery_bad_copy_identity_and_creation_anchor_preserve_original() {
                 Some(&base),
                 CopyIdentity {
                     id,
+                    source_revision: 7,
                     created_at: 456
                 }
             )

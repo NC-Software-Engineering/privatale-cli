@@ -37,6 +37,41 @@ fn contact_register(id: DocumentId) -> Result<String, Error> {
 }
 
 impl Entry {
+    pub fn outgoing_links(&self) -> Result<BTreeSet<Document>, Error> {
+        self.outgoing_links_in(false)
+    }
+
+    pub(crate) fn outgoing_links_in(&self, contacts: bool) -> Result<BTreeSet<Document>, Error> {
+        let mut links: BTreeSet<_> = targets(&self.markdown()).into_iter().collect();
+        let registers = self.doc.get_map("registers");
+        let mut winners = BTreeMap::new();
+        for key in registers.keys() {
+            let (field, rank) = split_register(&key)?;
+            let target = if contacts && let Some(id) = legacy_contact(field) {
+                Some(Document::new(CONTACTS, id).map_err(|_| Error::InvalidSchema)?)
+            } else if field.starts_with("link/") {
+                match Register::parse(field).map_err(|_| Error::InvalidSchema)? {
+                    Some(Register::Link(doc)) => Some(doc),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(doc) = target {
+                let item = winners.entry(doc).or_insert((String::new(), false));
+                if rank > item.0.as_str() {
+                    *item = (rank.to_string(), scalar(&registers, &key)? == "true")
+                }
+            }
+        }
+        links.extend(
+            winners
+                .into_iter()
+                .filter_map(|(doc, (_, present))| present.then_some(doc)),
+        );
+        Ok(links)
+    }
+
     pub fn set_contact_link(&mut self, target: DocumentId, present: bool) -> Result<(), Error> {
         let field = contact_register(target)?;
         self.edit(|e, clock| {

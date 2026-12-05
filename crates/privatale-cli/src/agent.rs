@@ -37,10 +37,12 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+mod access;
 pub(crate) mod allocation;
 mod backup;
 pub(crate) use backup::create_backup;
 pub(crate) mod contacts;
+pub(crate) mod export;
 mod finance;
 pub(crate) mod link;
 mod rebuild;
@@ -69,6 +71,7 @@ pub fn stopping() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 struct Active {
+    unlock_session: String,
     format_block: Option<&'static str>,
     read_only_handle: bool,
     store: SyncStore,
@@ -184,6 +187,16 @@ fn module_stream(c: &Config, a: &Active, label: &str) -> Result<[u8; 16]> {
     Ok(stream)
 }
 
+fn existing_module_dir(p: &Paths, label: &str) -> Result<std::path::PathBuf> {
+    let modules = p.root().join("modules");
+    let path = modules.join(label);
+    if !path.try_exists().safe("E_PATH")? {
+        return Err("E_NOT_FOUND");
+    }
+    privatale_sync::secure::existing_directory(&modules)?;
+    privatale_sync::secure::existing_directory(&path)
+}
+
 fn readonly_module(
     p: &Paths,
     c: &Config,
@@ -191,13 +204,7 @@ fn readonly_module(
     label: &str,
     stream: [u8; 16],
 ) -> Result<SyncStore> {
-    let modules = p.root().join("modules");
-    let path = modules.join(label);
-    if !path.try_exists().safe("E_PATH")? {
-        return Err("E_NOT_FOUND");
-    }
-    privatale_sync::secure::existing_directory(&modules)?;
-    let dir = privatale_sync::secure::existing_directory(&path)?;
+    let dir = existing_module_dir(p, label)?;
     SyncStore::open_read_only(
         &dir,
         &c.module_dbkey(&a.keys, label),
@@ -208,6 +215,93 @@ fn readonly_module(
         stream,
     )
     .map_err(|e| profile::store_error(e, "E_STORE"))
+}
+
+fn add_backlinks(
+    row: &mut serde_json::Value,
+    fields: &str,
+    lookup: impl FnOnce(bool) -> Result<Vec<serde_json::Value>>,
+) -> Result<()> {
+    let requested = fields.split(',').any(|f| f == "backlinks");
+    if fields.is_empty() || requested {
+        match lookup(requested) {
+            Ok(links) if requested || !links.is_empty() => row["backlinks"] = links.into(),
+            Err(error) if requested => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn journal_backlinks(
+    p: &Paths,
+    c: &Config,
+    a: &Active,
+    id: [u8; 16],
+    requested: bool,
+) -> Result<Vec<serde_json::Value>> {
+    use privatale_core::{
+        references::Document,
+        stream_v1::{self, JOURNAL},
+    };
+    let target = Document::new(JOURNAL, id).safe("E_ID")?;
+    let rebuild = requested && a.format_block.is_none() && !a.read_only_handle;
+    let mut modules = Vec::new();
+    for label in stream_v1::modules() {
+        let local = match module_stream(c, a, label)
+            .and_then(|stream| readonly_module(p, c, a, label, stream))
+        {
+            Ok(store) => store,
+            Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => continue,
+            Err(error) => return Err(error),
+        };
+        if a.store.is_local() || local.sync_selected().safe("E_STORE")? {
+            let selected = if rebuild {
+                SyncStore::open_for_index(
+                    &existing_module_dir(p, label)?,
+                    &c.module_dbkey(&a.keys, label),
+                    c.owner,
+                    c.device,
+                    *a.keys.marker(),
+                    BUDGET,
+                    local.stream_id(),
+                )
+                .map_err(|e| profile::store_error(e, "E_STORE"))?
+            } else {
+                local
+            };
+            modules.push((label, selected));
+        }
+    }
+    let readonly;
+    let journal = if !rebuild && !a.read_only_handle {
+        readonly = SyncStore::open_read_only(
+            &p.store(),
+            &c.dbkey(&a.keys),
+            c.owner,
+            c.device,
+            *a.keys.marker(),
+            BUDGET,
+            c.owner,
+        )
+        .safe("E_STORE")?;
+        &readonly
+    } else {
+        &a.store
+    };
+    let stores =
+        std::iter::once((JOURNAL, journal)).chain(modules.iter().map(|(label, s)| (*label, s)));
+    let mut result = Vec::new();
+    for (source, state) in
+        privatale_core::native_store::backlinks_across(stores, target, false).safe("E_STORE")?
+    {
+        let mut item = serde_json::json!({"id":source.to_string()});
+        if let Some(state) = state {
+            item["state"] = state.as_str().into();
+        }
+        result.push(item);
+    }
+    Ok(result)
 }
 
 fn journal_view(p: &Paths, c: &Config, a: &Active, mut body: String) -> Result<String> {
@@ -522,8 +616,10 @@ pub fn serve(p: &Paths, timeout: Duration) -> Result<()> {
                             Err("E_BUSY") => Ok(Reply::success("running".into())),
                             Err(code) => Err(code),
                         }
-                    } else if matches!(request.op.as_str(), "doctor" | "doctor-preview")
-                        && request.version == 1
+                    } else if matches!(
+                        request.op.as_str(),
+                        "doctor" | "doctor-preview" | "doctor-deep"
+                    ) && request.version == 1
                         && fd.is_none()
                     {
                         doctor(p, c.as_ref(), active.as_ref(), &request)
@@ -602,6 +698,8 @@ fn call_with(p: &Paths, request: &Request, fd: Option<std::os::fd::BorrowedFd>) 
         | "account-link-confirm"
         | "attachment-add"
         | "attachment-get"
+        | "export-json"
+        | "doctor-deep"
         | "resolve-sync-review" => Some(3600),
         _ => Some(120),
     };
@@ -627,12 +725,103 @@ fn now_ms() -> Result<u64> {
         .try_into()
         .safe("E_CLOCK")
 }
+fn deep_doctor(p: &Paths, c: &Config, a: &Active) -> Result<Reply> {
+    use privatale_core::native_store::{Error as StoreError, IntegrityStatus, database_integrity};
+    use serde_json::json;
+    let mut modules = serde_json::Map::new();
+    for label in privatale_core::stream_v1::document_modules() {
+        let journal = label == privatale_core::stream_v1::JOURNAL;
+        let (root, dir, key, stream) = if journal {
+            (p.root(), p.store(), c.dbkey(&a.keys), c.owner)
+        } else {
+            let dir = match existing_module_dir(p, label) {
+                Ok(dir) => dir,
+                Err("E_NOT_FOUND") => continue,
+                Err(_) => {
+                    modules.insert(label.to_owned(), json!({"status":"store_unreadable"}));
+                    continue;
+                }
+            };
+            (
+                dir.clone(),
+                dir,
+                c.module_dbkey(&a.keys, label),
+                privatale_core::stream_v1::module_id(a.keys.amk(), &c.owner, label),
+            )
+        };
+        let pages = database_integrity(&dir, &key);
+        let mut row = json!({"databases":pages});
+        let status = if pages.iter().any(|db| {
+            !matches!(
+                db.integrity_check,
+                IntegrityStatus::Ok | IntegrityStatus::SearchRebuild
+            ) || db.cipher_integrity_check == IntegrityStatus::Failed
+        }) {
+            "database_failed"
+        } else {
+            let result = (|| -> Result<_> {
+                let mut module;
+                let store = if journal && !a.read_only_handle {
+                    &a.store
+                } else {
+                    module = SyncStore::open_read_only(
+                        &dir,
+                        &key,
+                        c.owner,
+                        c.device,
+                        *a.keys.marker(),
+                        BUDGET,
+                        stream,
+                    )
+                    .safe("E_STORE")?;
+                    a.ring.install(&mut module, a.keys.amk())?;
+                    &module
+                };
+                let media = crate::media::Media::existing(&root)?;
+                let inventory = media
+                    .as_ref()
+                    .map(|m| m.completed_blobs())
+                    .transpose()?
+                    .unwrap_or_default();
+                Ok(
+                    store.deep_report(label, &dir, inventory, |doc, blob| match &media {
+                        Some(media) => media
+                            .open_backup_blob(doc, blob)
+                            .map_err(|_| StoreError::Io),
+                        None => Ok(None),
+                    }),
+                )
+            })();
+            match result {
+                Ok(report) => {
+                    let ok = report.counts.is_empty();
+                    row["checks"] = json!(report);
+                    if ok { "ok" } else { "findings" }
+                }
+                Err(code) => code,
+            }
+        };
+        row["status"] = json!(status);
+        modules.insert(label.to_owned(), row);
+    }
+    Ok(Reply::success(
+        json!({"status":"checked","modules":modules}).to_string(),
+    ))
+}
 fn doctor(
     p: &Paths,
     config: Option<&Config>,
     active: Option<&Active>,
     r: &Request,
 ) -> Result<Reply> {
+    if r.op == "doctor-deep" {
+        let (Some(a), Some(c)) = (active, config) else {
+            return Ok(Reply::success(
+                serde_json::json!({"status":"unchecked"}).to_string(),
+            ));
+        };
+        return deep_doctor(&link::effective(p)?, c, a);
+    }
     if r.op == "doctor-preview" {
         return Ok(Reply::success(
             active
@@ -696,8 +885,13 @@ fn dispatch(
     if r.version != 1 {
         return Err("E_PROTOCOL");
     }
-    // Only attachment add/get take a file; anything else with one is refused.
-    if fd.is_some() && !matches!(r.op.as_str(), "attachment-add" | "attachment-get") {
+    // Refuse descriptors for operations without a destination or input file.
+    if fd.is_some()
+        && !matches!(
+            r.op.as_str(),
+            "attachment-add" | "attachment-get" | "export-json"
+        )
+    {
         return Err("E_PROTOCOL");
     }
     if let Some(reason) = active.as_ref().and_then(|a| a.format_block)
@@ -722,6 +916,12 @@ fn dispatch(
         )
     {
         return Err(reason);
+    }
+    if r.op == "export-json" {
+        let a = active.as_mut().ok_or("E_LOCKED")?;
+        let reply = export::write(p, config.as_ref().ok_or("E_PROFILE")?, a, r, fd)?;
+        a.last = Instant::now();
+        return Ok(reply);
     }
     if r.op.starts_with("attachment-") {
         let a = active.as_mut().ok_or("E_LOCKED")?;
@@ -860,6 +1060,7 @@ fn dispatch(
             )
             .map_err(|e| profile::store_error(e, "E_STORE"))?;
             *active = Some(Active {
+                unlock_session: crate::hex(&crate::uuid()?),
                 store,
                 keys,
                 ring: account
@@ -931,6 +1132,7 @@ fn dispatch(
             status.push_str(&format!("; {label} {message}"));
         }
         let mut unlocked = Active {
+            unlock_session: crate::hex(&crate::uuid()?),
             format_block: None,
             read_only_handle: false,
             store,
@@ -1013,7 +1215,7 @@ fn dispatch(
     let a = active.as_mut().ok_or("E_LOCKED")?;
     if matches!(
         r.op.as_str(),
-        "add" | "move" | "edit" | "edit-date" | "begin-edit" | "begin-new"
+        "add" | "mcp" | "move" | "edit" | "edit-replace" | "edit-date" | "begin-edit" | "begin-new"
     ) && profile::confirmed(p, config.as_ref().ok_or("E_PROFILE")?, &a.keys)? == Some(false)
     {
         return Err("E_PROFILE_CONFIRM_REQUIRED");
@@ -1032,6 +1234,7 @@ fn dispatch(
         return Err("E_PROTOCOL");
     };
     let result = match r.op.as_str() {
+        "mcp" => access::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
         "journal-enable" | "journal-disable" => {
             if a.store.is_local() {
                 return Err("E_NO_ACCOUNT");
@@ -1117,7 +1320,7 @@ fn dispatch(
                         return Err("E_STORE");
                     }
                     if let Some(e) = a.store.load(id).safe("E_STORE")? {
-                        rows.push(serde_json::json!({"id":crate::hex(&id),"date":e.entry.entry_date().safe("E_DOCUMENT")?,"deleted":e.entry.is_deleted().safe("E_DOCUMENT")?,"needsReview":e.entry.review().safe("E_DOCUMENT")?.is_some(),"revision":e.revision}));
+                        rows.push(journal_metadata(&crate::hex(&id), &e)?);
                     }
                 }
             }
@@ -1399,6 +1602,7 @@ fn dispatch(
         | "revision"
         | "begin-edit"
         | "edit"
+        | "edit-replace"
         | "edit-date"
         | "move"
         | "rm"
@@ -1408,8 +1612,11 @@ fn dispatch(
             let id = crate::id(&r.id)?;
             let mut e = journal_entry(a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?)?;
             if r.op == "show-json" {
-                let mut row = serde_json::json!({"id":r.id,"revision":e.revision,"date":e.entry.entry_date().safe("E_DOCUMENT")?,"deleted":e.entry.is_deleted().safe("E_DOCUMENT")?, "needsReview":e.entry.review().safe("E_DOCUMENT")?.is_some()});
-                if r.choice == "text" {
+                let mut row = journal_metadata(&r.id, &e)?;
+                add_backlinks(&mut row, &r.choice, |requested| {
+                    journal_backlinks(p, config.as_ref().ok_or("E_PROFILE")?, a, id, requested)
+                })?;
+                if r.choice.split(',').any(|f| f == "text") {
                     e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
                     row["text"] = e.entry.markdown().into();
                 }
@@ -1535,18 +1742,39 @@ fn dispatch(
                 e.entry
                     .edit_at(now_ms()?, |e| e.set_entry_date(&r.date))
                     .safe("E_DOCUMENT")?;
-            } else if r.op == "edit" {
+            } else if r.op == "edit" || r.op == "edit-replace" {
                 if e.entry.is_deleted().safe("E_DOCUMENT")? {
                     return Err("E_DELETED");
                 }
                 // Explicit external-editor plaintext export respects encrypted-only.
                 e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
-                if r.body == e.entry.markdown() {
+                if r.op == "edit-replace" {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Replacement {
+                        find: String,
+                        replace: String,
+                    }
+                    let patch: Replacement = serde_json::from_str(&r.body).safe("E_USAGE")?;
+                    e.entry
+                        .edit_at(now_ms()?, |entry| {
+                            privatale_core::documents::ai_access::replace_unique(
+                                entry,
+                                &patch.find,
+                                &patch.replace,
+                            )
+                        })
+                        .map_err(|error| match error {
+                            privatale_core::documents::Error::InvalidPosition => "E_FIND_MATCH",
+                            _ => "E_DOCUMENT",
+                        })?;
+                } else if r.body == e.entry.markdown() {
                     return Ok(Reply::success("unchanged".into()));
+                } else {
+                    e.entry
+                        .edit_at(now_ms()?, |e| e.update_markdown(&r.body))
+                        .safe("E_DOCUMENT")?;
                 }
-                e.entry
-                    .edit_at(now_ms()?, |e| e.update_markdown(&r.body))
-                    .safe("E_DOCUMENT")?;
             } else {
                 let stamp = now_ms()?;
                 e.entry
@@ -1645,6 +1873,9 @@ fn dispatch(
             }
             registration?;
             a.ring.device_secret = account.device_secret.map(zeroize::Zeroizing::new);
+            a.ring.recovery_recipient = account
+                .recovery_public
+                .map(|pk| (account.recovery_envelope, pk));
             match r.op.as_str() {
                 "test-record-check-release"
                 | "test-record-begin-release"
@@ -1765,6 +1996,7 @@ fn dispatch(
                         crate::sync_engine::Failure::MigrationBackup => "E_MIGRATION_BACKUP",
                         crate::sync_engine::Failure::WaitingLimit => "E_WAITING_LIMIT",
                         crate::sync_engine::Failure::MissingKey => "E_KEY_MISSING",
+                        crate::sync_engine::Failure::RecoveryRecipientMissing => "E_RECOVERY_KEY",
                         crate::sync_engine::Failure::RestoreRequired => "E_RESTORE_REQUIRED",
                         crate::sync_engine::Failure::Media => "E_MEDIA",
                     });
@@ -1803,14 +2035,25 @@ fn dispatch(
                         .map_err(crate::account::sync_error)?
                         .into_iter()
                         .map(|d| {
-                            serde_json::json!({
+                            let mut row = serde_json::json!({
                                 "id": d.device_id,
                                 "status": d.status,
                                 "lastSeenAt": d.last_seen_at,
                                 "stale": d.stale,
                                 "key": d.public_key.is_some(),
                                 "this": d.device_id == me,
-                            })
+                            });
+                            use privatale_sync::keyring::{RevocationState, revocation_state};
+                            if let Some(state) =
+                                revocation_state(&a.ring, a.keys.amk(), c.owner, &d)
+                            {
+                                row["rotation"] = serde_json::json!(match state {
+                                    RevocationState::Pending => "pending",
+                                    RevocationState::Completed => "completed",
+                                    RevocationState::Unverified => "unverified",
+                                });
+                            }
+                            row
                         })
                         .collect();
                     Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?)
@@ -1843,6 +2086,19 @@ fn dispatch(
     };
     a.last = Instant::now();
     Ok(result)
+}
+
+fn journal_metadata(
+    id: &str,
+    stored: &privatale_core::native_store::StoredEntry,
+) -> Result<serde_json::Value> {
+    let entry = &stored.entry;
+    let mut row = serde_json::json!({
+        "id": id, "revision": stored.revision, "date": entry.entry_date().safe("E_DOCUMENT")?,
+        "deleted": entry.is_deleted().safe("E_DOCUMENT")?, "needsReview": entry.review().safe("E_DOCUMENT")?.is_some()
+    });
+    crate::calendar::add_copy_origin(&mut row, entry)?;
+    Ok(row)
 }
 
 fn journal_entry(
@@ -1944,6 +2200,38 @@ fn passed_file(fd: Option<OwnedFd>, write: bool) -> Result<fs::File> {
     Ok(file)
 }
 
+type MediaClient = crate::sync_v1::client::Client<crate::sync_v1::http::HttpExchange>;
+fn media_client(
+    p: &Paths,
+    c: &Config,
+    keys: &secure::Keys,
+    store: &SyncStore,
+    module: bool,
+) -> Result<MediaClient> {
+    if !store.sync_selected().safe("E_STORE")? {
+        return Err("E_MEDIA_MISSING");
+    }
+    let account = crate::account::load(p, c, keys)?.ok_or("E_NO_ACCOUNT")?;
+    let mut client = crate::account::client(
+        &account.server,
+        &account.ca_pem,
+        &account.token,
+        c.device,
+        c.owner,
+    )?;
+    if module {
+        client.select_stream(Some(store.stream_id()));
+    }
+    Ok(client)
+}
+fn fetch_error(f: crate::media::Fetch) -> &'static str {
+    match f {
+        crate::media::Fetch::Crypto => "E_CRYPTO",
+        crate::media::Fetch::Missing => "E_MEDIA_MISSING",
+        crate::media::Fetch::Sync(e) => crate::account::sync_error(e),
+        crate::media::Fetch::Io(code) => code,
+    }
+}
 /// CONF-12 attachment operations on record `r.id` (sync-v1 §7.1).
 fn attachment(
     p: &Paths,
@@ -1980,7 +2268,7 @@ fn attachment(
         e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
         let mut rows = Vec::new();
         for (aid, m) in e.entry.attachments().map_err(attachment_error)? {
-            rows.push(serde_json::json!({
+            let mut row = serde_json::json!({
                 "id": crate::hex(&aid),
                 "mime": m.mime,
                 "size": m.size,
@@ -1989,7 +2277,11 @@ fn attachment(
                 "deleted": m.deleted,
                 "review": e.entry.attachment_review(aid).map_err(attachment_error)?.is_some(),
                 "local": media.has(id, m.blob_id),
-            }));
+            });
+            if let Some(name) = m.file_name {
+                row["fileName"] = name.into();
+            }
+            rows.push(row);
         }
         let mut reply = Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?);
         reply.revision = Some(e.revision);
@@ -2010,32 +2302,12 @@ fn attachment(
         // Download only what is not stored here; that needs the account.
         let mut client = if media.has(id, m.blob_id) {
             None
-        } else if !store.sync_selected().safe("E_STORE")? {
-            return Err("E_MEDIA_MISSING");
         } else {
-            let account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
-            Some(crate::account::client(
-                &account.server,
-                &account.ca_pem,
-                &account.token,
-                c.device,
-                c.owner,
-            )?)
+            Some(media_client(p, c, &a.keys, store, !r.module.is_empty())?)
         };
-        if !r.module.is_empty()
-            && let Some(client) = client.as_mut()
-        {
-            client.select_stream(Some(store.stream_id()));
-        }
-        use crate::media::Fetch;
         media
             .export(c.owner, id, &m, client.as_mut(), &mut out)
-            .map_err(|f| match f {
-                Fetch::Crypto => "E_CRYPTO",
-                Fetch::Missing => "E_MEDIA_MISSING",
-                Fetch::Sync(e) => crate::account::sync_error(e),
-                Fetch::Io(code) => code,
-            })?;
+            .map_err(fetch_error)?;
         out.sync_all().safe("E_OUTPUT")?;
         return Ok(Reply::success("saved".into()));
     }
@@ -2070,7 +2342,9 @@ fn attachment(
             };
             let added = e
                 .entry
-                .edit_at(stamp, |entry| entry.add_attachment(&spec))
+                .edit_at(stamp, |entry| {
+                    entry.add_named_attachment(&spec, Some(&r.body))
+                })
                 .map_err(attachment_error)
                 .and_then(|_| {
                     store
@@ -2118,6 +2392,45 @@ fn attachment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unavailable_backlinks_preserve_default_show_and_fail_explicit_requests() {
+        let base = serde_json::json!({"id":"record","revision":1});
+        let mut row = base.clone();
+        add_backlinks(&mut row, "", |explicit| {
+            assert!(!explicit);
+            Err("E_RESTORE_REQUIRED")
+        })
+        .unwrap();
+        assert_eq!(row, base);
+        assert_eq!(
+            add_backlinks(&mut row, "id,backlinks", |explicit| {
+                assert!(explicit);
+                Err("E_STORE")
+            }),
+            Err("E_STORE")
+        );
+        add_backlinks(&mut row, "revision", |_| panic!("unrequested lookup")).unwrap();
+        let link = serde_json::json!({"id":"source"});
+        add_backlinks(&mut row, "", |_| Ok(vec![link.clone()])).unwrap();
+        assert_eq!(row["backlinks"][0], link);
+    }
+
+    #[test]
+    fn locked_deep_doctor_finishes_before_opening_any_path() {
+        let missing = std::env::temp_dir().join(crate::hex(&crate::uuid().unwrap()));
+        let paths = Paths {
+            data: missing.clone(),
+            vault: missing.clone(),
+            runtime: missing.clone(),
+            profile: "test".into(),
+        };
+        let result = doctor(&paths, None, None, &Request::new("doctor-deep")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&result.body).unwrap(),
+            serde_json::json!({"status":"unchecked"})
+        );
+        assert!(!missing.exists());
+    }
     struct Fixture {
         paths: Paths,
         base: std::path::PathBuf,
@@ -2144,6 +2457,50 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.ram);
         }
     }
+    #[test]
+    fn journal_copy_json_preserves_the_original_metadata_fields() {
+        use privatale_core::documents::{CopyIdentity, PurgeRecovery, Replica};
+        use privatale_core::native_store::StoredEntry;
+        let replica = Replica {
+            device_id: [1; 16],
+            peer_id: 1,
+        };
+        let id = [2; 16];
+        let entry = Entry::create(id, 1, replica, BUDGET, 10, "2026-11-12", "old").unwrap();
+        let mut stored = StoredEntry { entry, revision: 7 };
+        let mut expected = serde_json::json!({"id":crate::hex(&id), "revision":7, "date":"2026-11-12", "deleted":false, "needsReview":false});
+        assert_eq!(
+            journal_metadata(&crate::hex(&id), &stored).unwrap(),
+            expected
+        );
+        let base = stored.entry.recovery_base();
+        stored.entry.splice(0, 0, "offline").unwrap();
+        let identity = CopyIdentity {
+            id: [3; 16],
+            created_at: 11,
+            source_revision: stored.revision,
+        };
+        let PurgeRecovery::ConflictCopy { copy, .. } = stored
+            .entry
+            .recover_purged(id, Some(&base), identity)
+            .unwrap()
+        else {
+            panic!("expected a conflict copy")
+        };
+        let copied = StoredEntry {
+            entry: *copy,
+            revision: 1,
+        };
+        expected["id"] = crate::hex(&identity.id).into();
+        expected["revision"] = 1.into();
+        expected["copyOf"] = format!("journal/{}", crate::hex(&id)).into();
+        expected["copyOfRevision"] = 7.into();
+        assert_eq!(
+            journal_metadata(&crate::hex(&identity.id), &copied).unwrap(),
+            expected
+        );
+    }
+
     #[test]
     fn initialization_restore_and_plaintext_policy_stay_inside_agent_dispatch() {
         // The production agent is a separate process; do not pin the parent
@@ -2178,6 +2535,19 @@ mod tests {
         confirm.code = reply.body.clone();
         dispatch(&f.paths, &mut cfg, &mut active, &confirm, None).unwrap();
         let a = active.as_mut().unwrap();
+        let frame = std::fs::read(f.paths.root().join("recovery.pte")).unwrap();
+        let config = Config::read(&f.paths).unwrap();
+        let raw_config = std::fs::read(f.paths.config()).unwrap();
+        for secret in [a.keys.amk(), a.keys.marker()] {
+            for bytes in [&frame, &raw_config, &config.envelope] {
+                assert!(!bytes.windows(secret.len()).any(|part| part == secret));
+                assert!(
+                    !bytes
+                        .windows(64)
+                        .any(|part| part == crate::hex(secret).as_bytes())
+                );
+            }
+        }
         let id = crate::uuid().unwrap();
         let mut e = Entry::create(
             id,
@@ -2373,6 +2743,24 @@ mod tests {
                     a.store.load(copy).unwrap().unwrap().entry.markdown(),
                     "local"
                 );
+                let review_revision = r.revision.unwrap();
+                let expected = serde_json::json!({
+                    "id": crate::hex(&copy), "date":"2026-11-12", "deleted":false,
+                    "revision":1, "needsReview":false, "copyOf":format!("journal/{}", crate::hex(&id)),
+                    "copyOfRevision":review_revision
+                });
+                let mut show = Request::new("show-json");
+                show.id = crate::hex(&copy);
+                let shown = dispatch(p, config, active, &show, None).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&shown.body).unwrap(),
+                    expected
+                );
+                let mut list = Request::new("calendar");
+                list.body = "{}".into();
+                let page = dispatch(p, config, active, &list, None).unwrap();
+                let page: serde_json::Value = serde_json::from_str(&page.body).unwrap();
+                assert!(page["items"].as_array().unwrap().contains(&expected));
             } else {
                 assert!(result["copy"].is_null());
             }
@@ -2448,6 +2836,7 @@ mod tests {
         let mut attach = Request::new("attachment-add");
         attach.id = record.clone();
         attach.mime = "image/png".into();
+        attach.body = "dir/sub\\photo\n.png".into();
         // Without a file, or with a stale revision, nothing is attached.
         assert!(matches!(
             run!(&attach),
@@ -2493,6 +2882,10 @@ mod tests {
         let mut list = Request::new("attachment-list");
         list.id = record.clone();
         let listed = run!(&list).unwrap().body.clone();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&listed).unwrap()[0]["fileName"],
+            "photo.png"
+        );
         assert!(
             listed.contains("\"review\":true") && listed.contains("\"deleted\":true"),
             "{listed}"

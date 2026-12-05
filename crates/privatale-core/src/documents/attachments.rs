@@ -42,6 +42,21 @@ pub struct Privacy {
     pub encrypted_only: bool,
 }
 
+/// Basename only, on both POSIX and Windows inputs. Never use as an output path.
+pub fn attachment_file_name(path: &str) -> Option<String> {
+    let base: String = path
+        .rsplit(['/', '\\'])
+        .next()?
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if base.is_empty() || base == "." || base == ".." {
+        None
+    } else {
+        Some(base)
+    }
+}
+
 impl Entry {
     fn privacy_value(&self, field: &str) -> Result<bool, Error> {
         let mut present = false;
@@ -81,6 +96,15 @@ impl Entry {
         Ok(self.markdown())
     }
     pub fn add_attachment(&mut self, spec: &AttachmentSpec) -> Result<(), Error> {
+        self.add_named_attachment(spec, None)
+    }
+
+    pub fn add_named_attachment(
+        &mut self,
+        spec: &AttachmentSpec,
+        file_name: Option<&str>,
+    ) -> Result<(), Error> {
+        let file_name = file_name.and_then(attachment_file_name);
         self.ensure_live()?;
         if spec.id == [0; 16] || !valid_mime(&spec.mime) {
             return Err(Error::InvalidAttachment);
@@ -105,6 +129,9 @@ impl Entry {
                 ] {
                     node.insert(key, value).map_err(|_| Error::Crdt)?;
                 }
+                if let Some(name) = file_name {
+                    node.insert("fileName", name).map_err(|_| Error::Crdt)?;
+                }
                 entry.write_register(
                     &attachment_field(spec.id, "caption"),
                     clock,
@@ -122,12 +149,12 @@ impl Entry {
     ))]
     pub(crate) fn copy_for_sync_review(
         &self,
-        id: DocumentId,
-        now: u64,
+        identity: CopyIdentity,
         mut attachments: impl FnMut(&AttachmentMetadata) -> Result<Option<AttachmentSpec>, Error>,
     ) -> Result<Self, Error> {
+        let now = identity.created_at;
         let mut copy = Self::create(
-            id,
+            identity.id,
             1,
             self.replica,
             self.budget,
@@ -135,6 +162,7 @@ impl Entry {
             &self.entry_date()?,
             &self.markdown(),
         )?;
+        self.initialize_copy(&mut copy, identity.source_revision)?;
         copy.edit_at(
             now.checked_mul(1000).ok_or(Error::ClockExhausted)?,
             |copy| {
@@ -148,7 +176,7 @@ impl Entry {
                 copy.set_privacy(PrivacyFlag::EncryptedOnly, privacy.encrypted_only)?;
                 for m in self.attachments()?.into_values() {
                     if let Some(spec) = attachments(&m)? {
-                        copy.add_attachment(&spec)?;
+                        copy.add_named_attachment(&spec, m.file_name.as_deref())?;
                         if m.deleted {
                             let at = self
                                 .deletion_time(ReviewTarget::Attachment(m.id))?
@@ -204,7 +232,18 @@ impl Entry {
         let Some(node) = self.attachment_node(id)? else {
             return Ok(None);
         };
+        let file_name = node
+            .get("fileName")
+            .map(|_| scalar(&node, "fileName"))
+            .transpose()?;
+        if file_name
+            .as_deref()
+            .is_some_and(|s| attachment_file_name(s).as_deref() != Some(s))
+        {
+            return Err(Error::InvalidAttachment);
+        }
         Ok(Some(AttachmentMetadata {
+            file_name,
             id,
             blob_id: decode_hex(&scalar(&node, "blobId")?)?,
             mime: scalar(&node, "mime")?,
@@ -244,7 +283,8 @@ impl Entry {
                 return Err(Error::InvalidAttachment);
             }
             text_bytes = text_bytes
-                .checked_add(metadata.caption.len())
+                .checked_add(metadata.file_name.as_ref().map_or(0, String::len))
+                .and_then(|n| n.checked_add(metadata.caption.len()))
                 .ok_or(Error::TooLarge)?;
             if text_bytes > self.budget.text_bytes {
                 return Err(Error::TooLarge);
@@ -290,6 +330,7 @@ impl Entry {
                 return Err(Error::InvalidAttachment);
             };
             if current.blob_id != new.blob_id
+                || current.file_name != new.file_name
                 || current.mime != new.mime
                 || current.size != new.size
                 || current.created_at != new.created_at

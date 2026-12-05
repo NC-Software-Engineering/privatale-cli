@@ -131,13 +131,7 @@ fn json_line(output: &std::process::Output) -> serde_json::Value {
     })
 }
 
-/// Offline finance and contacts stay readable after a process restart and a
-/// recovery-code restore. Sync is refused. Account-linked paths are untouched.
-#[test]
-fn offline_module_finance_and_contacts_survive_restart_and_recovery_restore() {
-    let home = Isolated::new();
-    let password = "synthetic-local-test-passphrase";
-    let restored_password = "synthetic-restored-passphrase";
+fn confirmed_profile(home: &Isolated, password: &str) -> String {
     let mut init = Command::new("python3");
     init.arg("-c")
         .arg(
@@ -177,15 +171,26 @@ raise SystemExit(child.returncode)
     assert!(code.contains('-'), "{code}");
 
     run(
-        &home,
+        home,
         &["unlock", "--password-stdin"],
         &format!("{password}\n"),
     );
     run(
-        &home,
+        home,
         &["profile", "confirm", "--code-stdin"],
         &format!("{code}\n"),
     );
+    code
+}
+
+/// Offline finance and contacts stay readable after a process restart and a
+/// recovery-code restore. Sync is refused. Account-linked paths are untouched.
+#[test]
+fn offline_module_finance_and_contacts_survive_restart_and_recovery_restore() {
+    let home = Isolated::new();
+    let password = "synthetic-local-test-passphrase";
+    let restored_password = "synthetic-restored-passphrase";
+    let code = confirmed_profile(&home, password);
     run(&home, &["finance", "enable"], "");
     run(&home, &["contacts", "enable"], "");
     let account = json_line(&run(
@@ -442,7 +447,11 @@ fn backup_info_reads_external_vector_without_a_profile_and_rejects_damaged_ciphe
         }
     }
     let full = inspect(Some(code));
-    assert!(full.status.success());
+    assert!(
+        full.status.success(),
+        "backup info: {}",
+        String::from_utf8_lossy(&full.stderr)
+    );
     let info: serde_json::Value = serde_json::from_slice(&full.stdout).unwrap();
     assert_eq!(info["createdAt"], -700);
     assert_eq!(info["modules"], serde_json::json!(["contacts", "journal"]));
@@ -808,4 +817,99 @@ fn legacy_tag_backup_restores_catalogue_before_first_write() {
         assert_eq!(found["ids"], serde_json::json!([backup_cells()[6]]));
     }
     assert!(!names.contains("работа "));
+}
+
+#[test]
+fn journal_export_through_cli_and_agent() {
+    let home = Isolated::new();
+    let folder = home.root.join("export");
+    let file = home.root.join("single.json");
+    let canary = format!(
+        "journal-export-{}",
+        home.root.file_name().unwrap().to_string_lossy()
+    );
+    let mut command = home.command();
+    let refused = command
+        .args(["export", "--json"])
+        .arg(&folder)
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("--yes")
+    );
+    assert!(!home.root.exists() && !home.runtime.exists());
+    confirmed_profile(&home, "synthetic-export-passphrase");
+    let id = json_line(&run(&home, &["--json", "add", "--undated"], &canary))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        run(&home, &["show", &id], "").stdout,
+        run(&home, &["show", &format!("journal/{id}")], "").stdout
+    );
+    let other = home
+        .command()
+        .args(["show", &format!("contacts/{id}")])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&other.stderr).contains("E_MODULE_COMMAND"));
+    let folder_arg = folder.to_str().unwrap();
+    run(&home, &["export", "--json", folder_arg, "--yes"], "");
+    let existing = home
+        .command()
+        .args(["export", "--json", folder_arg, "--yes"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&existing.stderr).contains("E_EXISTS"));
+    run(
+        &home,
+        &[
+            "export",
+            "--json",
+            file.to_str().unwrap(),
+            "--yes",
+            "--single-file",
+        ],
+        "",
+    );
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(folder.join(format!("{id}.json"))).unwrap()).unwrap();
+    let single: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(record["markdown"], canary);
+    assert_eq!(single["entries"][0], record);
+    fn inspect(dir: &std::path::Path, canary: &[u8]) {
+        for f in std::fs::read_dir(dir).unwrap() {
+            let f = f.unwrap();
+            let kind = f.file_type().unwrap();
+            if kind.is_dir() {
+                inspect(&f.path(), canary);
+            } else if kind.is_file() {
+                assert!(
+                    !std::fs::read(f.path())
+                        .unwrap()
+                        .windows(canary.len())
+                        .any(|w| w == canary)
+                );
+            }
+        }
+    }
+    for dir in [&home.runtime, &home.data, &home.keys] {
+        inspect(dir, canary.as_bytes());
+    }
+}
+
+#[test]
+fn export_refuses_modules_without_a_writer_before_profile_access() {
+    let home = Isolated::new();
+    for label in ["test-record", "unknown"] {
+        let output = home
+            .command()
+            .args(["export", "--json", "--yes", "--module", label])
+            .arg(home.root.join("export"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("E_USAGE"));
+        assert!(!home.root.exists());
+    }
 }

@@ -33,6 +33,39 @@ pub const CONTACTS: &str = "contacts";
 pub const TAGS: &str = "tags";
 pub const FINANCE: &str = "finance";
 
+/// Module rule descriptors apply to every version of the logical field.
+#[derive(Clone, Copy, Default)]
+pub struct FieldDescriptor {
+    pub sensitive: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ModuleFields {
+    pub contact_name: FieldDescriptor,
+    pub email: FieldDescriptor,
+    pub phone: FieldDescriptor,
+    pub account_name: FieldDescriptor,
+    pub amount: FieldDescriptor,
+}
+
+/// Field policy for the current contacts and finance codec rules (revision 2).
+pub const MODULE_FIELDS: ModuleFields = {
+    let public = FieldDescriptor { sensitive: false };
+    ModuleFields {
+        contact_name: public,
+        email: public,
+        phone: public,
+        account_name: public,
+        amount: public,
+    }
+};
+
+impl FieldDescriptor {
+    pub fn visible(self, include_sensitive: bool) -> bool {
+        !self.sensitive || include_sensitive
+    }
+}
+
 // PTT1 followed by type, schema and rules (network byte order).
 pub(crate) const TEST_RECORD_HEADER: &[u8; 10] = b"PTT1\x00\x01\x00\x01\x00\x01";
 pub(crate) const FINANCE_HEADER: &[u8; 10] = b"PTT1\x00\x02\x00\x01\x00\x02";

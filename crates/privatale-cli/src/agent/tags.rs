@@ -87,6 +87,10 @@ pub(super) fn select_dependency(p: &Paths, c: &Config, a: &mut Active) -> Result
 }
 
 fn catalog(store: &SyncStore) -> Result<Catalog> {
+    catalog_for(store, false)
+}
+
+fn catalog_for(store: &SyncStore, ai: bool) -> Result<Catalog> {
     let mut tags = BTreeMap::new();
     let mut after = None;
     loop {
@@ -95,9 +99,14 @@ fn catalog(store: &SyncStore) -> Result<Catalog> {
             break;
         };
         for id in page {
+            if store.is_retired(id).safe("E_STORE")? {
+                continue;
+            }
             let item = store.load(id).safe("E_STORE")?.ok_or("E_STORE")?;
+            let privacy = item.entry.privacy().safe("E_DOCUMENT")?;
             if !item.entry.is_deleted().safe("E_DOCUMENT")?
-                && !item.entry.privacy().safe("E_DOCUMENT")?.encrypted_only
+                && !privacy.encrypted_only
+                && !(ai && privacy.hidden_from_ai)
             {
                 tags.insert(id, Tag::read(&item.entry).safe("E_DOCUMENT")?);
             }
@@ -263,9 +272,13 @@ pub(crate) fn migrate_store(
 }
 
 pub(super) fn local_catalog(p: &Paths, c: &Config, a: &Active) -> Result<Option<Catalog>> {
-    match module_store(p, c, a, TAGS, false) {
-        Ok(store) => catalog(&store).map(Some),
-        Err("E_NOT_FOUND" | "E_MODULE_RELEASED") => Ok(None),
+    load_catalog(p, c, a, false)
+}
+
+pub(super) fn load_catalog(p: &Paths, c: &Config, a: &Active, ai: bool) -> Result<Option<Catalog>> {
+    match module_stream(c, a, TAGS).and_then(|stream| readonly_module(p, c, a, TAGS, stream)) {
+        Ok(store) => catalog_for(&store, ai).map(Some),
+        Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => Ok(None),
         Err(e) => Err(e),
     }
 }

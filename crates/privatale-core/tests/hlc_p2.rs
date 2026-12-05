@@ -145,6 +145,7 @@ fn hlc_does_not_create_review_or_block_strict_text_rebase() {
             Some(&base),
             CopyIdentity {
                 id: [9; 16],
+                source_revision: 7,
                 created_at: 20,
             },
         )
@@ -180,6 +181,7 @@ fn recovery_copies_never_downgrade_privacy_or_reintroduce_old_visible_text() {
                     Some(&base),
                     CopyIdentity {
                         id: [9; 16],
+                        source_revision: 7,
                         created_at: 9,
                     },
                 )
@@ -212,6 +214,7 @@ fn recovery_copies_never_downgrade_privacy_or_reintroduce_old_visible_text() {
                     Some(&base),
                     CopyIdentity {
                         id: [9; 16],
+                        source_revision: 7,
                         created_at: 9,
                     },
                 )

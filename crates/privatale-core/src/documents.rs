@@ -23,8 +23,16 @@
 use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, VersionVector};
 use std::collections::BTreeMap;
 
+pub mod ai_access;
+mod projection;
+pub use projection::TextAudience;
 mod attachments;
+pub mod contacts;
 pub mod dates;
+pub mod finance;
+pub mod front_matter;
+mod import;
+pub use import::{ImportMetadata, ImportOrigin};
 pub mod links;
 pub mod query;
 pub mod tags;
@@ -34,7 +42,7 @@ mod epochs;
 mod hlc;
 mod lifecycle;
 pub use crate::record::{AttachmentId, AttachmentMetadata, Budget, DocumentId, FileKey};
-pub use attachments::{AttachmentSpec, Privacy, PrivacyFlag};
+pub use attachments::{AttachmentSpec, Privacy, PrivacyFlag, attachment_file_name};
 pub use epochs::{
     CopyIdentity, EpochRecovery, RecoveryBase, RecoveryNotice, RecoveryReason, TextEdit,
 };
@@ -361,7 +369,10 @@ impl Entry {
             .import(&packet.bytes)
             .map_err(|_| Error::Crdt)?;
         candidate.validate()?;
-        if candidate.kind()? != self.kind()? {
+        if candidate.kind()? != self.kind()?
+            || candidate.copy_origin()? != self.copy_origin()?
+            || candidate.import_origin()? != self.import_origin()?
+        {
             return Err(Error::InvalidSchema);
         }
         self.check_attachment_anchors(&candidate)?;
@@ -477,6 +488,8 @@ impl Entry {
         {
             return Err(Error::InvalidSchema);
         }
+        self.copy_origin()?;
+        self.import_origin()?;
         if self.markdown().len() > self.budget.text_bytes {
             return Err(Error::TooLarge);
         }
@@ -489,6 +502,14 @@ impl Entry {
         }
         for key in self.doc.get_map("registers").keys() {
             let (field, _) = split_register(key.as_str())?;
+            if let Some(meta_key) = field.strip_prefix("meta/")
+                && self.is_typed_metadata(&key)
+            {
+                front_matter::validate_register(
+                    meta_key,
+                    &scalar(&self.doc.get_map("registers"), key.as_str())?,
+                )?;
+            }
             if field.starts_with("link/") {
                 crate::references::Register::parse(field).map_err(|_| Error::InvalidSchema)?;
             }

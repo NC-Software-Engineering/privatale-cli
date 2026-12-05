@@ -147,6 +147,14 @@ pub(super) fn base(
     replica: Replica,
     budget: Budget,
 ) -> Result<Option<crate::documents::RecoveryBase>, Error> {
+    Ok(base_entry(db, id, replica, budget)?.map(|entry| entry.recovery_base()))
+}
+pub(super) fn base_entry(
+    db: &Connection,
+    id: DocumentId,
+    replica: Replica,
+    budget: Budget,
+) -> Result<Option<Entry>, Error> {
     let raw: Option<(Vec<u8>, Vec<u8>)> = db
         .query_row(
             "SELECT epoch,snapshot FROM sync_bases WHERE doc=?1",
@@ -165,7 +173,6 @@ pub(super) fn base(
             replica,
             budget,
         )
-        .map(|e| e.recovery_base())
         .map_err(|_| Error::InvalidDocument)
     })
     .transpose()
@@ -339,9 +346,8 @@ pub(super) fn plan_reset(
     generated: &mut BTreeSet<DocumentId>,
 ) -> Result<ResetPlan, Error> {
     let existing = row(tx, id)?;
-    let revision = existing
-        .as_ref()
-        .map_or(0, |x| x.2)
+    let source_revision = existing.as_ref().map_or(0, |row| row.2);
+    let revision = source_revision
         .checked_add(1)
         .ok_or(Error::CounterExhausted)?;
     let mut copyid = [0; 16];
@@ -356,6 +362,7 @@ pub(super) fn plan_reset(
     }
     let copy_identity = CopyIdentity {
         id: copyid,
+        source_revision,
         created_at,
     };
     let mut p = ResetPlan {
@@ -599,13 +606,21 @@ pub(super) fn merge(
     }
     Ok(true)
 }
-pub(super) fn fresh_copy(tx: &Connection, created_at: u64) -> Result<CopyIdentity, Error> {
+pub(super) fn fresh_copy(
+    tx: &Connection,
+    created_at: u64,
+    source_revision: u64,
+) -> Result<CopyIdentity, Error> {
     let mut id = [0; 16];
     getrandom::fill(&mut id).map_err(|_| Error::EntropyUnavailable)?;
     if id == [0; 16] || row(tx, id)?.is_some() || is_retired(tx, id)? {
         return Err(Error::InvalidIdentity);
     }
-    Ok(CopyIdentity { id, created_at })
+    Ok(CopyIdentity {
+        id,
+        created_at,
+        source_revision,
+    })
 }
 pub(super) fn complete_forget(
     tx: &Connection,
@@ -726,7 +741,7 @@ pub(super) fn install_epoch(
     .map_err(|_| Error::InvalidDocument)?;
     let b = base(tx, id, replica, budget)?;
     let (send, copy, planned) = match e
-        .recover_epoch(start, b.as_ref(), fresh_copy(tx, created_at)?)
+        .recover_epoch(start, b.as_ref(), fresh_copy(tx, created_at, revision)?)
         .map_err(|_| Error::InvalidDocument)?
     {
         EpochRecovery::Installed => (false, None, None),
@@ -784,7 +799,7 @@ pub(super) fn purge_received(
 ) -> Result<bool, Error> {
     let mut copy = None;
     let mut planned = None;
-    if let Some((epoch, bytes, _)) = old {
+    if let Some((epoch, bytes, revision)) = old {
         let mut e = Entry::from_snapshot(
             &Packet {
                 doc_id: id,
@@ -797,7 +812,7 @@ pub(super) fn purge_received(
         .map_err(|_| Error::InvalidDocument)?;
         let b = base(tx, id, replica, budget)?;
         match e
-            .recover_purged(id, b.as_ref(), fresh_copy(tx, created_at)?)
+            .recover_purged(id, b.as_ref(), fresh_copy(tx, created_at, revision)?)
             .map_err(|_| Error::InvalidDocument)?
         {
             PurgeRecovery::Retired { notice: n } => planned = Some((epoch, n)),
@@ -949,32 +964,12 @@ pub(super) fn accept_review_epoch(
     set_base(tx, start)
 }
 
-/// Early mappings used an implicit rowid that VACUUM could renumber. Drop an
-/// unsafe projection before a privacy transition can fire its old triggers.
 pub(super) fn discard_legacy_search_projection(db: &Connection) -> Result<(), Error> {
-    if !has_table(db, "main", "journal_search_ids")? {
-        return Ok(());
-    }
-    let stable: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal_search_ids') WHERE name='search_id' AND pk=1)",
-        [], |row| row.get(0),
-    ).map_err(|_|Error::Database)?;
-    let bounded: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal_search_ids') WHERE name='first_day')",[], |r|r.get(0)).map_err(|_|Error::Database)?;
-    let protected = has_table(db, "main", "journal_fts_config")?
-        && db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM journal_fts_config WHERE k='secure-delete' AND v=1)",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
+    if (has_table(db, "main", "journal_search_ids")? || has_table(db, "main", "journal_fts")?)
+        && !SEARCH.matches(db)?
+    {
+        db.execute_batch(SEARCH.drop_sql)
             .map_err(|_| Error::Database)?;
-    if !stable || !protected || !bounded {
-        db.execute_batch(
-            "DROP TRIGGER IF EXISTS invalidate_search_update;
-             DROP TRIGGER IF EXISTS invalidate_search_delete;
-             DROP TABLE IF EXISTS journal_fts; DROP TABLE journal_search_ids;",
-        )
-        .map_err(|_| Error::Database)?;
     }
     Ok(())
 }
@@ -1013,77 +1008,24 @@ impl SyncStore {
         query: &crate::documents::query::Query,
         catalog: Option<&crate::documents::tags::Catalog>,
     ) -> Result<Vec<DocumentId>, Error> {
+        self.search_query_where(query, catalog, |_| Ok(true))
+    }
+
+    /// Apply a reader's scope before the ordinary 100-result bound.
+    pub fn search_query_where(
+        &self,
+        query: &crate::documents::query::Query,
+        catalog: Option<&crate::documents::tags::Catalog>,
+        mut visible: impl FnMut(DocumentId) -> Result<bool, Error>,
+    ) -> Result<Vec<DocumentId>, Error> {
         use crate::documents::{query::Predicate, tags::Filter};
-        let tx = self
-            .store
-            .db
-            .unchecked_transaction()
-            .map_err(|_| Error::Database)?;
-        fence(&tx, self.store.owner, self.store.replica)?;
-        discard_legacy_search_projection(&tx)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS journal_search_ids(search_id INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE, first_day TEXT, last_day TEXT);
-            CREATE VIRTUAL TABLE IF NOT EXISTS journal_fts USING fts5(body);
-            CREATE TRIGGER IF NOT EXISTS invalidate_search_update AFTER UPDATE ON documents BEGIN
-                DELETE FROM journal_fts WHERE rowid=(SELECT rowid FROM journal_search_ids WHERE id=old.id);
-                DELETE FROM journal_search_ids WHERE id=old.id;
-            END;
-            CREATE TRIGGER IF NOT EXISTS invalidate_search_delete AFTER DELETE ON documents BEGIN
-                DELETE FROM journal_fts WHERE rowid=(SELECT rowid FROM journal_search_ids WHERE id=old.id);
-                DELETE FROM journal_search_ids WHERE id=old.id;
-            END;").map_err(|_|Error::Database)?;
-        tx.execute(
-            "INSERT INTO journal_fts(journal_fts,rank) VALUES('secure-delete',1)",
-            [],
-        )
-        .map_err(|_| Error::Database)?;
-        loop {
-            let mut query=tx.prepare("SELECT id FROM documents WHERE id NOT IN (SELECT id FROM journal_search_ids) LIMIT 64").map_err(|_|Error::Database)?;
-            let ids = query
-                .query_map([], |r| r.get::<_, DocumentId>(0))
-                .map_err(|_| Error::Database)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| Error::Database)?;
-            if ids.is_empty() {
-                break;
+        if !self.verified_search.get() {
+            if !self.verify_existing_search().unwrap_or(false) {
+                self.rebuild_search.set(true);
             }
-            for id in ids {
-                tx.execute(
-                    "INSERT INTO journal_search_ids(id) VALUES(?1)",
-                    [id.as_slice()],
-                )
-                .map_err(|_| Error::Database)?;
-                let rowid = tx.last_insert_rowid();
-                if let Some(saved) = self.load(id)?
-                    && saved.entry.kind().map_err(|_| Error::InvalidDocument)? == "entry"
-                    && !saved
-                        .entry
-                        .is_deleted()
-                        .map_err(|_| Error::InvalidDocument)?
-                    && !saved
-                        .entry
-                        .privacy()
-                        .map_err(|_| Error::InvalidDocument)?
-                        .encrypted_only
-                {
-                    let date = saved
-                        .entry
-                        .entry_date()
-                        .map_err(|_| Error::InvalidDocument)?;
-                    let (first, last, _, _) = crate::documents::dates::order_key(&date, 0, id)
-                        .map_err(|_| Error::InvalidDocument)?;
-                    tx.execute(
-                        "UPDATE journal_search_ids SET first_day=?1,last_day=?2 WHERE search_id=?3",
-                        params![first, last, rowid],
-                    )
-                    .map_err(|_| Error::Database)?;
-                    tx.execute(
-                        "INSERT INTO journal_fts(rowid,body) VALUES(?1,?2)",
-                        params![rowid, saved.entry.markdown()],
-                    )
-                    .map_err(|_| Error::Database)?;
-                }
-            }
+            self.verified_search.set(true);
         }
+        let tx = self.projection(&SEARCH)?;
         let mut sql = String::from("SELECT id FROM journal_search_ids WHERE first_day IS NOT NULL");
         let mut params = Vec::<String>::new();
         let mut positive = Vec::new();
@@ -1099,11 +1041,8 @@ impl SyncStore {
                     params.push(range.start.clone());
                     params.push(range.end.clone());
                 }
-                Predicate::Word(text) | Predicate::Phrase(text) | Predicate::Prefix(text) => {
-                    let mut literal = format!("\"{}\"", text.replace('"', "\"\""));
-                    if matches!(term.predicate, Predicate::Prefix(_)) {
-                        literal.push('*');
-                    }
+                predicate => {
+                    let literal = predicate.fts_literal().ok_or(Error::InvalidDocument)?;
                     if term.negated {
                         negative.push(literal);
                     } else {
@@ -1150,6 +1089,9 @@ impl SyncStore {
                         continue 'candidates;
                     }
                 }
+            }
+            if !visible(id)? {
+                continue;
             }
             results.push(id);
             if results.len() == 100 {
@@ -1279,12 +1221,13 @@ impl SyncStore {
         if current.revision != review.revision {
             return Err(Error::StaleRevision);
         }
-        let id = fresh_copy(&self.store.db, now)?.id;
+        let identity = fresh_copy(&self.store.db, now, current.revision)?;
+        let id = identity.id;
         let mut failure = None;
         let mut omitted = Vec::new();
         let entry = current
             .entry
-            .copy_for_sync_review(id, now, |m| {
+            .copy_for_sync_review(identity, |m| {
                 let spec = (|| {
                     let blob = match reseal(id, m)? {
                         ReviewAttachment::Resealed(blob) => blob,
@@ -1334,13 +1277,15 @@ impl SyncStore {
     /// Look up a document within this open owner/module store. A caller with no
     /// local store for the module has no observations and reports Unknown.
     pub fn reference_state(&self, id: DocumentId) -> Result<crate::references::TargetState, Error> {
+        if self.is_retired(id)? {
+            return Ok(crate::references::TargetState::Purged);
+        }
         let deleted = self
             .load(id)?
             .map(|saved| saved.entry.is_deleted())
             .transpose()
             .map_err(|_| Error::InvalidDocument)?;
-        let retired = deleted.is_none() && self.is_retired(id)?;
-        Ok(crate::references::TargetState::from_local(deleted, retired))
+        Ok(crate::references::TargetState::from_local(deleted, false))
     }
     /// The blob of every file attached to the record, removed attachments
     /// included. None: no such record here.
@@ -1386,6 +1331,7 @@ impl SyncStore {
             expected,
             &Ring::new(amk, version, &self.keys).in_stream(self.stream),
             self.store.cursor()?,
+            None,
             |_| {},
         )
     }

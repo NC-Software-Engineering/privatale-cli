@@ -44,6 +44,7 @@ fn fork(a: &Entry, n: u8) -> Entry {
 fn copy_id() -> CopyIdentity {
     CopyIdentity {
         id: [42; 16],
+        source_revision: 7,
         created_at: 456,
     }
 }
@@ -273,6 +274,7 @@ fn purge_signal_preserves_only_local_changes_and_retires_old_id_idempotently() {
         panic!("copy required")
     };
     assert_eq!(copy.id(), [42; 16]);
+    assert_eq!(copy.copy_origin().unwrap(), Some((ID, 7)));
     assert_eq!(copy.markdown(), "💡++");
     assert_eq!(
         notice
@@ -344,6 +346,7 @@ fn purge_missing_base_metadata_foreign_signal_and_bad_copy_are_atomic() {
             Some(&base),
             CopyIdentity {
                 id: ID,
+                source_revision: 7,
                 created_at: 456
             }
         )

@@ -78,3 +78,24 @@ declared omissions keep their document references and remain unavailable
 until that content is supplied separately.
 
 After a confirmed account link, the client removes the superseded offline store and its media. An interrupted cleanup resumes on unlock. External backups and filesystem snapshots have their own retention.
+
+### Readable exports and field visibility
+
+JSON export writes plaintext to an owner-only destination. Adding
+`--attachments` writes decrypted attachment bytes. Encrypted-only entries are
+omitted and sensitive versions are redacted unless the user selects
+`--include-sensitive`. Local module views require `--show-sensitive` to reveal
+those fields. Logical backup preserves the protected data for recovery.
+Store the recovery code separately from the archive and confirm it during
+profile setup. The Linux CLI and agent are tested on Linux x86_64.
+
+### Scoped access for AI applications
+
+The user chooses the module, tag and time scope, expiry and tools of a grant.
+The agent checks each use while the profile is unlocked. Reads can disclose
+plaintext to the AI client and its model. A proposal requires a separate local
+acceptance, and an edit checks the saved revision at acceptance. Grant records,
+the audit log and pending proposals live in the encrypted local journal
+database. The audit reason is caller-provided text. Locking ends access for
+the current session. A same-user process with shell access can invoke ordinary
+CLI commands. See the [scoped access guide](docs/architecture/p3-linux-cli.md#scoped-cli-and-mcp-access).

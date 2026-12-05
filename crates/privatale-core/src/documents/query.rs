@@ -35,6 +35,22 @@ pub enum Predicate {
     Date(Option<Interval>),
 }
 
+impl Predicate {
+    /// Quote text as one FTS5 literal. Only a parsed prefix can add a wildcard.
+    pub fn fts_literal(&self) -> Option<String> {
+        match self {
+            Self::Word(s) | Self::Phrase(s) | Self::Prefix(s) => {
+                let mut literal = format!("\"{}\"", s.replace('"', "\"\""));
+                if matches!(self, Self::Prefix(_)) {
+                    literal.push('*');
+                }
+                Some(literal)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
     Empty,

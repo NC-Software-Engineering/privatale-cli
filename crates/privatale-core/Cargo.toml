@@ -24,10 +24,12 @@ publish.workspace = true
 
 [features]
 default = []
-documents = ["dep:loro", "dep:pulldown-cmark"]
+documents = ["dep:loro", "dep:pulldown-cmark", "dep:serde", "dep:serde_json"]
 native-store = ["documents", "dep:rusqlite"]
 
 [dependencies]
+serde = { version = "=1.0.229", features = ["derive"], optional = true }
+serde_json = { version = "=1.0.154", optional = true }
 loro = { version = "=1.17.1", default-features = false, optional = true }
 pulldown-cmark = { version = "=0.13.6", default-features = false, optional = true }
 hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x25519", "chacha"] }

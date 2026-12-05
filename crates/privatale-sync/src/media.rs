@@ -277,6 +277,31 @@ impl Media {
         })
     }
 
+    /// Inspect local ciphertext without creating a media repository or following record-directory links.
+    pub fn existing(root: &Path) -> Result<Option<Self>> {
+        let path = root.join("media");
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(Some(Self {
+                dir: secure::existing_directory(&path)?,
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("E_MEDIA"),
+        }
+    }
+
+    pub fn completed_blobs(&self) -> Result<std::collections::BTreeSet<(DocumentId, [u8; 16])>> {
+        let mut inventory = std::collections::BTreeSet::new();
+        for doc in self.docs()? {
+            secure::existing_directory(&self.doc_dir(doc))?;
+            for (blob, ext) in self.files(doc)? {
+                if ext.is_empty() {
+                    inventory.insert((doc, blob));
+                }
+            }
+        }
+        Ok(inventory)
+    }
+
     fn doc_dir(&self, doc: DocumentId) -> PathBuf {
         self.dir.join(crate::hex(&doc))
     }
@@ -920,6 +945,7 @@ mod tests {
             .seal([1; 16], doc, &mut photo.as_slice(), photo.len() as u64)
             .unwrap();
         let meta = AttachmentMetadata {
+            file_name: None,
             id: [4; 16],
             blob_id: sealed.blob_id,
             mime: "image/jpeg".into(),

@@ -19,6 +19,58 @@ use super::*;
 pub use crate::documents::dates::JournalDateKey;
 use crate::documents::dates::order_key;
 
+const ORIGINS: Projection = Projection {
+    name:"journal-origins",version:1,objects:&["journal_origins","journal_origins_lookup","invalidate_origin"],
+    create_sql:"CREATE TABLE journal_origins(id BLOB PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                instance TEXT, source TEXT) WITHOUT ROWID;
+                CREATE INDEX journal_origins_lookup ON journal_origins(instance,source) WHERE instance IS NOT NULL;
+                CREATE TRIGGER invalidate_origin AFTER UPDATE ON documents BEGIN DELETE FROM journal_origins WHERE id=old.id; END;",
+    drop_sql:"DROP TRIGGER IF EXISTS invalidate_origin; DROP TABLE IF EXISTS journal_origins;",
+    pending_sql:"SELECT id FROM documents WHERE id NOT IN (SELECT doc FROM sync_retired) AND id NOT IN (SELECT id FROM journal_origins) ORDER BY id LIMIT 64",
+    populate:project_origin,
+};
+
+fn project_origin(store: &SyncStore, db: &Connection, id: DocumentId) -> Result<(), Error> {
+    let entry = store.load(id)?.ok_or(Error::InvalidDocument)?.entry;
+    let origin = entry.import_origin().map_err(|_| Error::InvalidDocument)?;
+    db.execute(
+        "INSERT INTO journal_origins(id,instance,source) VALUES(?1,?2,?3)",
+        params![
+            id.as_slice(),
+            origin.as_ref().map(|o| &o.source_instance),
+            origin.as_ref().map(|o| &o.source_id)
+        ],
+    )
+    .map_err(|_| Error::Database)?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OriginMatches {
+    Missing,
+    Existing(DocumentId),
+    Duplicates(Vec<DocumentId>),
+}
+
+impl SyncStore {
+    pub fn find_import_origin(
+        &self,
+        source_instance: &str,
+        source_id: &str,
+    ) -> Result<OriginMatches, Error> {
+        let tx = self.projection(&ORIGINS)?;
+        let ids = tx.prepare("SELECT id FROM journal_origins WHERE instance=?1 AND source=?2 AND id NOT IN (SELECT doc FROM sync_retired) ORDER BY id")
+            .map_err(|_| Error::Database)?.query_map(params![source_instance, source_id], |r| r.get(0))
+            .map_err(|_| Error::Database)?.collect::<Result<Vec<DocumentId>,_>>().map_err(|_| Error::Database)?;
+        tx.commit().map_err(|_| Error::Database)?;
+        Ok(match ids.as_slice() {
+            [] => OriginMatches::Missing,
+            [id] => OriginMatches::Existing(*id),
+            _ => OriginMatches::Duplicates(ids),
+        })
+    }
+}
+
 fn date_key(entry: &Entry) -> Result<Option<JournalDateKey>, Error> {
     if entry.kind().map_err(|_| Error::InvalidDocument)? != "entry" {
         return Ok(None);
@@ -49,7 +101,7 @@ pub(in crate::native_store) fn project_date(db: &Connection, entry: &Entry) -> R
     }
     if schema >= 4 {
         insert(db, entry)?;
-        if schema == 6 {
+        if matches!(schema, 6 | 8) {
             queue_legacy_tags(db, entry)?;
         }
         if schema >= 5 {
@@ -175,7 +227,7 @@ impl SyncStore {
         id: DocumentId,
     ) -> Result<Option<crate::documents::tree::Node>, Error> {
         use crate::documents::tree::Node;
-        if (5..=6).contains(&schema_version(&self.store.db, "main")?) {
+        if matches!(schema_version(&self.store.db, "main")?, 5 | 6 | 8) {
             return self
                 .store
                 .db

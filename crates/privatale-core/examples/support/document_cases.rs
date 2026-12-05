@@ -201,6 +201,7 @@ pub fn cases(first: u64, count: u64) -> Vec<u8> {
                     Some(&base),
                     CopyIdentity {
                         id: [20; 16],
+                        source_revision: 7,
                         created_at: 999,
                     },
                 )
@@ -278,6 +279,7 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
                     Some(&base),
                     CopyIdentity {
                         id: [21; 16],
+                        source_revision: 7,
                         created_at: 9
                     }
                 )

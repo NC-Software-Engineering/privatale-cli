@@ -16,10 +16,12 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! A contact field keeps all concurrent versions until their author explicitly chooses.
 use super::*;
+use privatale_core::documents::contacts::{self, fields};
 use privatale_core::stream_v1::CONTACTS;
+use privatale_core::stream_v1::MODULE_FIELDS;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(
     Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, clap::ValueEnum, Serialize, Deserialize,
@@ -29,6 +31,16 @@ pub(crate) enum Field {
     Name,
     Email,
     Phone,
+}
+
+impl From<Field> for contacts::Field {
+    fn from(field: Field) -> Self {
+        match field {
+            Field::Name => Self::Name,
+            Field::Email => Self::Email,
+            Field::Phone => Self::Phone,
+        }
+    }
 }
 
 #[derive(Debug, clap::Subcommand, Serialize, Deserialize)]
@@ -71,74 +83,18 @@ pub(crate) enum Command {
     },
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Edit {
-    field: Field,
-    value: String,
-    replaces: BTreeSet<String>,
-}
-
-type Choices = BTreeMap<String, String>;
-type Fields = BTreeMap<Field, Choices>;
-
-fn validate(value: &str) -> Result<()> {
-    if value.trim().is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
-        return Err("E_USAGE");
-    }
-    Ok(())
-}
-
-// Each immutable edit names only the versions of its own field observed by the writer.
-// The union of edits projects to the same live choices regardless of delivery order.
-fn fields(entry: &Entry) -> Result<Fields> {
-    let mut edits = BTreeMap::new();
-    for (id, encoded) in entry.module_values().safe("E_DOCUMENT")? {
-        crate::id(&id)?;
-        let edit: Edit = serde_json::from_str(&encoded).safe("E_DOCUMENT")?;
-        validate(&edit.value).map_err(|_| "E_DOCUMENT")?;
-        edits.insert(id, edit);
-    }
-    let mut retired = BTreeSet::new();
-    for (id, edit) in &edits {
-        for base in &edit.replaces {
-            if base == id || edits.get(base).map(|e| e.field) != Some(edit.field) {
-                return Err("E_DOCUMENT");
-            }
-            retired.insert(base);
-        }
-    }
-    let mut fields = Fields::new();
-    for (id, edit) in &edits {
-        if !retired.contains(id) {
-            fields
-                .entry(edit.field)
-                .or_default()
-                .insert(id.clone(), edit.value.clone());
-        }
-    }
-    if !fields.contains_key(&Field::Name) {
-        return Err("E_DOCUMENT");
-    }
-    Ok(fields)
-}
-
 pub(crate) fn valid_backup_entry(entry: &Entry) -> bool {
     fields(entry).is_ok()
 }
 
 fn append(entry: &mut Entry, field: Field, value: &str, replaces: BTreeSet<String>) -> Result<()> {
-    validate(value)?;
-    let key = crate::hex(&crate::uuid()?);
-    let encoded = serde_json::to_string(&Edit {
-        field,
-        value: value.into(),
+    contacts::append(
+        entry,
+        &crate::hex(&crate::uuid()?),
+        field.into(),
+        value,
         replaces,
-    })
-    .safe("E_DOCUMENT")?;
-    entry
-        .append_module_values(&[(&key, &encoded)])
-        .safe("E_DOCUMENT")
+    )
 }
 
 pub(super) fn target_status(store: &SyncStore, id: &str) -> Result<&'static str> {
@@ -151,19 +107,7 @@ pub(super) fn target_status(store: &SyncStore, id: &str) -> Result<&'static str>
 }
 
 pub(super) fn view(store: &SyncStore, id: &str, entry: &Entry) -> Result<Value> {
-    entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
-    if entry.is_deleted().safe("E_DOCUMENT")? {
-        return Ok(json!({"id":id,"deleted":true,"needsReview":false}));
-    }
-    let fields = fields(entry)?;
-    let mut links = BTreeMap::new();
-    for target in entry.contact_links().safe("E_DOCUMENT")? {
-        let target = crate::hex(&target);
-        links.insert(target.clone(), target_status(store, &target)?);
-    }
-    Ok(
-        json!({"id":id,"deleted":false,"links":links,"needsReview":fields.values().any(|choices|choices.len()>1),"fields":fields}),
-    )
+    contacts::view(id, entry, |target| target_status(store, target))
 }
 
 pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Result<Reply> {
@@ -183,6 +127,11 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
     let mut store = module_store(p, c, a, CONTACTS, false)?;
     a.ring.install(&mut store, a.keys.amk())?;
     let (amk, v) = a.ring.current(a.keys.amk());
+    let read_view = |id: &str, entry: &Entry| {
+        contacts::view_with_fields(id, entry, &MODULE_FIELDS, r.show_sensitive, |target| {
+            target_status(&store, target)
+        })
+    };
     let result = match cmd {
         Command::Enable => unreachable!(),
         Command::Disable => {
@@ -217,7 +166,11 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                     .load(crate::id(id)?)
                     .safe("E_STORE")?
                     .ok_or("E_NOT_FOUND")?;
-                row["needsReview"] = view(&store, id, &saved.entry)?["needsReview"].clone();
+                let summary =
+                    contacts::list_summary(&saved.entry, &MODULE_FIELDS, r.show_sensitive)?;
+                row.as_object_mut()
+                    .ok_or("E_PROTOCOL")?
+                    .extend(summary.as_object().ok_or("E_PROTOCOL")?.clone());
             }
             page
         }
@@ -226,7 +179,7 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
                 .load(crate::id(&id)?)
                 .safe("E_STORE")?
                 .ok_or("E_NOT_FOUND")?;
-            view(&store, &id, &saved.entry)?
+            read_view(&id, &saved.entry)?
         }
         Command::Restore { id } => {
             let mut saved = super::recoverable_entry(&store, crate::id(&id)?)?;
@@ -282,7 +235,9 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
             if saved.entry.is_deleted().safe("E_DOCUMENT")? {
                 return Err("E_DELETED");
             }
-            let choices = fields(&saved.entry)?.remove(&field).unwrap_or_default();
+            let choices = fields(&saved.entry)?
+                .remove(&field.into())
+                .unwrap_or_default();
             let replaces: BTreeSet<_> = choices.keys().cloned().collect();
             let value = match &cmd {
                 Command::Set { .. } if choices.len() <= 1 => &r.body,

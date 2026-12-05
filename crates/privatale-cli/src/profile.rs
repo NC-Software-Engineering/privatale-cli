@@ -837,10 +837,18 @@ pub(crate) fn verify_recovery(p: &Paths, c: &Config, k: &Keys, code: &str) -> Re
 
 pub(crate) fn add_recovery(p: &Paths, c: &Config, k: &Keys, input: &str) -> Result<()> {
     let previous = state(p, c, k)?;
-    let account = crate::account::load(p, c, k)?;
-    let (code, account_id) = if let Some(account) = &account {
+    let mut account = crate::account::load(p, c, k)?;
+    let (code, account_id) = if let Some(account) = &mut account {
         let code = crate::account::parse_code(input)?;
         crate::account::verify_recovery_code(c, k, account, &code)?;
+        if account.recovery_public.is_none() {
+            account.recovery_public = Some(crate::account::recovery_public(
+                &code,
+                c.owner,
+                account.recovery_envelope,
+            )?);
+            crate::account::save(p, c, k, account)?;
+        }
         (code, Some(account.recovery_envelope))
     } else {
         if previous.as_ref().is_some_and(|state| state[0] == 2) {

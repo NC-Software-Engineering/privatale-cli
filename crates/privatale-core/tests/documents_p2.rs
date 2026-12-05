@@ -675,3 +675,228 @@ fn independently_migrated_tag_registers_resolve_through_one_alias() {
         }
     }
 }
+
+#[test]
+fn metadata_register_resolves_type_and_value_as_one_operation() {
+    use privatale_core::documents::front_matter::Value;
+    let mut a = seed("metadata");
+    a.set_metadata("counter", &Value::new("number", "1").unwrap())
+        .unwrap();
+    let mut b = fork(&a, 2, 2);
+    a.set_metadata("counter", &Value::new("string", "1").unwrap())
+        .unwrap();
+    b.set_metadata("counter", &Value::new("number", "2").unwrap())
+        .unwrap();
+    let (left, right) = (a.snapshot().unwrap(), b.snapshot().unwrap());
+    a.apply(&right).unwrap();
+    b.apply(&left).unwrap();
+    let fields = a.metadata_fields().unwrap();
+    assert_eq!(fields, b.metadata_fields().unwrap());
+    assert_eq!(fields["counter"], Value::new("number", "2").unwrap());
+    let before = a.version();
+    for (kind, text) in [
+        ("number", "1e3"),
+        ("bool", "yes"),
+        ("date", ""),
+        ("ref", "journal/abc"),
+        ("yaml", "{bad}"),
+    ] {
+        assert!(
+            a.set_metadata(
+                "bad",
+                &Value {
+                    kind: kind.into(),
+                    value: text.into()
+                }
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(before, a.version());
+}
+
+#[test]
+fn front_matter_round_trip_and_key_errors() {
+    use privatale_core::documents::{
+        front_matter::{MapError, Node as N, Value, from_tree, to_tree},
+        tags::{Catalog, Tag},
+    };
+    let catalog = Catalog::new(
+        [
+            (
+                [1; 16],
+                Tag {
+                    name: "canonical".into(),
+                    parent: None,
+                    alias_of: None,
+                },
+            ),
+            (
+                [2; 16],
+                Tag {
+                    name: "alias".into(),
+                    parent: None,
+                    alias_of: Some([1; 16]),
+                },
+            ),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let reference = "privatale:journal/01010101010101010101010101010101";
+    let p = |v: &str| N::Plain(v.into());
+    let q = |v: &str| N::Quoted(v.into());
+    let tree = [
+        ("id", q("02020202020202020202020202020202")),
+        ("date", p("2020/2025-03")),
+        ("tags", N::Sequence(vec![p("alias")])),
+        ("parent", p(reference)),
+        ("bool", p("true")),
+        ("number", p("-3.5")),
+        ("date-value", p("2024-01-01")),
+        ("ref", p(reference)),
+        ("quoted-ref", q(reference)),
+        ("quoted-bool", q("true")),
+        ("quoted-date", q("2024-01-01")),
+        (
+            "map",
+            N::Mapping(vec![
+                ("b".into(), N::Sequence(vec![q("true"), p("007")])),
+                ("a".into(), p("null")),
+            ]),
+        ),
+        ("null", p("null")),
+        ("exponent", p("1e3")),
+    ];
+    let input = tree
+        .into_iter()
+        .map(|(k, n)| (k.to_owned(), n))
+        .collect::<Vec<_>>();
+    let mut fields = from_tree(&input, &catalog).unwrap();
+    assert_eq!(fields.tags, ["canonical"]);
+    for (key, kind) in [
+        ("bool", "bool"),
+        ("number", "number"),
+        ("date-value", "date"),
+        ("ref", "ref"),
+        ("null", "yaml"),
+        ("map", "yaml"),
+        ("exponent", "yaml"),
+        ("quoted-ref", "string"),
+        ("quoted-bool", "string"),
+        ("quoted-date", "string"),
+    ] {
+        assert_eq!(fields.meta[key].kind, kind);
+    }
+    assert_eq!(
+        fields.meta["map"].value,
+        r#"{"a": null, "b": ["true", 007]}"#
+    );
+    fields
+        .meta
+        .insert("year".into(), Value::new("date", "2024").unwrap());
+    let out = to_tree(&fields).unwrap();
+    assert_eq!(
+        out.iter().take(4).map(|p| p.0.as_str()).collect::<Vec<_>>(),
+        ["id", "date", "tags", "parent"]
+    );
+    assert_eq!(from_tree(&out, &catalog).unwrap(), fields);
+    fields.date = None;
+    assert_eq!(
+        from_tree(&to_tree(&fields).unwrap(), &catalog).unwrap(),
+        fields
+    );
+    for k in ["", "a/b", "line\n", &"ю".repeat(33)] {
+        assert_eq!(
+            from_tree(&[(k.into(), q("test"))], &catalog),
+            Err(MapError::InvalidKey)
+        );
+    }
+    assert_eq!(
+        from_tree(&[("a".into(), q("1")), ("a".into(), q("2"))], &catalog),
+        Err(MapError::DuplicateKey)
+    );
+}
+
+#[test]
+fn attachment_names_are_safe_basenames_and_legacy_names_are_absent() {
+    use privatale_core::documents::{AttachmentSpec, FileKey};
+    let mut entry = seed("");
+    let mut spec = AttachmentSpec {
+        id: [2; 16],
+        blob_id: [3; 16],
+        mime: "image/png".into(),
+        file_key: FileKey::new([1; 32]),
+        caption: String::new(),
+        size: 3,
+        created_at: 1,
+    };
+    entry.add_attachment(&spec).unwrap();
+    assert_eq!(entry.attachment(spec.id).unwrap().unwrap().file_name, None);
+    spec.id = [4; 16];
+    entry
+        .add_named_attachment(&spec, Some("C:\\folder/sub\\fi\nle.png"))
+        .unwrap();
+    assert_eq!(
+        fork(&entry, 2, 2)
+            .attachment(spec.id)
+            .unwrap()
+            .unwrap()
+            .file_name
+            .as_deref(),
+        Some("file.png")
+    );
+}
+
+#[test]
+fn legacy_meta_text_is_never_reinterpreted_as_typed_data() {
+    use privatale_core::documents::front_matter::Value;
+    let seed = seed("");
+    let fixture = raw(&seed.snapshot().unwrap(), 40);
+    let text = "bool:broken";
+    fixture
+        .get_map("registers")
+        .insert(
+            "meta/x/0000000000000002/01010101010101010101010101010101",
+            text,
+        )
+        .unwrap();
+    let long = "q".repeat(65);
+    let keys = ["ns/key", long.as_str()];
+    for key in keys {
+        fixture
+            .get_map("registers")
+            .insert(
+                &format!("meta/{key}/0000000000000002/01010101010101010101010101010101"),
+                text,
+            )
+            .unwrap();
+    }
+    let mut entry = Entry::from_snapshot(&packet(&fixture), actor(2, 2), budget()).unwrap();
+    assert_eq!(
+        entry.metadata_fields().unwrap()["x"],
+        Value::new("string", text).unwrap()
+    );
+    use privatale_core::export_json::{Export, Record, canonical};
+    let record = Record::from_entry(&entry, 1, None, |_| unreachable!()).unwrap();
+    let encoded = canonical(&record).unwrap();
+    let Export::Record(decoded) = Export::decode(&encoded).unwrap() else {
+        panic!("expected record");
+    };
+    for key in keys {
+        assert_eq!(decoded.meta[key].value, text);
+        assert!(
+            entry
+                .set_metadata(key, &Value::new("string", text).unwrap())
+                .is_err()
+        );
+    }
+    entry
+        .set_metadata("x", &Value::new("bool", "true").unwrap())
+        .unwrap();
+    entry.forget_history().unwrap();
+    assert_eq!(
+        entry.metadata_fields().unwrap()["x"],
+        Value::new("bool", "true").unwrap()
+    );
+}

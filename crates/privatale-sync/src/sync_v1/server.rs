@@ -86,6 +86,8 @@ struct Doc {
 }
 
 struct Device {
+    self_revocation: Option<SelfRevocation>,
+    revoked_by_other: bool,
     session: u64,
     revoked: bool,
     last_seen: u64,
@@ -512,6 +514,13 @@ impl MemoryServer {
             .filter(|s| !s.revoked)
             .ok_or(fail(401, "unauthenticated"))?;
         let (owner, sid) = (session.owner, session.id);
+        if session
+            .device
+            .and_then(|id| self.owners.get(&owner)?.devices.get(&id))
+            .is_some_and(|d| d.self_revocation.is_some())
+        {
+            return Err(fail(403, "device_revoked"));
+        }
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         if method == "GET" && segments == ["keys", "v1", "enrollment"] {
             query(q, &[])?;
@@ -673,7 +682,8 @@ impl MemoryServer {
                 })
             }
             ("GET", ["devices", "v1"]) => {
-                let q = query(q, &["deviceId"])?;
+                let q = query(q, &["deviceId", "after"])?;
+                let after = q.get("after").map(|s| id(s)).transpose()?;
                 self.admit(
                     token,
                     owner,
@@ -682,11 +692,16 @@ impl MemoryServer {
                 )?;
                 let now = self.now;
                 let o = &self.owners[&owner];
-                let devices = o
-                    .devices
-                    .iter()
+                let mut rows = o.devices.range((
+                    after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+                    std::ops::Bound::Unbounded,
+                ));
+                let devices: Vec<_> = rows
+                    .by_ref()
                     .take(MAX_LISTED)
                     .map(|(id, d)| DeviceInfo {
+                        self_revocation: d.self_revocation.clone(),
+                        revoked_by_other: d.revoked_by_other,
                         device_id: uuid_string(id),
                         status: if d.revoked { "revoked" } else { "active" }.into(),
                         last_seen_at: rfc3339(d.last_seen),
@@ -697,7 +712,43 @@ impl MemoryServer {
                         proof_key_version: d.key.as_ref().map(|k| k.2),
                     })
                     .collect();
-                Ok(json(200, &DevicesResponse { devices }))
+                let next_after = rows
+                    .next()
+                    .and_then(|_| devices.last().map(|d| d.device_id.clone()));
+                Ok(json(
+                    200,
+                    &DevicesResponse {
+                        devices,
+                        next_after,
+                    },
+                ))
+            }
+            ("POST", ["devices", "v1", "self-revoke"]) => {
+                let r: SelfRevokeRequest = parse(body)?;
+                if r.self_revocation.key_version == 0
+                    || !b64_decode(&r.self_revocation.proof).is_ok_and(|v| v.len() == 32)
+                {
+                    return Err(fail(400, "invalid_request"));
+                }
+                let (device, _) = self.admit(token, owner, sid, &r.device_id)?;
+                let account = self.owners.get_mut(&owner).expect("owner");
+                let current = account
+                    .envelopes
+                    .values()
+                    .filter(|e| e.recipient_type == "recovery")
+                    .map(|e| e.key_version)
+                    .max()
+                    .unwrap_or(1);
+                if current != r.self_revocation.key_version {
+                    return Err(fail(409, "envelope_conflict"));
+                }
+                let d = account.devices.get_mut(&device).expect("admitted");
+                d.revoked = true;
+                d.self_revocation = Some(r.self_revocation);
+                Ok(Response {
+                    status: 204,
+                    body: vec![],
+                })
             }
             ("POST", ["devices", "v1", target, "revoke"]) => {
                 let target = id(target)?;
@@ -713,6 +764,9 @@ impl MemoryServer {
                     .devices
                     .get_mut(&target)
                     .ok_or(fail(404, "not_found"))?;
+                if !d.revoked {
+                    d.revoked_by_other = true;
+                }
                 d.revoked = true;
                 Ok(Response {
                     status: 204,
@@ -977,6 +1031,18 @@ impl MemoryServer {
                     }
                 }
                 let o = self.owners.get_mut(&owner).expect("owner");
+                // A rotation may have listed devices just before self-revocation.
+                // Reject the whole batch so a retry builds a fresh recipient set.
+                for e in &r.envelopes {
+                    if e.recipient_type == "device"
+                        && o.devices
+                            .get(&id(&e.recipient_id)?)
+                            .and_then(|d| d.self_revocation.as_ref())
+                            .is_some_and(|r| e.key_version > r.key_version)
+                    {
+                        return Err(fail(409, "envelope_conflict"));
+                    }
+                }
                 // §6.2: an envelope no device can still use is retired; it is
                 // as if absent (its id is forgotten) from here on. A device
                 // envelope is kept only for an active device of the owner.
@@ -1116,6 +1182,8 @@ impl MemoryServer {
                 o.devices.insert(
                     device,
                     Device {
+                        self_revocation: None,
+                        revoked_by_other: false,
                         session: sid,
                         revoked: false,
                         last_seen: now,

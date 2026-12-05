@@ -62,6 +62,7 @@ pub struct AttachmentMetadata {
     pub mime: String,
     pub size: u64,
     pub created_at: u64,
+    pub file_name: Option<String>,
     pub caption: String,
     pub file_key: FileKey,
     pub deleted: bool,

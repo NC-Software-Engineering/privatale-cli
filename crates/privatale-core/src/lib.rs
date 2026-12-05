@@ -24,6 +24,8 @@ pub mod blob_v1;
 #[cfg(feature = "documents")]
 pub mod documents;
 pub mod envelope;
+#[cfg(feature = "documents")]
+pub mod export_json;
 pub mod format_v1;
 pub mod framing;
 pub mod keys;
