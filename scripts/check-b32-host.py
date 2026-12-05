@@ -460,6 +460,16 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     def pv(profile, *args, stdin=b"", error=None, expect_upgrade_warning=None, pass_fds=()):
         result = run([*commands[profile], *args], input=stdin, pass_fds=pass_fds, timeout=600 if bench else 60)
+        succeeded = result.returncode == 0
+        if (error is None and not succeeded) or (error is not None and
+                (succeeded or error not in result.stderr.splitlines())):
+            # The caller line identifies even commands nested in fixture helpers.
+            # Only fixed error codes may leave the synthetic profile.
+            codes = re.findall(rb"^E_[A-Z0-9_]+$", result.stderr, re.M)
+            caller = sys._getframe(1).f_lineno
+            print(f"CLI failure at line {caller}: exit={result.returncode} " +
+                  "expected=" + (error.decode() if error else "success") +
+                  " codes=" + ",".join(code.decode() for code in codes), file=sys.stderr)
         if expect_upgrade_warning is not None:
             label = args[args.index("--module") + 1] if "--module" in args else "test-record"
             warning = f"update all devices that use {label}.".encode()
