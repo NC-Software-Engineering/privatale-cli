@@ -151,7 +151,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and path == "/sync/v1/snapshot" and status == 200 and host.watch_initial:
                 reply = json.loads(response)
                 host.initial_replies.append((reply["itemId"], reply["seq"], reply["status"]))
-                if len(host.initial_replies) == 1:
+                if host.lose_initial_reply:
+                    host.lose_initial_reply = False
                     status, response = 503, b'{"error":"contention"}'
             if host.lose_confirm and self.command == "PUT" and path == "/keys/v1/envelopes" and status == 204:
                 host.lose_confirm = False
@@ -168,6 +169,13 @@ class Handler(BaseHTTPRequestHandler):
                 page = json.loads(response)
                 ids = [item["docId"].replace("-", "") for item in page["snapshots"]]
                 host.checkpoints.append((path, page["covers"], ids))
+        if host.watch_initial:
+            # Exclude tokens, query strings, identifiers and request/response bodies.
+            operation = path.rsplit("/", 1)[-1]
+            if operation not in {"snapshot", "pull", "push", "ack", "streams", "devices",
+                                 "account-format", "envelopes", "commit", "checkpoint"}:
+                operation = "other"
+            print(f"B32 initial sync: {self.command} {operation} {status}", flush=True)
         self.send_response(status)
         self.send_header("Content-Length", str(len(response)))
         self.end_headers()
@@ -176,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = exchange
 
 
-class FinanceHandler(Handler):
+class PersistentHandler(Handler):
     protocol_version = "HTTP/1.1"
 
 
@@ -413,7 +421,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
     stack.callback(stop, bridge)
-    host = stack.enter_context(Host(("127.0.0.1", 0), FinanceHandler if finance or contacts or integration or memlock or timer or throttle else Handler))
+    host = stack.enter_context(Host(("127.0.0.1", 0), PersistentHandler if finance or contacts or integration or memlock or timer or throttle or link_modules else Handler))
     host.bridge, host.b_token, host.b_pulls, host.failed = bridge, tokens["b"], [], False
     host.expired, host.checkpoints = [], []
     host.paths = []
@@ -425,6 +433,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     host.crash_after_push = None
     host.watch_initial = False
     host.initial_replies = []
+    host.lose_initial_reply = False
     host.lose_confirm = replay
     host.fail_blob_read = False
     host.fail_stream_list = False
@@ -914,7 +923,11 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         stage("select journal and send one initial snapshot")
         pv("a","journal-enable")
         host.watch_initial = True
+        host.lose_initial_reply = True
         pv("a", "sync", error=b"E_SYNC_UNAVAILABLE")
+        require(not host.lose_initial_reply and len(host.initial_replies) == 1
+                and host.initial_replies[0][2] == "stored")
+        stage("replay the stored journal snapshot after agent restart")
         stop(agents["a"])
         agents["a"] = start_agent("a")
         pv("a", "unlock", "--password-stdin", stdin=password)
