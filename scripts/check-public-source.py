@@ -35,7 +35,7 @@ for raw in sorted(set(files)):
     path = ROOT / rel
     if not path.exists():
         continue
-    if path.is_symlink() or any(p in {".ai", ".pi", "ptapi", "ptapp", "ptweb", "target", "node_modules", "__pycache__"} for p in rel.parts):
+    if path.is_symlink() or any(p in {".ai", ".pi", "ptapi", "ptapp", "ptarchiveapp", "ptweb", "target", "node_modules", "__pycache__"} for p in rel.parts):
         failures.append((str(rel), "forbidden-path")); continue
     try:
         data = path.read_text()
@@ -56,7 +56,7 @@ for raw in sorted(set(files)):
     for category, pattern in {
         "private-workstation-path": r"/(?:home|Users)/[A-Za-z][A-Za-z0-9_.-]+",
         "operational-endpoint": r"https?://[a-z0-9.-]+\.(?:azurewebsites\.net|mongo\.cosmos\.azure\.com|blob\.core\.windows\.net|internal)\b",
-        "private-plan-reference": r"\b(?:PLAN[1-5][A-Z]?|PRD[1-5])\b",
+        "private-plan-reference": r"\b(?:PLAN[0-9]+[A-Z]?|PRD[0-9]+|IDEA[0-9]+)\b",
     }.items():
         if re.search(pattern, data, re.I):
             failures.append((str(rel), category))

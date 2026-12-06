@@ -16,6 +16,24 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 # Linux host test: Bash, Rust/Cargo, OpenSSL and Python 3 (with SQLite).
+#
+# One mode per run. No argument runs the base two-agent scenario; `--<mode>`
+# runs that scenario (the modes are listed at the top of `scenario` in
+# scripts/check-b32-host.py).
+#
+# `--backup` also needs the Python package `cryptography` and the system
+# library libsodium: the independent archive reader in
+# tests/oracles/check_backup_vectors.py uses both. The pinned versions are in
+# tests/oracles/requirements.txt and .github/workflows/full.yml.
+#
+# `--mcp` inspects /proc descriptors and a foreign UID only as root or with
+# PRIVATALE_TEST_MCP_PROC=1 (which uses `sudo -n`). Otherwise that part is
+# printed as UNVERIFIED and the run does not end with a plain PASS line.
+#
+# Historical mode: the path of an older `privatale` binary that predates
+# module streams, given as the only argument, runs that binary as the second
+# profile against the current client. No script builds such a binary, so no
+# other check runs this mode.
 set +x
 set -eu
 
@@ -32,6 +50,10 @@ fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo"
+if [[ ${1:-} == --backup ]] && ! python3 -I -c 'import ctypes.util, sys, cryptography; sys.exit(0 if ctypes.util.find_library("sodium") else 1)' 2>/dev/null; then
+    echo 'FAIL: --backup needs the Python package "cryptography" and the system library libsodium (see tests/oracles/requirements.txt)' >&2
+    exit 1
+fi
 cargo=cargo
 if ! command -v cargo >/dev/null && [[ -x ${HOME:-}/.cargo/bin/cargo ]]; then
     cargo=$HOME/.cargo/bin/cargo

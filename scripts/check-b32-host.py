@@ -47,6 +47,11 @@ from urllib.parse import parse_qs, urlsplit
 FORMAT_PATH = "/sync/v1/account-format"
 
 
+# Parts of a scenario that could not run here. A run with entries must not
+# be counted as a full pass.
+UNVERIFIED = []
+
+
 def require(condition):
     if not condition:
         raise ValueError("host check failed")
@@ -288,7 +293,8 @@ def mcp_scenario(stack, root, base, env, pv, stage):
         require(status.returncode == 0)
         print("PASS: MCP descriptor and foreign-UID inspection")
     else:
-        print("SKIP: privileged /proc descriptor and foreign-UID inspection")
+        UNVERIFIED.append("privileged /proc descriptor and foreign-UID inspection")
+        print("UNVERIFIED: " + UNVERIFIED[-1] + " (run as root or set PRIVATALE_TEST_MCP_PROC=1)")
     reason = {"reason": "synthetic check"}
     found = json.loads(call("find", {**reason, "query": '"Blue kite" tag:synthetic'}))
     require(len(found) == 1 and found[0]["date"] == "2026-01-03"
@@ -2671,7 +2677,10 @@ def main():
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
     if sys.argv[3:] in (["--mcp"], ["--self-revoke"], ["--sensitive-fields"], ["--legacy-recovery"], ["--journal-export"], ["--tree"], ["--tree-link"], ["--markdown-links"]):
-        print("PASS: " + sys.argv[3])
+        if UNVERIFIED:
+            print("PASS except UNVERIFIED: " + sys.argv[3] + " (" + "; ".join(UNVERIFIED) + ")")
+        else:
+            print("PASS: " + sys.argv[3])
         return 0
     if sys.argv[3:] == ["--tags"]:
         print("PASS: offline tags, aliases, parent cycles, checkpoint recovery, dependent selection and owner isolation")
