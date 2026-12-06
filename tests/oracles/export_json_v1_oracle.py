@@ -513,6 +513,144 @@ def canonical(obj):
     return (json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
 
 
+SCHEMA_PATH = Path(__file__).resolve().parents[2] / "docs/protocol/export-json-v1.schema.json"
+# The subset of JSON Schema 2020-12 that the published schema uses. A new
+# keyword must be implemented here before the schema may use it.
+SCHEMA_KEYWORDS = {
+    "$schema", "$defs", "$ref", "type", "const", "enum", "pattern", "minLength", "minimum", "maximum",
+    "items", "minItems", "uniqueItems", "properties", "required", "additionalProperties", "propertyNames",
+    "minProperties", "dependentRequired", "allOf", "oneOf", "if", "then",
+}
+# Invalid vectors whose defect JSON Schema cannot state: calendar days, cross-field
+# rules, canonical text and counts. The published schema accepts these; it must
+# reject every other invalid vector.
+SCHEMA_CANNOT_REJECT = {
+    "invalid-value-calendar.json", "invalid-value-contacts-review.json",
+    "invalid-value-disabled-selected.json", "invalid-value-finance-heads.json",
+    "invalid-value-missing-internal-link.json", "invalid-value-noncanonical-yaml.json",
+    "invalid-value-reversed-period.json", "invalid-value-sensitive-count.json",
+    "invalid-value-yaml-reference.json",
+}
+_schema = None
+
+
+def published_schema():
+    """Read the published schema once and refuse keywords this checker lacks."""
+    global _schema
+    if _schema is not None:
+        return _schema
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
+
+    def check(node):
+        if type(node) is bool:
+            return
+        require(type(node) is dict and node.keys() <= SCHEMA_KEYWORDS, "schema")
+        for key in ("properties", "$defs"):
+            for child in node.get(key, {}).values():
+                check(child)
+        for key in ("allOf", "oneOf"):
+            for child in node.get(key, []):
+                check(child)
+        for key in ("if", "then", "items", "propertyNames", "additionalProperties"):
+            if key in node:
+                check(node[key])
+        if "$ref" in node:
+            require(node["$ref"].startswith("#/$defs/") and node["$ref"][8:] in schema["$defs"], "schema")
+
+    check(schema)
+    _schema = schema
+    return schema
+
+
+def json_type(value):
+    if value is None:
+        return "null"
+    if type(value) is bool:
+        return "boolean"
+    if type(value) is int or (type(value) is float and value.is_integer()):
+        return "integer"
+    return {float: "number", str: "string", list: "array", dict: "object"}[type(value)]
+
+
+def json_equal(a, b):
+    kinds = {json_type(a), json_type(b)}
+    if kinds <= {"integer", "number"}:
+        return a == b
+    if len(kinds) != 1:
+        return False
+    if type(a) is list:
+        return len(a) == len(b) and all(json_equal(x, y) for x, y in zip(a, b))
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(json_equal(a[key], b[key]) for key in a)
+    return a == b
+
+
+def pattern_matches(pattern, text):
+    # ECMAScript `$` matches only at the end; Python's also matches before a final newline.
+    if pattern.endswith("$") and not pattern.endswith("\\$"):
+        pattern = pattern[:-1] + "\\Z"
+    return re.search(pattern, text) is not None
+
+
+def schema_accepts(schema, node, value):
+    """Evaluate one schema node; `schema` is the root that holds `$defs`."""
+    if type(node) is bool:
+        return node
+
+    def accepts(child, item):
+        return schema_accepts(schema, child, item)
+
+    kind = json_type(value)
+    if "$ref" in node and not accepts(schema["$defs"][node["$ref"][8:]], value):
+        return False
+    if "type" in node:
+        wanted = node["type"] if type(node["type"]) is list else [node["type"]]
+        if kind not in wanted and not (kind == "integer" and "number" in wanted):
+            return False
+    if "const" in node and not json_equal(node["const"], value):
+        return False
+    if "enum" in node and not any(json_equal(item, value) for item in node["enum"]):
+        return False
+    if kind in ("integer", "number"):
+        if "minimum" in node and value < node["minimum"]:
+            return False
+        if "maximum" in node and value > node["maximum"]:
+            return False
+    elif kind == "string":
+        if len(value) < node.get("minLength", 0):
+            return False
+        if "pattern" in node and not pattern_matches(node["pattern"], value):
+            return False
+    elif kind == "array":
+        if len(value) < node.get("minItems", 0):
+            return False
+        if "items" in node and not all(accepts(node["items"], item) for item in value):
+            return False
+        if node.get("uniqueItems") and any(json_equal(a, b) for i, a in enumerate(value) for b in value[:i]):
+            return False
+    elif kind == "object":
+        if len(value) < node.get("minProperties", 0) or not set(node.get("required", ())) <= value.keys():
+            return False
+        for key, needed in node.get("dependentRequired", {}).items():
+            if key in value and not set(needed) <= value.keys():
+                return False
+        properties = node.get("properties", {})
+        if not all(accepts(child, value[key]) for key, child in properties.items() if key in value):
+            return False
+        if "additionalProperties" in node and not all(
+                accepts(node["additionalProperties"], item) for key, item in value.items() if key not in properties):
+            return False
+        if "propertyNames" in node and not all(accepts(node["propertyNames"], key) for key in value):
+            return False
+    if not all(accepts(child, value) for child in node.get("allOf", ())):
+        return False
+    if "oneOf" in node and sum(accepts(child, value) for child in node["oneOf"]) != 1:
+        return False
+    if "if" in node and "then" in node and accepts(node["if"], value) and not accepts(node["then"], value):
+        return False
+    return True
+
+
 def read(path):
     raw = path.read_bytes()
     try:
@@ -525,6 +663,8 @@ def read(path):
         require(type(obj["kind"]) is str and obj["kind"] in handlers)
         handlers[obj["kind"]](obj)
         require(raw == canonical(obj))
+        schema = published_schema()
+        require(schema_accepts(schema, schema, obj), "schema")
     except Invalid:
         raise
     except (ValueError, RecursionError, UnicodeError) as exc:
@@ -588,7 +728,16 @@ def main(args):
                 raise SystemExit(f"{path.name}: expected {expected}, got {exc.code}") from exc
         else:
             raise SystemExit(f"{path.name}: expected {expected}, accepted")
-    print(f"PASS: {len(valid)} canonical export vectors, {len(invalid)} expected validation errors")
+    schema = published_schema()
+    for path in invalid:
+        try:
+            obj = json.loads(path.read_bytes().decode("utf-8"))
+        except ValueError:
+            continue
+        if schema_accepts(schema, schema, obj) != (path.name in SCHEMA_CANNOT_REJECT):
+            raise SystemExit(f"{path.name}: unexpected result from the published schema")
+    print(f"PASS: {len(valid)} canonical export vectors, {len(invalid)} expected validation errors, "
+          f"published schema checked on {len(valid) + len(invalid)} vectors")
 
 
 if __name__ == "__main__":

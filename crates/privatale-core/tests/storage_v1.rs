@@ -22,7 +22,9 @@ use privatale_core::{
         front_matter::{self, Fields, Node},
         tags::{Catalog, Tag},
     },
-    native_store::{OriginMatches, Store, SyncStore},
+    native_store::{
+        AccessGrant, AccessTool, OriginMatches, Store, SyncStore, migration_backup_version,
+    },
     references::{Document, TargetState},
     stream_v1::{self, CONTACTS, FINANCE, JOURNAL, TAGS},
 };
@@ -138,7 +140,8 @@ impl Pair {
                 .unwrap();
         }
         for step in 2..=version {
-            if version == 7 && (3..=6).contains(&step) {
+            // Contacts branch to layout 7 from layout 2; the journal reaches layout 8 from layout 6.
+            if (version == 7 && (3..=6).contains(&step)) || (version == 8 && step == 7) {
                 continue;
             }
             db.execute_batch(&file(&format!("schemas/{step}.sql")))
@@ -323,10 +326,7 @@ fn journal_layouts_preserve_documents_and_rebuild_indexes() {
         store.migrate_journal(&KEY, &KEY).unwrap();
         drop(store);
         pair.assert_bytes(JOURNAL, 8);
-        assert_eq!(
-            privatale_core::native_store::migration_backup_version(&pair.0).unwrap(),
-            Some(v)
-        );
+        assert_eq!(migration_backup_version(&pair.0).unwrap(), Some(v));
         journal(&pair.open(JOURNAL), &catalog);
         pair.db()
             .execute_batch(
@@ -348,6 +348,70 @@ fn journal_layouts_preserve_documents_and_rebuild_indexes() {
         );
     }
 }
+/// Every table, index and trigger of the pair, without the spacing of its SQL text.
+fn schema(pair: &Pair) -> Vec<(String, String, String)> {
+    let db = pair.db();
+    let mut objects = Vec::new();
+    for database in ["main", "mailbox"] {
+        let mut statement = db
+            .prepare(&format!(
+                "SELECT name, sql FROM {database}.sqlite_master WHERE sql IS NOT NULL ORDER BY name"
+            ))
+            .unwrap();
+        let rows = statement
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap();
+        for row in rows {
+            let (name, sql) = row.unwrap();
+            let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            objects.push((database.to_owned(), name, sql));
+        }
+    }
+    objects
+}
+
+#[test]
+fn journal_layout_8_fixture_is_the_current_layout() {
+    let tags = Pair::new(TAGS, 1);
+    let tag = tags.open(TAGS).load(id(5)).unwrap().unwrap().entry;
+    let catalog = Catalog::new([(tag.id(), Tag::read(&tag).unwrap())].into()).unwrap();
+
+    // The frozen layout opens as it is: nothing migrates and no copy is taken.
+    let frozen = Pair::new(JOURNAL, 8);
+    frozen.assert_bytes(JOURNAL, 8);
+    let mut store = frozen.open(JOURNAL);
+    journal(&store, &catalog);
+    store.migrate_journal(&KEY, &KEY).unwrap();
+    store
+        .create_grant(&AccessGrant {
+            id: "fixture".into(),
+            module: JOURNAL.into(),
+            tag: None,
+            since: None,
+            until: None,
+            expires: 100,
+            tools: AccessTool::Read.bit(),
+            revoked: false,
+        })
+        .unwrap();
+    let grant = store.access_grant("fixture").unwrap().unwrap();
+    assert!(grant.permits(AccessTool::Read, 99));
+    assert!(store.revoke_grant("fixture").unwrap());
+    drop(store);
+    frozen.assert_bytes(JOURNAL, 8);
+    assert_eq!(migration_backup_version(&frozen.0).unwrap(), None);
+
+    // The layout this code builds from layout 6 has the same tables and indexes.
+    let migrated = Pair::new(JOURNAL, 6);
+    let mut store = migrated.open(JOURNAL);
+    journal(&store, &catalog);
+    store.migrate_journal(&KEY, &KEY).unwrap();
+    drop(store);
+    migrated.assert_bytes(JOURNAL, 8);
+    assert_eq!(migration_backup_version(&migrated.0).unwrap(), Some(6));
+    assert_eq!(schema(&frozen), schema(&migrated));
+}
+
 #[test]
 fn module_layouts_preserve_bound_streams_and_contact_references() {
     for (label, versions, end) in [

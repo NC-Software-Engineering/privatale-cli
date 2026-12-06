@@ -458,9 +458,19 @@ and show commands accept `--show-sensitive`. Export uses `--include-sensitive`.
 
 The deep doctor report groups results by module. Its local blob counts
 distinguish synchronized references awaiting download (`blobsNotCached`)
-from missing content. A retained migration copy is reported under
+from missing content, and `queued` counts the items waiting to be sent. The
+[local CLI guide](p3-linux-cli.md#deep-doctor-report) lists every field of the
+report. A retained migration copy is reported under
 `migrationBackup`. A client below the account's minimum format gets
 `E_FORMAT_OUTDATED` on gated operations.
+
+In a profile linked to an account, `status --json` reports `recoveryMissing`,
+`lastBackupAt` and `lastBackupId` as in an offline profile, and `trash list
+--json` adds `purgeEligibleAt` to an entry whose deletion waits for the purge
+time: the Unix time in seconds from which a complete sync round may purge it.
+Restoring the entry on any device before that sync removes the field. Module
+views count hidden sensitive values in `hiddenSensitive`. See the
+[field list](p3-linux-cli.md#json-fields-of-status-trash-and-module-views).
 
 After device self-revocation a remaining device checks the receipt and rotates
 before pushing. Inspect the devices view for rotation state and the sync

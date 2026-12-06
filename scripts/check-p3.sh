@@ -24,6 +24,8 @@ cargo fmt --all -- --check
 # upstream busd CLI lock. The standalone upstream CLI is deliberately not used.
 cargo build --release --locked --offline -p privatale-cli --bin privatale --example p3-test-bus
 python3 scripts/check-p3-runtime.py
+# The shell examples of the public documents, run as they are written.
+python3 scripts/check-doc-examples.py
 cargo clippy --locked --offline --workspace --all-features --all-targets -- -D warnings
 cargo test --locked --offline -p privatale-cli -p privatale-sync --lib
 cargo test --locked --offline -p privatale-core --features documents --test editor_p3

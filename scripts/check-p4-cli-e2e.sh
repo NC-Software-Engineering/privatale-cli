@@ -77,9 +77,10 @@ total() { grep -o "\"$1\":[0-9]*" | cut -d: -f2 | awk '{s += $1} END {print s + 
 copy_of() { grep -o '"copy":"[0-9a-f]\{32\}"[^}]*"source":"'"$1"'"' | head -1 | cut -d'"' -f4; }
 
 # Account creation, KEY-05 confirmation and join with the recovery code (KEY-06).
-pv a account create --headless --password-stdin "${server[@]}" --token-file "$W/a.token" <<<"$PASS" >"$W/code"
-grep -Eqx '([0-9a-f]{4}-){15}[0-9a-f]{4}' "$W/code" || fail "recovery-code-format"; ok
-CODE=$(cat "$W/code")
+# The code stays in a shell variable: it reaches this script through a pipe and
+# is never written to a file.
+CODE=$(pv a account create --headless --password-stdin "${server[@]}" --token-file "$W/a.token" <<<"$PASS")
+[[ $CODE =~ ^([0-9a-f]{4}-){15}[0-9a-f]{4}$ ]] || fail "recovery-code-format"; ok
 WRONG="$([ "${CODE:0:1}" = f ] && echo e || echo f)${CODE:1}"
 pv a unlock --password-stdin <<<"$PASS" >/dev/null
 expect_fail E_NOT_CONFIRMED pverr a sync
@@ -167,7 +168,8 @@ pv a rm "$P" >/dev/null; pv a purge "$P" --yes >/dev/null
 expect_fail E_NOT_FOUND pverr a show "$P"
 pv a sync >/dev/null
 pv b sync >"$W/s"; [ "$(field rejected <"$W/s")" -ge 1 ] && [ "$(field notices <"$W/s")" -ge 1 ] || fail "purge-conflict-notice"; ok
-! pv b list | grep -q "$P" || fail "purged-record-resurrected"; ok
+# Only the record itself: the copy made from B's edit names it in "copyOf".
+! pv b list | grep -q "\"id\":\"$P\"" || fail "purged-record-resurrected"; ok
 PC=$(pv b notices | copy_of "$P"); [ "${#PC}" = 32 ] || fail "purge-copy"
 pv b show "$PC" | grep -q 'B: offline edit' || fail "purge-copy-text"; ok
 pv a sync >/dev/null; pv c sync >/dev/null
@@ -341,8 +343,7 @@ pv a sync >/dev/null; pv b sync >/dev/null
 same a b "$ID" || fail "restored-device-converges"; ok
 
 # Second account: STO-05 compaction and CONF-09 (cursor older than the compaction).
-pv x account create --headless --password-stdin "${server[@]}" --token-file "$W/x.token" <<<"$PASS" >"$W/code2"
-CODE2=$(cat "$W/code2")
+CODE2=$(pv x account create --headless --password-stdin "${server[@]}" --token-file "$W/x.token" <<<"$PASS")
 pv x unlock --password-stdin <<<"$PASS" >/dev/null
 pv x account confirm --code-stdin <<<"$CODE2" >/dev/null
 L=$(printf 'Long log\n' | pv x add --date 2026-11-19)
@@ -389,7 +390,8 @@ encodings() {
 }
 for k in "$CODE" "$CODE2"; do
   ! grep -qF "$k" "$LOG" || fail "code-in-log"
-  ! grep -rqF "$k" "$W/a" "$W/b" "$W/c" "$W/d" "$W/x" "$W/y" "$W/z" || fail "code-plaintext-at-rest"
+  # The whole work directory: profiles, tokens and this script's own files.
+  ! grep -rqF "$k" "$W" || fail "code-plaintext-at-rest"
 done
 for t in 'offline edit' 'SECRET-OLD-4821' 'unsent while offline' 'after rotation' 'after the backup' "$BIGLINE" 'MEDIA-PLAINTEXT-MARKER-4821' 'caption from C' 'stored before the forget'; do
   ! grep -rqF "$t" "$W/a" "$W/b" "$W/c" "$W/d" "$W/x" "$W/y" "$W/z" || fail "journal-plaintext-at-rest"
@@ -404,15 +406,16 @@ done
 ! grep -qF "$BIGLINE" "$LOG" || fail "journal-in-log"
 # Two independent devices can see an empty owner before either confirms.
 if [[ -n ${PRIVATALE_ENROLLMENT_TEST_OWNER:-} ]]; then
+  declare -A race_code
   for p in left right; do
     "$PRIVATALE_MINT" --mint "$PRIVATALE_ENROLLMENT_TEST_OWNER" "$W/$p.token"
-    pv "$p" account create --headless --password-stdin "${server[@]}" --token-file "$W/$p.token" <<<"$PASS" >"$W/$p.code"
+    race_code[$p]=$(pv "$p" account create --headless --password-stdin "${server[@]}" --token-file "$W/$p.token" <<<"$PASS")
     pv "$p" unlock --password-stdin <<<"$PASS" >/dev/null
     pv "$p" add --date 2026-11-25 <<<"local $p" >"$W/$p.doc"
   done
   pids=()
   for p in left right; do
-    (if pverr "$p" account confirm --code-stdin <"$W/$p.code" >/dev/null 2>"$W/$p.err"; then
+    (if pverr "$p" account confirm --code-stdin <<<"${race_code[$p]}" >/dev/null 2>"$W/$p.err"; then
        echo won >"$W/$p.result"
      else
        grep -qx E_ACCOUNT_CONFLICT "$W/$p.err" && echo refused >"$W/$p.result"

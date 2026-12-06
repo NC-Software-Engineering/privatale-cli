@@ -148,8 +148,69 @@ mod tests {
         file.write_all(&[0; 64]).unwrap();
         drop(file);
         let report = database_integrity(&root, &key);
+        assert_eq!(report[0].database, "state.db");
         assert_eq!(report[0].cipher_integrity_check, IntegrityStatus::Failed);
+        assert_eq!(report[1].database, "mailbox.db");
+        assert_eq!(report[1].integrity_check, IntegrityStatus::Ok);
         let json = serde_json::to_string(&report).unwrap();
         assert!(!json.contains("canary") && !json.contains(root.to_str().unwrap()));
+    }
+
+    /// Damage in the clear mailbox is reported under its own name and leaves
+    /// the result for the encrypted state unchanged.
+    #[test]
+    fn mailbox_page_corruption_names_the_mailbox_database() {
+        let root = std::env::temp_dir().join(format!(
+            "privatale-doctor-mailbox-pages-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let key = [42; 32];
+        for name in ["state.db", "mailbox.db"] {
+            let db = Connection::open(root.join(name)).unwrap();
+            if name == "state.db" {
+                set_key(&db, &key).unwrap();
+            }
+            db.execute_batch(
+                "CREATE TABLE canary(value); INSERT INTO canary VALUES(zeroblob(32768));",
+            )
+            .unwrap();
+        }
+        let page_size: u32 = Connection::open(root.join("mailbox.db"))
+            .unwrap()
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        // Overwrite the header of the table's root page; page 1 keeps the schema.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("mailbox.db"))
+            .unwrap();
+        file.seek(SeekFrom::Start(page_size.into())).unwrap();
+        file.write_all(&[0xff; 64]).unwrap();
+        drop(file);
+        let report = database_integrity(&root, &key);
+        assert_eq!(
+            (report[0].database, report[1].database),
+            ("state.db", "mailbox.db")
+        );
+        assert_eq!(report[0].integrity_check, IntegrityStatus::Ok);
+        assert_eq!(report[0].cipher_integrity_check, IntegrityStatus::Ok);
+        assert_eq!(report[1].integrity_check, IntegrityStatus::Failed);
+        assert_eq!(report[1].cipher_integrity_check, IntegrityStatus::Unchecked);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json[1],
+            serde_json::json!({"database":"mailbox.db","integrityCheck":"failed","cipherIntegrityCheck":"unchecked"})
+        );
+        let text = json.to_string();
+        assert!(!text.contains("canary") && !text.contains(root.to_str().unwrap()));
+        assert!(!text.contains("malformed") && !text.contains("corrupt"));
     }
 }

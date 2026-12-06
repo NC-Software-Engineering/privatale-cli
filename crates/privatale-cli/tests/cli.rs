@@ -131,7 +131,8 @@ fn json_line(output: &std::process::Output) -> serde_json::Value {
     })
 }
 
-fn confirmed_profile(home: &Isolated, password: &str) -> String {
+/// Creates a headless profile and returns its recovery code, not yet confirmed.
+fn new_profile(home: &Isolated, password: &str) -> String {
     let mut init = Command::new("python3");
     init.arg("-c")
         .arg(
@@ -169,7 +170,11 @@ raise SystemExit(child.returncode)
         .trim()
         .to_owned();
     assert!(code.contains('-'), "{code}");
+    code
+}
 
+fn confirmed_profile(home: &Isolated, password: &str) -> String {
+    let code = new_profile(home, password);
     run(
         home,
         &["unlock", "--password-stdin"],
@@ -912,4 +917,493 @@ fn export_refuses_modules_without_a_writer_before_profile_access() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("E_USAGE"));
         assert!(!home.root.exists());
     }
+}
+
+/// Runs a command that must fail with the fixed code as the last line of stderr.
+fn refused(
+    home: &Isolated,
+    args: &[&str],
+    stdin: &str,
+    code: &str,
+    status: i32,
+) -> std::process::Output {
+    let mut child = home
+        .command()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(
+        (result.status.code(), stderr.lines().last()),
+        (Some(status), Some(code)),
+        "args {args:?} stderr {stderr}"
+    );
+    result
+}
+
+/// Runs a command whose standard input is a terminal and types one line there.
+fn on_terminal(home: &Isolated, args: &[&str], line: &str) -> std::process::Output {
+    Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import os,pty,subprocess,sys
+master,slave=pty.openpty()
+child=subprocess.Popen(sys.argv[2:],stdin=slave,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+os.close(slave)
+os.write(master,(sys.argv[1]+'\\n').encode())
+out,err=child.communicate(timeout=60)
+os.close(master)
+os.write(1,out)
+os.write(2,err)
+raise SystemExit(child.returncode)
+",
+        )
+        .arg(line)
+        .arg(env!("CARGO_BIN_EXE_privatale"))
+        .arg("--data-dir")
+        .arg(&home.data)
+        .arg("--key-dir")
+        .arg(&home.keys)
+        .arg("--runtime-dir")
+        .arg(&home.runtime)
+        .args(args)
+        .env("RUST_MIN_STACK", "262144")
+        .env_remove("RUST_BACKTRACE")
+        .output()
+        .unwrap()
+}
+
+/// One `mcp serve` process and its line-delimited JSON-RPC exchange.
+struct Mcp {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    sent: u64,
+}
+
+impl Mcp {
+    fn start(home: &Isolated, grant: &str) -> Self {
+        let mut child = home
+            .command()
+            .args(["mcp", "serve", "--grant", grant])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Self {
+            stdin: child.stdin.take().unwrap(),
+            stdout: std::io::BufReader::new(child.stdout.take().unwrap()),
+            child,
+            sent: 0,
+        }
+    }
+
+    fn rpc(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        use std::io::BufRead;
+        self.sent += 1;
+        let request =
+            serde_json::json!({"jsonrpc":"2.0","id":self.sent,"method":method,"params":params});
+        writeln!(self.stdin, "{request}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        assert_ne!(self.stdout.read_line(&mut line).unwrap(), 0, "{method}");
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], self.sent);
+        reply
+    }
+
+    fn initialize(&mut self) -> serde_json::Value {
+        self.rpc(
+            "initialize",
+            serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{},
+                "clientInfo":{"name":"synthetic","version":"1"}}),
+        )
+    }
+
+    fn call(&mut self, tool: &str, arguments: &serde_json::Value) -> serde_json::Value {
+        self.rpc(
+            "tools/call",
+            serde_json::json!({"name":tool,"arguments":arguments}),
+        )
+    }
+
+    /// The server answers a locked profile once and then ends.
+    fn assert_locked(&mut self, reply: &serde_json::Value) {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(reply["result"]["content"][0]["text"], "E_LOCKED");
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A grant gives only its tools, lasts at most 90 days and needs a typed
+/// confirmation on a terminal. A locked profile refuses every tool and the
+/// server itself. The access log holds reasons and codes, not record text.
+#[test]
+fn access_grants_refuse_missing_tools_long_expiry_unconfirmed_and_locked_use() {
+    let home = Isolated::new();
+    let password = "synthetic-grant-passphrase";
+    confirmed_profile(&home, password);
+    let text =
+        |output: std::process::Output| String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    let marker = format!(
+        "grant-canary-{}",
+        home.root.file_name().unwrap().to_string_lossy()
+    );
+    let body = format!("# Grant example\n\nBlue kite {marker}");
+    let doc = text(run(&home, &["add", "--date", "2026-01-03"], &body));
+    let grant = |tools: &str, expires: &str| -> Vec<String> {
+        [
+            "mcp",
+            "grant",
+            "--module",
+            "journal",
+            "--tools",
+            tools,
+            "--expires",
+            expires,
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    };
+    let with = |mut args: Vec<String>, extra: &str| {
+        args.push(extra.to_owned());
+        args
+    };
+    fn refs(args: &[String]) -> Vec<&str> {
+        args.iter().map(String::as_str).collect()
+    }
+    let grants = || {
+        json_line(&run(&home, &["mcp", "grants"], ""))
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+
+    // The longest grant is 90 days in every unit.
+    for expires in ["91d", "2161h", "129601m", "7776001s", "0s"] {
+        refused(
+            &home,
+            &refs(&with(grant("read", expires), "--yes")),
+            "",
+            "E_USAGE",
+            2,
+        );
+    }
+    assert!(grants().is_empty());
+    let longest = text(run(&home, &refs(&with(grant("read", "90d"), "--yes")), ""));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let listed = grants();
+    assert_eq!(
+        (listed.len(), listed[0]["id"].as_str()),
+        (1, Some(&*longest))
+    );
+    let left = listed[0]["expires"].as_i64().unwrap() - now;
+    assert!((90 * 86400 - 300..=90 * 86400).contains(&left), "{left}");
+
+    // Without a terminal only --yes confirms; on a terminal only the word yes.
+    let warning = "Granting access lets the AI application";
+    let unconfirmed = refused(&home, &refs(&grant("read", "1h")), "yes\n", "E_CONFIRM", 1);
+    assert!(String::from_utf8_lossy(&unconfirmed.stderr).contains(warning));
+    let declined = on_terminal(&home, &refs(&grant("read", "1h")), "y");
+    let declined_text = String::from_utf8_lossy(&declined.stderr);
+    assert_eq!(declined.status.code(), Some(1), "{declined_text}");
+    assert!(declined_text.contains(warning));
+    assert!(declined_text.ends_with("Type yes to confirm: E_CONFIRM\n"));
+    assert!(declined.stdout.is_empty());
+    assert_eq!(grants().len(), 1);
+    let typed = on_terminal(&home, &refs(&grant("read", "1h")), "yes");
+    assert!(
+        typed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&typed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&typed.stderr).contains(warning));
+    let typed = text(typed);
+    assert_eq!(typed.len(), 32);
+    assert!(grants().iter().any(|row| row["id"] == *typed));
+
+    // A grant without `read` returns a fixed code and no text.
+    let find_only = text(run(&home, &refs(&with(grant("find", "1h"), "--yes")), ""));
+    let denied = refused(
+        &home,
+        &["show", &doc, "--grant", &find_only],
+        "reason without read",
+        "E_GRANT",
+        1,
+    );
+    assert!(denied.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&denied.stderr).contains(&marker));
+    let log = json_line(&run(&home, &["mcp", "log", "--grant", &find_only], ""));
+    assert_eq!(log.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&log[0]["tool"], &log[0]["result"], &log[0]["reason"]),
+        (
+            &serde_json::json!("read"),
+            &serde_json::json!("E_GRANT"),
+            &serde_json::json!("reason without read")
+        )
+    );
+
+    let tools = ["find", "read", "propose_entry", "propose_edit"];
+    let full = text(run(
+        &home,
+        &refs(&with(grant(&tools.join(","), "1h"), "--yes")),
+        "",
+    ));
+    assert_eq!(
+        run(&home, &["show", &doc, "--grant", &full], "cli reason").stdout,
+        body.as_bytes()
+    );
+    let target = format!("journal/{doc}");
+    let calls = [
+        serde_json::json!({"reason":"synthetic check","query":"kite"}),
+        serde_json::json!({"reason":"synthetic check","target":target}),
+        serde_json::json!({"reason":"synthetic check","markdown":"New page"}),
+        serde_json::json!({"reason":"synthetic check","target":target,"find":"kite","replace":"sail"}),
+    ];
+    // One session for each tool, and one that stays idle until the next unlock.
+    let mut sessions: Vec<Mcp> = (0..5).map(|_| Mcp::start(&home, &full)).collect();
+    for session in &mut sessions {
+        assert!(session.initialize()["result"].is_object());
+    }
+    let listed = sessions[0].rpc("tools/list", serde_json::json!({}));
+    let names: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, tools);
+    assert_eq!(
+        sessions[1].call("read", &calls[1])["result"]["content"][0]["text"],
+        *body
+    );
+
+    run(&home, &["lock"], "");
+    for ((session, tool), arguments) in sessions.iter_mut().zip(tools).zip(&calls) {
+        let reply = session.call(tool, arguments);
+        session.assert_locked(&reply);
+    }
+    // A server started for a locked profile ends at the first request.
+    let mut late = Mcp::start(&home, &full);
+    assert_eq!(late.initialize()["error"]["message"], "E_LOCKED");
+    assert!(late.child.wait().unwrap().success());
+    for args in [
+        &["show", &doc, "--grant", &full][..],
+        &["list", "--grant", &full],
+        &["mcp", "grants"],
+        &["mcp", "log"],
+    ] {
+        let locked = refused(&home, args, "cli reason", "E_LOCKED", 3);
+        assert!(locked.stdout.is_empty());
+    }
+
+    // The next unlock does not revive a session of the previous one.
+    run(
+        &home,
+        &["unlock", "--password-stdin"],
+        &format!("{password}\n"),
+    );
+    let reply = sessions[4].call("read", &calls[1]);
+    sessions[4].assert_locked(&reply);
+    let mut fresh = Mcp::start(&home, &full);
+    assert!(fresh.initialize()["result"].is_object());
+    assert_eq!(
+        fresh.call("read", &calls[1])["result"]["content"][0]["text"],
+        *body
+    );
+
+    // The access log repeats reasons and fixed codes, never the record.
+    let log = String::from_utf8(run(&home, &["mcp", "log"], "").stdout).unwrap();
+    assert!(log.contains("cli reason") && log.contains("synthetic check"));
+    assert!(log.contains("E_GRANT") && !log.contains(&marker));
+    fn inspect(dir: &std::path::Path, canary: &[u8]) {
+        for f in std::fs::read_dir(dir).unwrap() {
+            let f = f.unwrap();
+            let kind = f.file_type().unwrap();
+            if kind.is_dir() {
+                inspect(&f.path(), canary);
+            } else if kind.is_file() {
+                assert!(
+                    !std::fs::read(f.path())
+                        .unwrap()
+                        .windows(canary.len())
+                        .any(|w| w == canary)
+                );
+            }
+        }
+    }
+    for dir in [&home.runtime, &home.data, &home.keys] {
+        inspect(dir, marker.as_bytes());
+    }
+}
+
+/// Before the recovery code is confirmed, every writing command names the next
+/// step. A reference to another module names that module's command.
+#[test]
+fn unconfirmed_profile_and_other_module_references_name_the_next_step() {
+    let home = Isolated::new();
+    let password = "synthetic-hint-passphrase";
+    let code = new_profile(&home, password);
+    run(
+        &home,
+        &["unlock", "--password-stdin"],
+        &format!("{password}\n"),
+    );
+    // `new` is refused before it starts an editor. A new profile has no entry to edit.
+    for (args, stdin) in [
+        (&["add", "--date", "2026-01-03"][..], "text"),
+        (&["add", "--undated"], "text"),
+        (&["new", "--date", "2026-01-03"], ""),
+        (&["new", "--undated"], ""),
+        (&["mcp", "grants"], ""),
+    ] {
+        let blocked = refused(&home, args, stdin, "E_PROFILE_CONFIRM_REQUIRED", 1);
+        assert_eq!(
+            String::from_utf8_lossy(&blocked.stderr)
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "Unlock and run `privatale profile confirm` before writing.",
+                "E_PROFILE_CONFIRM_REQUIRED"
+            ],
+            "{args:?}"
+        );
+        assert!(blocked.stdout.is_empty());
+    }
+    // Reading stays available and nothing was written.
+    let listed = run(&home, &["list"], "").stdout;
+    assert_eq!(
+        String::from_utf8_lossy(&listed).trim(),
+        "[]",
+        "an unconfirmed profile holds no entry"
+    );
+    run(
+        &home,
+        &["profile", "confirm", "--code-stdin"],
+        &format!("{code}\n"),
+    );
+    let doc = String::from_utf8(run(&home, &["add", "--undated"], "text").stdout).unwrap();
+    let doc = doc.trim();
+    for module in ["contacts", "finance"] {
+        let other = refused(
+            &home,
+            &["show", &format!("{module}/{doc}")],
+            "",
+            "E_MODULE_COMMAND",
+            1,
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&other.stderr)
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                format!("Use the {module} module command for this reference.").as_str(),
+                "E_MODULE_COMMAND"
+            ]
+        );
+        assert!(other.stdout.is_empty());
+    }
+}
+
+/// The real CLI and agent write an export only into the new private folder or
+/// file: owner-only modes, and nothing staged in the temporary directory.
+#[test]
+fn journal_export_is_owner_only_and_stages_nothing_in_tmpdir() {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let home = Isolated::new();
+    let password = "synthetic-export-mode-passphrase";
+    confirmed_profile(&home, password);
+    let scratch = home.root.join("tmpdir");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch)
+        .unwrap();
+    // The agent keeps the environment of the command that starts it.
+    run(&home, &["agent", "stop"], "");
+    let run_with_tmpdir = |args: &[&str], stdin: &str| {
+        let mut child = home
+            .command()
+            .args(args)
+            .env("TMPDIR", &scratch)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "args {args:?} stderr {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result
+    };
+    run_with_tmpdir(&["unlock", "--password-stdin"], &format!("{password}\n"));
+    run_with_tmpdir(&["add", "--date", "2026-01-03"], "first synthetic page");
+    run_with_tmpdir(&["add", "--undated"], "second synthetic page");
+    let folder = home.root.join("export");
+    let file = home.root.join("single.json");
+    run_with_tmpdir(&["export", "--json", folder.to_str().unwrap(), "--yes"], "");
+    run_with_tmpdir(
+        &[
+            "export",
+            "--json",
+            file.to_str().unwrap(),
+            "--yes",
+            "--single-file",
+        ],
+        "",
+    );
+    let uid = std::fs::metadata(&home.root).unwrap().uid();
+    fn modes(dir: &std::path::Path, uid: u32, files: &mut usize) {
+        let meta = std::fs::symlink_metadata(dir).unwrap();
+        assert_eq!((meta.mode() & 0o7777, meta.uid()), (0o700, uid), "{dir:?}");
+        for item in std::fs::read_dir(dir).unwrap() {
+            let path = item.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                modes(&path, uid, files);
+            } else {
+                assert!(meta.is_file(), "{path:?}");
+                assert_eq!((meta.mode() & 0o7777, meta.uid()), (0o600, uid), "{path:?}");
+                *files += 1;
+            }
+        }
+    }
+    let mut files = 0;
+    modes(&folder, uid, &mut files);
+    // Two records and the manifest.
+    assert_eq!(files, 3);
+    let single = std::fs::symlink_metadata(&file).unwrap();
+    assert!(single.is_file());
+    assert_eq!((single.mode() & 0o7777, single.uid()), (0o600, uid));
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
 }
