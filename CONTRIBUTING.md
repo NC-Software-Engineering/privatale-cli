@@ -56,7 +56,7 @@ root audit/deny remain separate mandatory checks.
 The Linux local CLI/agent tests require an isolated, pinned Secret Service fixture:
 
 ```sh
-cargo install --locked --version 0.7.1 --root .tools --no-default-features --features native_crypto --bin oo7-daemon oo7-daemon
+bash scripts/install-oo7-daemon.sh
 bash scripts/check-p3.sh
 ```
 
@@ -64,7 +64,10 @@ This runs actual agents, anonymous tmpfs editors and a real encrypted Secret
 Service on a private Unix broker with temporary HOME/XDG paths, never the user's
 keyring or real journals. `busd 0.7.0` is a test-only library built against the
 audited workspace lock; the upstream CLI lock's vulnerable bytes package is not
-used. The check also audits the exact installed oo7-daemon tool lock. Missing
+used. The installer checksum-verifies the published oo7-daemon 0.7.1 archive,
+updates its lockfile to use `serde_json 1.0.157` (RUSTSEC-2026-0649,
+RUSTSEC-2026-0650), audits that lock, builds the tool with it and keeps it
+beside the tool; the check audits that exact lock again. Missing
 provider/runtime support fails, never silently skips. See the
 [local CLI scope/limits](docs/architecture/p3-linux-cli.md). Root audit/deny,
 P1/P2/actual WASM, oracles and browser remain separate mandatory gates.

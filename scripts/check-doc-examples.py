@@ -52,9 +52,7 @@ NETWORK = "it installs tools or reads advisories from the network"
 EXAMPLES = {
     ("AGENTS.md", "set -eu"): {},
     ("CONTRIBUTING.md", "python3 scripts/bootstrap-tools.py"): {"skip": NETWORK},
-    ("CONTRIBUTING.md",
-     "cargo install --locked --version 0.7.1 --root .tools --no-default-features "
-     "--features native_crypto --bin oo7-daemon oo7-daemon"): {"skip": NETWORK},
+    ("CONTRIBUTING.md", "bash scripts/install-oo7-daemon.sh"): {"skip": NETWORK},
     ("README.md", "cargo fetch --locked"): {"skip": NETWORK},
     ("README.md", "python3 scripts/bootstrap-tools.py"): {"skip": NETWORK},
     ("README.md", 'sudo systemd-run --unit=privatale-agent-demo --uid="$(id -un)" \\'):

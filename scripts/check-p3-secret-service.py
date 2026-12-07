@@ -30,7 +30,7 @@ BINARY = Path(os.environ.get("P3_TEST_BINARY", TARGET / "release/privatale"))
 BROKER = TARGET / "release/examples/p3-test-bus"
 DAEMON = ROOT / ".tools/bin/oo7-daemon"
 if not DAEMON.is_file():
-    raise SystemExit("Missing pinned isolated test provider: install oo7-daemon 0.7.1")
+    raise SystemExit("Missing pinned isolated test provider: run scripts/install-oo7-daemon.sh")
 with tempfile.TemporaryDirectory(prefix="privatale-p3-ss-") as base, tempfile.TemporaryDirectory(prefix="privatale-p3-ss-", dir="/dev/shm") as ram:
     base, ram = Path(base), Path(ram)
     home = base / "home"
