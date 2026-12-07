@@ -48,7 +48,8 @@ examples, generates official Node glue under ignored `target/`, and exposes only
 the generated instance to a synthetic raw-pointer test ABI. It does not stub
 entropy or clocks, ship that ABI, or alter the frozen P1 bridge. The installer
 checksum-verifies the published CLI archive, updates its lockfile to use
-`url 2.5.9` (RUSTSEC-2026-0592), and audits that exact lock before installing it.
+`url 2.5.9` (RUSTSEC-2026-0592) and `serde_json 1.0.157` (RUSTSEC-2026-0649,
+RUSTSEC-2026-0650), and audits that exact lock before installing it.
 Its upstream unmaintained-package warnings are still reported. P1/oracle, actual browser and
 root audit/deny remain separate mandatory checks.
 
