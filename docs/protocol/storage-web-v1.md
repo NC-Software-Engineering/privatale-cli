@@ -157,12 +157,13 @@ Chrome profile with 1 000 synthetic entries. Add `--measure` to time 1 000 and
   open transaction to the file. After a restart every transaction is there as
   a whole or not at all: no transaction has fewer records than it should, no
   record belongs to a transaction later than the stored counter, and
-  `pragma integrity_check` reports `ok`. In every run so far each of the five
-  rounds left a journal behind, and all were rolled back.
+  `pragma integrity_check` reports `ok`. Each invocation runs 5–14 rounds. A passing run observes a leftover journal
+  in at least one round and a committed transaction in at least one round.
 - **Nothing readable in a copy of the files.** After the browser exits, the
   check copies the whole profile and searches every file for a random word
   that every entry's text and some tags contain, for the password, and for a
-  date that every tenth entry has. None is found. The search does find a
+  date that every tenth entry has. The word and password must be absent
+  throughout the profile. The date must be absent from OPFS. The search does find a
   control file that the check wrote in the clear on purpose, and the database
   header, so it looks in the right place.
 
@@ -196,6 +197,10 @@ does not shrink, and the lists, the texts and the word index of 10 000 entries
 fit into the space that Argon2id leaves free. The renderer process holds
 about 33 MiB of its own before the store is opened. Counting the pages of the
 browser program as well, its resident size peaked at 278 MiB.
+
+The renderer increase above is measured relative to the process before unlock.
+The absolute peak memory of the Worker alone at 10 000 entries has not been
+measured; the original 200 MB Worker target remains unverified.
 
 ## Not covered
 

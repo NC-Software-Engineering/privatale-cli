@@ -26,7 +26,7 @@
 use super::{
     Code, Host, Key, Result, format_id, parse_id,
     store::{
-        AttachmentOmission, Error as StoreError, Store, StoredEntry, SyncReview,
+        AttachmentOmission, Error as StoreError, ReviewStore, Store, StoredEntry, SyncReview,
         SyncReviewResolution,
     },
 };
@@ -277,13 +277,30 @@ pub fn begin_edit<S: Store>(store: &S, id: &str) -> Result<Text> {
 pub fn view<S: Store>(
     store: &S,
     id: &str,
+    modules: impl FnMut(&'static str, &[Document]) -> Result<Vec<TargetState>>,
+) -> Result<Text> {
+    let text = view_text(store, id)?;
+    render_links(store, text, modules)
+}
+
+/// Read the record before the agent marks the session active and opens linked stores.
+pub fn view_text<S: Store>(store: &S, id: &str) -> Result<Text> {
+    let (_, saved) = open(store, id)?;
+    Ok(Text {
+        body: saved.entry.markdown(),
+        revision: saved.revision,
+    })
+}
+
+pub fn render_links<S: Store>(
+    store: &S,
+    mut text: Text,
     mut modules: impl FnMut(&'static str, &[Document]) -> Result<Vec<TargetState>>,
 ) -> Result<Text> {
     use std::fmt::Write;
-    let (_, saved) = open(store, id)?;
-    let mut body = saved.entry.markdown();
+    let body = &mut text.body;
     let mut groups = BTreeMap::new();
-    for doc in links::targets(&body) {
+    for doc in links::targets(body) {
         groups
             .entry(doc.module())
             .or_insert_with(Vec::new)
@@ -304,10 +321,7 @@ pub fn view<S: Store>(
             write!(body, "\n[{}: {}]", doc, state.as_str()).expect("write to String");
         }
     }
-    Ok(Text {
-        body,
-        revision: saved.revision,
-    })
+    Ok(text)
 }
 
 /// One record in a list: the contract's journal row.
@@ -627,7 +641,11 @@ pub fn forget<S: Store>(
 pub trait Media {
     /// The record is about to be purged: its files are deleted once the purge
     /// marker is stored (CONF-12).
-    fn note_purge(&mut self, id: DocumentId, blobs: &[[u8; 16]]) -> Result<()>;
+    fn note_purge(
+        &mut self,
+        id: DocumentId,
+        blobs: impl FnOnce() -> Result<Vec<DocumentId>>,
+    ) -> Result<()>;
     /// A profile without an account purged the record: delete its files now.
     fn discard_purged(&mut self, id: DocumentId) -> Result<()>;
 }
@@ -648,8 +666,7 @@ pub fn purge<S: Store>(
     if !saved.entry.is_deleted().map_err(document_code)? {
         return Err(Code::NOT_DELETED);
     }
-    let blobs = saved.entry.attachment_blobs().map_err(document_code)?;
-    media.note_purge(id, &blobs)?;
+    media.note_purge(id, || saved.entry.attachment_blobs().map_err(document_code))?;
     match store.purge_confirmed(
         id,
         saved.revision,
@@ -813,6 +830,17 @@ fn parse_cursor(value: &str) -> Result<JournalDateKey> {
         }
         _ => Err(Code::USAGE),
     }
+}
+
+/// Resolve a requested tag before validating the remaining page arguments.
+pub fn filtered_page<S: Store>(
+    store: &S,
+    request: &PageRequest,
+    list: List,
+    resolve: impl FnOnce(&str) -> Result<Filter>,
+) -> Result<Page> {
+    let filter = request.tag.as_deref().map(resolve).transpose()?;
+    page(store, request, list, filter.as_ref())
 }
 
 /// `calendar`, `trash-list` and a module's list. `filter` is the resolved
@@ -1151,19 +1179,14 @@ pub struct Omitted {
     pub reason: &'static str,
 }
 
-/// `resolve-sync-review`. The decision applies only to the review the caller
-/// saw: `revision` and `sequence` must still name it. `resolve` applies the
-/// decision with the host's attachment files; it gets the time in Unix
-/// seconds.
-pub fn resolve_review<S: Store>(
-    store: &mut S,
-    host: &impl Host,
+/// Validate the request before reading the clock or opening attachment files.
+pub fn select_review<S: Store>(
+    store: &S,
     id: &str,
     revision: Option<u64>,
     sequence: Option<u64>,
     choice: &str,
-    resolve: impl FnOnce(&mut S, SyncReview, ReviewAction, u64) -> Result<SyncReviewResolution>,
-) -> Result<Resolved> {
+) -> Result<(SyncReview, ReviewAction)> {
     let id = parse_id(id)?;
     let action = ReviewAction::parse(choice)?;
     let review = store
@@ -1173,22 +1196,62 @@ pub fn resolve_review<S: Store>(
             revision == Some(selected.revision) && sequence == Some(selected.sequence)
         })
         .ok_or(Code::STALE_REVISION)?;
-    let now = host.now_ms()? / 1000;
-    let result = resolve(store, review, action, now)?;
-    Ok(Resolved {
-        copy: result.copy.map(|id| format_id(&id)),
-        missing_attachments: result.missing_attachments,
-        omitted_attachments: result
-            .omitted_attachments
-            .iter()
-            .map(|omitted| Omitted {
-                id: format_id(&omitted.id),
-                reason: match omitted.reason {
-                    AttachmentOmission::Missing => "missing",
-                    AttachmentOmission::Corrupt => "corrupt",
-                },
-            })
-            .collect(),
-        followers_deferred: result.followers_deferred,
-    })
+    Ok((review, action))
+}
+
+/// Apply the selected transition. File preparation can inspect the store;
+/// only the store's revision-bound transaction can complete the decision.
+pub fn resolve_review<S: ReviewStore>(
+    store: &mut S,
+    review: SyncReview,
+    action: ReviewAction,
+    key: Key,
+    now: u64,
+    prepare: impl FnOnce(&S, bool) -> Result<S::PreparedCopy>,
+    note_purge: impl FnOnce(&[DocumentId]) -> Result<()>,
+) -> Result<SyncReviewResolution> {
+    if store.sync_review(review.document).map_err(store_code)? != Some(review) {
+        return Err(Code::STALE_REVISION);
+    }
+    let copy = match action {
+        ReviewAction::AcceptRemote => None,
+        ReviewAction::KeepCopy | ReviewAction::KeepCopyWithoutUnreadable => Some(prepare(
+            store,
+            action == ReviewAction::KeepCopyWithoutUnreadable,
+        )?),
+    };
+    if review.purge {
+        let saved = store
+            .load(review.document)
+            .map_err(store_code)?
+            .ok_or(Code::STALE_REVISION)?;
+        note_purge(&saved.entry.attachment_blobs().map_err(|_| Code::STORE)?)?;
+    }
+    store
+        .commit_review(review, copy, key, now)
+        .map_err(|error| match error {
+            StoreError::StaleRevision => Code::STALE_REVISION,
+            _ => Code::STORE,
+        })
+}
+
+impl From<SyncReviewResolution> for Resolved {
+    fn from(result: SyncReviewResolution) -> Self {
+        Self {
+            copy: result.copy.map(|id| format_id(&id)),
+            missing_attachments: result.missing_attachments,
+            omitted_attachments: result
+                .omitted_attachments
+                .iter()
+                .map(|omitted| Omitted {
+                    id: format_id(&omitted.id),
+                    reason: match omitted.reason {
+                        AttachmentOmission::Missing => "missing",
+                        AttachmentOmission::Corrupt => "corrupt",
+                    },
+                })
+                .collect(),
+            followers_deferred: result.followers_deferred,
+        }
+    }
 }

@@ -65,11 +65,6 @@ pub struct StoredEntry {
     pub revision: u64,
 }
 
-pub struct Commit {
-    pub revision: u64,
-    pub item_id: [u8; 16],
-}
-
 /// The selected transition and the revision the user is choosing about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncReview {
@@ -141,12 +136,8 @@ pub trait Store {
 
     /// Store the entry and queue its change in one transaction. `expected`
     /// is the revision the entry was loaded at, or None for a new record.
-    fn local_commit(
-        &mut self,
-        entry: &Entry,
-        expected: Option<u64>,
-        key: Key,
-    ) -> Result<Commit, Error>;
+    fn local_commit(&mut self, entry: &Entry, expected: Option<u64>, key: Key)
+    -> Result<(), Error>;
     /// Ask the server to order a forget of the document's history. Only for a
     /// store that syncs.
     fn request_forget(&mut self, id: DocumentId, expected: u64) -> Result<(), Error>;
@@ -174,4 +165,17 @@ pub trait Store {
             .map_err(|_| Error::InvalidDocument)?;
         Ok(TargetState::from_local(deleted, false))
     }
+}
+
+/// Commit a decision only if the selected transition and revision still match.
+pub trait ReviewStore: Store {
+    type PreparedCopy;
+
+    fn commit_review(
+        &mut self,
+        review: SyncReview,
+        copy: Option<Self::PreparedCopy>,
+        key: Key,
+        now: u64,
+    ) -> Result<SyncReviewResolution, Error>;
 }

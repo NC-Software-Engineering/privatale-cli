@@ -14,6 +14,10 @@ commit SHA in the PR. The reviewer checks that SHA against the latest PR
 commit. To repeat the suite in Actions, run **Full verification** on the
 PR branch and verify the run SHA. The full suite also runs on main and tags.
 
+Use public feature descriptions for branch names, PR titles and commit messages.
+These names appear in the public merge history. Keep internal planning identifiers
+and private workspace references out of them.
+
 Keep changes focused. Protocol bytes, limits, KDF contexts and parameters need
 explicit versioning/security review and cross-runtime negative tests. Do not
 regenerate golden fixtures merely to make a failed implementation pass. Record

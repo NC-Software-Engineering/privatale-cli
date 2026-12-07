@@ -43,7 +43,12 @@ mod sync;
 pub use migration::{discard_migration_backup, migration_backup_version};
 pub use sync::*;
 
-pub use crate::operations::store::{Commit, Error, StoredEntry};
+pub use crate::operations::store::{Error, StoredEntry};
+
+pub struct Commit {
+    pub revision: u64,
+    pub item_id: [u8; 16],
+}
 
 #[derive(Clone)]
 pub struct EncryptedItem {

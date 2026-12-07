@@ -32,7 +32,9 @@ something outside the journal's own store:
   tag filter of `calendar` and `trash-list`, and the tag terms of `search`;
 - the other modules' stores: the link states of `view` and the backlinks of
   `show-json`;
-- the attachment files of `purge` and of `resolve-sync-review`;
+- the attachment files of `purge` and `resolve-sync-review`. The shared
+  operation chooses whether to prepare a copy and register purged files,
+  then asks the store to commit the exact selected transition;
 - whether the profile has an account, for `forget`.
 
 The layer decides when each of these is needed and what its result means.
@@ -121,7 +123,8 @@ Unless an operation below says otherwise, the agent checks in this order:
 6. For `add`, `begin-new`, `begin-edit`, `edit`, `edit-replace`, `edit-date`,
    `move` and `mcp`: the recovery code was confirmed, else
    `E_PROFILE_CONFIRM_REQUIRED`.
-7. `module` is empty, else `E_PROTOCOL`.
+7. `module` is empty, else `E_PROTOCOL`. `begin-new` skips this check. After step 6 it validates
+   the optional parent and returns.
 
 An unknown operation fails with `E_COMMAND` after these checks; a locked agent
 therefore answers it with `E_LOCKED`.
@@ -228,15 +231,27 @@ and `pendingDependencies`. A notice reason is null or one of `MissingBase`,
 
 ## Journal
 
+A record lookup can fail with `E_ID`, `E_STORE`, `E_NOT_FOUND` or
+`E_DOCUMENT` (unreadable record kind). A mutation that reads the host clock
+can return `E_CLOCK` before committing. This includes `resolve-sync-review`.
+Creating an ID can return `E_ENTROPY`. These are socket errors; the
+[error codes](#error-codes) section describes CLI translation.
+
+For `calendar` and `trash-list`, parse the page JSON, resolve its tag if
+present, then validate the remaining page arguments. For `purge`, check
+the revision and deletion flag, open the media directory, read attachment
+metadata, register the files, then commit the purge. A local profile
+discards its retired files after commit.
+
 | Operation | Input | Success body | Errors | Host |
 | --- | --- | --- | --- | --- |
-| `add` | `body` Markdown, `date`, optional `parent`, optional tag name in `choice` | the new ID | `E_DATE`, `E_DOCUMENT`, `E_ID`, `E_NOT_FOUND`, `E_DELETED`, `E_USAGE` (tag name), `E_QUEUE_FULL`, *module*, `E_STORE` | store, files |
+| `add` | `body` Markdown, `date`, optional `parent`, optional tag name in `choice` | the new ID | `E_ENTROPY`, `E_CLOCK`, `E_DATE`, `E_DOCUMENT`, `E_ID`, `E_NOT_FOUND`, `E_DELETED`, `E_USAGE` (tag name), `E_QUEUE_FULL`, *module*, `E_STORE` | store, files |
 | `begin-new` | optional `parent` | empty | `E_PROFILE_CONFIRM_REQUIRED`, parent errors as `add` | store |
 | `revision` | `id` | empty; the reply's `revision` is set | `E_ID`, `E_NOT_FOUND`, `E_STORE` | store |
 | `show` | `id` | the Markdown; `revision` set | `E_ID`, `E_NOT_FOUND`, `E_STORE`, `E_ENCRYPTED_ONLY` | store |
 | `view` | `id` | the Markdown, then one line `[<module>/<ID>: active\|trashed\|purged\|unknown]` per internal link; `revision` set | `E_ID`, `E_NOT_FOUND`, `E_STORE`, *module* | files |
-| `show-json` | `id`; `choice`: comma-separated fields, of which `text` and `backlinks` matter | `{"id","revision","date","deleted","needsReview"}`, optional `copyOf` and `copyOfRevision`, `backlinks` (`[{"id","state"}]`, when requested or not empty), `text` (when requested) | `E_ID`, `E_NOT_FOUND`, `E_STORE`, `E_DOCUMENT`, `E_ENCRYPTED_ONLY`, *module*, `E_RESTORE_REQUIRED` | files |
-| `begin-edit` | `id` | the Markdown; `revision` set | `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DELETED`, `E_DOCUMENT` | store |
+| `show-json` | `id`; `choice`: comma-separated fields, of which `text` and `backlinks` matter | `{"id","revision","date","deleted","needsReview"}`, optional `copyOf` and `copyOfRevision`, `backlinks` (objects with `id` and optional `state`, when requested or not empty), `text` (when requested) | `E_ID`, `E_NOT_FOUND`, `E_STORE`, `E_DOCUMENT`, `E_ENCRYPTED_ONLY`, *module*, `E_RESTORE_REQUIRED` | files |
+| `begin-edit` | `id` | the Markdown; `revision` set | `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DELETED`, `E_DOCUMENT`, `E_STORE` | store |
 | `edit` | `id`, `revision`, `body` (whole Markdown) | `saved` or `unchanged` | revision check, `E_ENCRYPTED_ONLY`, `E_DOCUMENT`, `E_STORE` | store |
 | `edit-replace` | `id`, `revision`, `body` `{"find","replace"}` | `saved` | revision check, `E_ENCRYPTED_ONLY`, `E_USAGE`, `E_FIND_MATCH`, `E_DOCUMENT`, `E_STORE` | store |
 | `edit-date` | `id`, `revision`, `date` | `saved` or `unchanged` | revision check, `E_DATE`, `E_DOCUMENT`, `E_STORE` | store |

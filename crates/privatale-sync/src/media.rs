@@ -34,7 +34,7 @@ use privatale_core::{
     blob_v1::{self, Context, Encoder, Reader},
     native_store::{
         AttachmentOmission, Error as StoreError, PreparedReviewCopy, ReviewAttachment, ReviewBlob,
-        SyncReview, SyncReviewChoice, SyncReviewResolution, SyncStore,
+        SyncReview, SyncReviewResolution, SyncStore,
     },
     record::{AttachmentMetadata, DocumentId, FileKey},
 };
@@ -205,13 +205,7 @@ fn open_stream(
     reader.finish().map_err(|_| Fetch::Crypto)
 }
 
-/// Explicit user decision when resolving a pending record transition.
-#[derive(Clone, Copy)]
-pub enum ReviewAction {
-    AcceptRemote,
-    KeepCopy,
-    KeepCopyWithoutUnreadable,
-}
+pub use privatale_core::operations::journal::ReviewAction;
 
 // Only verification of the source can identify corruption. Output sealing
 // can also return E_CRYPTO (e.g. on entropy failure) and must never be skipped.
@@ -600,39 +594,18 @@ impl Media {
         (amk, version): (&[u8; 32], u32),
         now: u64,
     ) -> Result<SyncReviewResolution> {
-        if store
-            .sync_review(review.document)
-            .map_err(review_store_error)?
-            != Some(review)
-        {
-            return Err("E_STALE_REVISION");
-        }
-        let choice = match action {
-            ReviewAction::AcceptRemote => SyncReviewChoice::AcceptRemote,
-            ReviewAction::KeepCopy | ReviewAction::KeepCopyWithoutUnreadable => {
-                SyncReviewChoice::KeepCopy(self.prepare_review_copy(
-                    store,
-                    owner,
-                    review,
-                    now,
-                    matches!(action, ReviewAction::KeepCopyWithoutUnreadable),
-                )?)
-            }
-        };
-        if review.purge {
-            // Include locally known references for which this device has no
-            // file. The sync round releases them only after DB retirement.
-            let blobs = store
-                .attached_blobs(review.document)
-                .map_err(review_store_error)?
-                .ok_or("E_STALE_REVISION")?;
-            self.note_purge(review.document, &blobs)?;
-        }
-        // On failure (or process interruption), the upload sweep clears
-        // sealed blobs that did not acquire an owning record.
-        store
-            .resolve_sync_review(review, choice, amk, version, now)
-            .map_err(review_store_error)
+        privatale_core::operations::journal::resolve_review(
+            store,
+            review,
+            action,
+            privatale_core::operations::Key { amk, version },
+            now,
+            |store, allow_corrupt| {
+                Ok(self.prepare_review_copy(store, owner, review, now, allow_corrupt)?)
+            },
+            |blobs| Ok(self.note_purge(review.document, blobs)?),
+        )
+        .map_err(Into::into)
     }
 
     /// Forget a sealed stream that no record references (failed attach).

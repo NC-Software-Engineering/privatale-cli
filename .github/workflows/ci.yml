@@ -17,6 +17,7 @@
 name: public-core
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
     tags: ["**"]
@@ -41,7 +42,11 @@ jobs:
       - name: Public source and secrets
         run: |
           python3 scripts/bootstrap-tools.py
-          python3 scripts/check-public-source.py
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python3 scripts/check-public-source.py --pull-request-event "$GITHUB_EVENT_PATH"
+          else
+            python3 scripts/check-public-source.py
+          fi
           python3 scripts/check-secrets.py tree
           python3 scripts/check-secrets.py history
           python3 tests/security/check-scanner.py

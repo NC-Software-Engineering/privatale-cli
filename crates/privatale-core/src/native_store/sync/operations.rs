@@ -70,8 +70,8 @@ impl store::Store for SyncStore {
         entry: &Entry,
         expected: Option<u64>,
         key: Key,
-    ) -> Result<Commit, Error> {
-        SyncStore::local_commit(self, entry, expected, key.amk, key.version)
+    ) -> Result<(), Error> {
+        SyncStore::local_commit(self, entry, expected, key.amk, key.version).map(|_| ())
     }
     fn request_forget(&mut self, id: DocumentId, expected: u64) -> Result<(), Error> {
         SyncStore::request_forget(self, id, expected)
@@ -96,5 +96,23 @@ impl store::Store for SyncStore {
             now_unix_seconds,
             discard_unapplied,
         )
+    }
+}
+
+impl store::ReviewStore for SyncStore {
+    type PreparedCopy = PreparedReviewCopy;
+
+    fn commit_review(
+        &mut self,
+        review: SyncReview,
+        copy: Option<Self::PreparedCopy>,
+        key: Key,
+        now: u64,
+    ) -> Result<SyncReviewResolution, Error> {
+        let choice = match copy {
+            None => SyncReviewChoice::AcceptRemote,
+            Some(copy) => SyncReviewChoice::KeepCopy(copy),
+        };
+        self.resolve_sync_review(review, choice, key.amk, key.version, now)
     }
 }

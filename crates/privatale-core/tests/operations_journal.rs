@@ -132,11 +132,15 @@ struct Files {
     fail: bool,
 }
 impl journal::Media for Files {
-    fn note_purge(&mut self, id: DocumentId, blobs: &[[u8; 16]]) -> operations::Result<()> {
+    fn note_purge(
+        &mut self,
+        id: DocumentId,
+        blobs: impl FnOnce() -> operations::Result<Vec<DocumentId>>,
+    ) -> operations::Result<()> {
         if self.fail {
             return Err("E_MEDIA".into());
         }
-        self.noted.push((id, blobs.len()));
+        self.noted.push((id, blobs()?.len()));
         Ok(())
     }
     fn discard_purged(&mut self, id: DocumentId) -> operations::Result<()> {
@@ -516,6 +520,15 @@ fn a_store_with_an_account_queues_the_forget_and_keeps_purged_files_for_the_sync
 fn pages_follow_the_date_order_and_refuse_bad_requests() {
     let f = Fixture::new();
     let mut store = f.local();
+    let invalid = PageRequest {
+        limit: Some(0),
+        tag: Some("fruit".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        journal::filtered_page(&store, &invalid, List::Journal, |_| Err("E_PATH".into())),
+        Err("E_PATH".into())
+    );
     let host = Fake::default();
     let march = add(&mut store, &host, "2026-03-05", "march", None);
     let may = add(&mut store, &host, "2026-05", "may", None);
@@ -773,39 +786,17 @@ fn a_review_decision_names_the_review_it_was_made_about() {
     let host = Fake::default();
     let id = add(&mut store, &host, "2026-03-05", "text", None);
     let at = revision(&store, &id);
-    let unreachable =
-        |_: &mut SyncStore, _, _, _| -> operations::Result<_> { panic!("nothing to resolve") };
-
     assert_eq!(
-        journal::resolve_review(
-            &mut store,
-            &host,
-            "x",
-            at,
-            Some(1),
-            "keep-copy",
-            unreachable
-        )
-        .err(),
-        Some(Code::ID)
+        journal::select_review(&store, "x", at, Some(1), "keep-copy"),
+        Err(Code::ID)
     );
     assert_eq!(
-        journal::resolve_review(&mut store, &host, &id, at, Some(1), "keep", unreachable).err(),
-        Some(Code::PROTOCOL)
+        journal::select_review(&store, &id, at, Some(1), "keep"),
+        Err(Code::PROTOCOL)
     );
-    // No review waits for this record, so no decision applies to it.
     assert_eq!(
-        journal::resolve_review(
-            &mut store,
-            &host,
-            &id,
-            at,
-            Some(1),
-            "keep-copy",
-            unreachable
-        )
-        .err(),
-        Some(Code::STALE_REVISION)
+        journal::select_review(&store, &id, at, Some(1), "keep-copy"),
+        Err(Code::STALE_REVISION)
     );
     assert_eq!(
         ReviewAction::parse("accept-remote"),

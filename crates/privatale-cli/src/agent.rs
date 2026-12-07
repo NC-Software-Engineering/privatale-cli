@@ -168,8 +168,12 @@ fn json_body(result: &impl serde::Serialize) -> Result<String> {
 /// The journal's attachment files, opened when an operation needs them.
 struct JournalMedia<'a>(&'a Paths);
 impl journal::Media for JournalMedia<'_> {
-    fn note_purge(&mut self, id: [u8; 16], blobs: &[[u8; 16]]) -> operations::Result<()> {
-        Ok(crate::media::Media::open(&self.0.root())?.note_purge(id, blobs)?)
+    fn note_purge(
+        &mut self,
+        id: [u8; 16],
+        blobs: impl FnOnce() -> operations::Result<Vec<[u8; 16]>>,
+    ) -> operations::Result<()> {
+        Ok(crate::media::Media::open(&self.0.root())?.note_purge(id, &blobs()?)?)
     }
     fn discard_purged(&mut self, id: [u8; 16]) -> operations::Result<()> {
         Ok(crate::media::Media::open(&self.0.root())?.discard_retired_local(id)?)
@@ -1233,21 +1237,23 @@ fn dispatch(
         }
         "calendar" | "trash-list" => {
             let query = journal::PageRequest::parse(&r.body)?;
-            let filter = query
-                .tag
-                .as_deref()
-                .map(|name| tags::filter(p, config.as_ref().ok_or("E_PROFILE")?, a, name))
-                .transpose()?;
             let list = if r.op == "calendar" {
                 journal::List::Journal
             } else {
                 journal::List::Trash
             };
-            Reply::success(json_body(&journal::page(
+            Reply::success(json_body(&journal::filtered_page(
                 &a.store,
                 &query,
                 list,
-                filter.as_ref(),
+                |name| {
+                    Ok(tags::filter(
+                        p,
+                        config.as_ref().ok_or("E_PROFILE")?,
+                        a,
+                        name,
+                    )?)
+                },
             )?)?)
         }
         "trash-revision" => {
@@ -1462,36 +1468,19 @@ fn dispatch(
         }
         "sync-reviews" => Reply::success(json_body(&journal::reviews(&a.store)?)?),
         "resolve-sync-review" => {
-            use crate::media::{Media, ReviewAction};
             let c = config.as_ref().ok_or("E_PROFILE")?;
-            let key = current_key(&a.ring, &a.keys);
-            let resolved = journal::resolve_review(
+            let (review, action) =
+                journal::select_review(&a.store, &r.id, r.revision, r.sequence, &r.choice)?;
+            let now = now_ms()? / 1000;
+            let resolved = crate::media::Media::open(&p.root())?.resolve_review(
                 &mut a.store,
-                &Clock,
-                &r.id,
-                r.revision,
-                r.sequence,
-                &r.choice,
-                |store, review, action, now| {
-                    let action = match action {
-                        journal::ReviewAction::AcceptRemote => ReviewAction::AcceptRemote,
-                        journal::ReviewAction::KeepCopy => ReviewAction::KeepCopy,
-                        journal::ReviewAction::KeepCopyWithoutUnreadable => {
-                            ReviewAction::KeepCopyWithoutUnreadable
-                        }
-                    };
-                    // The copy's attachments are resealed from this profile's files.
-                    Ok(Media::open(&p.root())?.resolve_review(
-                        store,
-                        c.owner,
-                        review,
-                        action,
-                        (key.amk, key.version),
-                        now,
-                    )?)
-                },
+                c.owner,
+                review,
+                action,
+                a.ring.current(a.keys.amk()),
+                now,
             )?;
-            Reply::success(json_body(&resolved)?)
+            Reply::success(json_body(&journal::Resolved::from(resolved))?)
         }
         "show-json" => {
             let described = journal::describe(&a.store, &r.id, &r.choice, |id, requested| {
@@ -1507,22 +1496,21 @@ fn dispatch(
         }
         "revision" => return Ok(revision_reply(journal::revision(&a.store, &r.id)?)),
         "show" | "view" | "begin-edit" => {
-            let text = match r.op.as_str() {
+            let mut text = match r.op.as_str() {
                 "show" => journal::show(&a.store, &r.id)?,
                 "begin-edit" => journal::begin_edit(&a.store, &r.id)?,
-                _ => journal::view(&a.store, &r.id, |label, docs| {
-                    Ok(module_link_states(
-                        p,
-                        config.as_ref().ok_or("E_PROFILE")?,
-                        a,
-                        label,
-                        docs,
-                    )?)
-                })?,
+                _ => journal::view_text(&a.store, &r.id)?,
             };
+            a.last = Instant::now();
+            if r.op == "view" {
+                let c = config.as_ref().ok_or("E_PROFILE")?;
+                text = journal::render_links(&a.store, text, |label, docs| {
+                    Ok(module_link_states(p, c, a, label, docs)?)
+                })?;
+            }
             let mut reply = Reply::success(text.body);
             reply.revision = Some(text.revision);
-            reply
+            return Ok(reply);
         }
         "edit" | "edit-replace" | "edit-date" | "move" | "rm" => {
             let key = current_key(&a.ring, &a.keys);
@@ -1534,6 +1522,9 @@ fn dispatch(
                 "move" => journal::move_to(store, &Clock, key, id, revision, r.parent.as_deref())?,
                 _ => journal::remove(store, &Clock, key, id, revision)?,
             };
+            if saved == journal::Saved::Unchanged {
+                return Ok(Reply::success(saved.as_str().into()));
+            }
             Reply::success(saved.as_str().into())
         }
         "forget" => {
@@ -1552,7 +1543,7 @@ fn dispatch(
                     Ok(synced)
                 },
             )?;
-            Reply::success(forgotten.as_str().into())
+            return Ok(Reply::success(forgotten.as_str().into()));
         }
         "purge" | "purge-discard-unapplied" => {
             journal::purge(
@@ -2218,6 +2209,63 @@ mod tests {
         let mut confirm = Request::new("profile-confirm");
         confirm.code = reply.body.clone();
         dispatch(&f.paths, &mut cfg, &mut active, &confirm, None).unwrap();
+        // Send the expiry directly over the agent protocol, bypassing CLI validation.
+        let mut grant = Request::new("mcp");
+        let grant_body = |seconds| {
+            serde_json::to_string(&crate::access::Command::Grant(crate::access::GrantSpec {
+                module: "journal".into(),
+                tag: None,
+                since: None,
+                until: None,
+                seconds,
+                tools: vec![privatale_core::native_store::AccessTool::Read],
+            }))
+            .unwrap()
+        };
+        grant.body = grant_body(90 * 86400 + 1);
+        assert!(matches!(
+            dispatch(&f.paths, &mut cfg, &mut active, &grant, None),
+            Err("E_USAGE")
+        ));
+        grant.body = grant_body(90 * 86400);
+        assert!(
+            dispatch(&f.paths, &mut cfg, &mut active, &grant, None)
+                .unwrap()
+                .ok
+        );
+
+        let mut add = Request::new("add");
+        add.date = "2026-11-12".into();
+        add.body = "see [contact](privatale:contacts/11111111111111111111111111111111)".into();
+        let added = dispatch(&f.paths, &mut cfg, &mut active, &add, None).unwrap();
+        let mut command = Request::new("revision");
+        command.id = added.body.clone();
+        command.revision = dispatch(&f.paths, &mut cfg, &mut active, &command, None)
+            .unwrap()
+            .revision;
+        command.body = add.body.clone();
+        command.date = add.date.clone();
+        let last = Instant::now() - Duration::from_secs(30);
+        active.as_mut().unwrap().last = last;
+        for op in ["edit", "edit-date", "move"] {
+            command.op = op.into();
+            assert_eq!(
+                dispatch(&f.paths, &mut cfg, &mut active, &command, None)
+                    .unwrap()
+                    .body,
+                "unchanged"
+            );
+            assert_eq!(active.as_ref().unwrap().last, last);
+        }
+        // A successful local read counts as activity even if a linked store cannot open.
+        let modules = f.paths.root().join("modules");
+        secure::directory(&modules).unwrap();
+        let contacts = modules.join("contacts");
+        std::fs::write(&contacts, b"not a module directory").unwrap();
+        command.op = "view".into();
+        assert!(dispatch(&f.paths, &mut cfg, &mut active, &command, None).is_err());
+        assert!(active.as_ref().unwrap().last > last);
+        std::fs::remove_file(contacts).unwrap();
         let a = active.as_mut().unwrap();
         let frame = std::fs::read(f.paths.root().join("recovery.pte")).unwrap();
         let config = Config::read(&f.paths).unwrap();
