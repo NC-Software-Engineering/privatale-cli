@@ -20,7 +20,9 @@ cd "$(dirname "$0")/.."
 root=$PWD
 
 # Pin the published CLI, which must match the workspace's WASM schema. Patch
-# its build-tool lock only; RUSTSEC-2026-0592 does not affect the workspace lock.
+# its build-tool lock only: `url` for RUSTSEC-2026-0592, which does not affect
+# the workspace lock, and `serde_json` for RUSTSEC-2026-0649 and
+# RUSTSEC-2026-0650, to the version the workspace lock uses.
 version=0.2.130
 archive_sha=c37f6904387d19a319525c74af274c73912f3871c35555aa49f3ea64ebb2fc7a
 work=$(mktemp -d)

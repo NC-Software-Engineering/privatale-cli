@@ -18,4 +18,6 @@ title = "Privatale public source"
 [extend]
 useDefault = true
 # No broad allowlist. scripts/check-secrets.py verifies the official vector bytes
-# before accepting only its known generic-api-key detections.
+# before accepting only its known generic-api-key detections. It accepts a line
+# of test-vectors/sha256.json only when the value is the SHA-256 of the file
+# that the line names.

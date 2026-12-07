@@ -5601,6 +5601,35 @@ fn grant_scope_privacy_and_unicode_replacement() {
 }
 
 #[test]
+fn audit_and_proposal_rows_name_the_document_as_hexadecimal_text() {
+    let mut audit = AccessAudit {
+        time: 10,
+        grant: "test".into(),
+        tool: "read".into(),
+        doc: Some([0xab; 16]),
+        reason: "fixture".into(),
+        result: "ok".into(),
+    };
+    let row = serde_json::to_value(&audit).unwrap();
+    assert_eq!(row["doc"], "ab".repeat(16));
+    audit.doc = None;
+    assert!(serde_json::to_value(&audit).unwrap()["doc"].is_null());
+    let proposal = AccessProposal {
+        n: 1,
+        grant: "test".into(),
+        tool: "propose_entry".into(),
+        doc: [0x01; 16],
+        revision: None,
+        payload: "{}".into(),
+        status: "pending".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(&proposal).unwrap()["doc"],
+        "01".repeat(16)
+    );
+}
+
+#[test]
 fn grant_proposal_and_document_commit_together() {
     let f = Fixture::new();
     let mut s = f.create();
@@ -5673,4 +5702,119 @@ fn scoped_search_applies_visibility_before_result_limit() {
         .search_query_where(&query, None, |id| Ok(id[0] == 101))
         .unwrap();
     assert_eq!(rows, [[101; 16]]);
+}
+
+#[test]
+fn access_log_keeps_no_proposed_or_stored_text_in_a_keyless_database() {
+    const CANARY: &str = "privataleaccesslogcanary";
+    let has_canary = |bytes: &[u8]| bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes());
+    let fixture = Fixture::new();
+    let dir = fixture.path();
+    // The real schema and production pragmas without SQLCipher, so the test
+    // reads the stored bytes. Only this disposable synthetic fixture omits a key.
+    let raw = Store::create_with(&dir, O, D, M, budget(), |dir| {
+        let db = open_state(dir)?;
+        configure_state(&db)?;
+        Ok(db)
+    })
+    .unwrap();
+    let mut store = SyncStore::new(raw).unwrap();
+    assert!(store.keep_local().unwrap());
+    // The verified pair copy of a migration needs a key; build layout 8 in place.
+    store
+        .store
+        .db
+        .execute_batch(include_str!("../grant-schema.sql"))
+        .unwrap();
+    store
+        .create_grant(&AccessGrant {
+            id: "test".into(),
+            module: "journal".into(),
+            tag: None,
+            since: None,
+            until: None,
+            expires: 1000,
+            tools: 15,
+            revoked: false,
+        })
+        .unwrap();
+    let entry = Entry::create(ID, 1, store.replica(), budget(), 10, "", "ordinary page").unwrap();
+    let saved = store.local_commit(&entry, None, &A, 1).unwrap();
+    let mut call = AccessAudit {
+        time: 10,
+        grant: "test".into(),
+        tool: "read".into(),
+        doc: Some(ID),
+        reason: "synthetic reason".into(),
+        result: "ok".into(),
+    };
+    store.audit_call(&call).unwrap();
+    call.tool = "propose_edit".into();
+    let edit = store
+        .propose(
+            &call,
+            Some(saved.revision),
+            &format!(r#"{{"find":"ordinary","replace":"{CANARY}"}}"#),
+        )
+        .unwrap();
+    call.tool = "propose_entry".into();
+    call.doc = Some([7; 16]);
+    let new = store
+        .propose(&call, None, &format!(r#"{{"markdown":"{CANARY}"}}"#))
+        .unwrap();
+    call.tool = "find".into();
+    call.doc = None;
+    call.result = "E_GRANT".into();
+    store.audit_call(&call).unwrap();
+
+    let state = dir.join("state.db");
+    assert!(
+        has_canary(&fs::read(&state).unwrap()),
+        "positive control: the pending proposals hold the proposed text"
+    );
+    let log = store.access_log(None).unwrap();
+    assert_eq!(
+        log.iter().map(|row| row.tool.as_str()).collect::<Vec<_>>(),
+        ["read", "propose_edit", "propose_entry", "find"]
+    );
+    for row in &log {
+        assert_eq!(row.reason, "synthetic reason");
+        assert!(!format!("{row:?}").contains(CANARY));
+    }
+    let stored: Vec<String> = store
+        .store
+        .db
+        .prepare("SELECT quote(time)||quote(grant_id)||quote(tool)||quote(doc)||quote(reason)||quote(result) FROM mcp_audit")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(stored.len(), 4);
+    assert!(stored.iter().all(|row| !row.contains(CANARY)));
+
+    // Once both proposals are closed, no file of the store holds the proposed
+    // text: the access log and the closed proposals kept no copy of it.
+    assert!(store.reject_proposal(edit).unwrap());
+    assert!(store.reject_proposal(new).unwrap());
+    let scan = || {
+        for item in fs::read_dir(&dir).unwrap() {
+            let path = item.unwrap().path();
+            if path.is_file() {
+                assert!(
+                    !has_canary(&fs::read(&path).unwrap()),
+                    "canary survives in {}",
+                    path.file_name().unwrap().to_string_lossy()
+                );
+            }
+        }
+    };
+    scan();
+    assert_eq!(store.access_log(Some("test")).unwrap().len(), 4);
+    assert_eq!(
+        store.load(ID).unwrap().unwrap().entry.markdown(),
+        "ordinary page"
+    );
+    drop(store);
+    scan();
 }

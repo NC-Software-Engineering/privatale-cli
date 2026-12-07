@@ -1,0 +1,421 @@
+Each command also gets --data-dir, --key-dir and --runtime-dir of its profile.
+
+## Account
+
+$ privatale --profile a account create --headless --password-stdin --server <server> --ca <root>/ca.pem --token-file <root>/a.token
+stdin:
+| <password>
+stdout:
+| <code 1>
+stderr:
+| Save the recovery code now. It is shown only once. You will lose access to your data if you lose both the code and access to every device. Run `privatale account confirm` to activate the account.
+exit 0
+
+$ privatale --profile a status
+stdout:
+| locked
+exit 0
+
+$ privatale --profile a --json status
+stdout:
+| {"migrationBackup":{"present":false,"versions":[]},"status":"locked"}
+exit 0
+
+$ privatale --profile a unlock --password-stdin
+stdin:
+| <password>
+stdout:
+| unlocked
+exit 0
+
+$ privatale --profile a account confirm --code-stdin
+stdin:
+| 0000
+stderr:
+| E_RECOVERY_CODE
+exit 1
+
+$ privatale --profile a account confirm --code-stdin
+stdin:
+| <code 1>
+stdout:
+| confirmed
+exit 0
+
+$ privatale --profile a --json status
+stdout:
+| {"lastBackupAt":null,"lastBackupId":null,"migrationBackup":{"present":false,"versions":[]},"recoveryMissing":false,"status":"unlocked"}
+exit 0
+
+$ privatale --profile b --json account join --headless --password-stdin --server <server> --ca <root>/other.pem --token-file <root>/b.token --code-stdin
+stdin:
+| <password>
+| <code 1>
+stderr:
+| E_SYNC_TLS
+exit 1
+
+$ privatale --profile b --json account join --headless --password-stdin --server <server> --ca <root>/ca.pem --token-file <root>/b.token --code-stdin
+stdin:
+| <password>
+| <code 1>
+stdout:
+| {"result":"joined"}
+exit 0
+
+$ privatale --profile b unlock --password-stdin
+stdin:
+| <password>
+stdout:
+| unlocked
+exit 0
+
+$ privatale --profile b --json status
+stdout:
+| {"lastBackupAt":null,"lastBackupId":null,"migrationBackup":{"present":false,"versions":[]},"recoveryMissing":false,"status":"unlocked"}
+exit 0
+
+## Devices
+
+$ privatale --profile a devices
+(rows reordered by the recorder: devices of profiles a, b and c)
+stdout:
+| [{"id":"<device 1>","key":true,"lastSeenAt":"2026-01-01T00:00:00Z","stale":false,"status":"active","this":true},{"id":"<device 2>","key":true,"lastSeenAt":"2026-01-01T00:00:00Z","stale":false,"status":"active","this":false}]
+exit 0
+
+$ privatale --profile a --json devices
+(rows reordered by the recorder: devices of profiles a, b and c)
+stdout:
+| {"result":[{"id":"<device 1>","key":true,"lastSeenAt":"2026-01-01T00:00:00Z","stale":false,"status":"active","this":true},{"id":"<device 2>","key":true,"lastSeenAt":"2026-01-01T00:00:00Z","stale":false,"status":"active","this":false}]}
+exit 0
+
+## Sync
+
+$ privatale --profile a sync-waiting
+stdout:
+| {"byReason":{},"records":0}
+exit 0
+
+$ privatale --profile a --json sync-waiting
+stdout:
+| {"result":{"byReason":{},"records":0}}
+exit 0
+
+$ privatale --profile a add --date 2026-02-01
+stdin:
+| First synced entry
+stdout:
+| <id 1>
+exit 0
+
+$ privatale --profile a sync-waiting
+stdout:
+| {"byReason":{},"records":0}
+exit 0
+
+$ privatale --profile a --json sync-waiting
+stdout:
+| {"result":{"byReason":{},"records":0}}
+exit 0
+
+$ privatale --profile a sync
+stdout:
+| {"pushed":1,"duplicates":0,"rejected":0,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":1,"applied":1,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":0,"cursor":1,"pendingDependencies":false}
+exit 0
+
+$ privatale --profile b --json sync
+stdout:
+| {"result":{"applied":1,"compacted":0,"cursor":1,"duplicates":0,"forgets":0,"forgetsWaiting":0,"held":0,"mediaHeld":0,"mediaReleased":0,"mediaUploaded":0,"needsReview":false,"notices":0,"parked":0,"pendingDependencies":false,"purged":0,"pushed":0,"quarantined":0,"received":1,"rejected":0,"resets":0}}
+exit 0
+
+$ privatale --profile b show <id 1>
+stdout:
+| First synced entry
+exit 0
+
+$ privatale --profile b sync
+stdout:
+| {"pushed":0,"duplicates":0,"rejected":0,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":0,"applied":0,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":0,"cursor":1,"pendingDependencies":false}
+exit 0
+
+$ privatale --profile a journal-disable
+stdout:
+| disabled
+exit 0
+
+$ privatale --profile a --json journal-disable
+stdout:
+| {"result":"disabled"}
+exit 0
+
+$ privatale --profile a journal-enable
+stdout:
+| enabled
+exit 0
+
+$ privatale --profile a --json journal-enable
+stdout:
+| {"result":"enabled"}
+exit 0
+
+$ privatale --profile a lock
+stdout:
+| locked
+exit 0
+
+$ privatale --profile a sync --scheduled
+stdout:
+| waiting
+exit 0
+
+$ privatale --profile a sync
+stderr:
+| privatale unlock
+| E_LOCKED
+exit 3
+
+$ privatale --profile a unlock --password-stdin
+stdin:
+| <password>
+stdout:
+| unlocked
+exit 0
+
+## Purge against a concurrent edit
+
+$ privatale --profile a add --date 2026-02-02
+stdin:
+| Purge candidate
+stdout:
+| <id 2>
+exit 0
+
+$ privatale --profile a sync
+stdout:
+| {"pushed":1,"duplicates":0,"rejected":0,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":1,"applied":1,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":0,"cursor":2,"pendingDependencies":false}
+exit 0
+
+$ privatale --profile b sync
+stdout:
+| {"pushed":0,"duplicates":0,"rejected":0,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":1,"applied":1,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":0,"cursor":2,"pendingDependencies":false}
+exit 0
+
+$ privatale --profile b edit <id 2>  (VISUAL=sh <root>/output-edit.sh)
+stdout:
+| saved
+exit 0
+
+$ privatale --profile a rm <id 2>
+stdout:
+| saved
+exit 0
+
+$ privatale --profile a purge <id 2> --yes
+stdout:
+| purged
+exit 0
+
+$ privatale --profile a sync
+stdout:
+| {"pushed":1,"duplicates":0,"rejected":0,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":1,"applied":1,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":0,"cursor":3,"pendingDependencies":false}
+exit 0
+
+$ privatale --profile b sync
+stdout:
+| {"pushed":1,"duplicates":0,"rejected":1,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":1,"applied":1,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":1,"cursor":3,"pendingDependencies":false}
+exit 0
+
+$ privatale --profile b notices
+stdout:
+| [{"copy":"<id 3>","newEpoch":1,"oldEpoch":1,"reason":null,"source":"<id 2>"}]
+exit 0
+
+$ privatale --profile b --json notices
+stdout:
+| {"result":[{"copy":"<id 3>","newEpoch":1,"oldEpoch":1,"reason":null,"source":"<id 2>"}]}
+exit 0
+
+$ privatale --profile b --json list --since 2026-02-01
+stdout:
+| {"items":[{"date":"2026-02-01","deleted":false,"id":"<id 1>","needsReview":false,"revision":1},{"copyOf":"journal/<id 2>","copyOfRevision":2,"date":"2026-02-02","deleted":false,"id":"<id 3>","needsReview":false,"revision":1}],"nextCursor":null}
+exit 0
+
+$ privatale --profile b sync-reviews
+stdout:
+| []
+exit 0
+
+$ privatale --profile b --json sync-reviews
+stdout:
+| {"result":[]}
+exit 0
+
+$ privatale --profile a sync
+stdout:
+| {"pushed":0,"duplicates":0,"rejected":0,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":1,"applied":1,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":0,"cursor":4,"pendingDependencies":false}
+exit 0
+
+## Forget with an account
+
+$ privatale --profile a add --date 2026-02-03
+stdin:
+| Forget candidate
+stdout:
+| <id 4>
+exit 0
+
+$ privatale --profile a sync
+stdout:
+| {"pushed":1,"duplicates":0,"rejected":0,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":1,"applied":1,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":0,"cursor":5,"pendingDependencies":false}
+exit 0
+
+$ privatale --profile b sync
+stdout:
+| {"pushed":0,"duplicates":0,"rejected":0,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":2,"applied":2,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":1,"cursor":5,"pendingDependencies":false}
+exit 0
+
+$ privatale --profile a forget <id 4>
+stdout:
+| forget-pending
+exit 0
+
+$ privatale --profile a --json sync-waiting
+stdout:
+| {"result":{"byReason":{},"records":0}}
+exit 0
+
+$ privatale --profile a --json sync
+stdout:
+| {"result":{"applied":0,"compacted":0,"cursor":5,"duplicates":0,"forgets":1,"forgetsWaiting":0,"held":0,"mediaHeld":0,"mediaReleased":0,"mediaUploaded":0,"needsReview":false,"notices":0,"parked":0,"pendingDependencies":false,"purged":0,"pushed":1,"quarantined":0,"received":0,"rejected":0,"resets":0}}
+exit 0
+
+$ privatale --profile b sync
+stdout:
+| {"pushed":0,"duplicates":0,"rejected":0,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":1,"applied":1,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":1,"cursor":6,"pendingDependencies":false}
+exit 0
+
+## Link an offline profile to the account
+
+$ privatale --profile c unlock --password-stdin
+stdin:
+| <password>
+stdout:
+| unlocked
+exit 0
+
+$ privatale --profile c profile confirm --code-stdin
+stdin:
+| <code 2>
+stdout:
+| confirmed
+exit 0
+
+$ privatale --profile c add --date 2026-02-04
+stdin:
+| Offline entry before the link
+stdout:
+| <id 5>
+exit 0
+
+$ privatale --profile c account link --password-stdin --server <server> --ca <root>/ca.pem --token-file <root>/c.token --existing --code-stdin
+stdin:
+| <password>
+| 0000
+stderr:
+| E_RECOVERY_CODE
+exit 1
+
+$ privatale --profile c account link --password-stdin --server <server> --ca <root>/ca.pem --token-file <root>/c.token --existing --code-stdin
+stdin:
+| <password>
+| <code 1>
+stdout:
+| prepared
+exit 0
+
+$ privatale --profile c account link-confirm --password-stdin --code-stdin
+stdin:
+| <password>
+| <code 1>
+stdout:
+| linked
+stderr:
+| The account recovery code now protects this profile. Old backups still require their original code.
+exit 0
+
+$ privatale --profile c unlock --password-stdin
+stdin:
+| <password>
+stdout:
+| unlocked
+exit 0
+
+$ privatale --profile c --json status
+stdout:
+| {"lastBackupAt":null,"lastBackupId":null,"migrationBackup":{"present":false,"versions":[]},"recoveryMissing":false,"status":"unlocked"}
+exit 0
+
+$ privatale --profile c journal-enable
+stdout:
+| enabled
+exit 0
+
+$ privatale --profile c sync
+stdout:
+| {"pushed":1,"duplicates":0,"rejected":0,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":5,"applied":5,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":0,"cursor":7,"pendingDependencies":false}
+exit 0
+
+$ privatale --profile a sync
+stdout:
+| {"pushed":0,"duplicates":0,"rejected":0,"held":0,"mediaHeld":0,"forgets":0,"forgetsWaiting":0,"received":2,"applied":2,"quarantined":0,"parked":0,"resets":0,"compacted":0,"purged":0,"mediaUploaded":0,"mediaReleased":0,"needsReview":false,"notices":0,"cursor":7,"pendingDependencies":false}
+exit 0
+
+$ privatale --profile a --json list --since 2026-02-04
+stdout:
+| {"items":[{"date":"2026-02-04","deleted":false,"id":"<id 5>","needsReview":false,"revision":1}],"nextCursor":null}
+exit 0
+
+$ privatale --profile a devices
+(rows reordered by the recorder: devices of profiles a, b and c)
+stdout:
+| [{"id":"<device 1>","key":true,"lastSeenAt":"2026-01-01T00:00:00Z","stale":false,"status":"active","this":true},{"id":"<device 2>","key":true,"lastSeenAt":"2026-01-01T00:00:00Z","stale":false,"status":"active","this":false},{"id":"<device 3>","key":true,"lastSeenAt":"2026-01-01T00:00:00Z","stale":false,"status":"active","this":false}]
+exit 0
+
+$ privatale --profile a account takeover --token-file <root>/a.token
+stderr:
+| E_BINDING_REQUIRED
+exit 1
+
+## Key rotation and revocation
+
+$ privatale --profile a rotate-key
+stdout:
+| {"keyVersion":2,"devices":3,"skipped":0,"won":true}
+exit 0
+
+$ privatale --profile a --json rotate-key
+stdout:
+| {"result":{"devices":3,"keyVersion":3,"skipped":0,"won":true}}
+exit 0
+
+$ privatale --profile a revoke <device 2>
+stderr:
+| E_CONFIRM_REQUIRED
+exit 1
+
+$ privatale --profile a revoke <device 2> --yes
+stdout:
+| {"keyVersion":4,"devices":2,"skipped":0,"won":true}
+exit 0
+
+$ privatale --profile a --json devices
+(rows reordered by the recorder: devices of profiles a, b and c)
+stdout:
+| {"result":[{"id":"<device 1>","key":true,"lastSeenAt":"2026-01-01T00:00:00Z","stale":false,"status":"active","this":true},{"id":"<device 2>","key":true,"lastSeenAt":"2026-01-01T00:00:00Z","stale":false,"status":"revoked","this":false},{"id":"<device 3>","key":true,"lastSeenAt":"2026-01-01T00:00:00Z","stale":false,"status":"active","this":false}]}
+exit 0
+
+$ privatale --profile b sync
+stderr:
+| E_SYNC_DEVICE
+exit 1
+

@@ -39,6 +39,8 @@ pub mod markdown;
 ))]
 pub mod native_store;
 #[cfg(feature = "documents")]
+pub mod operations;
+#[cfg(feature = "documents")]
 pub mod record;
 #[cfg(feature = "documents")]
 pub mod recovery_v1;

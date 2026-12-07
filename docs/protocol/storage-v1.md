@@ -169,4 +169,7 @@ and proposal tables stay local across sync, JSON export and logical backup.
 Account linking creates a journal for the account owner. Its grant, audit and
 proposal tables start empty. Successful link confirmation retires the offline
 generation, including those tables. Accepted edits travel with the documents.
-See the [layout 8 SQL](../../crates/privatale-core/src/native_store/grant-schema.sql).
+The frozen step is the [layout 8 SQL](../../test-vectors/storage-v1/schemas/8.sql). A test
+opens a pair built from it without a migration and compares its tables with the pair
+that the [migration statements](../../crates/privatale-core/src/native_store/grant-schema.sql)
+build from layout 6.

@@ -425,10 +425,18 @@ Run `privatale modules-release` to list paused local module stores in the curren
 
 ## CLI output and calendar pages
 
-Use `--json` for scripts. A successful command writes one JSON value to stdout.
-`status` returns `{"status":"locked"}` or the active state. `add` and `new`
-return an object with `id` and `saved: "local"`. Other service and account
-commands return their reply under `result`. A recovery code is sensitive.
+Use `--json` for scripts. A successful command writes one JSON value to stdout,
+with these exceptions: `doctor --preview` writes the report and then its digest
+on a second line; `doctor --export` and `agent run` write nothing; `mcp serve`
+writes one JSON-RPC reply per line; `sync --scheduled` writes plain `waiting`
+when the agent is not running. `status --json` returns `status` (`locked` or
+`unlocked`) and `migrationBackup`; an unlocked profile adds `recoveryMissing`,
+`lastBackupAt` and `lastBackupId`. `add` and `new`
+return an object with `id` and `saved: "local"`. Other commands either return
+their reply under `result` or print the same JSON as without `--json`; the
+recorded transcripts show which. A recovery code is sensitive.
+[Core operations v1](core-operations-v1.md) lists the operations behind these
+commands, and its last section names the recorded transcripts of their output.
 `show ID --json` returns metadata. Request Markdown explicitly with
 `show ID --json --fields text`; plain `show ID` to a pipe retains its bytes.
 
@@ -437,7 +445,8 @@ commands return their reply under `result`. A recovery code is sensitive.
 The ordering key is the entry date followed by its ID. Pass the returned cursor
 to the same query with `--cursor`. A null cursor ends the list. A page has
 100 rows by default and at most 1,000. Add a tag with `add --tag sample`.
-Allowed metadata fields are `id,date,revision,deleted,needsReview`. Use the
+Allowed list fields are `id,date,revision,deleted,needsReview,copyOf,copyOfRevision`;
+`--tree` adds `parent,parentState,storedParent,depth`. Use the
 same filter for all pages. Edits during a traversal can change its result.
 For compatibility an unformatted, unfiltered list sent to a pipe returns the
 complete metadata array. The agent scans the encrypted local documents.
@@ -458,9 +467,19 @@ and show commands accept `--show-sensitive`. Export uses `--include-sensitive`.
 
 The deep doctor report groups results by module. Its local blob counts
 distinguish synchronized references awaiting download (`blobsNotCached`)
-from missing content. A retained migration copy is reported under
+from missing content, and `queued` counts the items waiting to be sent. The
+[local CLI guide](p3-linux-cli.md#deep-doctor-report) lists every field of the
+report. A retained migration copy is reported under
 `migrationBackup`. A client below the account's minimum format gets
 `E_FORMAT_OUTDATED` on gated operations.
+
+In a profile linked to an account, `status --json` reports `recoveryMissing`,
+`lastBackupAt` and `lastBackupId` as in an offline profile, and `trash list
+--json` adds `purgeEligibleAt` to an entry whose deletion waits for the purge
+time: the Unix time in seconds from which a complete sync round may purge it.
+Restoring the entry on any device before that sync removes the field. Module
+views count hidden sensitive values in `hiddenSensitive`. See the
+[field list](p3-linux-cli.md#json-fields-of-status-trash-and-module-views).
 
 After device self-revocation a remaining device checks the receipt and rotates
 before pushing. Inspect the devices view for rotation state and the sync

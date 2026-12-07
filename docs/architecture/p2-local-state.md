@@ -168,8 +168,10 @@ epoch replacement too. This preserves the already approved strict-purge policy.
 `add_attachment` stores immutable attachment ID, ciphertext blob ID, MIME, byte
 size, creation time and file key in a retained nested map. Captions and removal
 markers use the same application-Lamport/full-device LWW registers as other fields.
-The logical projection is attachmentId→metadata; this internal register layout is
-not a new stable wire/disk format. Distinct random IDs merge independently. IDs
+The logical projection is attachmentId→metadata. The register layout inside the
+document is stored data under the alpha rule of [Storage v1](../protocol/storage-v1.md):
+a change needs a numbered migration and a test that reads the previous fixtures.
+Distinct random IDs merge independently. IDs
 must be allocated once and never reused; reparenting/replacing a known immutable
 reference/key is rejected atomically, including an independent same-ID collision.
 Removal retains metadata. A concurrent caption edit triggers targeted review;
@@ -301,8 +303,10 @@ business-metadata comparisons and legacy edit-intent detection.
 
 `SyncStore::new(Store)` opts into additive experimental sync schema v1 before
 normal client writes. A nonempty legacy pending outbox is refused without changing
-it: its historical ack order must not be invented. This is not an automatic
-migration for previously deployed clients or a stable disk-format promise.
+it: its historical ack order must not be invented, so that outbox is not migrated.
+The numbered layouts of the pair are frozen in [Storage v1](../protocol/storage-v1.md).
+During alpha a layout changes only with a numbered migration and a test that reads
+the previous fixtures; the long-term compatibility commitment starts when alpha ends.
 
 `MailboxTransport` opens only the paired plaintext mailbox (no main key or AMK).
 It persists opaque encrypted inbox items and routing metadata while locked.

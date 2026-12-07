@@ -24,6 +24,7 @@ use crate::{
 use privatale_core::{
     documents::{AttachmentSpec, Entry, ReviewChoice},
     native_store::{ReleaseRecovery, Store, SyncStore, recover_module_release},
+    operations::{self, Code, Key, journal},
 };
 use std::{
     fs,
@@ -142,37 +143,37 @@ fn refresh_format_on<E: crate::sync_v1::client::Exchange>(
     Ok(())
 }
 
-fn checked_parent(store: &SyncStore, child: Option<[u8; 16]>, text: &str) -> Result<[u8; 16]> {
-    let parent = crate::id(text)?;
-    let first = store
-        .journal_node(parent)
-        .safe("E_STORE")?
-        .ok_or("E_NOT_FOUND")?;
-    if first.deleted {
-        return Err("E_DELETED");
+/// The agent's clock and random source for the shared operations.
+pub(crate) struct Clock;
+impl operations::Host for Clock {
+    fn now_ms(&self) -> operations::Result<u64> {
+        now_ms().map_err(Code::from)
     }
-    let Some(child) = child else {
-        return Ok(parent);
-    };
-    let mut next = Some(parent);
-    let mut seen = std::collections::BTreeSet::new();
-    while let Some(id) = next {
-        if id == child {
-            return Err("E_PARENT_CYCLE");
-        }
-        if !seen.insert(id) {
-            break;
-        }
-        next = if id == parent {
-            first.parent
-        } else {
-            store
-                .journal_node(id)
-                .safe("E_STORE")?
-                .and_then(|n| n.parent)
-        };
+    fn new_id(&self) -> operations::Result<[u8; 16]> {
+        crate::uuid().map_err(Code::from)
     }
-    Ok(parent)
+}
+
+/// The key that seals the next local change.
+fn current_key<'a>(ring: &'a crate::keyring::Ring, keys: &'a PinnedKeys) -> Key<'a> {
+    let (amk, version) = ring.current(keys.amk());
+    Key { amk, version }
+}
+
+/// The body of a reply: a result of the shared operations as JSON.
+fn json_body(result: &impl serde::Serialize) -> Result<String> {
+    Ok(serde_json::to_value(result).safe("E_PROTOCOL")?.to_string())
+}
+
+/// The journal's attachment files, opened when an operation needs them.
+struct JournalMedia<'a>(&'a Paths);
+impl journal::Media for JournalMedia<'_> {
+    fn note_purge(&mut self, id: [u8; 16], blobs: &[[u8; 16]]) -> operations::Result<()> {
+        Ok(crate::media::Media::open(&self.0.root())?.note_purge(id, blobs)?)
+    }
+    fn discard_purged(&mut self, id: [u8; 16]) -> operations::Result<()> {
+        Ok(crate::media::Media::open(&self.0.root())?.discard_retired_local(id)?)
+    }
 }
 
 fn module_stream(c: &Config, a: &Active, label: &str) -> Result<[u8; 16]> {
@@ -217,29 +218,13 @@ fn readonly_module(
     .map_err(|e| profile::store_error(e, "E_STORE"))
 }
 
-fn add_backlinks(
-    row: &mut serde_json::Value,
-    fields: &str,
-    lookup: impl FnOnce(bool) -> Result<Vec<serde_json::Value>>,
-) -> Result<()> {
-    let requested = fields.split(',').any(|f| f == "backlinks");
-    if fields.is_empty() || requested {
-        match lookup(requested) {
-            Ok(links) if requested || !links.is_empty() => row["backlinks"] = links.into(),
-            Err(error) if requested => return Err(error),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 fn journal_backlinks(
     p: &Paths,
     c: &Config,
     a: &Active,
     id: [u8; 16],
     requested: bool,
-) -> Result<Vec<serde_json::Value>> {
+) -> Result<Vec<journal::Backlink>> {
     use privatale_core::{
         references::Document,
         stream_v1::{self, JOURNAL},
@@ -295,49 +280,36 @@ fn journal_backlinks(
     for (source, state) in
         privatale_core::native_store::backlinks_across(stores, target, false).safe("E_STORE")?
     {
-        let mut item = serde_json::json!({"id":source.to_string()});
-        if let Some(state) = state {
-            item["state"] = state.as_str().into();
-        }
-        result.push(item);
+        result.push(journal::Backlink {
+            id: source.to_string(),
+            state: state.map(|state| state.as_str()),
+        });
     }
     Ok(result)
 }
 
-fn journal_view(p: &Paths, c: &Config, a: &Active, mut body: String) -> Result<String> {
-    use privatale_core::{documents::links, references::TargetState, stream_v1::JOURNAL};
-    use std::{collections::BTreeMap, fmt::Write};
-    let mut groups = BTreeMap::new();
-    for doc in links::targets(&body) {
-        groups
-            .entry(doc.module())
-            .or_insert_with(Vec::new)
-            .push(doc);
-    }
-    // Open at most one other local store at a time. Never fetch linked content.
-    for (label, docs) in groups {
-        let local;
-        let store = if label == JOURNAL {
-            Some(&a.store)
-        } else {
-            local = match module_stream(c, a, label)
-                .and_then(|stream| readonly_module(p, c, a, label, stream))
-            {
-                Ok(store) => Some(store),
-                Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => None,
-                Err(error) => return Err(error),
-            };
-            local.as_ref()
-        };
-        for doc in docs {
-            let state = match store {
-                Some(store) => store.reference_state(doc.id()).safe("E_STORE")?,
-                None => TargetState::Unknown,
-            };
-            write!(body, "\n[{}: {}]", doc, state.as_str()).expect("write to String");
+/// What the local store of another module knows about link targets. Only
+/// one other store is open at a time. Linked content is never fetched.
+fn module_link_states(
+    p: &Paths,
+    c: &Config,
+    a: &Active,
+    label: &str,
+    docs: &[privatale_core::references::Document],
+) -> Result<Vec<privatale_core::references::TargetState>> {
+    use privatale_core::references::TargetState;
+    let store = match module_stream(c, a, label)
+        .and_then(|stream| readonly_module(p, c, a, label, stream))
+    {
+        Ok(store) => store,
+        Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => {
+            return Ok(vec![TargetState::Unknown; docs.len()]);
         }
-    }
-    Ok(body)
+        Err(error) => return Err(error),
+    };
+    docs.iter()
+        .map(|doc| store.reference_state(doc.id()).safe("E_STORE"))
+        .collect()
 }
 
 fn module_store(p: &Paths, c: &Config, a: &Active, label: &str, create: bool) -> Result<SyncStore> {
@@ -1221,9 +1193,7 @@ fn dispatch(
         return Err("E_PROFILE_CONFIRM_REQUIRED");
     }
     if r.op == "begin-new" {
-        if let Some(parent) = &r.parent {
-            checked_parent(&a.store, None, parent)?;
-        }
+        journal::begin_new(&a.store, r.parent.as_deref())?;
         return Ok(Reply::success(String::new()));
     }
     let label = if r.module.is_empty() {
@@ -1252,80 +1222,48 @@ fn dispatch(
         "tags" => tags::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
         "finance" => finance::execute(p, config.as_ref().ok_or("E_PROFILE")?, a, r)?,
         "search" => {
-            use privatale_core::documents::query::{Predicate, Query};
-            let ids = match r.choice.as_str() {
-                "" => a.store.search_journal(&r.body),
-                "query" => {
-                    let query = Query::parse(&r.body).map_err(|_| "E_QUERY")?;
-                    let catalog = if query
-                        .0
-                        .iter()
-                        .any(|term| matches!(term.predicate, Predicate::Tag(_)))
-                    {
-                        tags::local_catalog(p, config.as_ref().ok_or("E_PROFILE")?, a)?
-                    } else {
-                        None
-                    };
-                    a.store.search_query(&query, catalog.as_ref())
-                }
-                _ => return Err("E_USAGE"),
-            }
-            .safe("E_STORE")?;
-            Reply::success(
-                serde_json::json!({"ids":ids.iter().map(|id|crate::hex(id)).collect::<Vec<_>>()})
-                    .to_string(),
-            )
+            let found = journal::search(&a.store, &r.choice, &r.body, || {
+                Ok(tags::local_catalog(
+                    p,
+                    config.as_ref().ok_or("E_PROFILE")?,
+                    a,
+                )?)
+            })?;
+            Reply::success(json_body(&found)?)
         }
-        "calendar" => {
-            let query: crate::calendar::Calendar = serde_json::from_str(&r.body).safe("E_USAGE")?;
+        "calendar" | "trash-list" => {
+            let query = journal::PageRequest::parse(&r.body)?;
             let filter = query
                 .tag
                 .as_deref()
                 .map(|name| tags::filter(p, config.as_ref().ok_or("E_PROFILE")?, a, name))
                 .transpose()?;
-            Reply::success(query.page(&a.store, filter.as_ref())?)
+            let list = if r.op == "calendar" {
+                journal::List::Journal
+            } else {
+                journal::List::Trash
+            };
+            Reply::success(json_body(&journal::page(
+                &a.store,
+                &query,
+                list,
+                filter.as_ref(),
+            )?)?)
         }
-        "trash-list" => {
-            let query: crate::calendar::Calendar = serde_json::from_str(&r.body).safe("E_USAGE")?;
-            let filter = query
-                .tag
-                .as_deref()
-                .map(|name| tags::filter(p, config.as_ref().ok_or("E_PROFILE")?, a, name))
-                .transpose()?;
-            Reply::success(query.trash_page(&a.store, !a.store.is_local(), filter.as_ref())?)
+        "trash-revision" => {
+            return Ok(revision_reply(journal::trash_revision(&a.store, &r.id)?));
         }
-        "trash-revision" | "trash-restore" => {
-            let mut saved = recoverable_entry(&a.store, crate::id(&r.id)?)?;
-            if r.op == "trash-revision" {
-                return Ok(restore_revision(&saved));
-            }
-            let key = a.ring.current(a.keys.amk());
-            restore_entry(&mut a.store, &mut saved, r.revision, key)?;
+        "trash-restore" => {
+            journal::trash_restore(
+                &mut a.store,
+                &Clock,
+                current_key(&a.ring, &a.keys),
+                &r.id,
+                r.revision,
+            )?;
             Reply::success("restored".into())
         }
-        "list" => {
-            let mut rows = Vec::new();
-            let mut after = None;
-            loop {
-                let keys = a
-                    .store
-                    .journal_date_page(after.as_ref(), None, None, Some(false), false)
-                    .safe("E_STORE")?;
-                let Some(last) = keys.last().cloned() else {
-                    break;
-                };
-                after = Some(last);
-                for (_, _, _, id) in keys {
-                    if rows.len() == 10000 {
-                        return Err("E_STORE");
-                    }
-                    if let Some(e) = a.store.load(id).safe("E_STORE")? {
-                        rows.push(journal_metadata(&crate::hex(&id), &e)?);
-                    }
-                }
-            }
-            Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?)
-        }
+        "list" => Reply::success(json_body(&journal::list(&a.store)?)?),
         "test-record-add"
         | "test-record-add-with-file"
         | "test-record-open-contact"
@@ -1486,28 +1424,19 @@ fn dispatch(
             Reply::success(crate::hex(&id))
         }
         "add" => {
-            privatale_core::documents::dates::interval(&r.date).safe("E_DATE")?;
-            let id = crate::uuid()?;
-            let mut e = Entry::create(
-                id,
-                1,
-                a.store.replica(),
-                BUDGET,
-                now_ms()? / 1000,
-                &r.date,
-                &r.body,
-            )
-            .safe("E_DOCUMENT")?;
-            if let Some(parent) = &r.parent {
-                let parent = checked_parent(&a.store, None, parent)?;
-                e.set_journal_parent(Some(parent)).safe("E_DOCUMENT")?;
-            }
+            let mut draft =
+                journal::draft(&a.store, &Clock, &r.date, &r.body, r.parent.as_deref())?;
+            // The tag catalogue is another module's store, which the agent opens.
             if !r.choice.is_empty() {
-                tags::set_named(p, config.as_ref().ok_or("E_PROFILE")?, a, &mut e, &r.choice)?;
+                tags::set_named(
+                    p,
+                    config.as_ref().ok_or("E_PROFILE")?,
+                    a,
+                    draft.entry_mut(),
+                    &r.choice,
+                )?;
             }
-            e.edit_at(now_ms()?, |_| Ok(())).safe("E_DOCUMENT")?;
-            let (amk, v) = a.ring.current(a.keys.amk());
-            a.store.local_commit(&e, None, amk, v).safe("E_STORE")?;
+            let id = journal::add(&mut a.store, &Clock, current_key(&a.ring, &a.keys), draft)?;
             Reply::success(crate::hex(&id))
         }
         "notices" => {
@@ -1531,261 +1460,111 @@ fn dispatch(
             a.store.abandon_waiting(crate::id(&r.id)?).safe("E_STORE")?;
             Reply::success(String::new())
         }
-        "sync-reviews" => {
-            let rows: Vec<_> = a
-                .store
-                .sync_reviews()
-                .safe("E_STORE")?
-                .iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "source": crate::hex(&r.document), "revision": r.revision,
-                        "sequence": if r.sequence > (1_u64 << 53) - 1 {
-                            serde_json::json!(r.sequence.to_string())
-                        } else { serde_json::json!(r.sequence) }, "purge": r.purge,
-                    })
-                })
-                .collect();
-            Reply::success(serde_json::to_string(&rows).safe("E_PROTOCOL")?)
-        }
+        "sync-reviews" => Reply::success(json_body(&journal::reviews(&a.store)?)?),
         "resolve-sync-review" => {
             use crate::media::{Media, ReviewAction};
-            use privatale_core::native_store::AttachmentOmission;
             let c = config.as_ref().ok_or("E_PROFILE")?;
-            let id = crate::id(&r.id)?;
-            let choice = match r.choice.as_str() {
-                "accept-remote" => ReviewAction::AcceptRemote,
-                "keep-copy" => ReviewAction::KeepCopy,
-                "keep-copy-without-unreadable" => ReviewAction::KeepCopyWithoutUnreadable,
-                _ => return Err("E_PROTOCOL"),
-            };
-            let review = a
-                .store
-                .sync_review(id)
-                .safe("E_STORE")?
-                .filter(|selected| {
-                    r.revision == Some(selected.revision) && r.sequence == Some(selected.sequence)
-                })
-                .ok_or("E_STALE_REVISION")?;
-            let now = now_ms()? / 1000;
-            let result = Media::open(&p.root())?.resolve_review(
+            let key = current_key(&a.ring, &a.keys);
+            let resolved = journal::resolve_review(
                 &mut a.store,
-                c.owner,
-                review,
-                choice,
-                a.ring.current(a.keys.amk()),
-                now,
-            )?;
-            a.last = Instant::now();
-            let omitted: Vec<_> = result
-                .omitted_attachments
-                .iter()
-                .map(|a| {
-                    let reason = match a.reason {
-                        AttachmentOmission::Missing => "missing",
-                        AttachmentOmission::Corrupt => "corrupt",
-                    };
-                    serde_json::json!({ "id": crate::hex(&a.id), "reason": reason })
-                })
-                .collect();
-            let body = serde_json::json!({
-                "copy": result.copy.map(|id| crate::hex(&id)),
-                "missingAttachments": result.missing_attachments,
-                "omittedAttachments": omitted,
-                "followersDeferred": result.followers_deferred,
-            });
-            Reply::success(serde_json::to_string(&body).safe("E_PROTOCOL")?)
-        }
-        "show-json"
-        | "show"
-        | "view"
-        | "revision"
-        | "begin-edit"
-        | "edit"
-        | "edit-replace"
-        | "edit-date"
-        | "move"
-        | "rm"
-        | "forget"
-        | "purge"
-        | "purge-discard-unapplied" => {
-            let id = crate::id(&r.id)?;
-            let mut e = journal_entry(a.store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?)?;
-            if r.op == "show-json" {
-                let mut row = journal_metadata(&r.id, &e)?;
-                add_backlinks(&mut row, &r.choice, |requested| {
-                    journal_backlinks(p, config.as_ref().ok_or("E_PROFILE")?, a, id, requested)
-                })?;
-                if r.choice.split(',').any(|f| f == "text") {
-                    e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
-                    row["text"] = e.entry.markdown().into();
-                }
-                a.last = Instant::now();
-                return Ok(Reply::success(row.to_string()));
-            }
-            if r.op == "revision" {
-                let mut reply = Reply::success(String::new());
-                reply.revision = Some(e.revision);
-                return Ok(reply);
-            }
-            if r.op == "show" || r.op == "view" || r.op == "begin-edit" {
-                if r.op == "show" {
-                    e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
-                }
-                if r.op == "begin-edit" {
-                    e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
-                    if e.entry.is_deleted().safe("E_DOCUMENT")? {
-                        return Err("E_DELETED");
-                    }
-                }
-                a.last = Instant::now();
-                let body = e.entry.markdown();
-                let mut reply = Reply::success(if r.op == "view" {
-                    journal_view(p, config.as_ref().ok_or("E_PROFILE")?, a, body)?
-                } else {
-                    body
-                });
-                reply.revision = Some(e.revision);
-                return Ok(reply);
-            }
-            if r.revision != Some(e.revision) {
-                return Err("E_STALE_REVISION");
-            }
-            if r.op == "forget" {
-                // CONF-08: a new epoch without the old history. With an account
-                // the next sync makes it after its pull, and the record stays
-                // as it is until the server has stored it, so no edit of
-                // another device is lost (sync-v1 §5.7); without one, at once.
-                let synced = match config.as_ref() {
-                    Some(c) => crate::account::load(p, c, &a.keys)?.is_some(),
-                    None => false,
-                };
-                a.last = Instant::now();
-                if synced && a.store.is_local() {
-                    return Err("E_RELOCK");
-                }
-                if synced {
-                    match a.store.request_forget(id, e.revision) {
-                        // The record holds a received item that is not
-                        // applied yet; its epoch could not be made.
-                        Err(privatale_core::native_store::Error::Unseen) => {
-                            return Err("E_FORGET_UNSEEN");
+                &Clock,
+                &r.id,
+                r.revision,
+                r.sequence,
+                &r.choice,
+                |store, review, action, now| {
+                    let action = match action {
+                        journal::ReviewAction::AcceptRemote => ReviewAction::AcceptRemote,
+                        journal::ReviewAction::KeepCopy => ReviewAction::KeepCopy,
+                        journal::ReviewAction::KeepCopyWithoutUnreadable => {
+                            ReviewAction::KeepCopyWithoutUnreadable
                         }
-                        other => other.safe("E_STORE")?,
-                    }
-                    return Ok(Reply::success("forget-pending".into()));
-                }
-                let (amk, v) = a.ring.current(a.keys.amk());
-                match a.store.forget_history(id, e.revision, amk, v) {
-                    // No account to ask, but this store has synced and the
-                    // record holds an item it has not seen.
-                    Err(privatale_core::native_store::Error::Unseen) => {
-                        return Err("E_FORGET_UNSEEN");
-                    }
-                    other => other.map_err(|error| profile::store_error(error, "E_STORE"))?,
-                };
-                return Ok(Reply::success("forgotten".into()));
-            }
-            if r.op == "purge" || r.op == "purge-discard-unapplied" {
-                // CONF-06: explicit empty-trash; only an already deleted record.
-                if !e.entry.is_deleted().safe("E_DOCUMENT")? {
-                    return Err("E_NOT_DELETED");
-                }
-                // CONF-12: its files are deleted once the purge marker is stored.
-                crate::media::Media::open(&p.root())?
-                    .note_purge(id, &e.entry.attachment_blobs().safe("E_DOCUMENT")?)?;
-                let (amk, v) = a.ring.current(a.keys.amk());
-                match a.store.purge_confirmed(
+                    };
+                    // The copy's attachments are resealed from this profile's files.
+                    Ok(Media::open(&p.root())?.resolve_review(
+                        store,
+                        c.owner,
+                        review,
+                        action,
+                        (key.amk, key.version),
+                        now,
+                    )?)
+                },
+            )?;
+            Reply::success(json_body(&resolved)?)
+        }
+        "show-json" => {
+            let described = journal::describe(&a.store, &r.id, &r.choice, |id, requested| {
+                Ok(journal_backlinks(
+                    p,
+                    config.as_ref().ok_or("E_PROFILE")?,
+                    a,
                     id,
-                    e.revision,
-                    amk,
-                    v,
-                    now_ms()? / 1000,
-                    r.op == "purge-discard-unapplied",
-                ) {
-                    // Н17: the record holds an item this device has not seen
-                    // (left out of a key rotation, or not yet applied).
-                    Err(privatale_core::native_store::Error::Unseen) => {
-                        return Err("E_PURGE_UNSEEN");
-                    }
-                    other => other.map_err(|error| profile::store_error(error, "E_STORE"))?,
-                }
-                if a.store.is_local() {
-                    crate::media::Media::open(&p.root())?.discard_retired_local(id)?;
-                }
-                a.last = Instant::now();
-                return Ok(Reply::success("purged".into()));
-            }
-            if r.op == "move" {
-                if e.entry.is_deleted().safe("E_DOCUMENT")? {
-                    return Err("E_DELETED");
-                }
-                let parent = r
-                    .parent
-                    .as_deref()
-                    .map(|p| checked_parent(&a.store, Some(id), p))
-                    .transpose()?;
-                if e.entry.journal_parent().safe("E_DOCUMENT")? == parent {
-                    return Ok(Reply::success("unchanged".into()));
-                }
-                e.entry
-                    .edit_at(now_ms()?, |e| e.set_journal_parent(parent))
-                    .safe("E_DOCUMENT")?;
-            } else if r.op == "edit-date" {
-                if e.entry.is_deleted().safe("E_DOCUMENT")? {
-                    return Err("E_DELETED");
-                }
-                privatale_core::documents::dates::interval(&r.date).safe("E_DATE")?;
-                if e.entry.entry_date().safe("E_DOCUMENT")? == r.date {
-                    return Ok(Reply::success("unchanged".into()));
-                }
-                e.entry
-                    .edit_at(now_ms()?, |e| e.set_entry_date(&r.date))
-                    .safe("E_DOCUMENT")?;
-            } else if r.op == "edit" || r.op == "edit-replace" {
-                if e.entry.is_deleted().safe("E_DOCUMENT")? {
-                    return Err("E_DELETED");
-                }
-                // Explicit external-editor plaintext export respects encrypted-only.
-                e.entry.plaintext_export().safe("E_ENCRYPTED_ONLY")?;
-                if r.op == "edit-replace" {
-                    #[derive(serde::Deserialize)]
-                    #[serde(deny_unknown_fields)]
-                    struct Replacement {
-                        find: String,
-                        replace: String,
-                    }
-                    let patch: Replacement = serde_json::from_str(&r.body).safe("E_USAGE")?;
-                    e.entry
-                        .edit_at(now_ms()?, |entry| {
-                            privatale_core::documents::ai_access::replace_unique(
-                                entry,
-                                &patch.find,
-                                &patch.replace,
-                            )
-                        })
-                        .map_err(|error| match error {
-                            privatale_core::documents::Error::InvalidPosition => "E_FIND_MATCH",
-                            _ => "E_DOCUMENT",
-                        })?;
-                } else if r.body == e.entry.markdown() {
-                    return Ok(Reply::success("unchanged".into()));
-                } else {
-                    e.entry
-                        .edit_at(now_ms()?, |e| e.update_markdown(&r.body))
-                        .safe("E_DOCUMENT")?;
-                }
-            } else {
-                let stamp = now_ms()?;
-                e.entry
-                    .edit_at(stamp, |e| e.mark_deleted(stamp / 1000))
-                    .safe("E_DOCUMENT")?;
-            }
-            let (amk, v) = a.ring.current(a.keys.amk());
-            a.store
-                .local_commit(&e.entry, Some(e.revision), amk, v)
-                .safe("E_STORE")?;
-            Reply::success("saved".into())
+                    requested,
+                )?)
+            })?;
+            Reply::success(json_body(&described)?)
+        }
+        "revision" => return Ok(revision_reply(journal::revision(&a.store, &r.id)?)),
+        "show" | "view" | "begin-edit" => {
+            let text = match r.op.as_str() {
+                "show" => journal::show(&a.store, &r.id)?,
+                "begin-edit" => journal::begin_edit(&a.store, &r.id)?,
+                _ => journal::view(&a.store, &r.id, |label, docs| {
+                    Ok(module_link_states(
+                        p,
+                        config.as_ref().ok_or("E_PROFILE")?,
+                        a,
+                        label,
+                        docs,
+                    )?)
+                })?,
+            };
+            let mut reply = Reply::success(text.body);
+            reply.revision = Some(text.revision);
+            reply
+        }
+        "edit" | "edit-replace" | "edit-date" | "move" | "rm" => {
+            let key = current_key(&a.ring, &a.keys);
+            let (store, id, revision) = (&mut a.store, r.id.as_str(), r.revision);
+            let saved = match r.op.as_str() {
+                "edit" => journal::edit(store, &Clock, key, id, revision, &r.body)?,
+                "edit-replace" => journal::edit_replace(store, &Clock, key, id, revision, &r.body)?,
+                "edit-date" => journal::edit_date(store, &Clock, key, id, revision, &r.date)?,
+                "move" => journal::move_to(store, &Clock, key, id, revision, r.parent.as_deref())?,
+                _ => journal::remove(store, &Clock, key, id, revision)?,
+            };
+            Reply::success(saved.as_str().into())
+        }
+        "forget" => {
+            let (keys, last) = (&a.keys, &mut a.last);
+            let forgotten = journal::forget(
+                &mut a.store,
+                current_key(&a.ring, &a.keys),
+                &r.id,
+                r.revision,
+                || {
+                    let synced = match config.as_ref() {
+                        Some(c) => crate::account::load(p, c, keys)?.is_some(),
+                        None => false,
+                    };
+                    *last = Instant::now();
+                    Ok(synced)
+                },
+            )?;
+            Reply::success(forgotten.as_str().into())
+        }
+        "purge" | "purge-discard-unapplied" => {
+            journal::purge(
+                &mut a.store,
+                &Clock,
+                current_key(&a.ring, &a.keys),
+                &r.id,
+                r.revision,
+                r.op == "purge-discard-unapplied",
+                &mut JournalMedia(p),
+            )?;
+            Reply::success("purged".into())
         }
         "modules-release" => release::group(
             p,
@@ -2088,82 +1867,10 @@ fn dispatch(
     Ok(result)
 }
 
-fn journal_metadata(
-    id: &str,
-    stored: &privatale_core::native_store::StoredEntry,
-) -> Result<serde_json::Value> {
-    let entry = &stored.entry;
-    let mut row = serde_json::json!({
-        "id": id, "revision": stored.revision, "date": entry.entry_date().safe("E_DOCUMENT")?,
-        "deleted": entry.is_deleted().safe("E_DOCUMENT")?, "needsReview": entry.review().safe("E_DOCUMENT")?.is_some()
-    });
-    crate::calendar::add_copy_origin(&mut row, entry)?;
-    Ok(row)
-}
-
-fn journal_entry(
-    saved: privatale_core::native_store::StoredEntry,
-) -> Result<privatale_core::native_store::StoredEntry> {
-    if saved.entry.kind().safe("E_DOCUMENT")? != "entry" {
-        return Err("E_NOT_FOUND");
-    }
-    Ok(saved)
-}
-
-fn recoverable_entry(
-    store: &SyncStore,
-    id: [u8; 16],
-) -> Result<privatale_core::native_store::StoredEntry> {
-    if let Some(entry) = store.load(id).safe("E_STORE")? {
-        return journal_entry(entry);
-    }
-    Err(if store.is_retired(id).safe("E_STORE")? {
-        "E_PURGED"
-    } else {
-        "E_NOT_FOUND"
-    })
-}
-
-fn restore_revision(saved: &privatale_core::native_store::StoredEntry) -> Reply {
+pub(crate) fn revision_reply(revision: u64) -> Reply {
     let mut reply = Reply::success(String::new());
-    reply.revision = Some(saved.revision);
+    reply.revision = Some(revision);
     reply
-}
-
-pub(crate) fn trash_review_error(store: &SyncStore, entry: &Entry) -> Result<Option<&'static str>> {
-    if store.sync_review(entry.id()).safe("E_STORE")?.is_some() {
-        return Ok(Some("E_TRASH_REVIEW_REQUIRED"));
-    }
-    Ok(entry
-        .review()
-        .safe("E_DOCUMENT")?
-        .is_some()
-        .then_some("E_TRASH_ENTRY_REVIEW_REQUIRED"))
-}
-
-fn restore_entry(
-    store: &mut SyncStore,
-    saved: &mut privatale_core::native_store::StoredEntry,
-    expected: Option<u64>,
-    (amk, version): (&[u8; 32], u32),
-) -> Result<()> {
-    if expected != Some(saved.revision) {
-        return Err("E_STALE_REVISION");
-    }
-    if let Some(code) = trash_review_error(store, &saved.entry)? {
-        return Err(code);
-    }
-    if !saved.entry.is_deleted().safe("E_DOCUMENT")? {
-        return Ok(());
-    }
-    saved
-        .entry
-        .edit_at(now_ms()?, |entry| entry.restore())
-        .safe("E_DOCUMENT")?;
-    match store.local_commit(&saved.entry, expected, amk, version) {
-        Err(privatale_core::native_store::Error::StaleRevision) => Err("E_STALE_REVISION"),
-        other => other.map(|_| ()).safe("E_STORE"),
-    }
 }
 
 /// Typed core errors of attachment operations, as fixed codes.
@@ -2256,7 +1963,7 @@ fn attachment(
     let media = crate::media::Media::open(&dir)?;
     let mut e = store.load(id).safe("E_STORE")?.ok_or("E_NOT_FOUND")?;
     if r.module.is_empty() {
-        e = journal_entry(e)?;
+        e = journal::entry_only(e)?;
     }
     if r.op == "attachment-revision" {
         let mut reply = Reply::success(String::new());
@@ -2393,29 +2100,6 @@ fn attachment(
 mod tests {
     use super::*;
     #[test]
-    fn unavailable_backlinks_preserve_default_show_and_fail_explicit_requests() {
-        let base = serde_json::json!({"id":"record","revision":1});
-        let mut row = base.clone();
-        add_backlinks(&mut row, "", |explicit| {
-            assert!(!explicit);
-            Err("E_RESTORE_REQUIRED")
-        })
-        .unwrap();
-        assert_eq!(row, base);
-        assert_eq!(
-            add_backlinks(&mut row, "id,backlinks", |explicit| {
-                assert!(explicit);
-                Err("E_STORE")
-            }),
-            Err("E_STORE")
-        );
-        add_backlinks(&mut row, "revision", |_| panic!("unrequested lookup")).unwrap();
-        let link = serde_json::json!({"id":"source"});
-        add_backlinks(&mut row, "", |_| Ok(vec![link.clone()])).unwrap();
-        assert_eq!(row["backlinks"][0], link);
-    }
-
-    #[test]
     fn locked_deep_doctor_finishes_before_opening_any_path() {
         let missing = std::env::temp_dir().join(crate::hex(&crate::uuid().unwrap()));
         let paths = Paths {
@@ -2469,10 +2153,13 @@ mod tests {
         let entry = Entry::create(id, 1, replica, BUDGET, 10, "2026-11-12", "old").unwrap();
         let mut stored = StoredEntry { entry, revision: 7 };
         let mut expected = serde_json::json!({"id":crate::hex(&id), "revision":7, "date":"2026-11-12", "deleted":false, "needsReview":false});
-        assert_eq!(
-            journal_metadata(&crate::hex(&id), &stored).unwrap(),
-            expected
-        );
+        let json = |id, stored: &StoredEntry| {
+            serde_json::from_str::<serde_json::Value>(
+                &json_body(&journal::row(id, stored).unwrap()).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(json(id, &stored), expected);
         let base = stored.entry.recovery_base();
         stored.entry.splice(0, 0, "offline").unwrap();
         let identity = CopyIdentity {
@@ -2495,10 +2182,7 @@ mod tests {
         expected["revision"] = 1.into();
         expected["copyOf"] = format!("journal/{}", crate::hex(&id)).into();
         expected["copyOfRevision"] = 7.into();
-        assert_eq!(
-            journal_metadata(&crate::hex(&identity.id), &copied).unwrap(),
-            expected
-        );
+        assert_eq!(json(identity.id, &copied), expected);
     }
 
     #[test]

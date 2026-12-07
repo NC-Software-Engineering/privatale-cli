@@ -366,7 +366,8 @@ process disables core dumps and locks its writable memory before reading
 standard input. It requires a memlock budget of at least 64 MiB. The public
 header can be read without that budget. While the profile is unlocked,
 `privatale --json status` includes the creation time and SHA-256 ID of this
-device's last successful archive. The receipt is stored in the encrypted vault.
+device's last successful archive as `lastBackupAt` and `lastBackupId`. The
+receipt is stored in the encrypted vault.
 
 Publication and the vault receipt are separate writes. An interruption before
 publication leaves the destination absent. If the process stops after linking
@@ -463,6 +464,68 @@ under `.pre-migration`. To recover from that copy, stop the agent, stage the
 matching pair and generation files offline, rebind with the recovery code and
 verify a logical backup before restoring into a fresh profile. Follow the
 [paired recovery procedure](p2-local-state.md#recover-data-from-a-retained-copy).
+
+### JSON fields of status, trash and module views
+
+`privatale --json status` asks the running agent and returns `status` (`locked`
+or `unlocked`; `uninitialized` when the profile does not exist yet) and
+`migrationBackup`. An unlocked profile adds three fields:
+
+| Field | Meaning |
+| --- | --- |
+| `recoveryMissing` | `true` when the vault holds no recovery state for this profile, as in a profile created before local recovery codes. `backup create` then answers `E_RECOVERY_MISSING`. Add the state with `profile add-recovery`. It is `false` from `profile init` on, also before `profile confirm`. |
+| `lastBackupAt` | Unix time in seconds when this device created its last successful archive, or `null`. |
+| `lastBackupId` | The SHA-256 ID of that archive as 64 hexadecimal digits, or `null`. |
+
+`migrationBackup` is `{"present":false,"versions":[]}` without a retained copy.
+With one it lists the layout numbers of the copies of the journal and module
+stores. If the copy cannot be inspected it is `{"status":"E_MIGRATION_BACKUP"}`.
+
+`trash list --json` rows can carry `purgeEligibleAt`: the Unix time in seconds
+from which a sync may purge the entry for good. It appears only in a profile
+linked to an account and only while the deletion waits for that time. An entry
+that needs review has no such field. The value stays visible after the time
+has passed, until a sync purges the entry. On a terminal the same value is
+printed as `Purge eligible at Unix time N`.
+
+Contact and finance views hide sensitive fields unless `--show-sensitive` is
+given. `hiddenSensitive` then counts what was left out: hidden field versions
+in `contacts list` and `contacts show`, hidden amount versions in a finance
+record, and `1` in `finance balance` in place of the balance. The field is
+absent when nothing was hidden.
+
+### Deep doctor report
+
+`privatale doctor --deep` prints one JSON object and reads data only from an
+unlocked profile. Without an agent or with a locked profile it prints
+`{"status":"unchecked"}`. Otherwise `status` is `checked` and `modules` has one
+object for the journal and for each module store that exists:
+
+```json
+{"modules":{"journal":{"checks":{"blobs":0,"blobsNotCached":0,"counts":{},"documents":1,"ids":{},"queued":0},"databases":[{"cipherIntegrityCheck":"ok","database":"state.db","integrityCheck":"ok"},{"cipherIntegrityCheck":"unchecked","database":"mailbox.db","integrityCheck":"ok"}],"status":"ok"}},"status":"checked"}
+```
+
+`databases` names each file of the pair. `integrityCheck` and
+`cipherIntegrityCheck` are `ok`, `failed`, `search_rebuild` or `unchecked`.
+The mailbox is not encrypted as a whole, so its cipher check is `unchecked`.
+`search_rebuild` means that only the search index is damaged; the next search
+rebuilds it. No SQLite message, path or content appears in the report.
+
+A module's `status` is `ok`, `findings`, `database_failed` (the page checks
+failed and the documents were not read), `store_unreadable` or a fixed error
+code. `checks` counts the documents read, the attachment references (`blobs`),
+the references whose content has not been downloaded yet (`blobsNotCached`)
+and the items waiting to be sent (`queued`). `counts` maps each finding to its
+number, and `ids` lists up to 16 document or blob IDs for it:
+
+| Finding | Meaning |
+| --- | --- |
+| `document_scan`, `document_invalid` | The list of documents or one document could not be read. |
+| `descriptor_invalid` | A document does not parse as a record of its module. |
+| `blob_missing`, `blob_unreadable`, `blob_invalid` | Attachment content is absent, cannot be opened or fails its check. |
+| `blob_orphan` | Stored attachment content that no document references. |
+| `search_rebuild`, `backlinks_rebuild` | A rebuildable index differs from the documents. |
+| `queue_invalid` | The outgoing queue could not be checked. |
 
 ### Scoped CLI and MCP access
 

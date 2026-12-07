@@ -60,7 +60,7 @@ jobs:
         run: python3 scripts/bootstrap-tools.py
       - name: Pinned isolated Secret Service test provider
         if: matrix.phase == 'p3'
-        run: cargo install --locked --version 0.7.1 --root .tools --no-default-features --features native_crypto --bin oo7-daemon oo7-daemon
+        run: bash scripts/install-oo7-daemon.sh
       - name: P3 local Linux CLI and actual isolated Secret Service
         if: matrix.phase == 'p3'
         # The agent locks all its memory and refuses to start below a 64 MiB
@@ -89,6 +89,9 @@ jobs:
             sudo prlimit --pid "$$" --memlock=67108864:67108864
           fi
           bash scripts/check-p2.sh
+      - name: Real browser storage probe
+        if: matrix.phase == 'p2'
+        run: node scripts/check-browser.mjs --storage
       - name: P4 public sync-v1 contract and reference conformance
         if: matrix.phase == 'p4'
         run: bash scripts/check-p4.sh

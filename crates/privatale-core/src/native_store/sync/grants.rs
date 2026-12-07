@@ -79,11 +79,29 @@ impl AccessGrant {
     }
 }
 
+/// A document ID in results is the same 32 lowercase hexadecimal characters as
+/// in every other operation.
+fn hex_id<S: serde::Serializer>(id: &DocumentId, serializer: S) -> Result<S::Ok, S::Error> {
+    let text: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    serializer.serialize_str(&text)
+}
+
+fn hex_optional_id<S: serde::Serializer>(
+    id: &Option<DocumentId>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match id {
+        Some(id) => hex_id(id, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct AccessAudit {
     pub time: i64,
     pub grant: String,
     pub tool: String,
+    #[serde(serialize_with = "hex_optional_id")]
     pub doc: Option<DocumentId>,
     pub reason: String,
     pub result: String,
@@ -94,6 +112,7 @@ pub struct AccessProposal {
     pub n: i64,
     pub grant: String,
     pub tool: String,
+    #[serde(serialize_with = "hex_id")]
     pub doc: DocumentId,
     pub revision: Option<u64>,
     pub payload: String,

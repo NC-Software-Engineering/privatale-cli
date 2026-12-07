@@ -182,11 +182,17 @@ pub(super) fn execute(p: &Paths, c: &Config, a: &mut Active, r: &Request) -> Res
             read_view(&id, &saved.entry)?
         }
         Command::Restore { id } => {
-            let mut saved = super::recoverable_entry(&store, crate::id(&id)?)?;
+            let mut saved = journal::recoverable(&store, crate::id(&id)?)?;
             if r.op == "contacts-restore-revision" {
-                return Ok(super::restore_revision(&saved));
+                return Ok(super::revision_reply(saved.revision));
             }
-            super::restore_entry(&mut store, &mut saved, r.revision, (amk, v))?;
+            journal::restore(
+                &mut store,
+                &super::Clock,
+                Key { amk, version: v },
+                &mut saved,
+                r.revision,
+            )?;
             json!({"id":id,"deleted":false})
         }
         Command::Link { ref id, .. }

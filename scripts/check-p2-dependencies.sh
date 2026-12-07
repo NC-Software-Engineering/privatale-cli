@@ -25,3 +25,5 @@ cargo fmt --all -- --check
 cargo clippy --locked --offline --workspace --all-features --all-targets -- -D warnings
 cargo test --locked --offline -p privatale-core --all-features --test dependency_backports --test sqlcipher_dependency
 cargo check --locked --offline -p privatale-core --features documents --target wasm32-unknown-unknown
+# The browser storage probe is compiled for the browser only, so it is linted for that target.
+cargo clippy --locked --offline -p privatale-core --features documents --example web-store-probe --target wasm32-unknown-unknown -- -D warnings

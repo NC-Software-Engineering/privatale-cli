@@ -47,6 +47,11 @@ from urllib.parse import parse_qs, urlsplit
 FORMAT_PATH = "/sync/v1/account-format"
 
 
+# Parts of a scenario that could not run here. A run with entries must not
+# be counted as a full pass.
+UNVERIFIED = []
+
+
 def require(condition):
     if not condition:
         raise ValueError("host check failed")
@@ -201,6 +206,214 @@ def pending_state(root, profile):
                 db.execute("SELECT floor FROM transport WHERE id=1").fetchone())
 
 
+OUTPUT = Path(__file__).resolve().parents[1] / "crates/privatale-cli/tests/output"
+# Values that differ between runs, replaced as in crates/privatale-cli/tests/cli.rs.
+TIMES = ("createdAt", "lastBackupAt", "purgeEligibleAt", "expires", "time", "lastSeenAt",
+         "durationMs")
+HEX_TOKEN = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]+(?:-[0-9a-f]+)*(?![0-9A-Za-z])")
+
+
+class Transcript:
+    """The account and sync counterpart of the offline transcript in cli.rs."""
+
+    def __init__(self, replacements):
+        self.parts = []
+        self.names = {}
+        self.replacements = replacements
+
+    def name(self, kind, raw):
+        if raw not in self.names:
+            n = sum(name.startswith(f"<{kind} ") for name in self.names.values()) + 1
+            self.names[raw] = f"<{kind} {n}>"
+        return self.names[raw]
+
+    def token(self, match):
+        groups = [len(group) for group in match.group().split("-")]
+        kind = ("id" if groups == [32] else "sha" if groups == [64] else
+                "device" if groups == [8, 4, 4, 4, 12] else
+                "code" if groups == [4] * 16 else None)
+        return self.name(kind, match.group()) if kind else match.group()
+
+    def normalize(self, text):
+        for raw, name in self.replacements:
+            text = text.replace(raw, name)
+        text = text.replace(time.strftime("%Y-%m-%d", time.gmtime()), "<today>")
+        for key in TIMES:
+            # Plain and JSON-escaped keys; names, objects and null stay.
+            text = re.sub(r'(\\?"' + key + r'\\?":)([^,}\]\n\\<"{\[][^,}\]\n\\]*)',
+                          lambda m: m.group(1) + ("null" if m.group(2) == "null" else "<time>"), text)
+        return HEX_TOKEN.sub(self.token, text)
+
+    def block(self, label, data):
+        if not data:
+            return
+        text = self.normalize(data.decode())
+        self.parts.append(f"{label}:\n")
+        self.parts.extend(("|" if line == "\n" else "| ") + line
+                          for line in text.splitlines(keepends=True))
+        if not text.endswith("\n"):
+            self.parts.append("\n(no newline at end)\n")
+
+    def compare(self, file):
+        text = "".join(self.parts)
+        target = os.environ.get("PRIVATALE_WRITE_OUTPUT")
+        if target:
+            (Path(target) / file).write_text(text)
+            return
+        expected = (OUTPUT / file).read_text()
+        if expected != text:
+            line = next((i for i, (a, b) in enumerate(zip(expected.splitlines(), text.splitlines()))
+                         if a != b), min(len(expected.splitlines()), len(text.splitlines())))
+            # Contents stay out of the log, like every other failure here.
+            print(f"{file} differs at line {line + 1}. If the change is intended, run with "
+                  f"PRIVATALE_WRITE_OUTPUT=<directory>, review the new file and replace "
+                  f"crates/privatale-cli/tests/output/{file}.", file=sys.stderr)
+            require(False)
+
+
+def output_scenario(root, commands, env, run, account, password, server, offline):
+    """Records account and sync commands against the in-memory server."""
+    t = Transcript([(password.decode().strip(), "<password>"), (server, "<server>"),
+                    (str(root), "<root>")])
+    t.parts.append("Each command also gets --data-dir, --key-dir and --runtime-dir of its profile.\n\n")
+
+    def step(profile, *args, stdin=b"", error=None, extra_env=None, rows=False):
+        result = run([*commands[profile], *args], input=stdin,
+                     env=dict(env, **(extra_env or {})))
+        last = result.stderr.splitlines()[-1:]
+        if (result.returncode == 0) != (error is None) or (error and last != [error.encode()]):
+            # Only fixed error codes may leave the synthetic profile.
+            codes = re.findall(rb"^E_[A-Z0-9_]+$", result.stderr, re.M)
+            print(f"CLI failure at line {sys._getframe(1).f_lineno}: exit={result.returncode} "
+                  f"expected={error or 'success'} codes=" + ",".join(c.decode() for c in codes),
+                  file=sys.stderr)
+            require(False)
+        out = result.stdout
+        line = "$ privatale --profile " + profile + " " + " ".join(str(a) for a in args)
+        if extra_env:
+            line += "  (" + ", ".join(f"{k}={v}" for k, v in extra_env.items()) + ")"
+        t.parts.append(t.normalize(line) + "\n")
+        t.block("stdin", stdin)
+        if rows and out:
+            # The server lists devices by their random IDs. Order them by the
+            # profile that owns them; at most one device has no known profile.
+            value = json.loads(out)
+            items = value["result"] if isinstance(value, dict) else value
+            compact = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+            require(compact.encode() + b"\n" == out)
+            owners = {}
+            for owner in ("a", "b", "c"):
+                config = root / owner / "data" / owner / "profile.json"
+                device = json.loads(config.read_bytes()).get("device") if config.exists() else None
+                if device:
+                    owners[str(uuid.UUID(bytes=bytes(device)))] = owner
+            require(sum(row["id"] not in owners for row in items) <= 1)
+            items.sort(key=lambda row: owners.get(row["id"], "z"))
+            out = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+            t.parts.append("(rows reordered by the recorder: devices of profiles a, b and c)\n")
+        t.block("stdout", out)
+        t.block("stderr", result.stderr)
+        t.parts.append(f"exit {result.returncode}\n\n")
+        return result.stdout.decode().strip()
+
+    def both(profile, *args, **kwargs):
+        step(profile, *args, **kwargs)
+        return step(profile, "--json", *args, **kwargs)
+
+    def section(title):
+        t.parts.append(f"## {title}\n\n")
+
+    section("Account")
+    code = step("a", *account("a", "create"), stdin=password).encode() + b"\n"
+    both("a", "status")
+    step("a", "unlock", "--password-stdin", stdin=password)
+    step("a", "account", "confirm", "--code-stdin", stdin=b"0000\n", error="E_RECOVERY_CODE")
+    step("a", "account", "confirm", "--code-stdin", stdin=code)
+    step("a", "--json", "status")
+    step("b", "--json", *account("b", "join", "other.pem"), "--code-stdin",
+         stdin=password + code, error="E_SYNC_TLS")
+    step("b", "--json", *account("b", "join"), "--code-stdin", stdin=password + code)
+    step("b", "unlock", "--password-stdin", stdin=password)
+    step("b", "--json", "status")
+
+    section("Devices")
+    step("a", "devices", rows=True)
+    devices = json.loads(step("a", "--json", "devices", rows=True))
+    devices = devices["result"] if isinstance(devices, dict) else devices
+    other, = [row["id"] for row in devices if not row["this"]]
+
+    section("Sync")
+    both("a", "sync-waiting")
+    first = step("a", "add", "--date", "2026-02-01", stdin=b"First synced entry\n")
+    both("a", "sync-waiting")
+    step("a", "sync")
+    step("b", "--json", "sync")
+    step("b", "show", first)
+    step("b", "sync")
+    both("a", "journal-disable")
+    both("a", "journal-enable")
+    step("a", "lock")
+    step("a", "sync", "--scheduled")
+    step("a", "sync", error="E_LOCKED")
+    step("a", "unlock", "--password-stdin", stdin=password)
+
+    section("Purge against a concurrent edit")
+    purged = step("a", "add", "--date", "2026-02-02", stdin=b"Purge candidate\n")
+    step("a", "sync")
+    step("b", "sync")
+    editor = root / "output-edit.sh"
+    editor.write_text('printf "B: offline edit\\n" >>"$1"\n')
+    step("b", "edit", purged, extra_env={"VISUAL": f"sh {editor}"})
+    step("a", "rm", purged)
+    step("a", "purge", purged, "--yes")
+    step("a", "sync")
+    step("b", "sync")
+    both("b", "notices")
+    step("b", "--json", "list", "--since", "2026-02-01")
+    both("b", "sync-reviews")
+    step("a", "sync")
+
+    section("Forget with an account")
+    forgotten = step("a", "add", "--date", "2026-02-03", stdin=b"Forget candidate\n")
+    step("a", "sync")
+    step("b", "sync")
+    step("a", "forget", forgotten)
+    step("a", "--json", "sync-waiting")
+    step("a", "--json", "sync")
+    step("b", "sync")
+
+    section("Link an offline profile to the account")
+    recovery = offline("c")
+    step("c", "unlock", "--password-stdin", stdin=password)
+    step("c", "profile", "confirm", "--code-stdin", stdin=recovery)
+    step("c", "add", "--date", "2026-02-04", stdin=b"Offline entry before the link\n")
+    link = [arg for arg in account("c", "link") if arg != "--headless"]
+    step("c", *link, "--existing", "--code-stdin", stdin=password + b"0000\n",
+         error="E_RECOVERY_CODE")
+    step("c", *link, "--existing", "--code-stdin", stdin=password + code)
+    step("c", "account", "link-confirm", "--password-stdin", "--code-stdin",
+         stdin=password + code)
+    step("c", "unlock", "--password-stdin", stdin=password)
+    step("c", "--json", "status")
+    step("c", "journal-enable")
+    step("c", "sync")
+    step("a", "sync")
+    step("a", "--json", "list", "--since", "2026-02-04")
+    step("a", "devices", rows=True)
+    # A takeover needs a device binding that an ordinary enrolled device lacks.
+    step("a", "account", "takeover", "--token-file", root / "a.token",
+         error="E_BINDING_REQUIRED")
+
+    section("Key rotation and revocation")
+    step("a", "rotate-key")
+    step("a", "--json", "rotate-key")
+    step("a", "revoke", other, error="E_CONFIRM_REQUIRED")
+    step("a", "revoke", other, "--yes")
+    step("a", "--json", "devices", rows=True)
+    step("b", "sync", error="E_SYNC_DEVICE")
+    t.compare("account.txt")
+
+
 def mcp_scenario(stack, root, base, env, pv, stage):
     def cli(*args, **kwargs):
         return pv("a", *args, **kwargs)
@@ -288,7 +501,8 @@ def mcp_scenario(stack, root, base, env, pv, stage):
         require(status.returncode == 0)
         print("PASS: MCP descriptor and foreign-UID inspection")
     else:
-        print("SKIP: privileged /proc descriptor and foreign-UID inspection")
+        UNVERIFIED.append("privileged /proc descriptor and foreign-UID inspection")
+        print("UNVERIFIED: " + UNVERIFIED[-1] + " (run as root or set PRIVATALE_TEST_MCP_PROC=1)")
     reason = {"reason": "synthetic check"}
     found = json.loads(call("find", {**reason, "query": '"Blue kite" tag:synthetic'}))
     require(len(found) == 1 and found[0]["date"] == "2026-01-03"
@@ -399,12 +613,13 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     link_modules = legacy == "--link-modules"
     link = legacy == "--link" or link_modules or tree_link
     replay = legacy == "--confirm-retry"
-    if mcp or sensitive or self_revoke or journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
+    outputs = legacy == "--outputs"
+    if outputs or mcp or sensitive or self_revoke or journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
     tokens = {p: secrets.token_hex(24) for p in ("a", "b")}
-    if format_gate:
+    if format_gate or outputs:
         tokens["c"] = secrets.token_hex(24)
     if integration or backup or tags:
         tokens["work"] = secrets.token_hex(24)
@@ -416,7 +631,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         quota_file.write_text(str(64 * 1024 * 1024))
         bridge_env["B32_TEST_QUOTA_FILE"] = str(quota_file)
     bridge = subprocess.Popen([bridge_path, root / "a.token", root / "b.token",
-                               *([root / "c.token"] if format_gate else []),
+                               *([root / "c.token"] if format_gate or outputs else []),
                                *(["--other-owner",root/"work.token"] if integration or backup or tags else [])],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
@@ -534,6 +749,12 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             return os.read(rd,256)
         finally:
             os.close(rd); os.close(wr)
+    if outputs:
+        stage("account and sync command output")
+        output_scenario(root, commands, env, run, account, password,
+                        f"https://127.0.0.1:{host.server_port}", offline)
+        require(not host.failed)
+        return
     if mcp:
         recovery = offline("a")
         pv("a", "unlock", "--password-stdin", stdin=password)
@@ -2671,7 +2892,16 @@ def main():
         print(f"FAIL: {current} (line {line})", file=sys.stderr)
         return 1
     if sys.argv[3:] in (["--mcp"], ["--self-revoke"], ["--sensitive-fields"], ["--legacy-recovery"], ["--journal-export"], ["--tree"], ["--tree-link"], ["--markdown-links"]):
-        print("PASS: " + sys.argv[3])
+        if UNVERIFIED:
+            print("PASS except UNVERIFIED: " + sys.argv[3] + " (" + "; ".join(UNVERIFIED) + ")")
+        else:
+            print("PASS: " + sys.argv[3])
+        return 0
+    if sys.argv[3:] == ["--outputs"]:
+        if os.environ.get("PRIVATALE_WRITE_OUTPUT"):
+            print("RECORDED: account and sync command output (review before replacing the file)")
+        else:
+            print("PASS: account and sync command output matches the recorded transcript")
         return 0
     if sys.argv[3:] == ["--tags"]:
         print("PASS: offline tags, aliases, parent cycles, checkpoint recovery, dependent selection and owner isolation")

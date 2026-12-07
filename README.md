@@ -13,7 +13,9 @@ server are tested together. The shared core also has native/WASM parity tests.
 Use a logical backup to restore a profile and JSON export for readable
 interchange. The [Linux CLI guide](docs/architecture/p3-linux-cli.md#commands)
 walks through both on a disposable profile. See the [sync and JSON output
-contract](docs/architecture/p4-sync-cli.md) for account operations.
+contract](docs/architecture/p4-sync-cli.md) for account operations and
+[core operations v1](docs/architecture/core-operations-v1.md) for the
+operations, results and error codes that the agent serves.
 
 ## Build and verify
 
@@ -30,7 +32,14 @@ cargo fetch --locked
 bash scripts/check-p1.sh
 bash scripts/check-p2.sh
 node scripts/check-browser.mjs
+node scripts/check-browser.mjs --storage
 ```
+
+The last command is the browser storage probe: sealed records kept through
+SQLite in the origin private file system, a second tab, writes stopped half
+way and a search of the copied browser files for anything readable. It needs
+the pinned `wasm-bindgen` (`bash scripts/install-wasm-bindgen-cli.sh`); see the
+[browser storage draft](docs/protocol/storage-web-v1.md).
 
 The first command restores the locked dependency cache. The checks then run
 without Cargo network access. The browser runner uses an installed `google-chrome`

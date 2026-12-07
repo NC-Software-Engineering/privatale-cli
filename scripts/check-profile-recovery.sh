@@ -103,3 +103,4 @@ with tempfile.TemporaryDirectory(dir='/dev/shm') as temp:
         for name in ('synthetic-json','synthetic-plain','synthetic-tty'):
             subprocess.run(cmd+['--profile',name,'agent','stop'],capture_output=True,timeout=10)
 PY
+echo 'PASS: local profile recovery code by descriptor and terminal, confirmation gate and process isolation'

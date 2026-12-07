@@ -848,6 +848,64 @@ fn attachment_names_are_safe_basenames_and_legacy_names_are_absent() {
     );
 }
 
+/// A typed `meta/` value that arrives from another replica is checked like a
+/// local one: an invalid value refuses the whole packet and changes nothing.
+#[test]
+fn received_invalid_typed_metadata_is_refused_without_changing_the_entry() {
+    use privatale_core::documents::front_matter::Value;
+    let mut local = seed("");
+    local
+        .set_metadata("x", &Value::new("number", "1").unwrap())
+        .unwrap();
+    let key = "meta/x/0000000000000009/01010101010101010101010101010101";
+    let received = |text: &str| {
+        let fixture = raw(&local.snapshot().unwrap(), 40);
+        fixture
+            .get_map("typedMetadataV1")
+            .insert(key, true)
+            .unwrap();
+        fixture.get_map("registers").insert(key, text).unwrap();
+        packet(&fixture)
+    };
+    let before = (local.version(), local.metadata_fields().unwrap());
+    for text in [
+        "number:1e3",
+        "bool:yes",
+        "date:",
+        "ref:journal/abc",
+        "yaml:{bad}",
+        "number",
+    ] {
+        let incoming = received(text);
+        assert!(
+            Entry::from_snapshot(&incoming, actor(2, 2), budget()).is_err(),
+            "{text}"
+        );
+        let mut replica = fork(&local, 3, 3);
+        assert!(replica.apply(&incoming).is_err(), "{text}");
+        assert_eq!(
+            (replica.version(), replica.metadata_fields().unwrap()),
+            before,
+            "{text}"
+        );
+    }
+    // The same path accepts a valid typed value.
+    let incoming = received("bool:true");
+    let mut replica = fork(&local, 3, 3);
+    replica.apply(&incoming).unwrap();
+    assert_eq!(
+        replica.metadata_fields().unwrap()["x"],
+        Value::new("bool", "true").unwrap()
+    );
+    assert_eq!(
+        Entry::from_snapshot(&incoming, actor(2, 2), budget())
+            .unwrap()
+            .metadata_fields()
+            .unwrap()["x"],
+        Value::new("bool", "true").unwrap()
+    );
+}
+
 #[test]
 fn legacy_meta_text_is_never_reinterpreted_as_typed_data() {
     use privatale_core::documents::front_matter::Value;

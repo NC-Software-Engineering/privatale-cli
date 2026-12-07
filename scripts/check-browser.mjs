@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 // Runs the existing synthetic page in a disposable real Chrome profile.
+// With --storage it runs the browser storage probe instead (add --measure to time it).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -24,6 +25,10 @@ import { fileURLToPath } from 'node:url';
 import { EventEmitter, once } from 'node:events';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+if (process.argv.includes('--storage')) {
+  const { runStorageCheck } = await import('../tests/web/storage-check.mjs');
+  process.exit(await runStorageCheck(process.argv.slice(2)));
+}
 const profile = await mkdtemp(join(tmpdir(), 'privatale-browser-'));
 let browser;
 const server = spawn(process.execPath, ['tests/web/browser-server.mjs'], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
