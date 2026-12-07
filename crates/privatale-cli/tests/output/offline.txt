@@ -1,0 +1,1415 @@
+## Profile and agent
+
+$ privatale status
+stderr:
+| E_AGENT_UNAVAILABLE
+exit 1
+
+$ privatale --json status
+stderr:
+| E_AGENT_UNAVAILABLE
+exit 1
+
+$ privatale profile init --headless --password-stdin --recovery-code-fd {fd}  ({fd} is a pipe)
+stdin:
+| <password>
+stdout:
+| created
+stderr:
+| Save the recovery code now. Losing the code and access to all devices means losing your data. Unlock and run `privatale profile confirm`.
+fd:
+| <code 1>
+exit 0
+
+$ privatale status
+stdout:
+| locked
+exit 0
+
+$ privatale --json status
+stdout:
+| {"migrationBackup":{"present":false,"versions":[]},"status":"locked"}
+exit 0
+
+$ privatale unlock --password-stdin
+stdin:
+| Wrong-password-2026!
+stderr:
+| E_UNLOCK
+exit 1
+
+$ privatale unlock --password-stdin
+stdin:
+| <password>
+stdout:
+| unlocked
+exit 0
+
+$ privatale unlock --password-stdin
+stdin:
+| <password>
+stderr:
+| E_ALREADY_UNLOCKED
+exit 1
+
+$ privatale --json unlock --password-stdin
+stdin:
+| <password>
+stderr:
+| E_ALREADY_UNLOCKED
+exit 1
+
+$ privatale status
+stdout:
+| unlocked
+exit 0
+
+$ privatale --json status
+stdout:
+| {"lastBackupAt":null,"lastBackupId":null,"migrationBackup":{"present":false,"versions":[]},"recoveryMissing":false,"status":"unlocked"}
+exit 0
+
+$ privatale --json lock
+stdout:
+| {"result":"locked"}
+exit 0
+
+$ privatale --json unlock --password-stdin
+stdin:
+| <password>
+stdout:
+| {"result":"unlocked"}
+exit 0
+
+$ privatale add --date 2026-01-01
+stdin:
+| Too early
+stderr:
+| Unlock and run `privatale profile confirm` before writing.
+| E_PROFILE_CONFIRM_REQUIRED
+exit 1
+
+$ privatale profile confirm --code-stdin
+stdin:
+| 0000
+stderr:
+| E_RECOVERY_CODE
+exit 1
+
+$ privatale profile confirm --code-stdin
+stdin:
+| <code 1>
+stdout:
+| confirmed
+exit 0
+
+$ privatale profile verify-recovery --code-stdin
+stdin:
+| <code 1>
+stdout:
+| verified
+exit 0
+
+$ privatale --json profile verify-recovery --code-stdin
+stdin:
+| <code 1>
+stdout:
+| {"result":"verified"}
+exit 0
+
+$ privatale agent start
+stdout:
+| running
+exit 0
+
+$ privatale --json agent start
+stdout:
+| {"result":"running"}
+exit 0
+
+## Second profile with --json
+
+$ privatale --profile second --json profile init --headless --password-stdin --recovery-code-fd {fd}  ({fd} is a pipe)
+stdin:
+| <password>
+stdout:
+| {"result":"created"}
+stderr:
+| Save the recovery code now. Losing the code and access to all devices means losing your data. Unlock and run `privatale profile confirm`.
+fd:
+| <code 2>
+exit 0
+
+$ privatale --profile second --json unlock --password-stdin
+stdin:
+| <password>
+stdout:
+| {"result":"unlocked"}
+exit 0
+
+$ privatale --profile second --json profile confirm --code-stdin
+stdin:
+| <code 2>
+stdout:
+| {"result":"confirmed"}
+exit 0
+
+$ privatale --profile second --json profile add-recovery --recovery-code-fd {fd}  ({fd} is a pipe)
+stdout:
+| {"result":"recovery added"}
+stderr:
+| Save the new recovery code now. It takes effect after the command succeeds. Old backups still require their original code.
+fd:
+| <code 3>
+exit 0
+
+$ privatale --profile second --json profile restore --password-stdin --code-stdin
+stdin:
+| <password>
+| <code 3>
+stderr:
+| E_BUSY
+exit 1
+
+$ privatale --profile second --json lock
+stdout:
+| {"result":"locked"}
+exit 0
+
+$ privatale --profile second --json profile restore --password-stdin --code-stdin
+stdin:
+| <password>
+| <code 3>
+stdout:
+| {"result":"restored: fresh device/peer; remote enrollment is not configured"}
+exit 0
+
+$ privatale --profile second profile restore --password-stdin
+stdin:
+| <password>
+stdout:
+| restored: fresh device/peer; remote enrollment is not configured
+exit 0
+
+$ privatale --profile second --json agent stop
+stdout:
+| {"result":"stopped"}
+exit 0
+
+## Journal entries
+
+$ privatale add --date 2026-01-05
+stdin:
+| Blue paper kite
+stdout:
+| <id 1>
+exit 0
+
+$ privatale --json add --date 2026-01-06 --tag Trips
+stdin:
+| Second entry
+stdout:
+| {"id":"<id 2>","saved":"local"}
+exit 0
+
+$ privatale add --date 2026-01-11 --parent <id 1>  (standard output is a terminal)
+stdin:
+| Child entry
+stdout:
+| Saved on this device. <id 3>
+exit 0
+
+$ privatale add --undated
+stdin:
+| Undated note
+stdout:
+| <id 4>
+exit 0
+
+$ privatale add --date 2026-13-01
+stdin:
+| Bad date
+stderr:
+| E_DATE
+exit 1
+
+$ privatale add --date 2026-01-08 --parent 0000000000000000000000000000000
+stdin:
+| x
+stderr:
+| E_ID
+exit 1
+
+$ privatale new --date 2026-01-08
+stdout:
+| <id 5>
+exit 0
+
+$ privatale --json new --date 2026-01-09
+stdout:
+| {"id":"<id 6>","saved":"local"}
+exit 0
+
+$ privatale show <id 1>
+stdout:
+| Blue paper kite
+exit 0
+
+$ privatale show journal/<id 1>
+stdout:
+| Blue paper kite
+exit 0
+
+$ privatale show <id 3>  (standard output is a terminal)
+stdout:
+| Child entry
+exit 0
+
+$ privatale --json show <id 1>
+stdout:
+| {"date":"2026-01-05","deleted":false,"id":"<id 1>","needsReview":false,"revision":1}
+exit 0
+
+$ privatale --json --fields id,text,backlinks show <id 1>
+stdout:
+| {"backlinks":[],"id":"<id 1>","text":"Blue paper kite\n"}
+exit 0
+
+$ privatale show contacts/<id 1>
+stderr:
+| Use the contacts module command for this reference.
+| E_MODULE_COMMAND
+exit 1
+
+$ privatale show <id 7>
+stderr:
+| E_NOT_FOUND
+exit 1
+
+$ privatale edit <id 1>
+stdout:
+| saved
+exit 0
+
+$ privatale --json edit <id 1>
+stdout:
+| {"result":"unchanged"}
+exit 0
+
+$ privatale edit <id 1> --date 2026-01-10
+stdout:
+| saved
+exit 0
+
+$ privatale --json edit <id 1> --date 2026-01-10
+stdout:
+| {"result":"unchanged"}
+exit 0
+
+$ privatale edit <id 4> --undated
+stdout:
+| unchanged
+exit 0
+
+$ privatale --json show <id 1>
+stdout:
+| {"date":"2026-01-10","deleted":false,"id":"<id 1>","needsReview":false,"revision":3}
+exit 0
+
+$ privatale edit <id 1> --find --replace --if-revision 1
+stdin:
+| {"find":"edited","replace":"changed"}
+(no newline at end)
+stderr:
+| Read the current state before retrying.
+| E_STALE_REVISION
+exit 5
+
+$ privatale edit <id 1> --find --replace --if-revision 3
+stdin:
+| {"find":"absent","replace":"changed"}
+(no newline at end)
+stderr:
+| E_FIND_MATCH
+exit 1
+
+$ privatale --json edit <id 1> --find --replace --if-revision 3
+stdin:
+| {"find":"edited","replace":"changed"}
+(no newline at end)
+stdout:
+| {"result":"saved"}
+exit 0
+
+$ privatale move <id 3> --root
+stdout:
+| saved
+exit 0
+
+$ privatale --json move <id 3> --parent <id 1>
+stdout:
+| {"result":"saved"}
+exit 0
+
+$ privatale move <id 1> --parent <id 3>
+stderr:
+| E_PARENT_CYCLE
+exit 1
+
+## Lists and search
+
+$ privatale list
+stdout:
+| [{"date":"2026-01-06","deleted":false,"id":"<id 2>","needsReview":false,"revision":1},{"date":"2026-01-08","deleted":false,"id":"<id 5>","needsReview":false,"revision":1},{"date":"2026-01-09","deleted":false,"id":"<id 6>","needsReview":false,"revision":1},{"date":"2026-01-10","deleted":false,"id":"<id 1>","needsReview":false,"revision":4},{"date":"2026-01-11","deleted":false,"id":"<id 3>","needsReview":false,"revision":3}]
+exit 0
+
+$ privatale list --since 2026-01-01 --until 2026-01-31
+stdout:
+| {"items":[{"date":"2026-01-06","deleted":false,"id":"<id 2>","needsReview":false,"revision":1},{"date":"2026-01-08","deleted":false,"id":"<id 5>","needsReview":false,"revision":1},{"date":"2026-01-09","deleted":false,"id":"<id 6>","needsReview":false,"revision":1},{"date":"2026-01-10","deleted":false,"id":"<id 1>","needsReview":false,"revision":4},{"date":"2026-01-11","deleted":false,"id":"<id 3>","needsReview":false,"revision":3}],"nextCursor":null}
+exit 0
+
+$ privatale --json list --since 2026-01-01 --until 2026-01-31
+stdout:
+| {"items":[{"date":"2026-01-06","deleted":false,"id":"<id 2>","needsReview":false,"revision":1},{"date":"2026-01-08","deleted":false,"id":"<id 5>","needsReview":false,"revision":1},{"date":"2026-01-09","deleted":false,"id":"<id 6>","needsReview":false,"revision":1},{"date":"2026-01-10","deleted":false,"id":"<id 1>","needsReview":false,"revision":4},{"date":"2026-01-11","deleted":false,"id":"<id 3>","needsReview":false,"revision":3}],"nextCursor":null}
+exit 0
+
+$ privatale list --since 2026-01-01  (standard output is a terminal)
+stdout:
+| 2026-01-06  <id 2>
+| 2026-01-08  <id 5>
+| 2026-01-09  <id 6>
+| 2026-01-10  <id 1>
+| 2026-01-11  <id 3>
+exit 0
+
+$ privatale --json list --tree --since 2026-01-10 --until 2026-01-11
+stdout:
+| {"items":[{"date":"2026-01-10","deleted":false,"depth":0,"id":"<id 1>","needsReview":false,"parent":null,"parentState":null,"revision":4,"storedParent":null},{"date":"2026-01-11","deleted":false,"depth":1,"id":"<id 3>","needsReview":false,"parent":"<id 1>","parentState":"active","revision":3,"storedParent":"<id 1>"}],"nextCursor":null}
+exit 0
+
+$ privatale list --tree --since 2026-01-10 --until 2026-01-11  (standard output is a terminal)
+stdout:
+| 2026-01-10  <id 1>
+|   2026-01-11  <id 3>
+exit 0
+
+$ privatale --json list --parent <id 1>
+stdout:
+| {"items":[{"date":"2026-01-11","deleted":false,"id":"<id 3>","needsReview":false,"revision":3}],"nextCursor":null}
+exit 0
+
+$ privatale --json list --undated
+stdout:
+| {"items":[{"date":"","deleted":false,"id":"<id 4>","needsReview":false,"revision":1}],"nextCursor":null}
+exit 0
+
+$ privatale --json --fields date,id list --tag Trips
+stdout:
+| {"items":[{"date":"2026-01-06","id":"<id 2>"}],"nextCursor":null}
+exit 0
+
+$ privatale --json list --limit 2
+stdout:
+| {"items":[{"date":"2026-01-06","deleted":false,"id":"<id 2>","needsReview":false,"revision":1},{"date":"2026-01-08","deleted":false,"id":"<id 5>","needsReview":false,"revision":1}],"nextCursor":"<cursor 1>"}
+exit 0
+
+$ privatale --json list --limit 2 --cursor <cursor 1>
+stdout:
+| {"items":[{"date":"2026-01-09","deleted":false,"id":"<id 6>","needsReview":false,"revision":1},{"date":"2026-01-10","deleted":false,"id":"<id 1>","needsReview":false,"revision":4}],"nextCursor":"<cursor 2>"}
+exit 0
+
+$ privatale list --limit 2  (standard output is a terminal)
+stdout:
+| 2026-01-06  <id 2>
+| 2026-01-08  <id 5>
+| Next page with --cursor <cursor 1>
+exit 0
+
+$ privatale list --limit 0
+stderr:
+| privatale --help
+| E_USAGE
+exit 2
+
+$ privatale --fields text --json list
+stderr:
+| privatale --help
+| E_USAGE
+exit 2
+
+$ privatale search
+stdin:
+| paper kite
+stdout:
+| {"ids":["<id 1>"]}
+exit 0
+
+$ privatale --json search
+stdin:
+| paper kite
+stdout:
+| {"ids":["<id 1>"]}
+exit 0
+
+$ privatale search --query
+stdin:
+| date:2026-01 kite*
+stdout:
+| {"ids":["<id 1>"]}
+exit 0
+
+$ privatale --json search --query
+stdin:
+| date:2026-01 kite*
+stdout:
+| {"ids":["<id 1>"]}
+exit 0
+
+$ privatale search --query
+stdin:
+| tag:Trips
+stdout:
+| {"ids":["<id 2>"]}
+exit 0
+
+$ privatale --json search --query
+stdin:
+| tag:Trips
+stdout:
+| {"ids":["<id 2>"]}
+exit 0
+
+$ privatale search --query
+stdin:
+| date:
+stderr:
+| E_QUERY MissingValue at byte 5
+| E_QUERY
+exit 2
+
+## Trash
+
+$ privatale rm <id 4>
+stdout:
+| saved
+exit 0
+
+$ privatale --json rm <id 5>
+stdout:
+| {"result":"saved"}
+exit 0
+
+$ privatale trash list
+stdout:
+| {"items":[{"date":"2026-01-08","deleted":true,"id":"<id 5>","needsReview":false,"revision":2},{"date":"","deleted":true,"id":"<id 4>","needsReview":false,"revision":2}],"nextCursor":null}
+exit 0
+
+$ privatale --json trash list
+stdout:
+| {"items":[{"date":"2026-01-08","deleted":true,"id":"<id 5>","needsReview":false,"revision":2},{"date":"","deleted":true,"id":"<id 4>","needsReview":false,"revision":2}],"nextCursor":null}
+exit 0
+
+$ privatale trash list  (standard output is a terminal)
+stdout:
+| 2026-01-08  <id 5>
+|   <id 4>
+exit 0
+
+$ privatale trash restore <id 4>
+stdout:
+| restored
+exit 0
+
+$ privatale --json trash restore <id 4>
+stdout:
+| {"result":"restored"}
+exit 0
+
+$ privatale purge <id 5>
+stderr:
+| E_CONFIRM_REQUIRED
+exit 1
+
+$ privatale purge <id 1> --yes
+stderr:
+| E_NOT_DELETED
+exit 1
+
+$ privatale purge <id 5> --yes
+stdout:
+| purged
+exit 0
+
+$ privatale trash restore <id 5>
+stderr:
+| E_PURGED
+exit 1
+
+$ privatale --json forget <id 4>
+stdout:
+| {"result":"forgotten"}
+exit 0
+
+## Sync state without an account
+
+$ privatale notices
+stdout:
+| []
+exit 0
+
+$ privatale --json notices
+stdout:
+| {"result":[]}
+exit 0
+
+$ privatale sync-waiting
+stdout:
+| {"byReason":{},"records":0}
+exit 0
+
+$ privatale --json sync-waiting
+stdout:
+| {"result":{"byReason":{},"records":0}}
+exit 0
+
+$ privatale sync-reviews
+stdout:
+| []
+exit 0
+
+$ privatale --json sync-reviews
+stdout:
+| {"result":[]}
+exit 0
+
+$ privatale abandon-waiting <id 1> --yes
+stdout:
+|
+exit 0
+
+$ privatale --json abandon-waiting <id 1> --yes
+stdout:
+| {"result":""}
+exit 0
+
+$ privatale abandon-waiting <id 1>
+stderr:
+| E_CONFIRM_REQUIRED
+exit 1
+
+$ privatale resolve-sync-review <id 1> --sequence 1 --revision 1 --choice keep-copy --yes
+stderr:
+| Read the current state before retrying.
+| E_STALE_REVISION
+exit 5
+
+$ privatale sync
+stderr:
+| Before writing or syncing, update all devices that use tags. After the first typed write, older clients may stop applying changes to this stream.
+| E_NO_ACCOUNT
+exit 1
+
+$ privatale --json sync
+stderr:
+| Before writing or syncing, update all devices that use tags. After the first typed write, older clients may stop applying changes to this stream.
+| E_NO_ACCOUNT
+exit 1
+
+$ privatale journal-enable
+stderr:
+| E_NO_ACCOUNT
+exit 1
+
+$ privatale --json journal-enable
+stderr:
+| E_NO_ACCOUNT
+exit 1
+
+$ privatale devices
+stderr:
+| E_NO_ACCOUNT
+exit 1
+
+$ privatale --json devices
+stderr:
+| E_NO_ACCOUNT
+exit 1
+
+$ privatale revoke <device 1> --yes
+stderr:
+| E_NO_ACCOUNT
+exit 1
+
+$ privatale rotate-key
+stderr:
+| E_NO_ACCOUNT
+exit 1
+
+$ privatale --json rotate-key
+stderr:
+| E_NO_ACCOUNT
+exit 1
+
+## Attachments
+
+$ privatale attachment add <id 1> <root>/note.txt --mime text/plain
+stdout:
+| <id 8>
+exit 0
+
+$ privatale --json attachment add <id 2> <root>/note.txt
+stdout:
+| {"result":"<id 9>"}
+exit 0
+
+$ privatale attachment list <id 1>
+stdout:
+| [{"caption":"","createdAt":<time>,"deleted":false,"fileName":"note.txt","id":"<id 8>","local":true,"mime":"text/plain","review":false,"size":21}]
+exit 0
+
+$ privatale --json attachment list <id 1>
+stdout:
+| {"result":[{"caption":"","createdAt":<time>,"deleted":false,"fileName":"note.txt","id":"<id 8>","local":true,"mime":"text/plain","review":false,"size":21}]}
+exit 0
+
+$ privatale attachment caption <id 1> <id 8>
+stdin:
+| A caption
+stdout:
+| saved
+exit 0
+
+$ privatale attachment remove <id 1> <id 8>
+stdout:
+| saved
+exit 0
+
+$ privatale --json attachment restore <id 1> <id 8>
+stdout:
+| {"result":"saved"}
+exit 0
+
+$ privatale attachment review <id 1> <id 8> --restore
+stderr:
+| E_REVIEW
+exit 1
+
+$ privatale attachment get <id 1> <id 8> --out <root>/attachment-out.txt
+stdout:
+| saved
+exit 0
+
+$ privatale attachment get <id 1> <id 8> --out <root>/attachment-out.txt
+stderr:
+| E_EXISTS
+exit 1
+
+## Tags
+
+$ privatale tags list
+stdout:
+| {"items":[{"aliasOf":null,"id":"<id 10>","name":"Trips","parent":null,"status":"available"}],"nextCursor":null}
+exit 0
+
+$ privatale --json tags list
+stdout:
+| {"items":[{"aliasOf":null,"id":"<id 10>","name":"Trips","parent":null,"status":"available"}],"nextCursor":null}
+exit 0
+
+$ privatale tags list  (standard output is a terminal)
+stdout:
+| {"items":[{"aliasOf":null,"id":"<id 10>","name":"Trips","parent":null,"status":"available"}],"nextCursor":null}
+exit 0
+
+$ privatale tags show <id 10>
+stdout:
+| {"aliasOf":null,"id":"<id 10>","name":"Trips","parent":null,"status":"available"}
+exit 0
+
+$ privatale --json tags show <id 10>
+stdout:
+| {"aliasOf":null,"id":"<id 10>","name":"Trips","parent":null,"status":"available"}
+exit 0
+
+$ privatale tags create --parent <id 10>
+stdin:
+| Sea
+stdout:
+| {"aliasOf":null,"id":"<id 11>","name":"Sea","parent":"<id 10>","status":"available"}
+exit 0
+
+$ privatale --json tags create
+stdin:
+| Sea
+stdout:
+| {"aliasOf":null,"id":"<id 11>","name":"Sea","parent":"<id 10>","status":"available"}
+exit 0
+
+$ privatale tags rename <id 11>
+stdin:
+| Seaside
+stdout:
+| {"aliasOf":null,"id":"<id 11>","name":"Seaside","parent":"<id 10>","status":"available"}
+exit 0
+
+$ privatale tags rename <id 11>
+stdin:
+| Trips
+stderr:
+| E_TAG_NAME_TAKEN
+exit 1
+
+$ privatale tags move <id 10> --parent <id 11>
+stderr:
+| E_TAG_CYCLE
+exit 1
+
+$ privatale --json tags move <id 11>
+stdout:
+| {"aliasOf":null,"id":"<id 11>","name":"Seaside","parent":null,"status":"available"}
+exit 0
+
+$ privatale tags delete <id 11>
+stdout:
+| {"id":"<id 11>","name":null,"status":"unknown"}
+exit 0
+
+$ privatale tags show <id 11>
+stdout:
+| Unknown tag
+exit 0
+
+$ privatale --json tags show <id 11>
+stdout:
+| {"id":"<id 11>","name":null,"status":"unknown"}
+exit 0
+
+$ privatale tags purge <id 11> --yes
+stdout:
+| {"id":"<id 11>","purged":true}
+exit 0
+
+$ privatale tags disable
+stderr:
+| E_MODULE_REQUIRED
+exit 1
+
+$ privatale --json tags disable
+stderr:
+| E_MODULE_REQUIRED
+exit 1
+
+## Contacts
+
+$ privatale contacts show <id 1>
+stderr:
+| E_NOT_FOUND
+exit 1
+
+$ privatale contacts enable
+stdout:
+| {"enabled":true}
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale --json contacts enable
+stdout:
+| {"enabled":true}
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale contacts create
+stdin:
+| Casey Example
+stdout:
+| {"deleted":false,"fields":{"name":{"<id 12>":"Casey Example"}},"id":"<id 13>","links":{},"needsReview":false}
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale contacts show <id 13>
+stdout:
+| {"deleted":false,"fields":{"name":{"<id 12>":"Casey Example"}},"id":"<id 13>","links":{},"needsReview":false}
+exit 0
+
+$ privatale --json contacts show <id 13>
+stdout:
+| {"deleted":false,"fields":{"name":{"<id 12>":"Casey Example"}},"id":"<id 13>","links":{},"needsReview":false}
+exit 0
+
+$ privatale contacts list
+stdout:
+| {"items":[{"date":"<today>","deleted":false,"id":"<id 13>","needsReview":false,"revision":1}],"nextCursor":null}
+exit 0
+
+$ privatale --json contacts list
+stdout:
+| {"items":[{"date":"<today>","deleted":false,"id":"<id 13>","needsReview":false,"revision":1}],"nextCursor":null}
+exit 0
+
+$ privatale contacts list  (standard output is a terminal)
+stdout:
+| <today>  <id 13>
+exit 0
+
+$ privatale contacts set <id 13> email
+stdin:
+| casey@example.invalid
+stdout:
+| {"deleted":false,"fields":{"email":{"<id 14>":"casey@example.invalid"},"name":{"<id 12>":"Casey Example"}},"id":"<id 13>","links":{},"needsReview":false}
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale --json contacts create
+stdin:
+| Robin Example
+stdout:
+| {"deleted":false,"fields":{"name":{"<id 15>":"Robin Example"}},"id":"<id 16>","links":{},"needsReview":false}
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale contacts link <id 13> <id 16>
+stdout:
+| {"deleted":false,"fields":{"email":{"<id 14>":"casey@example.invalid"},"name":{"<id 12>":"Casey Example"}},"id":"<id 13>","links":{"<id 16>":"available"},"needsReview":false}
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale contacts link <id 13> <id 13>
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+| privatale --help
+| E_USAGE
+exit 2
+
+$ privatale --json contacts unlink <id 13> <id 16>
+stdout:
+| {"deleted":false,"fields":{"email":{"<id 14>":"casey@example.invalid"},"name":{"<id 12>":"Casey Example"}},"id":"<id 13>","links":{},"needsReview":false}
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale contacts delete <id 16>
+stdout:
+| {"deleted":true,"id":"<id 16>","needsReview":false}
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale contacts restore <id 16>
+stdout:
+| {"deleted":false,"id":"<id 16>"}
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale contacts resolve <id 13> name --heads <id 1> --choose <id 1>
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+| Read the current state before retrying.
+| E_CONFLICT
+exit 5
+
+$ privatale contacts --show-sensitive delete <id 13>
+stderr:
+| privatale --help
+| E_USAGE
+exit 2
+
+$ privatale contacts disable
+stdout:
+| {"enabled":false}
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale --json contacts disable
+stdout:
+| {"enabled":false}
+stderr:
+| Before writing or syncing, update all devices that use contacts. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+## Finance
+
+$ privatale finance enable
+stdout:
+| {"enabled":true}
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale --json finance enable
+stdout:
+| {"enabled":true}
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale finance --date 2026-01-02 account Cash --currency EUR --scale 2
+stdout:
+| {"agreedVersion":"<id 17>","date":"2026-01-02","header":{"kind":"account","unit":{"currency":"EUR","scale":2}},"heads":[{"id":"<id 17>","value":"Cash"}],"id":"<id 17>","needsReview":false,"revision":1,"value":"Cash"}
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale --json finance --date 2026-01-03 account Bank --currency EUR --scale 2
+stdout:
+| {"agreedVersion":"<id 18>","date":"2026-01-03","header":{"kind":"account","unit":{"currency":"EUR","scale":2}},"heads":[{"id":"<id 18>","value":"Bank"}],"id":"<id 18>","needsReview":false,"revision":1,"value":"Bank"}
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale finance --date 2026-01-04 income <id 17> 10.00
+stdout:
+| {"agreedVersion":"<id 19>","date":"2026-01-04","header":{"credit":"<id 17>","debit":null,"kind":"posting","unit":{"currency":"EUR","scale":2}},"heads":[{"id":"<id 19>","value":"10.00"}],"id":"<id 19>","needsReview":false,"revision":1,"value":"10.00"}
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale finance --date 2026-01-05 expense <id 17> 2.50
+stdout:
+| {"agreedVersion":"<id 20>","date":"2026-01-05","header":{"credit":null,"debit":"<id 17>","kind":"posting","unit":{"currency":"EUR","scale":2}},"heads":[{"id":"<id 20>","value":"2.50"}],"id":"<id 20>","needsReview":false,"revision":1,"value":"2.50"}
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale finance --date 2026-01-06 transfer <id 17> <id 18> 1.00
+stdout:
+| {"agreedVersion":"<id 21>","date":"2026-01-06","header":{"credit":"<id 18>","debit":"<id 17>","kind":"posting","unit":{"currency":"EUR","scale":2}},"heads":[{"id":"<id 21>","value":"1.00"}],"id":"<id 21>","needsReview":false,"revision":1,"value":"1.00"}
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale finance --date 2026-01-07 expense <id 17> 1.234
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+| E_MONEY
+exit 1
+
+$ privatale finance balance <id 17>
+stdout:
+| {"account":"<id 17>","balance":"6.50","currency":"EUR","scale":2}
+exit 0
+
+$ privatale --json finance balance <id 17>
+stdout:
+| {"account":"<id 17>","balance":"6.50","currency":"EUR","scale":2}
+exit 0
+
+$ privatale finance show <id 20>
+stdout:
+| {"agreedVersion":"<id 20>","date":"2026-01-05","header":{"credit":null,"debit":"<id 17>","kind":"posting","unit":{"currency":"EUR","scale":2}},"heads":[{"id":"<id 20>","value":"2.50"}],"id":"<id 20>","needsReview":false,"revision":1,"value":"2.50"}
+exit 0
+
+$ privatale --json finance show <id 20>
+stdout:
+| {"agreedVersion":"<id 20>","date":"2026-01-05","header":{"credit":null,"debit":"<id 17>","kind":"posting","unit":{"currency":"EUR","scale":2}},"heads":[{"id":"<id 20>","value":"2.50"}],"id":"<id 20>","needsReview":false,"revision":1,"value":"2.50"}
+exit 0
+
+$ privatale finance list
+stdout:
+| {"items":[{"date":"2026-01-02","deleted":false,"id":"<id 17>","needsReview":false,"revision":1},{"date":"2026-01-03","deleted":false,"id":"<id 18>","needsReview":false,"revision":1},{"date":"2026-01-04","deleted":false,"id":"<id 19>","needsReview":false,"revision":1},{"date":"2026-01-05","deleted":false,"id":"<id 20>","needsReview":false,"revision":1},{"date":"2026-01-06","deleted":false,"id":"<id 21>","needsReview":false,"revision":1}],"nextCursor":null}
+exit 0
+
+$ privatale --json finance list
+stdout:
+| {"items":[{"date":"2026-01-02","deleted":false,"id":"<id 17>","needsReview":false,"revision":1},{"date":"2026-01-03","deleted":false,"id":"<id 18>","needsReview":false,"revision":1},{"date":"2026-01-04","deleted":false,"id":"<id 19>","needsReview":false,"revision":1},{"date":"2026-01-05","deleted":false,"id":"<id 20>","needsReview":false,"revision":1},{"date":"2026-01-06","deleted":false,"id":"<id 21>","needsReview":false,"revision":1}],"nextCursor":null}
+exit 0
+
+$ privatale finance list  (standard output is a terminal)
+stdout:
+| 2026-01-02  <id 17>
+| 2026-01-03  <id 18>
+| 2026-01-04  <id 19>
+| 2026-01-05  <id 20>
+| 2026-01-06  <id 21>
+exit 0
+
+$ privatale finance correct <id 20> 3.00 --base <id 20>
+stdout:
+| {"agreedVersion":"<id 22>","date":"2026-01-05","header":{"credit":null,"debit":"<id 17>","kind":"posting","unit":{"currency":"EUR","scale":2}},"heads":[{"id":"<id 22>","value":"3.00"}],"id":"<id 20>","needsReview":false,"revision":2,"value":"3.00"}
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale finance correct <id 20> 4.00 --base <id 20>
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+| Read the current state before retrying.
+| E_CONFLICT
+exit 5
+
+$ privatale finance resolve <id 20> --choose <id 20> --heads <id 20>
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+| Read the current state before retrying.
+| E_CONFLICT
+exit 5
+
+$ privatale finance --date 2026-01-08 show <id 20>
+stderr:
+| privatale --help
+| E_USAGE
+exit 2
+
+$ privatale finance disable
+stdout:
+| {"enabled":false}
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale --json finance disable
+stdout:
+| {"enabled":false}
+stderr:
+| Before writing or syncing, update all devices that use finance. After the first typed write, older clients may stop applying changes to this stream.
+exit 0
+
+$ privatale modules-release
+stdout:
+| {"contacts":{"status":"ready"},"finance":{"status":"ready"}}
+exit 0
+
+$ privatale --json modules-release
+stdout:
+| {"result":{"contacts":{"status":"ready"},"finance":{"status":"ready"}}}
+exit 0
+
+$ privatale modules-release --sizes
+stdout:
+| {"contacts":{"localBytes":151552,"status":"ready"},"finance":{"localBytes":176128,"status":"ready"}}
+exit 0
+
+$ privatale --json modules-release --sizes
+stdout:
+| {"result":{"contacts":{"localBytes":151552,"status":"ready"},"finance":{"localBytes":176128,"status":"ready"}}}
+exit 0
+
+$ privatale modules-release finance
+stdout:
+| {"finance":{"reason":"E_NO_ACCOUNT","status":"skipped"}}
+exit 0
+
+$ privatale --json modules-release --all
+stdout:
+| {"result":{"contacts":{"reason":"E_NO_ACCOUNT","status":"skipped"},"finance":{"reason":"E_NO_ACCOUNT","status":"skipped"}}}
+exit 0
+
+## Scoped access
+
+$ privatale mcp grant --module journal --tools find,read,propose_entry --expires 1h --since 2026-01-10 --until 2026-01-10 --yes
+stdout:
+| <id 23>
+stderr:
+| Granting access lets the AI application and its model receive readable profile data outside Privatale.
+exit 0
+
+$ privatale mcp grants
+stdout:
+| [{"expires":<time>,"id":"<id 23>","module":"journal","revoked":false,"since":"2026-01-10","tag":null,"tools":7,"until":"2026-01-10"}]
+exit 0
+
+$ privatale --json mcp grants
+stdout:
+| [{"expires":<time>,"id":"<id 23>","module":"journal","revoked":false,"since":"2026-01-10","tag":null,"tools":7,"until":"2026-01-10"}]
+exit 0
+
+$ privatale list --grant <id 23>
+stdin:
+| Synthetic listing
+stdout:
+| [{"date":"2026-01-10","number":<number 1>,"tags":[]}]
+exit 0
+
+$ privatale show <id 1> --grant <id 23>
+stdin:
+| Synthetic reading
+stdout:
+| Blue paper kite, changed
+exit 0
+
+$ privatale --json show <id 1> --grant <id 23>
+stdin:
+| Synthetic reading
+stdout:
+| "Blue paper kite, changed\n"
+exit 0
+
+$ privatale mcp serve --grant <id 23>
+> initialize {"capabilities":{},"clientInfo":{"name":"synthetic","version":"1"},"protocolVersion":"2025-03-26"}
+< {"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{}},"protocolVersion":"2025-03-26","serverInfo":{"name":"privatale","version":"0.1.0"}}}
+> tools/list {}
+< {"id":2,"jsonrpc":"2.0","result":{"tools":[{"inputSchema":{"additionalProperties":false,"properties":{"query":{"type":"string"},"reason":{"maxLength":300,"minLength":1,"type":"string"}},"required":["reason","query"],"type":"object"},"name":"find"},{"inputSchema":{"additionalProperties":false,"properties":{"mode":{"enum":["full","outline"]},"reason":{"maxLength":300,"minLength":1,"type":"string"},"target":{"oneOf":[{"minimum":1,"type":"integer"},{"type":"string"}]}},"required":["reason","target"],"type":"object"},"name":"read"},{"inputSchema":{"additionalProperties":false,"properties":{"date":{"type":"string"},"markdown":{"type":"string"},"reason":{"maxLength":300,"minLength":1,"type":"string"}},"required":["reason","markdown"],"type":"object"},"name":"propose_entry"}]}}
+> tools/call {"arguments":{"query":"kite","reason":"Synthetic find"},"name":"find"}
+< {"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"[{\"date\":\"2026-01-10\",\"number\":<number 2>,\"tags\":[]}]","type":"text"}]}}
+> tools/call {"arguments":{"reason":"Synthetic read","reference":"journal/<id 1>"},"name":"read"}
+< {"error":{"code":-32602,"message":"E_USAGE"},"id":4,"jsonrpc":"2.0"}
+> tools/call {"arguments":{"mode":"outline","reason":"Synthetic read","target":"journal/<id 1>"},"name":"read"}
+< {"id":5,"jsonrpc":"2.0","result":{"content":[{"text":"Blue paper kite, changed","type":"text"}]}}
+> tools/call {"arguments":{"date":"2026-01-10","markdown":"Proposed entry\n","reason":"Synthetic proposal"},"name":"propose_entry"}
+< {"id":6,"jsonrpc":"2.0","result":{"content":[{"text":"{\"proposal\":1}","type":"text"}]}}
+> tools/call {"arguments":{"date":"2026-01-10","markdown":"Rejected entry\n","reason":"Second proposal"},"name":"propose_entry"}
+< {"id":7,"jsonrpc":"2.0","result":{"content":[{"text":"{\"proposal\":2}","type":"text"}]}}
+
+$ privatale mcp proposals
+stdout:
+| [{"doc":"<id 24>","grant":"<id 23>","n":1,"payload":"{\"reason\":\"Synthetic proposal\",\"query\":null,\"reference\":null,\"mode\":null,\"markdown\":\"Proposed entry\\n\",\"date\":\"2026-01-10\",\"find\":null,\"replace\":null}","revision":null,"status":"pending","tool":"propose_entry"},{"doc":"<id 25>","grant":"<id 23>","n":2,"payload":"{\"reason\":\"Second proposal\",\"query\":null,\"reference\":null,\"mode\":null,\"markdown\":\"Rejected entry\\n\",\"date\":\"2026-01-10\",\"find\":null,\"replace\":null}","revision":null,"status":"pending","tool":"propose_entry"}]
+exit 0
+
+$ privatale --json mcp proposals
+stdout:
+| [{"doc":"<id 24>","grant":"<id 23>","n":1,"payload":"{\"reason\":\"Synthetic proposal\",\"query\":null,\"reference\":null,\"mode\":null,\"markdown\":\"Proposed entry\\n\",\"date\":\"2026-01-10\",\"find\":null,\"replace\":null}","revision":null,"status":"pending","tool":"propose_entry"},{"doc":"<id 25>","grant":"<id 23>","n":2,"payload":"{\"reason\":\"Second proposal\",\"query\":null,\"reference\":null,\"mode\":null,\"markdown\":\"Rejected entry\\n\",\"date\":\"2026-01-10\",\"find\":null,\"replace\":null}","revision":null,"status":"pending","tool":"propose_entry"}]
+exit 0
+
+$ privatale mcp accept 1 --yes
+stdout:
+| accepted
+stderr:
+| {"doc":"<id 24>","grant":"<id 23>","n":1,"payload":"{\"reason\":\"Synthetic proposal\",\"query\":null,\"reference\":null,\"mode\":null,\"markdown\":\"Proposed entry\\n\",\"date\":\"2026-01-10\",\"find\":null,\"replace\":null}","revision":null,"status":"pending","tool":"propose_entry"}
+| Apply this proposal to the local journal?
+exit 0
+
+$ privatale --json mcp reject 2
+stdout:
+| "rejected"
+exit 0
+
+$ privatale mcp reject 2
+stderr:
+| E_PROPOSAL
+exit 1
+
+$ privatale mcp log
+stdout:
+| [{"doc":null,"grant":"<id 23>","reason":"Synthetic listing","result":"ok","time":<time>,"tool":"find"},{"doc":"<id 1>","grant":"<id 23>","reason":"Synthetic reading","result":"ok","time":<time>,"tool":"read"},{"doc":"<id 1>","grant":"<id 23>","reason":"Synthetic reading","result":"ok","time":<time>,"tool":"read"},{"doc":null,"grant":"<id 23>","reason":"Synthetic find","result":"ok","time":<time>,"tool":"find"},{"doc":"<id 1>","grant":"<id 23>","reason":"Synthetic read","result":"ok","time":<time>,"tool":"read"},{"doc":"<id 24>","grant":"<id 23>","reason":"Synthetic proposal","result":"ok","time":<time>,"tool":"propose_entry"},{"doc":"<id 25>","grant":"<id 23>","reason":"Second proposal","result":"ok","time":<time>,"tool":"propose_entry"}]
+exit 0
+
+$ privatale --json mcp log
+stdout:
+| [{"doc":null,"grant":"<id 23>","reason":"Synthetic listing","result":"ok","time":<time>,"tool":"find"},{"doc":"<id 1>","grant":"<id 23>","reason":"Synthetic reading","result":"ok","time":<time>,"tool":"read"},{"doc":"<id 1>","grant":"<id 23>","reason":"Synthetic reading","result":"ok","time":<time>,"tool":"read"},{"doc":null,"grant":"<id 23>","reason":"Synthetic find","result":"ok","time":<time>,"tool":"find"},{"doc":"<id 1>","grant":"<id 23>","reason":"Synthetic read","result":"ok","time":<time>,"tool":"read"},{"doc":"<id 24>","grant":"<id 23>","reason":"Synthetic proposal","result":"ok","time":<time>,"tool":"propose_entry"},{"doc":"<id 25>","grant":"<id 23>","reason":"Second proposal","result":"ok","time":<time>,"tool":"propose_entry"}]
+exit 0
+
+$ privatale mcp revoke <id 23>
+stdout:
+| revoked
+exit 0
+
+$ privatale show <id 1> --grant <id 23>
+stdin:
+| Synthetic reading
+stderr:
+| E_GRANT
+exit 1
+
+## Export and backup
+
+$ privatale export <root>/export --yes
+stderr:
+| privatale --help
+| E_USAGE
+exit 2
+
+$ privatale --json export <root>/export
+stderr:
+| Export writes decrypted profile data. Confirm with --yes.
+| E_CONFIRM
+exit 1
+
+$ privatale --json export <root>/export --yes --attachments
+stdout:
+| {"result":"saved"}
+exit 0
+
+$ privatale --json export <root>/export.json --yes --single-file --since 2026-01-06
+stdout:
+| {"result":"saved"}
+exit 0
+
+$ privatale backup create --out <root>/one.ptb
+stdout:
+| {"backupId":"<sha 1>","createdAt":<time>}
+exit 0
+
+$ privatale --json backup create --out <root>/two.ptb --no-attachments
+stdout:
+| {"backupId":"<sha 2>","createdAt":<time>}
+exit 0
+
+$ privatale backup create --out <root>/one.ptb
+stderr:
+| E_EXISTS
+exit 1
+
+$ privatale status
+stdout:
+| unlocked
+exit 0
+
+$ privatale --json status
+stdout:
+| {"lastBackupAt":<time>,"lastBackupId":"<sha 2>","migrationBackup":{"present":false,"versions":[]},"recoveryMissing":false,"status":"unlocked"}
+exit 0
+
+$ privatale backup info <root>/one.ptb
+stdout:
+| {"codeId":"<id 26>","size":65589,"version":1}
+exit 0
+
+$ privatale --json backup info <root>/one.ptb
+stdout:
+| {"codeId":"<id 26>","size":65589,"version":1}
+exit 0
+
+$ privatale backup info <root>/one.ptb --code-stdin
+stdin:
+| <code 1>
+stdout:
+| {"attachmentCount":2,"codeId":"<id 26>","createdAt":<time>,"documentCount":14,"modules":["contacts","finance","journal","tags"],"omittedAttachmentCount":0,"size":65589,"version":1}
+exit 0
+
+$ privatale backup verify <root>/one.ptb --code-stdin
+stdin:
+| <code 1>
+stdout:
+| {"verified":true,"modules":["contacts","finance","journal","tags"],"unsupportedModules":[],"documentCount":14,"attachmentCount":2,"includedAttachmentCount":2,"omittedAttachmentCount":0,"omittedAttachments":[]}
+exit 0
+
+$ privatale --json backup verify <root>/one.ptb --code-stdin
+stdin:
+| <code 1>
+stdout:
+| {"verified":true,"modules":["contacts","finance","journal","tags"],"unsupportedModules":[],"documentCount":14,"attachmentCount":2,"includedAttachmentCount":2,"omittedAttachmentCount":0,"omittedAttachments":[]}
+exit 0
+
+$ privatale --profile restored restore <root>/one.ptb --code-stdin --dry-run
+stdin:
+| <code 1>
+stdout:
+| {"verified":true,"modules":["contacts","finance","journal","tags"],"unsupportedModules":[],"documentCount":14,"attachmentCount":2,"includedAttachmentCount":2,"omittedAttachmentCount":0,"omittedAttachments":[],"dryRun":true,"profile":"restored"}
+exit 0
+
+$ privatale --json --profile restored restore <root>/one.ptb --code-stdin --dry-run
+stdin:
+| <code 1>
+stdout:
+| {"verified":true,"modules":["contacts","finance","journal","tags"],"unsupportedModules":[],"documentCount":14,"attachmentCount":2,"includedAttachmentCount":2,"omittedAttachmentCount":0,"omittedAttachments":[],"dryRun":true,"profile":"restored"}
+exit 0
+
+$ privatale --profile restored restore <root>/one.ptb --code-stdin --headless --password-stdin
+stdin:
+| <password>
+| <code 1>
+stdout:
+| {"verified":true,"modules":["contacts","finance","journal","tags"],"unsupportedModules":[],"documentCount":14,"attachmentCount":2,"includedAttachmentCount":2,"omittedAttachmentCount":0,"omittedAttachments":[],"dryRun":false,"profile":"restored","restored":true}
+exit 0
+
+## Doctor
+
+$ privatale doctor
+stdout:
+| {"agent":"unlocked","agentMemlock":"ok","hints":[],"journalQueued":0,"keyStore":"headless","launcherMemlock":"ok","log":"skipped","migrationBackup":{"present":false,"versions":[]},"profile":"ok","runtime":"ok","schema":"ok","sqlcipher":"ok","tmpfs":"ok","vaultDirectory":"ok","vaultFile":"ok"}
+exit 0
+
+$ privatale --json doctor
+stdout:
+| {"agent":"unlocked","agentMemlock":"ok","hints":[],"journalQueued":0,"keyStore":"headless","launcherMemlock":"ok","log":"skipped","migrationBackup":{"present":false,"versions":[]},"profile":"ok","runtime":"ok","schema":"ok","sqlcipher":"ok","tmpfs":"ok","vaultDirectory":"ok","vaultFile":"ok"}
+exit 0
+
+$ privatale doctor --log
+stdout:
+| {"agent":"unlocked","agentMemlock":"ok","hints":[],"journalQueued":0,"keyStore":"headless","launcherMemlock":"ok","log":"saved","migrationBackup":{"present":false,"versions":[]},"profile":"ok","runtime":"ok","schema":"ok","sqlcipher":"ok","tmpfs":"ok","vaultDirectory":"ok","vaultFile":"ok"}
+exit 0
+
+$ privatale doctor --preview
+stdout:
+| [{"code":"ok","durationMs":<time>,"phase":"storage"}]
+| <sha 3>
+exit 0
+
+$ privatale doctor --export <root>/diagnostic --confirm <sha 3>
+exit 0
+
+$ privatale doctor --deep
+stdout:
+| {"modules":{"contacts":{"checks":{"blobs":0,"blobsNotCached":0,"counts":{},"documents":2,"ids":{},"queued":0},"databases":[{"cipherIntegrityCheck":"ok","database":"state.db","integrityCheck":"ok"},{"cipherIntegrityCheck":"unchecked","database":"mailbox.db","integrityCheck":"ok"}],"status":"ok"},"finance":{"checks":{"blobs":0,"blobsNotCached":0,"counts":{},"documents":5,"ids":{},"queued":0},"databases":[{"cipherIntegrityCheck":"ok","database":"state.db","integrityCheck":"ok"},{"cipherIntegrityCheck":"unchecked","database":"mailbox.db","integrityCheck":"ok"}],"status":"ok"},"journal":{"checks":{"blobs":2,"blobsNotCached":0,"counts":{},"documents":6,"ids":{},"queued":0},"databases":[{"cipherIntegrityCheck":"ok","database":"state.db","integrityCheck":"ok"},{"cipherIntegrityCheck":"unchecked","database":"mailbox.db","integrityCheck":"ok"}],"status":"ok"},"tags":{"checks":{"blobs":0,"blobsNotCached":0,"counts":{},"documents":1,"ids":{},"queued":0},"databases":[{"cipherIntegrityCheck":"ok","database":"state.db","integrityCheck":"ok"},{"cipherIntegrityCheck":"unchecked","database":"mailbox.db","integrityCheck":"ok"}],"status":"ok"}},"status":"checked"}
+exit 0
+
+$ privatale --json doctor --deep
+stdout:
+| {"modules":{"contacts":{"checks":{"blobs":0,"blobsNotCached":0,"counts":{},"documents":2,"ids":{},"queued":0},"databases":[{"cipherIntegrityCheck":"ok","database":"state.db","integrityCheck":"ok"},{"cipherIntegrityCheck":"unchecked","database":"mailbox.db","integrityCheck":"ok"}],"status":"ok"},"finance":{"checks":{"blobs":0,"blobsNotCached":0,"counts":{},"documents":5,"ids":{},"queued":0},"databases":[{"cipherIntegrityCheck":"ok","database":"state.db","integrityCheck":"ok"},{"cipherIntegrityCheck":"unchecked","database":"mailbox.db","integrityCheck":"ok"}],"status":"ok"},"journal":{"checks":{"blobs":2,"blobsNotCached":0,"counts":{},"documents":6,"ids":{},"queued":0},"databases":[{"cipherIntegrityCheck":"ok","database":"state.db","integrityCheck":"ok"},{"cipherIntegrityCheck":"unchecked","database":"mailbox.db","integrityCheck":"ok"}],"status":"ok"},"tags":{"checks":{"blobs":0,"blobsNotCached":0,"counts":{},"documents":1,"ids":{},"queued":0},"databases":[{"cipherIntegrityCheck":"ok","database":"state.db","integrityCheck":"ok"},{"cipherIntegrityCheck":"unchecked","database":"mailbox.db","integrityCheck":"ok"}],"status":"ok"}},"status":"checked"}
+exit 0
+
+## Locked profile
+
+$ privatale lock
+stdout:
+| locked
+exit 0
+
+$ privatale status
+stdout:
+| locked
+exit 0
+
+$ privatale --json status
+stdout:
+| {"migrationBackup":{"present":false,"versions":[]},"status":"locked"}
+exit 0
+
+$ privatale list
+stderr:
+| privatale unlock
+| E_LOCKED
+exit 3
+
+$ privatale --json list
+stderr:
+| privatale unlock
+| E_LOCKED
+exit 3
+
+$ privatale show <id 1>
+stderr:
+| privatale unlock
+| E_LOCKED
+exit 3
+
+$ privatale add --date 2026-01-13
+stdin:
+| Late
+stderr:
+| privatale unlock
+| E_LOCKED
+exit 3
+
+$ privatale doctor --deep
+stdout:
+| {"status":"unchecked"}
+exit 0
+
+$ privatale agent stop
+stdout:
+| stopped
+exit 0
+
+$ privatale agent stop
+stderr:
+| E_AGENT_UNAVAILABLE
+exit 1
+
+$ privatale --json agent start
+stdout:
+| {"result":"running"}
+exit 0
+
+$ privatale --json agent stop
+stdout:
+| {"result":"stopped"}
+exit 0
+

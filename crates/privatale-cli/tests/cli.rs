@@ -1407,3 +1407,1042 @@ fn journal_export_is_owner_only_and_stages_nothing_in_tmpdir() {
     assert_eq!((single.mode() & 0o7777, single.uid()), (0o600, uid));
     assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
 }
+
+/// Runs one CLI step whose standard output is a terminal, or that writes to an
+/// extra descriptor: `{fd}` in the arguments becomes that descriptor's number.
+/// Replies with stdout, stderr and the descriptor's bytes, each length-prefixed.
+const STEP: &str = "import os,pty,subprocess,sys,tty
+mode,data,cmd=sys.argv[1],sys.argv[2].encode(),sys.argv[3:]
+extra=b''
+if mode=='fd':
+    r,w=os.pipe()
+    cmd=[a.replace('{fd}',str(w)) for a in cmd]
+    child=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,pass_fds=(w,))
+    os.close(w)
+    out,err=child.communicate(data,timeout=120)
+    os.set_blocking(r,False)
+    try:
+        extra=os.read(r,65536)
+    except BlockingIOError:
+        pass
+else:
+    master,slave=pty.openpty()
+    tty.setraw(slave)
+    child=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=slave,stderr=subprocess.PIPE)
+    os.close(slave)
+    child.stdin.write(data)
+    child.stdin.close()
+    out=b''
+    while True:
+        try:
+            chunk=os.read(master,65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out+=chunk
+    err=child.stderr.read()
+    child.wait(timeout=120)
+for part in (out,err,extra):
+    sys.stdout.buffer.write(len(part).to_bytes(8,'big')+part)
+raise SystemExit(child.returncode if child.returncode>=0 else 128-child.returncode)
+";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stdout {
+    Pipe,
+    Terminal,
+    Descriptor,
+}
+
+/// A recorded CLI session. Each step records its arguments, input, exit status,
+/// standard output and standard error. Random IDs, codes, digests, cursors,
+/// times and today's date get stable names in order of first appearance, so
+/// the record also shows which outputs name the same object.
+struct Transcript<'a> {
+    home: &'a Isolated,
+    text: String,
+    names: Vec<(String, String)>,
+    days: Vec<String>,
+    env: Vec<(&'static str, String)>,
+}
+
+/// Times that differ between runs and are replaced instead of compared.
+const TIMES: [&str; 7] = [
+    "createdAt",
+    "lastBackupAt",
+    "purgeEligibleAt",
+    "expires",
+    "time",
+    "lastSeenAt",
+    "durationMs",
+];
+
+fn utc_day() -> String {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        / 86_400;
+    // Civil date from days since 1970-01-01 (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+impl<'a> Transcript<'a> {
+    fn new(home: &'a Isolated) -> Self {
+        Self {
+            home,
+            text: String::new(),
+            names: Vec::new(),
+            days: vec![utc_day()],
+            env: Vec::new(),
+        }
+    }
+
+    fn section(&mut self, title: &str) {
+        self.text.push_str(&format!("## {title}\n\n"));
+    }
+
+    fn name(&mut self, kind: &str, raw: &str) -> String {
+        if let Some((_, name)) = self.names.iter().find(|(value, _)| value == raw) {
+            return name.clone();
+        }
+        let n = self
+            .names
+            .iter()
+            .filter(|(_, name)| name.starts_with(&format!("<{kind} ")))
+            .count()
+            + 1;
+        let name = format!("<{kind} {n}>");
+        self.names.push((raw.to_owned(), name.clone()));
+        name
+    }
+
+    /// Replaces the value that follows each `marker` up to one of `end`: with
+    /// a numbered name of `kind`, or with `<time>` when `kind` is None (two
+    /// times may fall in the same second in one run and not in the next).
+    fn values(&mut self, text: &str, marker: &str, end: &[char], kind: Option<&str>) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(marker) {
+            let start = at + marker.len();
+            out.push_str(&rest[..start]);
+            let len = rest[start..].find(end).unwrap_or(rest.len() - start);
+            let value = &rest[start..start + len];
+            match kind {
+                _ if value.is_empty()
+                    || value.starts_with(['<', '"', '{', '['])
+                    || value == "null" =>
+                {
+                    out.push_str(value)
+                }
+                Some(kind) => {
+                    let name = self.name(kind, value);
+                    out.push_str(&name);
+                }
+                None => out.push_str("<time>"),
+            }
+            rest = &rest[start + len..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Names hexadecimal IDs, digests, device UUIDs and recovery codes.
+    fn tokens(&mut self, text: &str) -> String {
+        let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+        let bytes = text.as_bytes();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if hex(bytes[i]) && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+                let mut j = i;
+                while j < bytes.len() && (hex(bytes[j]) || bytes[j] == b'-') {
+                    j += 1;
+                }
+                while j > i && bytes[j - 1] == b'-' {
+                    j -= 1;
+                }
+                if j == bytes.len() || !bytes[j].is_ascii_alphanumeric() {
+                    let token = &text[i..j];
+                    let groups: Vec<usize> = token.split('-').map(str::len).collect();
+                    let kind = match groups.as_slice() {
+                        [32] => Some("id"),
+                        [64] => Some("sha"),
+                        [8, 4, 4, 4, 12] => Some("device"),
+                        g if g.len() == 16 && g.iter().all(|&n| n == 4) => Some("code"),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let name = self.name(kind, token);
+                        out.push_str(&name);
+                        i = j;
+                        continue;
+                    }
+                    out.push_str(token);
+                    i = j.max(i + 1);
+                    continue;
+                }
+            }
+            let c = text[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+        out
+    }
+
+    fn normalize(&mut self, text: &str) -> String {
+        let mut text = text
+            .replace(self.home.runtime.to_str().unwrap(), "<runtime>")
+            .replace(self.home.root.to_str().unwrap(), "<root>");
+        for day in self.days.clone() {
+            text = text.replace(&day, "<today>");
+        }
+        text = self.values(&text, "\"nextCursor\":\"", &['"'], Some("cursor"));
+        text = self.values(&text, "--cursor ", &[' ', '\n'], Some("cursor"));
+        let end = [',', '}', ']', '\n', '\\'];
+        for key in TIMES {
+            text = self.values(&text, &format!("\"{key}\":"), &end, None);
+            text = self.values(&text, &format!("\\\"{key}\\\":"), &end, None);
+        }
+        // Grant numbers are random; a name keeps them comparable in one run.
+        for key in ["number", "target"] {
+            text = self.values(&text, &format!("\"{key}\":"), &end, Some("number"));
+            text = self.values(&text, &format!("\\\"{key}\\\":"), &end, Some("number"));
+        }
+        text = self.values(&text, "Unix time ", &[' ', '\n'], None);
+        self.tokens(&text)
+    }
+
+    fn block(&mut self, label: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let text = self.normalize(&String::from_utf8_lossy(bytes));
+        self.text.push_str(label);
+        self.text.push_str(":\n");
+        for line in text.split_inclusive('\n') {
+            // An empty line gets no space, so the record has no trailing blanks.
+            self.text.push_str(if line == "\n" { "|" } else { "| " });
+            self.text.push_str(line);
+        }
+        if !text.ends_with('\n') {
+            self.text.push_str("\n(no newline at end)\n");
+        }
+    }
+
+    /// Runs one step. `expect` is None for success, or the code that must be
+    /// the last line of standard error. Returns the raw standard output.
+    fn step(
+        &mut self,
+        how: Stdout,
+        args: &[&str],
+        stdin: &str,
+        expect: Option<&str>,
+    ) -> (String, Vec<u8>) {
+        let (status, out, err, extra) = if how == Stdout::Pipe {
+            let mut child = self
+                .home
+                .command()
+                .args(args)
+                .envs(self.env.iter().map(|(k, v)| (*k, v.as_str())))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(stdin.as_bytes())
+                .unwrap();
+            let result = child.wait_with_output().unwrap();
+            (
+                result.status.code(),
+                result.stdout,
+                result.stderr,
+                Vec::new(),
+            )
+        } else {
+            let command = self.home.command();
+            let result = Command::new("python3")
+                .arg("-c")
+                .arg(STEP)
+                .arg(if how == Stdout::Descriptor {
+                    "fd"
+                } else {
+                    "tty"
+                })
+                .arg(stdin)
+                .arg(command.get_program())
+                .args(command.get_args())
+                .args(args)
+                .env("RUST_MIN_STACK", "262144")
+                .env_remove("RUST_BACKTRACE")
+                .envs(self.env.iter().map(|(k, v)| (*k, v.as_str())))
+                .output()
+                .unwrap();
+            let mut parts = Vec::new();
+            let mut rest = result.stdout.as_slice();
+            for _ in 0..3 {
+                let len = u64::from_be_bytes(rest[..8].try_into().unwrap()) as usize;
+                parts.push(rest[8..8 + len].to_vec());
+                rest = &rest[8 + len..];
+            }
+            let extra = parts.pop().unwrap();
+            let err = parts.pop().unwrap();
+            let out = parts.pop().unwrap();
+            (result.status.code(), out, err, extra)
+        };
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        match expect {
+            None => assert_eq!(
+                status,
+                Some(0),
+                "args {args:?} stdout {} stderr {stderr}",
+                String::from_utf8_lossy(&out)
+            ),
+            Some(code) => assert_eq!(
+                (status != Some(0), stderr.lines().last()),
+                (true, Some(code)),
+                "args {args:?} stdout {}",
+                String::from_utf8_lossy(&out)
+            ),
+        }
+        let line = self.normalize(&format!("$ privatale {}", args.join(" ")));
+        self.text.push_str(&line);
+        self.text.push_str(match how {
+            Stdout::Pipe => "\n",
+            Stdout::Terminal => "  (standard output is a terminal)\n",
+            Stdout::Descriptor => "  ({fd} is a pipe)\n",
+        });
+        let shown = if stdin.contains(PASSWORD) {
+            stdin.replace(PASSWORD, "<password>")
+        } else {
+            stdin.to_owned()
+        };
+        self.block("stdin", shown.as_bytes());
+        self.block("stdout", &out);
+        self.block("stderr", &err);
+        self.block("fd", &extra);
+        self.text
+            .push_str(&format!("exit {}\n\n", status.unwrap_or(-1)));
+        (String::from_utf8_lossy(&out).trim().to_owned(), extra)
+    }
+
+    fn ok(&mut self, args: &[&str], stdin: &str) -> String {
+        self.step(Stdout::Pipe, args, stdin, None).0
+    }
+
+    fn fail(&mut self, args: &[&str], stdin: &str, code: &str) {
+        self.step(Stdout::Pipe, args, stdin, Some(code));
+    }
+
+    fn tty(&mut self, args: &[&str], stdin: &str) -> String {
+        self.step(Stdout::Terminal, args, stdin, None).0
+    }
+
+    /// The plain command, then the same command with `--json`.
+    fn both(&mut self, args: &[&str], stdin: &str) -> (String, String) {
+        let plain = self.ok(args, stdin);
+        let json = self.ok(&[&["--json"], args].concat(), stdin);
+        (plain, json)
+    }
+
+    fn both_fail(&mut self, args: &[&str], stdin: &str, code: &str) {
+        self.fail(args, stdin, code);
+        self.fail(&[&["--json"], args].concat(), stdin, code);
+    }
+
+    /// Records one `mcp serve` exchange.
+    fn rpc(&mut self, mcp: &mut Mcp, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let reply = mcp.rpc(method, params.clone());
+        let line = self.normalize(&format!("> {method} {params}\n< {reply}\n"));
+        self.text.push_str(&line);
+        reply
+    }
+
+    fn compare(&self, file: &str) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/output")
+            .join(file);
+        if let Some(target) = std::env::var_os("PRIVATALE_WRITE_OUTPUT") {
+            std::fs::write(std::path::Path::new(&target).join(file), &self.text).unwrap();
+            return;
+        }
+        let expected = std::fs::read_to_string(&path).unwrap();
+        if expected != self.text {
+            let line = expected
+                .lines()
+                .zip(self.text.lines())
+                .position(|(a, b)| a != b)
+                .unwrap_or_else(|| expected.lines().count().min(self.text.lines().count()));
+            let context = |text: &str| {
+                text.lines()
+                    .skip(line.saturating_sub(3))
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            panic!(
+                "{file} differs at line {}. If the change is intended, run the test with \
+                 PRIVATALE_WRITE_OUTPUT=<directory>, review the new file and replace \
+                 tests/output/{file}.\nexpected:\n{}\nactual:\n{}",
+                line + 1,
+                context(&expected),
+                context(&self.text)
+            );
+        }
+    }
+}
+
+const PASSWORD: &str = "Synthetic-output-2026!";
+
+/// Plain, `--json` and terminal output of the commands an offline profile runs,
+/// recorded before the logic moves into the shared operations layer. The record
+/// is `tests/output/offline.txt`; commands that need an account are recorded by
+/// `scripts/check-b32-host.sh --outputs`. To record again, run this test with
+/// PRIVATALE_WRITE_OUTPUT=<directory> and review the difference.
+#[test]
+fn offline_command_output_matches_the_recorded_transcript() {
+    let home = Isolated::new();
+    std::fs::create_dir_all(&home.root).unwrap();
+    let root = home.root.to_str().unwrap().to_owned();
+    let editor = home.root.join("editor.sh");
+    std::fs::write(&editor, "printf '%s' \"$PRIVATALE_TEST_EDIT\" > \"$1\"\n").unwrap();
+    let attachment = home.root.join("note.txt");
+    std::fs::write(&attachment, "Synthetic attachment\n").unwrap();
+    let mut t = Transcript::new(&home);
+    let pw = format!("{PASSWORD}\n");
+    let fd = Stdout::Descriptor;
+
+    t.section("Profile and agent");
+    t.both_fail(&["status"], "", "E_AGENT_UNAVAILABLE");
+    let (_, code) = t.step(
+        fd,
+        &[
+            "profile",
+            "init",
+            "--headless",
+            "--password-stdin",
+            "--recovery-code-fd",
+            "{fd}",
+        ],
+        &pw,
+        None,
+    );
+    let code = String::from_utf8(code).unwrap().trim().to_owned();
+    t.both(&["status"], "");
+    t.fail(
+        &["unlock", "--password-stdin"],
+        "Wrong-password-2026!\n",
+        "E_UNLOCK",
+    );
+    t.ok(&["unlock", "--password-stdin"], &pw);
+    t.both_fail(&["unlock", "--password-stdin"], &pw, "E_ALREADY_UNLOCKED");
+    t.both(&["status"], "");
+    t.ok(&["--json", "lock"], "");
+    t.ok(&["--json", "unlock", "--password-stdin"], &pw);
+    t.fail(
+        &["add", "--date", "2026-01-01"],
+        "Too early\n",
+        "E_PROFILE_CONFIRM_REQUIRED",
+    );
+    t.fail(
+        &["profile", "confirm", "--code-stdin"],
+        "0000\n",
+        "E_RECOVERY_CODE",
+    );
+    t.ok(
+        &["profile", "confirm", "--code-stdin"],
+        &format!("{code}\n"),
+    );
+    t.both(
+        &["profile", "verify-recovery", "--code-stdin"],
+        &format!("{code}\n"),
+    );
+    t.both(&["agent", "start"], "");
+
+    t.section("Second profile with --json");
+    let second = ["--profile", "second", "--json"];
+    let (_, code2) = t.step(
+        fd,
+        &[
+            &second[..],
+            &[
+                "profile",
+                "init",
+                "--headless",
+                "--password-stdin",
+                "--recovery-code-fd",
+                "{fd}",
+            ],
+        ]
+        .concat(),
+        &pw,
+        None,
+    );
+    let code2 = String::from_utf8(code2).unwrap().trim().to_owned();
+    t.ok(
+        &[&second[..], &["unlock", "--password-stdin"]].concat(),
+        &pw,
+    );
+    t.ok(
+        &[&second[..], &["profile", "confirm", "--code-stdin"]].concat(),
+        &format!("{code2}\n"),
+    );
+    let (_, code3) = t.step(
+        fd,
+        &[
+            &second[..],
+            &["profile", "add-recovery", "--recovery-code-fd", "{fd}"],
+        ]
+        .concat(),
+        "",
+        None,
+    );
+    let code3 = String::from_utf8(code3).unwrap().trim().to_owned();
+    t.fail(
+        &[
+            &second[..],
+            &["profile", "restore", "--password-stdin", "--code-stdin"],
+        ]
+        .concat(),
+        &format!("{PASSWORD}\n{code3}\n"),
+        "E_BUSY",
+    );
+    t.ok(&[&second[..], &["lock"]].concat(), "");
+    t.ok(
+        &[
+            &second[..],
+            &["profile", "restore", "--password-stdin", "--code-stdin"],
+        ]
+        .concat(),
+        &format!("{PASSWORD}\n{code3}\n"),
+    );
+    t.ok(
+        &[
+            "--profile",
+            "second",
+            "profile",
+            "restore",
+            "--password-stdin",
+        ],
+        &pw,
+    );
+    t.ok(&[&second[..], &["agent", "stop"]].concat(), "");
+
+    t.section("Journal entries");
+    let a = t.ok(&["add", "--date", "2026-01-05"], "Blue paper kite\n");
+    let b = t.ok(
+        &["--json", "add", "--date", "2026-01-06", "--tag", "Trips"],
+        "Second entry\n",
+    );
+    let b: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let b = b["id"].as_str().unwrap().to_owned();
+    let c = t.tty(
+        &["add", "--date", "2026-01-11", "--parent", &a],
+        "Child entry\n",
+    );
+    let c = c.rsplit(' ').next().unwrap().to_owned();
+    let u = t.ok(&["add", "--undated"], "Undated note\n");
+    t.fail(&["add", "--date", "2026-13-01"], "Bad date\n", "E_DATE");
+    t.fail(
+        &["add", "--date", "2026-01-08", "--parent", &"0".repeat(31)],
+        "x\n",
+        "E_ID",
+    );
+    t.env = vec![
+        ("VISUAL", format!("sh {}", editor.display())),
+        ("PRIVATALE_TEST_EDIT", "Written in the editor\n".to_owned()),
+    ];
+    let n = t.ok(&["new", "--date", "2026-01-08"], "");
+    t.ok(&["--json", "new", "--date", "2026-01-09"], "");
+    t.ok(&["show", &a], "");
+    t.ok(&["show", &format!("journal/{a}")], "");
+    t.tty(&["show", &c], "");
+    t.ok(&["--json", "show", &a], "");
+    t.ok(&["--json", "--fields", "id,text,backlinks", "show", &a], "");
+    t.fail(&["show", &format!("contacts/{a}")], "", "E_MODULE_COMMAND");
+    t.fail(&["show", &"f".repeat(32)], "", "E_NOT_FOUND");
+    t.env[1].1 = "Blue paper kite, edited\n".to_owned();
+    t.ok(&["edit", &a], "");
+    t.ok(&["--json", "edit", &a], "");
+    t.env.clear();
+    t.both(&["edit", &a, "--date", "2026-01-10"], "");
+    t.ok(&["edit", &u, "--undated"], "");
+    let shown: serde_json::Value =
+        serde_json::from_str(&t.ok(&["--json", "show", &a], "")).unwrap();
+    let revision = shown["revision"].to_string();
+    t.fail(
+        &["edit", &a, "--find", "--replace", "--if-revision", "1"],
+        "{\"find\":\"edited\",\"replace\":\"changed\"}",
+        "E_STALE_REVISION",
+    );
+    t.fail(
+        &[
+            "edit",
+            &a,
+            "--find",
+            "--replace",
+            "--if-revision",
+            &revision,
+        ],
+        "{\"find\":\"absent\",\"replace\":\"changed\"}",
+        "E_FIND_MATCH",
+    );
+    t.ok(
+        &[
+            "--json",
+            "edit",
+            &a,
+            "--find",
+            "--replace",
+            "--if-revision",
+            &revision,
+        ],
+        "{\"find\":\"edited\",\"replace\":\"changed\"}",
+    );
+    t.ok(&["move", &c, "--root"], "");
+    t.ok(&["--json", "move", &c, "--parent", &a], "");
+    t.fail(&["move", &a, "--parent", &c], "", "E_PARENT_CYCLE");
+
+    t.section("Lists and search");
+    t.ok(&["list"], "");
+    t.ok(
+        &["list", "--since", "2026-01-01", "--until", "2026-01-31"],
+        "",
+    );
+    t.ok(
+        &[
+            "--json",
+            "list",
+            "--since",
+            "2026-01-01",
+            "--until",
+            "2026-01-31",
+        ],
+        "",
+    );
+    t.tty(&["list", "--since", "2026-01-01"], "");
+    // Roots are ordered by their random IDs, so the range holds one root.
+    let tree = [
+        "list",
+        "--tree",
+        "--since",
+        "2026-01-10",
+        "--until",
+        "2026-01-11",
+    ];
+    t.ok(&[&["--json"][..], &tree].concat(), "");
+    t.tty(&tree, "");
+    t.ok(&["--json", "list", "--parent", &a], "");
+    t.ok(&["--json", "list", "--undated"], "");
+    t.ok(
+        &["--json", "--fields", "date,id", "list", "--tag", "Trips"],
+        "",
+    );
+    let page: serde_json::Value =
+        serde_json::from_str(&t.ok(&["--json", "list", "--limit", "2"], "")).unwrap();
+    let cursor = page["nextCursor"].as_str().unwrap().to_owned();
+    t.ok(&["--json", "list", "--limit", "2", "--cursor", &cursor], "");
+    t.tty(&["list", "--limit", "2"], "");
+    t.fail(&["list", "--limit", "0"], "", "E_USAGE");
+    t.fail(&["--fields", "text", "--json", "list"], "", "E_USAGE");
+    t.both(&["search"], "paper kite\n");
+    t.both(&["search", "--query"], "date:2026-01 kite*\n");
+    t.both(&["search", "--query"], "tag:Trips\n");
+    t.fail(&["search", "--query"], "date:\n", "E_QUERY");
+
+    t.section("Trash");
+    t.ok(&["rm", &u], "");
+    t.ok(&["--json", "rm", &n], "");
+    t.both(&["trash", "list"], "");
+    t.tty(&["trash", "list"], "");
+    t.ok(&["trash", "restore", &u], "");
+    t.ok(&["--json", "trash", "restore", &u], "");
+    t.fail(&["purge", &n], "", "E_CONFIRM_REQUIRED");
+    t.fail(&["purge", &a, "--yes"], "", "E_NOT_DELETED");
+    t.ok(&["purge", &n, "--yes"], "");
+    t.fail(&["trash", "restore", &n], "", "E_PURGED");
+    t.ok(&["--json", "forget", &u], "");
+
+    t.section("Sync state without an account");
+    t.both(&["notices"], "");
+    t.both(&["sync-waiting"], "");
+    t.both(&["sync-reviews"], "");
+    t.both(&["abandon-waiting", &a, "--yes"], "");
+    t.fail(&["abandon-waiting", &a], "", "E_CONFIRM_REQUIRED");
+    t.fail(
+        &[
+            "resolve-sync-review",
+            &a,
+            "--sequence",
+            "1",
+            "--revision",
+            "1",
+            "--choice",
+            "keep-copy",
+            "--yes",
+        ],
+        "",
+        "E_STALE_REVISION",
+    );
+    t.both_fail(&["sync"], "", "E_NO_ACCOUNT");
+    t.both_fail(&["journal-enable"], "", "E_NO_ACCOUNT");
+    t.both_fail(&["devices"], "", "E_NO_ACCOUNT");
+    t.fail(
+        &["revoke", "00000000-0000-4000-8000-000000000000", "--yes"],
+        "",
+        "E_NO_ACCOUNT",
+    );
+    t.both_fail(&["rotate-key"], "", "E_NO_ACCOUNT");
+
+    t.section("Attachments");
+    let file = attachment.to_str().unwrap();
+    let at = t.ok(&["attachment", "add", &a, file, "--mime", "text/plain"], "");
+    t.ok(&["--json", "attachment", "add", &b, file], "");
+    t.both(&["attachment", "list", &a], "");
+    t.ok(&["attachment", "caption", &a, &at], "A caption\n");
+    t.ok(&["attachment", "remove", &a, &at], "");
+    t.ok(&["--json", "attachment", "restore", &a, &at], "");
+    t.fail(
+        &["attachment", "review", &a, &at, "--restore"],
+        "",
+        "E_REVIEW",
+    );
+    let out = format!("{root}/attachment-out.txt");
+    t.ok(&["attachment", "get", &a, &at, "--out", &out], "");
+    t.fail(
+        &["attachment", "get", &a, &at, "--out", &out],
+        "",
+        "E_EXISTS",
+    );
+
+    t.section("Tags");
+    t.both(&["tags", "list"], "");
+    let trips: serde_json::Value = serde_json::from_str(&t.tty(&["tags", "list"], "")).unwrap();
+    let trips = trips["items"][0]["id"].as_str().unwrap().to_owned();
+    t.both(&["tags", "show", &trips], "");
+    let sea: serde_json::Value =
+        serde_json::from_str(&t.ok(&["tags", "create", "--parent", &trips], "Sea\n")).unwrap();
+    let sea = sea["id"].as_str().unwrap().to_owned();
+    t.ok(&["--json", "tags", "create"], "Sea\n");
+    t.ok(&["tags", "rename", &sea], "Seaside\n");
+    t.fail(&["tags", "rename", &sea], "Trips\n", "E_TAG_NAME_TAKEN");
+    t.fail(
+        &["tags", "move", &trips, "--parent", &sea],
+        "",
+        "E_TAG_CYCLE",
+    );
+    t.ok(&["--json", "tags", "move", &sea], "");
+    t.ok(&["tags", "delete", &sea], "");
+    t.ok(&["tags", "show", &sea], "");
+    t.ok(&["--json", "tags", "show", &sea], "");
+    t.ok(&["tags", "purge", &sea, "--yes"], "");
+    t.both_fail(&["tags", "disable"], "", "E_MODULE_REQUIRED");
+
+    t.section("Contacts");
+    t.fail(&["contacts", "show", &a], "", "E_NOT_FOUND");
+    t.both(&["contacts", "enable"], "");
+    let casey: serde_json::Value =
+        serde_json::from_str(&t.ok(&["contacts", "create"], "Casey Example\n")).unwrap();
+    let casey = casey["id"].as_str().unwrap().to_owned();
+    t.both(&["contacts", "show", &casey], "");
+    t.both(&["contacts", "list"], "");
+    t.tty(&["contacts", "list"], "");
+    t.ok(
+        &["contacts", "set", &casey, "email"],
+        "casey@example.invalid\n",
+    );
+    let robin: serde_json::Value =
+        serde_json::from_str(&t.ok(&["--json", "contacts", "create"], "Robin Example\n")).unwrap();
+    let robin = robin["id"].as_str().unwrap().to_owned();
+    t.ok(&["contacts", "link", &casey, &robin], "");
+    t.fail(&["contacts", "link", &casey, &casey], "", "E_USAGE");
+    t.ok(&["--json", "contacts", "unlink", &casey, &robin], "");
+    t.ok(&["contacts", "delete", &robin], "");
+    t.ok(&["contacts", "restore", &robin], "");
+    t.fail(
+        &[
+            "contacts", "resolve", &casey, "name", "--heads", &a, "--choose", &a,
+        ],
+        "",
+        "E_CONFLICT",
+    );
+    t.fail(
+        &["contacts", "--show-sensitive", "delete", &casey],
+        "",
+        "E_USAGE",
+    );
+    t.both(&["contacts", "disable"], "");
+
+    t.section("Finance");
+    t.both(&["finance", "enable"], "");
+    let cash: serde_json::Value = serde_json::from_str(&t.ok(
+        &[
+            "finance",
+            "--date",
+            "2026-01-02",
+            "account",
+            "Cash",
+            "--currency",
+            "EUR",
+            "--scale",
+            "2",
+        ],
+        "",
+    ))
+    .unwrap();
+    let cash = cash["id"].as_str().unwrap().to_owned();
+    let bank: serde_json::Value = serde_json::from_str(&t.ok(
+        &[
+            "--json",
+            "finance",
+            "--date",
+            "2026-01-03",
+            "account",
+            "Bank",
+            "--currency",
+            "EUR",
+            "--scale",
+            "2",
+        ],
+        "",
+    ))
+    .unwrap();
+    let bank = bank["id"].as_str().unwrap().to_owned();
+    t.ok(
+        &["finance", "--date", "2026-01-04", "income", &cash, "10.00"],
+        "",
+    );
+    let spent: serde_json::Value = serde_json::from_str(&t.ok(
+        &["finance", "--date", "2026-01-05", "expense", &cash, "2.50"],
+        "",
+    ))
+    .unwrap();
+    t.ok(
+        &[
+            "finance",
+            "--date",
+            "2026-01-06",
+            "transfer",
+            &cash,
+            &bank,
+            "1.00",
+        ],
+        "",
+    );
+    t.fail(
+        &["finance", "--date", "2026-01-07", "expense", &cash, "1.234"],
+        "",
+        "E_MONEY",
+    );
+    t.both(&["finance", "balance", &cash], "");
+    let spent_id = spent["id"].as_str().unwrap().to_owned();
+    t.both(&["finance", "show", &spent_id], "");
+    t.both(&["finance", "list"], "");
+    t.tty(&["finance", "list"], "");
+    let head = spent["heads"][0]["id"].as_str().unwrap().to_owned();
+    t.ok(
+        &["finance", "correct", &spent_id, "3.00", "--base", &head],
+        "",
+    );
+    t.fail(
+        &["finance", "correct", &spent_id, "4.00", "--base", &head],
+        "",
+        "E_CONFLICT",
+    );
+    t.fail(
+        &[
+            "finance", "resolve", &spent_id, "--choose", &head, "--heads", &head,
+        ],
+        "",
+        "E_CONFLICT",
+    );
+    t.fail(
+        &["finance", "--date", "2026-01-08", "show", &spent_id],
+        "",
+        "E_USAGE",
+    );
+    t.both(&["finance", "disable"], "");
+    t.both(&["modules-release"], "");
+    t.both(&["modules-release", "--sizes"], "");
+    t.ok(&["modules-release", "finance"], "");
+    t.ok(&["--json", "modules-release", "--all"], "");
+
+    t.section("Scoped access");
+    let grant = t.ok(
+        &[
+            "mcp",
+            "grant",
+            "--module",
+            "journal",
+            "--tools",
+            "find,read,propose_entry",
+            "--expires",
+            "1h",
+            "--since",
+            "2026-01-10",
+            "--until",
+            "2026-01-10",
+            "--yes",
+        ],
+        "",
+    );
+    t.both(&["mcp", "grants"], "");
+    t.ok(&["list", "--grant", &grant], "Synthetic listing\n");
+    t.ok(&["show", &a, "--grant", &grant], "Synthetic reading\n");
+    t.ok(
+        &["--json", "show", &a, "--grant", &grant],
+        "Synthetic reading\n",
+    );
+    let mut mcp = Mcp::start(&home, &grant);
+    let line = t.normalize(&format!("$ privatale mcp serve --grant {grant}\n"));
+    t.text.push_str(&line);
+    t.rpc(&mut mcp, "initialize", serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"synthetic","version":"1"}}));
+    t.rpc(&mut mcp, "tools/list", serde_json::json!({}));
+    t.rpc(
+        &mut mcp,
+        "tools/call",
+        serde_json::json!({"name":"find","arguments":{"reason":"Synthetic find","query":"kite"}}),
+    );
+    t.rpc(&mut mcp, "tools/call", serde_json::json!({"name":"read","arguments":{"reason":"Synthetic read","reference":format!("journal/{a}")}}));
+    t.rpc(&mut mcp, "tools/call", serde_json::json!({"name":"read","arguments":{"reason":"Synthetic read","target":format!("journal/{a}"),"mode":"outline"}}));
+    t.rpc(&mut mcp, "tools/call", serde_json::json!({"name":"propose_entry","arguments":{"reason":"Synthetic proposal","date":"2026-01-10","markdown":"Proposed entry\n"}}));
+    t.rpc(&mut mcp, "tools/call", serde_json::json!({"name":"propose_entry","arguments":{"reason":"Second proposal","date":"2026-01-10","markdown":"Rejected entry\n"}}));
+    drop(mcp);
+    t.text.push('\n');
+    t.both(&["mcp", "proposals"], "");
+    t.ok(&["mcp", "accept", "1", "--yes"], "");
+    t.ok(&["--json", "mcp", "reject", "2"], "");
+    t.fail(&["mcp", "reject", "2"], "", "E_PROPOSAL");
+    t.both(&["mcp", "log"], "");
+    t.ok(&["mcp", "revoke", &grant], "");
+    t.fail(
+        &["show", &a, "--grant", &grant],
+        "Synthetic reading\n",
+        "E_GRANT",
+    );
+
+    t.section("Export and backup");
+    t.fail(
+        &["export", &format!("{root}/export"), "--yes"],
+        "",
+        "E_USAGE",
+    );
+    t.fail(
+        &["--json", "export", &format!("{root}/export")],
+        "",
+        "E_CONFIRM",
+    );
+    t.ok(
+        &[
+            "--json",
+            "export",
+            &format!("{root}/export"),
+            "--yes",
+            "--attachments",
+        ],
+        "",
+    );
+    t.ok(
+        &[
+            "--json",
+            "export",
+            &format!("{root}/export.json"),
+            "--yes",
+            "--single-file",
+            "--since",
+            "2026-01-06",
+        ],
+        "",
+    );
+    let backup = format!("{root}/one.ptb");
+    t.ok(&["backup", "create", "--out", &backup], "");
+    t.ok(
+        &[
+            "--json",
+            "backup",
+            "create",
+            "--out",
+            &format!("{root}/two.ptb"),
+            "--no-attachments",
+        ],
+        "",
+    );
+    t.fail(&["backup", "create", "--out", &backup], "", "E_EXISTS");
+    t.both(&["status"], "");
+    t.both(&["backup", "info", &backup], "");
+    t.ok(
+        &["backup", "info", &backup, "--code-stdin"],
+        &format!("{code}\n"),
+    );
+    t.both(
+        &["backup", "verify", &backup, "--code-stdin"],
+        &format!("{code}\n"),
+    );
+    t.both(
+        &[
+            "--profile",
+            "restored",
+            "restore",
+            &backup,
+            "--code-stdin",
+            "--dry-run",
+        ],
+        &format!("{code}\n"),
+    );
+    t.ok(
+        &[
+            "--profile",
+            "restored",
+            "restore",
+            &backup,
+            "--code-stdin",
+            "--headless",
+            "--password-stdin",
+        ],
+        &format!("{PASSWORD}\n{code}\n"),
+    );
+
+    t.section("Doctor");
+    t.both(&["doctor"], "");
+    t.ok(&["doctor", "--log"], "");
+    let preview = t.ok(&["doctor", "--preview"], "");
+    let digest = preview.lines().last().unwrap().to_owned();
+    t.ok(
+        &[
+            "doctor",
+            "--export",
+            &format!("{root}/diagnostic"),
+            "--confirm",
+            &digest,
+        ],
+        "",
+    );
+    t.both(&["doctor", "--deep"], "");
+
+    t.section("Locked profile");
+    t.ok(&["lock"], "");
+    t.both(&["status"], "");
+    t.both_fail(&["list"], "", "E_LOCKED");
+    t.fail(&["show", &a], "", "E_LOCKED");
+    t.fail(&["add", "--date", "2026-01-13"], "Late\n", "E_LOCKED");
+    t.ok(&["doctor", "--deep"], "");
+    t.ok(&["agent", "stop"], "");
+    t.fail(&["agent", "stop"], "", "E_AGENT_UNAVAILABLE");
+    t.ok(&["--json", "agent", "start"], "");
+    t.ok(&["--json", "agent", "stop"], "");
+    t.compare("offline.txt");
+}

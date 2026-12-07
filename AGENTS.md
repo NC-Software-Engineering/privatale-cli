@@ -38,6 +38,11 @@ For account fixtures, run `bash scripts/check-b32-host.sh --integration` to
 exercise module selection and opening a task's linked contact across devices.
 The [module guide](docs/architecture/adding-a-module.md) describes the interfaces.
 Run the two-agent timer example with `bash scripts/check-b32-host.sh --schedule`.
+A change to what a command prints must update the recorded transcripts:
+`cargo test -p privatale-cli --test cli offline_command_output` and
+`bash scripts/check-b32-host.sh --outputs` compare them, and the last section
+of [core operations v1](docs/architecture/core-operations-v1.md) says how to
+record them again.
 For an installed profile, copy the two `config/systemd/privatale-sync@.*`
 files into the user unit directory and reload it. Explicitly enable the
 schedule with `systemctl --user enable --now privatale-sync@demo.timer`.

@@ -5601,6 +5601,35 @@ fn grant_scope_privacy_and_unicode_replacement() {
 }
 
 #[test]
+fn audit_and_proposal_rows_name_the_document_as_hexadecimal_text() {
+    let mut audit = AccessAudit {
+        time: 10,
+        grant: "test".into(),
+        tool: "read".into(),
+        doc: Some([0xab; 16]),
+        reason: "fixture".into(),
+        result: "ok".into(),
+    };
+    let row = serde_json::to_value(&audit).unwrap();
+    assert_eq!(row["doc"], "ab".repeat(16));
+    audit.doc = None;
+    assert!(serde_json::to_value(&audit).unwrap()["doc"].is_null());
+    let proposal = AccessProposal {
+        n: 1,
+        grant: "test".into(),
+        tool: "propose_entry".into(),
+        doc: [0x01; 16],
+        revision: None,
+        payload: "{}".into(),
+        status: "pending".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(&proposal).unwrap()["doc"],
+        "01".repeat(16)
+    );
+}
+
+#[test]
 fn grant_proposal_and_document_commit_together() {
     let f = Fixture::new();
     let mut s = f.create();

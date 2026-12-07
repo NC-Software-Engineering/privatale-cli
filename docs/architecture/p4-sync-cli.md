@@ -425,10 +425,18 @@ Run `privatale modules-release` to list paused local module stores in the curren
 
 ## CLI output and calendar pages
 
-Use `--json` for scripts. A successful command writes one JSON value to stdout.
-`status` returns `{"status":"locked"}` or the active state. `add` and `new`
-return an object with `id` and `saved: "local"`. Other service and account
-commands return their reply under `result`. A recovery code is sensitive.
+Use `--json` for scripts. A successful command writes one JSON value to stdout,
+with these exceptions: `doctor --preview` writes the report and then its digest
+on a second line; `doctor --export` and `agent run` write nothing; `mcp serve`
+writes one JSON-RPC reply per line; `sync --scheduled` writes plain `waiting`
+when the agent is not running. `status --json` returns `status` (`locked` or
+`unlocked`) and `migrationBackup`; an unlocked profile adds `recoveryMissing`,
+`lastBackupAt` and `lastBackupId`. `add` and `new`
+return an object with `id` and `saved: "local"`. Other commands either return
+their reply under `result` or print the same JSON as without `--json`; the
+recorded transcripts show which. A recovery code is sensitive.
+[Core operations v1](core-operations-v1.md) lists the operations behind these
+commands, and its last section names the recorded transcripts of their output.
 `show ID --json` returns metadata. Request Markdown explicitly with
 `show ID --json --fields text`; plain `show ID` to a pipe retains its bytes.
 
@@ -437,7 +445,8 @@ commands return their reply under `result`. A recovery code is sensitive.
 The ordering key is the entry date followed by its ID. Pass the returned cursor
 to the same query with `--cursor`. A null cursor ends the list. A page has
 100 rows by default and at most 1,000. Add a tag with `add --tag sample`.
-Allowed metadata fields are `id,date,revision,deleted,needsReview`. Use the
+Allowed list fields are `id,date,revision,deleted,needsReview,copyOf,copyOfRevision`;
+`--tree` adds `parent,parentState,storedParent,depth`. Use the
 same filter for all pages. Edits during a traversal can change its result.
 For compatibility an unformatted, unfiltered list sent to a pipe returns the
 complete metadata array. The agent scans the encrypted local documents.

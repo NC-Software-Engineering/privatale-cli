@@ -13,7 +13,9 @@ server are tested together. The shared core also has native/WASM parity tests.
 Use a logical backup to restore a profile and JSON export for readable
 interchange. The [Linux CLI guide](docs/architecture/p3-linux-cli.md#commands)
 walks through both on a disposable profile. See the [sync and JSON output
-contract](docs/architecture/p4-sync-cli.md) for account operations.
+contract](docs/architecture/p4-sync-cli.md) for account operations and
+[core operations v1](docs/architecture/core-operations-v1.md) for the
+operations, results and error codes that the agent serves.
 
 ## Build and verify
 
