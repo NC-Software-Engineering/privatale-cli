@@ -1,0 +1,3 @@
+# Third-party files are kept byte for byte: no whitespace rules and no
+# line-ending conversion.
+platforms/web/vendor/sqlite-wasm/* -text -whitespace

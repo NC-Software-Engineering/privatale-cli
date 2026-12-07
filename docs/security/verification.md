@@ -26,6 +26,15 @@ the actual synthetic page with a fresh Chrome profile and verifies the completed
 result, including AMK/blob, Web Crypto entropy failures and t3/t4 Argon2 tuples.
 Build success or Node WASM results alone are not browser acceptance.
 
+`scripts/check-browser.mjs --storage` is the browser storage probe, with
+synthetic entries in a fresh Chrome profile: what the core seals and stores
+through SQLite in the origin private file system is read back unchanged, a
+second tab cannot open the store, transactions stopped by killing the
+renderer process are whole or absent after a restart, and a copy of the
+browser's files holds none of the text, tags, dates or the password. It does
+not cover other browsers, loss of power, or the browser removing the data;
+see the [browser storage draft](../protocol/storage-web-v1.md).
+
 Public-source and secret checks operate on publishable paths. The pre-commit
 scanner reads exact staged bytes (not unstaged replacements); the CI scans the
 tree and full public history. Only five generic-api-key detections in the exact

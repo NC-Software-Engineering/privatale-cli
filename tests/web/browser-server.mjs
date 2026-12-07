@@ -31,6 +31,16 @@ const routes = new Map([
   ['/core.wasm', [cargoArtifact('wasm32-unknown-unknown/debug/privatale_core.wasm'), 'application/wasm']],
   ['/vectors.wasm', [cargoArtifact('wasm32-unknown-unknown/debug/examples/framing_vectors.wasm'), 'application/wasm']],
   ['/padme.csv', [new URL('test-vectors/padme.csv', root), 'text/plain; charset=utf-8']],
+  // Browser storage probe.
+  ['/storage.html', [new URL('tests/web/storage.html', root), 'text/html; charset=utf-8']],
+  ['/storage-page.mjs', [new URL('tests/web/storage-page.mjs', root), 'text/javascript; charset=utf-8']],
+  ['/storage-worker.mjs', [new URL('tests/web/storage-worker.mjs', root), 'text/javascript; charset=utf-8']],
+  ['/store-port.mjs', [new URL('tests/web/store-port.mjs', root), 'text/javascript; charset=utf-8']],
+  ['/web_store_probe.js', [cargoArtifact('web-store-probe/web_store_probe.js'), 'text/javascript; charset=utf-8']],
+  ['/web_store_probe_bg.wasm', [cargoArtifact('web-store-probe/web_store_probe_bg.wasm'), 'application/wasm']],
+  ['/sqlite/index.mjs', [new URL('platforms/web/vendor/sqlite-wasm/index.mjs', root), 'text/javascript; charset=utf-8']],
+  ['/sqlite/sqlite3.wasm', [new URL('platforms/web/vendor/sqlite-wasm/sqlite3.wasm', root), 'application/wasm']],
+  ['/sqlite/sqlite3-opfs-async-proxy.js', [new URL('platforms/web/vendor/sqlite-wasm/sqlite3-opfs-async-proxy.js', root), 'text/javascript; charset=utf-8']],
 ]);
 const server = createServer(async (request, response) => {
   response.setHeader('Cache-Control', 'no-store');

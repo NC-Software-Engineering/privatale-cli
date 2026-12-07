@@ -89,6 +89,9 @@ jobs:
             sudo prlimit --pid "$$" --memlock=67108864:67108864
           fi
           bash scripts/check-p2.sh
+      - name: Real browser storage probe
+        if: matrix.phase == 'p2'
+        run: node scripts/check-browser.mjs --storage
       - name: P4 public sync-v1 contract and reference conformance
         if: matrix.phase == 'p4'
         run: bash scripts/check-p4.sh

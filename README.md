@@ -32,7 +32,14 @@ cargo fetch --locked
 bash scripts/check-p1.sh
 bash scripts/check-p2.sh
 node scripts/check-browser.mjs
+node scripts/check-browser.mjs --storage
 ```
+
+The last command is the browser storage probe: sealed records kept through
+SQLite in the origin private file system, a second tab, writes stopped half
+way and a search of the copied browser files for anything readable. It needs
+the pinned `wasm-bindgen` (`bash scripts/install-wasm-bindgen-cli.sh`); see the
+[browser storage draft](docs/protocol/storage-web-v1.md).
 
 The first command restores the locked dependency cache. The checks then run
 without Cargo network access. The browser runner uses an installed `google-chrome`

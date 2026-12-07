@@ -33,6 +33,19 @@ of a binary must also preserve all applicable bundled dependency notices.
 version compatibility vector with its own provenance sidecar, not an upstream
 correctness vector. Its bytes and all existing crypto fixtures remain frozen.
 
+## SQLite for the browser
+
+`platforms/web/vendor/sqlite-wasm` holds three unmodified files of the npm
+package `@sqlite.org/sqlite-wasm` 3.54.1-build1 (SQLite 3.54.1 compiled to
+WebAssembly, with its JavaScript API). The package declares
+[Apache-2.0](LICENSES/Apache-2.0.txt). The header kept in `index.mjs` states
+that the SQLite code is in the public domain under the SQLite blessing and
+that the Emscripten loader is under the MIT license and the University of
+Illinois/NCSA license; the published package does not include the text of
+those two. [Provenance and checks](platforms/web/vendor/README.md) records the
+registry archive and the hash of every kept file. Only the browser storage
+probe uses these files today; no built program includes them.
+
 ## IETF vectors
 
 `test-vectors/hpke-rfc9180.json` is an unmodified selected JSON vector object
