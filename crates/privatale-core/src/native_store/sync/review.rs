@@ -16,18 +16,11 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Explicit, revision-bound review of a pulled or checkpoint transition.
 use super::*;
-use crate::record::{AttachmentId, FileKey};
+use crate::record::FileKey;
 
-/// The selected transition and the revision the user is choosing about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SyncReview {
-    pub document: DocumentId,
-    pub revision: u64,
-    /// The server sequence, or an opaque selector above the server sequence
-    /// range for a checkpoint purge without a delivered marker.
-    pub sequence: u64,
-    pub purge: bool,
-}
+pub use crate::operations::store::{
+    AttachmentOmission, OmittedAttachment, SyncReview, SyncReviewResolution,
+};
 
 /// A locally resealed attachment under the new document identity.
 pub struct ReviewBlob {
@@ -41,36 +34,11 @@ pub enum ReviewAttachment {
     Omitted(AttachmentOmission),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttachmentOmission {
-    Missing,
-    Corrupt,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct OmittedAttachment {
-    /// The stable attachment ID on the original record, not a blob ID.
-    pub id: AttachmentId,
-    pub reason: AttachmentOmission,
-}
-
 pub enum SyncReviewChoice {
     AcceptRemote,
     /// Explicitly authorizes syncing the full visible local state as a new
     /// record, possibly reintroducing text the remote epoch forgot.
     KeepCopy(PreparedReviewCopy),
-}
-
-#[derive(Debug)]
-pub struct SyncReviewResolution {
-    pub copy: Option<DocumentId>,
-    pub missing_attachments: u64,
-    pub omitted_attachments: Vec<OmittedAttachment>,
-    /// The decision committed, but the separate follower transaction failed.
-    /// Its rows remain durable. This is not a promise that retrying will fix
-    /// the failure, nor an indication that every follower applied when false:
-    /// a refused item can be marked Unapplied by a successful transaction.
-    pub followers_deferred: bool,
 }
 
 const ITEMLESS_SELECTOR: u64 = 1 << 63;

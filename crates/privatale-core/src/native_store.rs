@@ -43,47 +43,8 @@ mod sync;
 pub use migration::{discard_migration_backup, migration_backup_version};
 pub use sync::*;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Error {
-    Io,
-    UnsafePath,
-    InvalidIdentity,
-    Database,
-    WrongOwner,
-    WrongMailbox,
-    ReleaseInProgress,
-    RestoreRequired,
-    InvalidSchema,
-    /// A pre-migration copy could not be verified, published or removed.
-    MigrationBackup,
-    StaleRevision,
-    CursorRewind,
-    WrongEpoch,
-    InvalidDocument,
-    /// Authenticated typed body requires an unavailable module, schema or rule version.
-    UnsupportedBody,
-    Crypto,
-    EntropyUnavailable,
-    CounterExhausted,
-    InvalidSequence,
-    QueueFull,
-    /// An item needs an AMK version the caller has not provided (CONF-13).
-    MissingKey,
-    /// The document holds an item this device has not applied: one it put
-    /// aside for a missing AMK version (KEY-03) or one still waiting in its
-    /// inbox. It has not seen everything, so it must not delete the document
-    /// for everyone (sync-v1 §5.7).
-    Unseen,
-}
+pub use crate::operations::store::{Commit, Error, StoredEntry};
 
-pub struct StoredEntry {
-    pub entry: Entry,
-    pub revision: u64,
-}
-pub struct Commit {
-    pub revision: u64,
-    pub item_id: [u8; 16],
-}
 #[derive(Clone)]
 pub struct EncryptedItem {
     pub context: sync_item_v1::Context,

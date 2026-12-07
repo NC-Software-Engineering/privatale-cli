@@ -11,6 +11,32 @@ commands that use these operations.
 The contract version is `coreApiVersion` 1. It equals the request `version`
 that the agent accepts today.
 
+## Where an operation is implemented
+
+The shared layer is the module `operations` of `privatale-core`. It compiles
+for every target, the browser included, and reaches the data only through a
+store trait that the native store implements. A host turns a request into
+one call of the layer and serializes the result. The checks of an operation,
+their order and the code of each failure are in the layer.
+
+| Operations | Implemented in |
+| --- | --- |
+| [Journal](#journal), and `sync-reviews` and `resolve-sync-review` | the shared layer, `operations::journal` |
+| every other operation | the agent |
+
+The agent still does these parts of a journal operation, because they need
+something outside the journal's own store:
+
+- the [checks before an operation](#checks-before-an-operation);
+- the tag catalogue, which is another module's store: the tag of `add`, the
+  tag filter of `calendar` and `trash-list`, and the tag terms of `search`;
+- the other modules' stores: the link states of `view` and the backlinks of
+  `show-json`;
+- the attachment files of `purge` and of `resolve-sync-review`;
+- whether the profile has an account, for `forget`.
+
+The layer decides when each of these is needed and what its result means.
+
 ## Versioning
 
 A client sends the version it was built for. The agent refuses any other
@@ -137,7 +163,7 @@ The tables say what an operation needs from the host besides the open store.
 profile (vault, module databases, media). `fd` means a passed descriptor.
 `net` means HTTPS to the account server. `keyring` means the desktop Secret
 Service. `process` means the agent process itself. An operation without `fd`,
-`keyring` or `process` can move to the shared core once the store is shared.
+`keyring` or `process` can move to the shared layer.
 
 ## Profile, lock and status
 

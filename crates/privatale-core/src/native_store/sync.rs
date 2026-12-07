@@ -35,6 +35,7 @@ pub use grants::{AccessAudit, AccessGrant, AccessProposal, AccessTool};
 mod projection;
 use projection::{Projection, SEARCH};
 mod keys;
+mod operations;
 mod release;
 mod review;
 pub(super) use entry::fold_paused_changes;
