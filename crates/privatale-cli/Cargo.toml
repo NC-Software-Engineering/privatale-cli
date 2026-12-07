@@ -37,7 +37,7 @@ rusqlite = { version = "=0.42.0", default-features = false }
 oo7 = { version = "=0.7.1", default-features = false, features = ["async-std", "native_crypto"] }
 futures-lite = "=2.6.1"
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 shlex = "=2.0.1"
 zeroize = "=1.9.1"
 # HTTPS /sync/v1 transport: rustls + ring only, trusting an explicitly supplied CA
