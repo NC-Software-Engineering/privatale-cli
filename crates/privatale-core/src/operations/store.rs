@@ -102,15 +102,31 @@ pub struct SyncReviewResolution {
 }
 
 /// One open stream of documents: the journal, or a module.
-pub trait Store {
+pub trait RecordStore {
     fn replica(&self) -> Replica;
     fn budget(&self) -> Budget;
-    /// No account: a commit queues nothing and there is no server to ask.
-    fn is_local(&self) -> bool;
 
     /// None for a record that is not here or was purged.
     fn load(&self, id: DocumentId) -> Result<Option<StoredEntry>, Error>;
     fn is_retired(&self, id: DocumentId) -> Result<bool, Error>;
+    /// Store the entry and queue its change in one transaction. `expected`
+    /// is the revision the entry was loaded at, or None for a new record.
+    fn local_commit(&mut self, entry: &Entry, expected: Option<u64>, key: Key)
+    -> Result<(), Error>;
+    fn purge_confirmed(
+        &mut self,
+        id: DocumentId,
+        expected: u64,
+        key: Key,
+        now_unix_seconds: u64,
+        discard_unapplied: bool,
+    ) -> Result<(), Error>;
+}
+
+/// Journal projections, synchronization and history operations.
+pub trait Store: RecordStore {
+    /// No account: a commit queues nothing and there is no server to ask.
+    fn is_local(&self) -> bool;
     /// The parent and trash state of a journal entry. None: not an entry here.
     fn journal_node(&self, id: DocumentId) -> Result<Option<Node>, Error>;
     /// The next keys after `after` in date order, at most one bounded page.
@@ -134,24 +150,11 @@ pub trait Store {
     fn sync_review(&self, id: DocumentId) -> Result<Option<SyncReview>, Error>;
     fn sync_reviews(&self) -> Result<Vec<SyncReview>, Error>;
 
-    /// Store the entry and queue its change in one transaction. `expected`
-    /// is the revision the entry was loaded at, or None for a new record.
-    fn local_commit(&mut self, entry: &Entry, expected: Option<u64>, key: Key)
-    -> Result<(), Error>;
     /// Ask the server to order a forget of the document's history. Only for a
     /// store that syncs.
     fn request_forget(&mut self, id: DocumentId, expected: u64) -> Result<(), Error>;
     /// Forget the document's history at once. Never for a store that syncs.
     fn forget_history(&mut self, id: DocumentId, expected: u64, key: Key) -> Result<(), Error>;
-    fn purge_confirmed(
-        &mut self,
-        id: DocumentId,
-        expected: u64,
-        key: Key,
-        now_unix_seconds: u64,
-        discard_unapplied: bool,
-    ) -> Result<(), Error>;
-
     /// What this store knows about a link target. A caller with no store for
     /// the target's module has no observation and reports Unknown itself.
     fn reference_state(&self, id: DocumentId) -> Result<TargetState, Error> {
@@ -165,6 +168,11 @@ pub trait Store {
             .map_err(|_| Error::InvalidDocument)?;
         Ok(TargetState::from_local(deleted, false))
     }
+}
+
+/// A module catalogue can enumerate its records in ascending ID order.
+pub trait ModuleStore: RecordStore {
+    fn document_page(&self, after: Option<DocumentId>) -> Result<Vec<DocumentId>, Error>;
 }
 
 /// Commit a decision only if the selected transition and revision still match.

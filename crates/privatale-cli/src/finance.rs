@@ -14,7 +14,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-pub(crate) use privatale_core::documents::finance::{Header, Record, Unit, Version};
+pub(crate) use privatale_core::documents::finance::Record;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, clap::Subcommand, Serialize, Deserialize)]

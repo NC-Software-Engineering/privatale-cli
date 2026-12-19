@@ -30,7 +30,7 @@ web_vendor_files = verified_web_vendor_files(ROOT)
 vendor_files = verified_vendor_files(ROOT) | web_vendor_files
 files = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=ROOT).split(b"\0")
 failures = []
-private_reference = re.compile(r"\b(?:PLAN[0-9]+[A-Z]?|PRD[0-9]+|IDEA[0-9]+)\b", re.I)
+private_reference = re.compile(r"(?<![a-z0-9])(?:PLAN[0-9]+[A-Z]?|PRD[0-9]+|IDEA[0-9]+)(?![a-z0-9])", re.I)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--pull-request-event", type=Path)
 args = parser.parse_args()
@@ -43,7 +43,7 @@ if args.pull_request_event:
         ["git", "log", "--format=%B", f"{base}..{head}"], cwd=ROOT, text=True
     )
     for field, value in (("branch", pr["head"]["ref"]), ("title", pr["title"]),
-                         ("commit messages", messages)):
+                         ("description", pr.get("body") or ""), ("commit messages", messages)):
         if private_reference.search(value):
             failures.append((field, "private-plan-reference"))
 
@@ -51,6 +51,8 @@ for raw in sorted(set(files)):
     if not raw:
         continue
     rel = Path(raw.decode())
+    if private_reference.search(rel.as_posix()):
+        failures.append((str(rel), "private-plan-reference"))
     path = ROOT / rel
     if not path.exists():
         continue

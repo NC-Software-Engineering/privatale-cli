@@ -20,12 +20,8 @@ use privatale_core::native_store::{
     VerifiedRelease, discard_migration_backup, migration_backup_version,
 };
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Outcome {
-    Unmarked,
-    Cancelled,
-    Released,
-}
+use privatale_core::operations::release::Member;
+pub(super) use privatale_core::operations::release::Outcome;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -139,8 +135,7 @@ impl Module<'_> {
             sync_dir(parent)?;
         }
         stage(Stage::Removed);
-        main.finish_release_cleanup(&proof).safe("E_STORE")?;
-        Ok(Outcome::Released)
+        Outcome::after_cleanup(main.finish_release_cleanup(&proof).safe("E_STORE"))
     }
 
     fn clean(
@@ -217,62 +212,23 @@ pub(super) fn group(
     mode: &str,
     body: &str,
 ) -> Result<Reply> {
-    use privatale_core::stream_v1::modules;
+    use privatale_core::operations::release::group;
     let selected: Vec<String> = serde_json::from_str(body).safe("E_PROTOCOL")?;
-    if !matches!(mode, "list" | "sizes" | "all" | "selected" | "sync-one")
-        || matches!(mode, "selected" | "sync-one") == selected.is_empty()
-        || (mode == "sync-one" && selected.len() != 1)
-    {
-        return Err("E_PROTOCOL");
-    }
-    if selected
-        .iter()
-        .any(|name| !modules().any(|label| label == name))
-    {
-        return Err("E_NOT_FOUND");
-    }
-    let mut results = serde_json::Map::new();
-    for label in modules() {
-        if !selected.is_empty() && !selected.iter().any(|name| name == label) {
-            continue;
-        }
-        let listing = matches!(mode, "list" | "sizes");
-        if label == privatale_core::stream_v1::TAGS && tags::required(p, c, a)? {
-            if !selected.is_empty() {
-                results.insert(
-                    label.into(),
-                    serde_json::json!({"status":"skipped","reason":"E_MODULE_REQUIRED"}),
-                );
+    let result = group(
+        mode,
+        &selected,
+        |label, execute, sync_pending| {
+            if label == privatale_core::stream_v1::TAGS && tags::required(p, c, a)? {
+                return Ok(Member::Required);
             }
-            continue;
-        }
-        let mut result = match group_member(p, c, a, label, !listing, mode == "sync-one") {
-            Ok(Some(status)) => serde_json::json!({"status":status}),
-            Ok(None) if selected.is_empty() => continue,
-            Ok(None) => serde_json::json!({"status":"skipped","reason":"not_disabled_here"}),
-            Err(reason) if a.format_block.is_some() => return Err(reason),
-            Err(reason)
-                if listing
-                    && !matches!(
-                        reason,
-                        "unsent_changes"
-                            | "E_RELEASE_MEDIA_PENDING"
-                            | "E_RELEASE_PENDING"
-                            | "E_RELEASE_IN_PROGRESS"
-                    ) =>
-            {
-                return Err(reason);
+            match group_member(p, c, a, label, execute, sync_pending) {
+                Err(reason) if a.format_block.is_none() => Ok(Member::Skipped(reason)),
+                result => result,
             }
-            Err(reason) => serde_json::json!({"status":"skipped","reason":reason}),
-        };
-        if mode == "sizes" {
-            result["localBytes"] = local_bytes(&p.root().join("modules").join(label), 0)?.into();
-        }
-        results.insert(label.into(), result);
-    }
-    Ok(Reply::success(
-        serde_json::Value::Object(results).to_string(),
-    ))
+        },
+        |label| local_bytes(&p.root().join("modules").join(label), 0),
+    )?;
+    Ok(Reply::success(result.to_string()))
 }
 
 fn local_bytes(dir: &std::path::Path, depth: u8) -> Result<u64> {
@@ -301,20 +257,17 @@ fn group_member(
     label: &str,
     execute: bool,
     sync_pending: bool,
-) -> Result<Option<&'static str>> {
+) -> Result<Member> {
     let mut store = match module_store(p, c, a, label, false) {
-        Err("E_NOT_FOUND" | "E_MODULE_RELEASED") => return Ok(None),
+        Err("E_NOT_FOUND" | "E_MODULE_RELEASED") => return Ok(Member::NotDisabled),
         Err("E_RELEASE_IN_PROGRESS") if execute => {
             refresh_format(p, c, a)?;
-            return match finish_module(label, p, c, &a.keys, &mut a.store)? {
-                Outcome::Released => Ok(Some("released")),
-                _ => Err("E_RELEASE_PENDING"),
-            };
+            return finish_module(label, p, c, &a.keys, &mut a.store)?.member();
         }
         other => other?,
     };
     if store.sync_selected().safe("E_STORE")? {
-        return Ok(None);
+        return Ok(Member::NotDisabled);
     }
     if !sync_pending && store.has_outgoing().safe("E_STORE")? {
         return Err("unsent_changes");
@@ -333,7 +286,7 @@ fn group_member(
         return Err("E_RELEASE_PENDING");
     }
     if !execute {
-        return Ok(Some("ready"));
+        return Ok(Member::Ready);
     }
     refresh_format(p, c, a)?;
     let mut account = crate::account::load(p, c, &a.keys)?.ok_or("E_NO_ACCOUNT")?;
@@ -387,10 +340,7 @@ fn group_member(
         &c.module_dbkey(&a.keys, label),
     )?;
     drop(store);
-    if finish_module(label, p, c, &a.keys, &mut a.store)? != Outcome::Released {
-        return Err("E_RELEASE_PENDING");
-    }
-    Ok(Some("released"))
+    finish_module(label, p, c, &a.keys, &mut a.store)?.member()
 }
 
 #[cfg(test)]
@@ -533,10 +483,23 @@ mod tests {
             .unwrap(),
             b"confirmed fixture bytes"
         );
+        let result = privatale_core::operations::release::group(
+            "selected",
+            &[TEST_RECORD.into()],
+            |label, execute, _| {
+                assert_eq!(label, TEST_RECORD);
+                assert!(execute);
+                let outcome = module(&live).finish(&mut main, |_| {})?;
+                outcome.member()
+            },
+            |_| panic!("no size requested"),
+        )
+        .unwrap();
         assert_eq!(
-            module(&live).finish(&mut main, |_| {}).unwrap(),
-            Outcome::Released
+            result,
+            serde_json::json!({(TEST_RECORD):{"status":"released"}})
         );
+        assert!(main.release_receipt(STREAM).unwrap().is_some());
         fs::remove_dir_all(root).unwrap();
     }
 

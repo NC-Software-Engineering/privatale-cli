@@ -2647,6 +2647,124 @@ fn under_review(f: &Fixture, s: &mut SyncStore) -> Entry {
     r
 }
 #[test]
+fn legacy_tag_conversion_resumes_at_both_commit_boundaries() {
+    use crate::operations::{self, Code, Host, Key, tags};
+    struct Clock;
+    impl Host for Clock {
+        fn now_ms(&self) -> operations::Result<u64> {
+            Ok(1000)
+        }
+        fn new_id(&self) -> operations::Result<DocumentId> {
+            Ok([77; 16])
+        }
+    }
+    let key = Key {
+        amk: &A,
+        version: 1,
+    };
+    let docs = Fixture::new();
+    let tags_db = Fixture::new();
+    let mut store = docs.create();
+    let mut catalogue = tags_db.create();
+    let mut entry = doc(&store);
+    entry.set_tag("work", true).unwrap();
+    let original = store.local_commit(&entry, None, &A, 1).unwrap().revision;
+    store.migrate_journal(&K, &A).unwrap();
+
+    for code in ["E_MODULE_RELEASED", "E_RELEASE_IN_PROGRESS"] {
+        assert_eq!(
+            tags::resume_names::<SyncStore>(&mut store, &Clock, key, Err(code.into())),
+            Ok(false)
+        );
+    }
+    assert_eq!(
+        tags::resume_names::<SyncStore>(&mut store, &Clock, key, Err(Code::STORE)),
+        Err(Code::STORE)
+    );
+    // TEMP triggers disappear on close. Each restart sees only durable commits.
+    for (boundary, expected) in [
+        ("UPDATE ON documents", original),
+        ("DELETE ON pending_tag_names", original + 1),
+    ] {
+        store
+            .store
+            .db
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER interrupt_conversion BEFORE {boundary}
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;"
+            ))
+            .unwrap();
+        assert_eq!(
+            tags::migrate_names(&mut store, &mut catalogue, &Clock, key),
+            Err(Code::STORE)
+        );
+        drop(store);
+        drop(catalogue);
+        store = docs.open();
+        catalogue = tags_db.open();
+        assert_eq!(store.pending_tag_names().unwrap(), [ID]);
+        assert_eq!(store.load(ID).unwrap().unwrap().revision, expected);
+        let cat = tags::catalog(&catalogue, false).unwrap();
+        assert_eq!(cat.tags.len(), 1);
+        assert_eq!(cat.named("work"), Some([77; 16]));
+    }
+    tags::migrate_names(&mut store, &mut catalogue, &Clock, key).unwrap();
+    assert!(store.pending_tag_names().unwrap().is_empty());
+    let saved = store.load(ID).unwrap().unwrap();
+    assert_eq!(saved.revision, original + 1);
+    assert!(saved.entry.tag_references().unwrap()[&[77; 16]].1);
+    assert_eq!(catalogue.load([77; 16]).unwrap().unwrap().revision, 1);
+    // Simulate an adapter returning a cursor for a nonexistent document.
+    store
+        .store
+        .db
+        .execute_batch(
+            "CREATE TEMP TABLE pending_tag_names(id BLOB PRIMARY KEY);
+         INSERT INTO pending_tag_names VALUES(zeroblob(16));",
+        )
+        .unwrap();
+    assert_eq!(
+        tags::migrate_names(&mut store, &mut catalogue, &Clock, key),
+        Err(Code::STORE)
+    );
+}
+
+#[test]
+fn operations_report_the_pending_review_and_its_resolution() {
+    use crate::operations::{Key, format_id, journal};
+    use serde_json::{json, to_value};
+    let f = Fixture::new();
+    let mut store = f.create();
+    under_review(&f, &mut store);
+    let id = format_id(&ID);
+    let revision = store.load(ID).unwrap().unwrap().revision;
+    assert_eq!(
+        to_value(journal::reviews(&store).unwrap()).unwrap(),
+        json!([{"source": id, "revision":revision, "sequence":2, "purge":false}])
+    );
+    let (review, action) =
+        journal::select_review(&store, &id, Some(revision), Some(2), "accept-remote").unwrap();
+    let result = journal::resolve_review(
+        &mut store,
+        review,
+        action,
+        Key {
+            amk: &A,
+            version: 1,
+        },
+        9,
+        |_, _| panic!("no copy selected"),
+        |_| panic!("no purge"),
+    )
+    .unwrap();
+    assert_eq!(
+        to_value(journal::Resolved::from(result)).unwrap(),
+        json!({"copy":null,"missingAttachments":0,"omittedAttachments":[],"followersDeferred":false})
+    );
+    assert!(journal::reviews(&store).unwrap().is_empty());
+}
+
+#[test]
 fn outgoing_holds_require_a_transition_head_and_a_definitive_outcome() {
     let f = Fixture::new();
     let mut s = f.create();

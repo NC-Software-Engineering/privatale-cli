@@ -15,21 +15,28 @@ that the agent accepts today.
 
 The shared layer is the module `operations` of `privatale-core`. It compiles
 for every target, the browser included, and reaches the data only through a
-store trait that the native store implements. A host turns a request into
+set of store traits implemented by the native store. `RecordStore` provides
+record access, `ModuleStore` adds ID pagination, and `Store` adds journal
+projections and synchronization. A host turns a request into
 one call of the layer and serializes the result. The checks of an operation,
 their order and the code of each failure are in the layer.
 
 | Operations | Implemented in |
 | --- | --- |
 | [Journal](#journal), and `sync-reviews` and `resolve-sync-review` | the shared layer, `operations::journal` |
+| [Tags](#tags) | catalogue reads and writes, alias reconciliation and conversion of legacy tag names in `operations::tags`; the core decides catalogue dependencies and the host opens stores, checks the profile and updates sync selection |
+| `finance` | `operations::finance` reads records, computes balances and commits postings, corrections and conflict resolutions; the agent opens the finance store, supplies access to tags and handles enable/disable |
+| `contacts` | `operations::contacts` reads and writes contacts, checks links and resolves competing edits to a field. Restore uses the journal revision checks. |
+| `modules-release` | `operations::release` validates selection and builds the group result. The host checks readiness, synchronizes and releases the files. |
+| unlock and restore migrations | `operations::migration` orders journal tags, finance and contacts and supplies the required floor. The host opens stores and records or publishes the floor. |
 | every other operation | the agent |
 
 The agent still does these parts of a journal operation, because they need
 something outside the journal's own store:
 
 - the [checks before an operation](#checks-before-an-operation);
-- the tag catalogue, which is another module's store: the tag of `add`, the
-  tag filter of `calendar` and `trash-list`, and the tag terms of `search`;
+- opening the tag catalogue store for `add`, the tag filters of `calendar`
+  and `trash-list`, and the tag terms of `search`;
 - the other modules' stores: the link states of `view` and the backlinks of
   `show-json`;
 - the attachment files of `purge` and `resolve-sync-review`. The shared
@@ -304,8 +311,8 @@ result. A write needs a confirmed profile (`E_PROFILE_CONFIRM_REQUIRED`).
 | `{"Purge":{"id","yes":true}}` | `{"id","purged":true}` | `E_USAGE`, `E_NOT_FOUND`, `E_NOT_DELETED`, `E_MIGRATION_BACKUP` |
 
 A tag is `{"id","name","aliasOf","parent","status":"available"}` or
-`{"id","name":null,"status":"unknown"}`. All commands can also fail with
-`E_STORE`, `E_DOCUMENT` and *module*. Host: files; `Enable` can need net.
+`{"id","name":null,"status":"unknown"}`. Creating a tag can return `E_ENTROPY`. Create, delete and purge can return
+`E_CLOCK`. All commands can also fail with `E_STORE`, `E_DOCUMENT` and *module*. Host: files; `Enable` can need net.
 
 ## Contacts and finance
 
@@ -318,14 +325,14 @@ Host: files; `Enable` can need net.
 | Operation and command | Success body | Errors |
 | --- | --- | --- |
 | `contacts` `"Enable"`, `"Disable"` | `{"enabled":true\|false}` | *module* |
-| `contacts` `"Create"` (`body` name), `{"Show":{"id"}}`, `{"Link":{"id","target"}}`, `{"Unlink":{"id","target"}}`, `{"Delete":{"id"}}`, `{"Set":{"id","field"}}` (`body` value; field `name`, `email` or `phone`), `{"Resolve":{"id","field","heads","choose"}}` | contact | `E_USAGE`, `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DELETED`, `E_DOCUMENT`, `E_CONFLICT`, `E_STORE`, *module* |
-| `contacts` `{"List":page request}` | page of rows `{"id","date","revision","deleted","needsReview"}` | `E_USAGE`, `E_ID`, `E_STORE`, *module* |
+| `contacts` `"Create"` (`body` name), `{"Show":{"id"}}`, `{"Link":{"id","target"}}`, `{"Unlink":{"id","target"}}`, `{"Delete":{"id"}}`, `{"Set":{"id","field"}}` (`body` value; field `name`, `email` or `phone`), `{"Resolve":{"id","field","heads","choose"}}` | contact | `E_CLOCK`, `E_ENTROPY`, `E_USAGE`, `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DELETED`, `E_DOCUMENT`, `E_CONFLICT`, `E_STORE`, *module* |
+| `contacts` `{"List":page request}` | page of rows `{"id","date","revision","deleted","needsReview"}` | `E_USAGE`, `E_ID`, `E_ENCRYPTED_ONLY`, `E_DOCUMENT`, `E_STORE`, *module* |
 | `contacts-restore-revision` with `{"Restore":{"id"}}` | empty; `revision` set | `E_PROTOCOL`, `E_ID`, `E_NOT_FOUND`, `E_PURGED` |
 | `contacts` `{"Restore":{"id"}}` with `revision` | `{"id","deleted":false}` | `E_STALE_REVISION`, `E_PURGED`, `E_TRASH_REVIEW_REQUIRED`, `E_TRASH_ENTRY_REVIEW_REQUIRED`, `E_STORE` |
 | `finance` `"Enable"`, `"Disable"` | `{"enabled":true\|false}` | *module* |
-| `finance` `{"Account":{"name","currency","scale"}}`, `{"Income":{"account","amount"}}`, `{"Expense":{"account","amount"}}`, `{"Transfer":{"from","to","amount"}}`, `{"Show":{"id"}}`, `{"Correct":{"id","value","base"}}`, `{"Resolve":{"id","choose","heads"}}` (optional tag name in `choice`) | finance record | `E_USAGE`, `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DOCUMENT`, `E_FINANCE`, `E_CURRENCY`, `E_MONEY`, `E_CONFLICT`, `E_QUEUE_FULL`, `E_STORE`, *module* |
+| `finance` `{"Account":{"name","currency","scale"}}`, `{"Income":{"account","amount"}}`, `{"Expense":{"account","amount"}}`, `{"Transfer":{"from","to","amount"}}`, `{"Show":{"id"}}`, `{"Correct":{"id","value","base"}}`, `{"Resolve":{"id","choose","heads"}}` (optional tag name in `choice`) | finance record | `E_CLOCK`, `E_ENTROPY`, `E_USAGE`, `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DOCUMENT`, `E_FINANCE`, `E_CURRENCY`, `E_MONEY`, `E_CONFLICT`, `E_QUEUE_FULL`, `E_STORE`, *module* |
 | `finance` `{"Balance":{"account"}}` | `{"account","balance","currency","scale"}` | as above |
-| `finance` `{"List":page request}` | page of rows `{"id","date","revision","deleted","needsReview"}` | `E_USAGE`, `E_ID`, `E_STORE`, *module* |
+| `finance` `{"List":page request}` | page of rows `{"id","date","revision","deleted","needsReview"}` | `E_USAGE`, `E_ID`, `E_ENCRYPTED_ONLY`, `E_DOCUMENT`, `E_FINANCE`, `E_MONEY`, `E_STORE`, *module* |
 
 A contact is `{"id","deleted":false,"fields":{<field>:{<version ID>:value}},"links":{<ID>:state},"needsReview"}`
 with optional `hiddenSensitive`, or `{"id","deleted":true,"needsReview":false}`.
@@ -334,6 +341,10 @@ record is `{"id","date","revision","header","value","heads":[{"id","value"}],"ag
 with optional `hiddenSensitive`. `balance` is a decimal string. Module pages
 accept only exact days for `since` and `until` and no `undated`, `tree` or
 `parent`.
+
+For a conflict resolution, `choose` must identify a current head and the
+request must cover all current heads. Contacts reject duplicate IDs. Finance
+treats the supplied IDs as a set, so repeats do not change the choice.
 
 ## Modules
 
@@ -347,12 +358,13 @@ With `all`, `selected` and `sync-one` a failure of one module is reported as
 ## Access grants
 
 One operation, `mcp`, with the command as JSON in `body` (`{"op":…}`). Every
-command needs a confirmed profile, reads included. The CLI guide describes
+command needs a confirmed profile, reads included. Every command can return
+`E_CLOCK` when reading the current time. The CLI guide describes
 [scoped access](p3-linux-cli.md#scoped-cli-and-mcp-access).
 
 | Command | Input | Success body | Errors |
 | --- | --- | --- | --- |
-| `grant` | `module` (`journal`, `contacts`, `finance` or `tags`), `tag`, `since`, `until`, `seconds` (1–7,776,000), `tools` (`find`, `read`, `propose_entry`, `propose_edit`) | the grant ID as a JSON string | `E_USAGE`, `E_ID`, `E_STORE` |
+| `grant` | `module` (`journal`, `contacts`, `finance` or `tags`), `tag`, `since`, `until`, `seconds` (1–7,776,000), `tools` (`find`, `read`, `propose_entry`, `propose_edit`) | the grant ID as a JSON string | `E_USAGE`, `E_ID`, `E_STORE`, `E_ENTROPY`, `E_CLOCK` |
 | `grants` | — | array of `{"id","module","tag","since","until","expires","tools","revoked"}`; `tools` is a bit set (1 find, 2 read, 4 propose_entry, 8 propose_edit) | `E_STORE` |
 | `revoke` | `grant` | `"revoked"` | `E_GRANT` |
 | `log` | `grant` or null | array of `{"time","grant","tool","doc","reason","result"}`; `doc` is the document ID, or null when the call named no document | `E_STORE` |
@@ -581,11 +593,12 @@ devices in the order of their random IDs; the recorder puts the calling device
 first and marks those rows. Siblings in a tree and rows of a scoped listing
 are ordered by random values too, so those steps show one root or one row.
 
-Not recorded: a non-empty `sync-reviews` list and a successful
-`resolve-sync-review` (no command sequence creates a review; core tests cover
-them), a successful `account takeover` (it needs a device binding that an
-enrolled device lacks), and a module release that completes (it needs an
-account).
+The operations tests prepare a pending sync review and a completed module
+release directly in the store. They check the JSON for the non-empty
+`sync-reviews` list, successful `resolve-sync-review` and completed
+`modules-release`. These cases are outside the CLI transcripts. A successful
+`account takeover` also remains outside the transcripts because it requires
+a device binding that an enrolled device lacks.
 
 After an intended change, run the test or the script with
 `PRIVATALE_WRITE_OUTPUT=<directory>`, review the new file and replace the

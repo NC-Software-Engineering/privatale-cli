@@ -806,6 +806,25 @@ pub struct Page {
     pub next_cursor: Option<String>,
 }
 
+impl Page {
+    /// Add each module's projection to the corresponding dated row.
+    pub(super) fn with_summaries(
+        self,
+        mut summary: impl FnMut(&str) -> Result<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let mut items = Vec::with_capacity(self.items.len());
+        for row in self.items {
+            let summary = summary(&row.id)?;
+            let mut item = serde_json::to_value(row).map_err(|_| Code::PROTOCOL)?;
+            item.as_object_mut()
+                .ok_or(Code::PROTOCOL)?
+                .extend(summary.as_object().ok_or(Code::PROTOCOL)?.clone());
+            items.push(item);
+        }
+        Ok(serde_json::json!({"items":items, "nextCursor":self.next_cursor}))
+    }
+}
+
 fn cursor((start, end, created, id): &JournalDateKey) -> String {
     format!("{start}/{end}/{created}/{}", format_id(id))
 }

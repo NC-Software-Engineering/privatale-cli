@@ -125,11 +125,7 @@ fn refresh_format_on<E: crate::sync_v1::client::Exchange>(
         &a.keys,
         remote,
         &mut a.ring,
-        if a.read_only_handle {
-            0
-        } else {
-            privatale_core::format_v1::CONTACT_LINKS
-        },
+        privatale_core::operations::migration::sync_floor(a.read_only_handle),
     ) {
         if !format_unavailable(reason) {
             a.format_block = Some(reason);
@@ -1117,42 +1113,49 @@ fn dispatch(
             last: Instant::now(),
             last_trash_check: None,
         };
-        let journal_done = tags::migrate(p, c, &mut unlocked, None)?;
-        if !journal_done {
-            status.push_str("; pending tag migration");
-        }
-        for label in [
-            privatale_core::stream_v1::FINANCE,
-            privatale_core::stream_v1::CONTACTS,
-        ] {
-            let result = module_store(p, c, &unlocked, label, false).and_then(|mut module| {
+        use privatale_core::operations::migration::{self, Notice, Step};
+        let upgrade = migration::unlock(|step| match step {
+            Step::JournalTags => tags::migrate(p, c, &mut unlocked, None),
+            Step::Module(label) => {
+                let mut module = module_store(p, c, &unlocked, label, false)?;
                 if label == privatale_core::stream_v1::FINANCE {
                     tags::migrate(p, c, &mut unlocked, Some(&mut module))
                 } else {
                     Ok(true)
                 }
-            });
-            match result {
-                Ok(true) | Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => (),
-                Ok(false) => status.push_str("; finance pending tag migration"),
-                Err(code) => status.push_str(&format!("; {label} unavailable ({code})")),
+            }
+        })?;
+        for notice in upgrade.notices {
+            match notice {
+                Notice::PendingTags(privatale_core::stream_v1::JOURNAL) => {
+                    status.push_str("; pending tag migration")
+                }
+                Notice::PendingTags(label) => {
+                    status.push_str(&format!("; {label} pending tag migration"))
+                }
+                Notice::Unavailable(label, code) => {
+                    status.push_str(&format!("; {label} unavailable ({code})"))
+                }
             }
         }
-        let required = privatale_core::format_v1::CONTACT_LINKS;
+        let required = upgrade.required;
         let mut format_block = None;
-        if let Some(account) = &account {
-            // An offline account retains its last server observation. Its
-            // migrated layout requests publication again before the next push.
-            if account.pending_recovery.is_none()
-                && profile::format_floor(p, c, &unlocked.keys)? < required
-                && let Err(e) =
-                    crate::account::check_format(p, c, &unlocked.keys, account, required)
-                && !format_unavailable(e)
-            {
-                format_block = Some(e);
+        match migration::floor_action(
+            required,
+            account.as_ref().map(|a| a.pending_recovery.is_some()),
+            || profile::format_floor(p, c, &unlocked.keys),
+        )? {
+            migration::Floor::Remember => profile::remember_floor(p, c, &unlocked.keys, required)?,
+            migration::Floor::Publish => {
+                if let Some(account) = &account
+                    && let Err(e) =
+                        crate::account::check_format(p, c, &unlocked.keys, account, required)
+                    && !format_unavailable(e)
+                {
+                    format_block = Some(e);
+                }
             }
-        } else {
-            profile::remember_floor(p, c, &unlocked.keys, required)?;
+            migration::Floor::Unchanged => {}
         }
         if let Some(reason) = format_block {
             drop(unlocked.store);
@@ -1168,7 +1171,7 @@ fn dispatch(
             .map_err(|e| profile::store_error(e, "E_STORE"))?;
             unlocked.read_only_handle = true;
             status.push_str(&format!("; read-only ({reason})"));
-        } else if journal_done {
+        } else if upgrade.journal_done {
             unlocked
                 .store
                 .finish_profile_open()
@@ -1215,7 +1218,12 @@ fn dispatch(
             }
             let selected = r.op == "journal-enable";
             if selected {
-                tags::select_dependency(p, config.as_ref().ok_or("E_PROFILE")?, a)?;
+                tags::select_dependency(
+                    p,
+                    config.as_ref().ok_or("E_PROFILE")?,
+                    a,
+                    privatale_core::stream_v1::JOURNAL,
+                )?;
             }
             a.store.set_sync_selected(selected).safe("E_STORE")?;
             Reply::success(if selected { "enabled" } else { "disabled" }.into())
@@ -1325,13 +1333,13 @@ fn dispatch(
                             serde_json::json!({"status":"disabled"})
                         }
                         Ok(store) => {
-                            let state = contacts::target_status(&store, &id)?;
+                            let state = operations::contacts::target_status(&store, &id)?;
                             if state == "available" {
                                 let target = store
                                     .load(crate::id(&id)?)
                                     .safe("E_STORE")?
                                     .ok_or("E_NOT_FOUND")?;
-                                serde_json::json!({"status":state,"contact":contacts::view(&store,&id,&target.entry)?})
+                                serde_json::json!({"status":state,"contact":operations::contacts::view(&store,&id,&target.entry,false)?})
                             } else {
                                 serde_json::json!({"status":state})
                             }
