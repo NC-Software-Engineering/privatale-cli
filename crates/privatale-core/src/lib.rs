@@ -59,6 +59,8 @@ pub mod recovery_v1;
 pub mod references;
 pub mod stream_v1;
 pub mod sync_item_v1;
+#[cfg(feature = "documents")]
+pub mod web_store;
 
 /// Padmé: E = floor(log2(L)), S = floor(log2(E)) + 1;
 /// Round up to a multiple of 2^(E-S), with a minimum of 256 bytes.

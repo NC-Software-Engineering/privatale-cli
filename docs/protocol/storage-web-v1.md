@@ -1,8 +1,8 @@
-# Browser storage v1 (draft)
+# Browser storage v1
 
-This is a draft. It records what a probe in a real browser showed and which
-rules follow from it. No table, record layout or number here is a frozen
-format yet. Points that are still to be decided are marked **Open**.
+The portable implementation is in `privatale-core/src/web_store.rs`. The
+logical layout below is versioned. Browser measurements further down refer
+to a separate prototype. The Node acceptance host uses in-memory storage.
 
 The native store is described in [storage-v1.md](storage-v1.md). The browser
 store is a second store with the same record formats on the wire
@@ -15,7 +15,7 @@ The browser keeps only records that the core has already sealed. A copy of
 the browser's files shows:
 
 - random identifiers (document, item and device IDs);
-- the kind of each record and its counters;
+- the generation and page counts, and which row is the manifest;
 - the number of records and the size of each one, rounded up to a padding
   bucket.
 
@@ -24,9 +24,16 @@ screens need (the journal list, the calendar, the tree, the trash, the tag
 lists and the search index) is built in memory after unlocking and is gone
 when the session ends.
 
-The account key is stored sealed with a key derived from the password
-(Argon2id, 64 MiB, the parameters of crypto-v1). The open key exists only in
-memory.
+A profile contains the owner and device IDs, two PTW1 wraps of a random
+wrapping key and a PTI1 marker sealing the first AMK and device secret.
+The two inputs are a policy-checked password and the canonical confirmed
+recovery code. Each wrap uses independent salts, nonces and context labels,
+with the crypto-v1 Argon2id parameters encoded in PTW1 (64 MiB, three
+passes). The account recovery envelope on the server is a separate PTR1.
+An unlock authenticates the wrap and marker before opening storage.
+`Session::run` gates data operations. A new or locked session returns
+`E_LOCKED`. Lock drops the indexes and zeroizing key buffers and invalidates
+mailbox handles. A binding must never export those buffers or the store.
 
 ## Where it lives
 
@@ -38,30 +45,61 @@ memory.
 - The core runs in the same Worker. The page talks to the Worker with
   messages.
 
-## Storage port
+## Storage port and layout 1
 
-The core reaches the store through a small port. The host implements it and
-never looks inside a record.
+Each stream has a separate database. Use the account ID for the journal
+and the derived tags stream ID for the tag catalogue. Use the standard
+stream item base and account-associated data for wire items.
 
-| Operation | Meaning |
-| --- | --- |
-| begin, commit | All writes between the two are applied together or not at all. A write outside a transaction is refused. |
-| put(table, key, value) | Stores or replaces one opaque record. |
-| get(table, key) | Returns one record, or reports that the key is absent. |
-| scan(table, after, limit) | Returns the records that follow `after` in key order, as many as fit in the caller's buffer and at most `limit`. |
-| entropy(bytes) | Fills a buffer from the browser's random source. A failure is an error; there is no fallback. |
-| now | Milliseconds on a clock that never goes back. |
+| Logical table | Key | Value |
+| --- | --- | --- |
+| profile | active profile | JSON with owner, device, password, recovery and marker as byte arrays |
+| control | stream | unsigned generation, initially zero |
+| records | 16 zero bytes | sealed manifest |
+| records | nonzero 16-byte document ID | sealed revision, epoch and Loro snapshot |
 
-The port is this small on purpose: tables of opaque records with atomic
-writes are enough for a store that keeps nothing readable. Conflict handling,
-queues and the lists stay in the core.
+`Storage::read` reads one consistent generation and all records.
+`commit(expected, updates)` compares the generation and atomically applies
+replacements and deletions, including a new manifest, then increments
+the generation once. A mismatch or failed transaction leaves all rows
+unchanged. Publish projections and change events only after success.
+The profile is supplied separately and survives ordinary lock and reload.
 
-`scan` returns many rows for each call. Reading 10 000 snapshots one row for
-each call took about three times as long as reading them in buffers of 2 MiB
-(980 ms against 335 ms; 11 002 calls against 19).
+All integers in a records row are big endian. A u64 generation and u32
+page count precede that many u32 length-prefixed PTI1 pages, each with
+at most 512 KiB of plaintext. Derive a local root from AMK 1 via the
+crypto-v1 HKDF with stream ID salt and `privatale/storage-web/v1` info.
+Use a fresh nonce per page. Authenticate owner, device, row ID, Change
+kind, epoch and key version 1. The item ID concatenates generation,
+zero-based u32 page number and u32 count. Snapshot plaintext starts
+with u64 revision and u64 epoch. Manifest plaintext is UTF-8 JSON
+(`Progress`). It holds the layout, peer, session binding, wrapped key
+versions, SHA-256 digests of sealed snapshots, applied and acknowledged
+cursors, pending pushes, delivered inbox, quarantine, waiting items,
+reviews, compaction, forget requests and retired IDs. An implementation
+rewrites the manifest on commit, so large offline queues increase write
+cost. Each direction admits at most 4,096 queued items and 64 MiB of
+ciphertext. Ordinary changes waiting on dependencies have a separate
+1,024-item and 64 MiB budget. At capacity the blocked change stays in
+the inbox and its cursor does not advance. A complete rollback of the database cannot be detected from the
+manifest alone.
 
-A port for deleting records and for the size of the store is still missing.
-**Open.**
+Migration 0 → 1 authenticates the old records, computes the snapshot
+digest list, imports all snapshots, then commits the version once.
+See [the previous manifest](../../test-vectors/storage-web-v1/layout-0.json).
+Unknown layouts, missing records and invalid frames fail closed.
+Only generation zero with no rows initializes an empty stream.
+
+After origin eviction, authenticate again and use the recovery code to
+open the account envelope, provision a fresh device and pull each stream
+from zero (including any checkpoint). Only changes previously uploaded
+are recoverable. Warn that unsent local work may have been lost. The
+cleared store cannot report its count. A failed open of an existing
+store must never trigger deletion or automatic re-enrollment.
+
+`sh scripts/check-web-journal.sh` exercises the portable implementation in
+Node. It includes a real two-device review and replay after a fresh join.
+The browser prototype below used buffered scans and different tables.
 
 ## Rules for the browser adapter
 
@@ -86,7 +124,7 @@ These follow from what the probe saw.
 5. **No integrity check on every start.** `pragma integrity_check` on a store
    of 10 000 entries took about 0.2 s. It belongs in a diagnostic command.
 
-## Records
+## Prototype records
 
 The probe used these tables. Every value is a sealed sync item with the
 fields that its authentication covers and that the table key does not give.
@@ -102,17 +140,13 @@ exist only to measure the alternatives described under Unlocking: a sealed
 row for each document with what the lists show, and a sealed copy of each
 document's current text.
 
-Still to be specified: the inbox, the cursors, the version of the layout, and
-a record type of its own for records that never leave the device, so that a
-record of one table cannot be accepted in another. **Open.**
-
 The probe's database file was about 2.2 times the size of the records in it
 (108 MiB for 49 MiB). The table layout and the page size are not tuned.
 **Open.**
 
 ## Unlocking
 
-1. Read the sealed account key and open it with the password.
+1. Read the sealed account key and open it with the password or recovery code.
 2. Read the records and open them.
 3. Build the lists.
 
@@ -202,7 +236,7 @@ The renderer increase above is measured relative to the process before unlock.
 The absolute peak memory of the Worker alone at 10 000 entries has not been
 measured; the original 200 MB Worker target remains unverified.
 
-## Not covered
+## Not covered by the browser prototype
 
 - Firefox, Safari and Chrome on Android.
 - Loss of power or a crash of the operating system. Stopping the process

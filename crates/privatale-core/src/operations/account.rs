@@ -264,6 +264,9 @@ pub fn takeover<T>(
     Ok("confirmed")
 }
 
+/// Browser profile operations run inside the worker. Its host supplies entropy and storage.
+pub use crate::web_store::vault as web;
+
 #[cfg(test)]
 mod tests {
     use super::*;

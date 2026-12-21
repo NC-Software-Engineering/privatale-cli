@@ -22,7 +22,7 @@ pub mod client;
 pub mod conformance;
 #[cfg(target_os = "linux")]
 pub mod http;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "reference-server"))]
 pub mod server;
 pub mod wire;
 

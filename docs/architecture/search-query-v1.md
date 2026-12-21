@@ -34,3 +34,19 @@ Results contain up to 100 matching entry IDs ordered by ID. JSON output uses
 `{"ids":[...]}`. Trashed entries and entries marked `encryptedOnly` are
 excluded from every query. Without `--query`, standard input is a single
 literal phrase.
+
+## Portable index
+
+The parser and literal normalization are shared. The portable index uses
+the SQLite unicode61 default folding and diacritic rules. The range table
+is reproducible offline with `python3 scripts/generate-unicode61.py` using
+SQLite FTS5 vocabulary output. SQLCipher still evaluates MATCH. The memory
+index compares adjacent tokens and applies a prefix to the last token only.
+Both use the local-search projection. Attachment names, captions and
+private metadata are outside the body. Removing, trashing or marking an
+entry encrypted-only removes its row. No difference is accepted in the
+[common vectors](../../test-vectors/search-query-v1/journal.json).
+
+The Node fixture times projection, tokenization and insertion of 10,000
+distinct synthetic entries, excluding creation of the source documents,
+storage I/O and unlock. This is separate from the browser probe.

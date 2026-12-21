@@ -30,7 +30,6 @@ compile_error!("build with --cfg getrandom_backend=\"linux_raw\" (see .cargo/con
 
 #[cfg(target_os = "linux")]
 pub mod account_format;
-#[cfg(target_os = "linux")]
 pub mod keyring;
 pub mod machine;
 #[cfg(target_os = "linux")]
@@ -42,6 +41,7 @@ pub mod secure;
 #[cfg(target_os = "linux")]
 pub mod sync_engine;
 pub mod sync_v1;
+pub mod web;
 pub type Result<T> = std::result::Result<T, &'static str>;
 pub trait Safe<T> {
     fn safe(self, code: &'static str) -> Result<T>;

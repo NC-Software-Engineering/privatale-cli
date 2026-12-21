@@ -35,6 +35,7 @@ mod import;
 pub use import::{ImportMetadata, ImportOrigin};
 pub mod links;
 pub mod query;
+pub mod search;
 pub mod tags;
 pub mod tree;
 pub use dates::valid_date;

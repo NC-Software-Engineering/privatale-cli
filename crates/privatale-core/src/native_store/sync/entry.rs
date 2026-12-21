@@ -1018,7 +1018,7 @@ impl SyncStore {
         catalog: Option<&crate::documents::tags::Catalog>,
         mut visible: impl FnMut(DocumentId) -> Result<bool, Error>,
     ) -> Result<Vec<DocumentId>, Error> {
-        use crate::documents::{query::Predicate, tags::Filter};
+        use crate::documents::search;
         if !self.verified_search.get() {
             if !self.verify_existing_search().unwrap_or(false) {
                 self.rebuild_search.set(true);
@@ -1030,28 +1030,21 @@ impl SyncStore {
         let mut params = Vec::<String>::new();
         let mut positive = Vec::new();
         let mut negative = Vec::new();
-        let mut tags = Vec::new();
-        let mut undated = false;
-        for term in &query.0 {
-            match &term.predicate {
-                Predicate::Tag(name) => tags.push((term.negated, Filter::new(name, catalog))),
-                Predicate::Date(None) => undated = true,
-                Predicate::Date(Some(range)) => {
-                    sql.push_str(" AND last_day >= ? AND first_day <= ?");
-                    params.push(range.start.clone());
-                    params.push(range.end.clone());
-                }
-                predicate => {
-                    let literal = predicate.fts_literal().ok_or(Error::InvalidDocument)?;
-                    if term.negated {
-                        negative.push(literal);
-                    } else {
-                        positive.push(literal);
-                    }
-                }
-            }
+        let conditions = search::Conditions::new(query, catalog);
+        for range in &conditions.dates {
+            sql.push_str(" AND last_day >= ? AND first_day <= ?");
+            params.push(range.start.clone());
+            params.push(range.end.clone());
         }
-        sql.push_str(if undated {
+        for (words, prefix, negated) in &conditions.terms {
+            let literals = if *negated {
+                &mut negative
+            } else {
+                &mut positive
+            };
+            literals.push(search::literal(words, *prefix));
+        }
+        sql.push_str(if conditions.undated {
             " AND first_day = '~'"
         } else {
             " AND first_day <> '~'"
@@ -1076,18 +1069,15 @@ impl SyncStore {
             })
             .map_err(|_| Error::Database)?;
         let mut results = Vec::new();
-        'candidates: for row in rows {
+        for row in rows {
             let id = row.map_err(|_| Error::Database)?;
-            if !tags.is_empty() {
+            if conditions.needs_tags() {
                 let item = self.load(id)?.ok_or(Error::InvalidDocument)?;
-                for (negated, tag) in &tags {
-                    if tag
-                        .matches(&item.entry)
-                        .map_err(|_| Error::InvalidDocument)?
-                        == *negated
-                    {
-                        continue 'candidates;
-                    }
+                if !conditions
+                    .matches_tags(&item.entry)
+                    .map_err(|_| Error::InvalidDocument)?
+                {
+                    continue;
                 }
             }
             if !visible(id)? {

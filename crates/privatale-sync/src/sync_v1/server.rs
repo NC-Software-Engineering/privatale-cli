@@ -19,9 +19,11 @@
 //! executable reading of the contract that the conformance scenarios run
 //! against; it is not a production server and holds only synthetic test data.
 use super::wire::*;
+mod takeover;
 use privatale_core::sync_item_v1::Kind;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, HashMap};
+pub use takeover::REFERENCE_ORIGIN;
 
 pub const DAY: u64 = 86_400;
 /// 2026-01-01T00:00:00Z; the reference clock only moves when a test says so.
@@ -290,6 +292,7 @@ pub struct MemoryServer {
     now: u64,
     next_session: u64,
     crash_once: bool,
+    takeover: takeover::State,
 }
 
 type Fail = (u16, ErrorBody);
@@ -520,6 +523,11 @@ impl MemoryServer {
             .is_some_and(|d| d.self_revocation.is_some())
         {
             return Err(fail(403, "device_revoked"));
+        }
+        if path.starts_with("/devices/v1/takeover/")
+            || matches!(path, "/devices/v1/session" | "/devices/v1/binding")
+        {
+            return self.takeover_request(method, path, q, token, body);
         }
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         if method == "GET" && segments == ["keys", "v1", "enrollment"] {

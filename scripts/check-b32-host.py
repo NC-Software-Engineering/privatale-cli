@@ -400,9 +400,16 @@ def output_scenario(root, commands, env, run, account, password, server, offline
     step("a", "sync")
     step("a", "--json", "list", "--since", "2026-02-04")
     step("a", "devices", rows=True)
-    # A takeover needs a device binding that an ordinary enrolled device lacks.
-    step("a", "account", "takeover", "--token-file", root / "a.token",
-         error="E_BINDING_REQUIRED")
+    # Reproduce a legacy profile which never saved a device binding.
+    # Current servers supply one during sync. Keep the sealed file intact.
+    binding = root / "a" / "data" / "a" / "device-binding.pte"
+    saved = binding.with_suffix(".held")
+    binding.rename(saved)
+    try:
+        step("a", "account", "takeover", "--token-file", root / "a.token",
+             error="E_BINDING_REQUIRED")
+    finally:
+        saved.rename(binding)
 
     section("Key rotation and revocation")
     step("a", "rotate-key")

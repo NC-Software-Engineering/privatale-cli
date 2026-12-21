@@ -17,31 +17,31 @@
 
 //! Typed `/sync/v1` client over any [`Exchange`]: the same JSON code path talks
 //! to the in-memory reference server and to a real HTTPS server.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "reference-server"))]
 use super::server::MemoryServer;
 use super::wire::*;
 use privatale_core::operations::store::{Delivery, EncryptedItem};
 use serde::{Serialize, de::DeserializeOwned};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "reference-server"))]
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 use privatale_core::ports::SessionProvider;
 pub use privatale_core::ports::{SyncError, SyncTransport as Exchange};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "reference-server"))]
 /// The reference server shared between simulated devices (and threads).
 #[derive(Clone, Default)]
 pub struct Shared(pub Arc<Mutex<MemoryServer>>);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "reference-server"))]
 impl Shared {
     pub fn new() -> Self {
         Self(Arc::new(Mutex::new(MemoryServer::new())))
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "reference-server"))]
 impl Exchange for Shared {
     fn send(
         &mut self,
@@ -657,7 +657,7 @@ impl<E: Exchange> Client<E> {
             || parse(&c.old_session_id)? != old
             || parse(&c.new_session_id)? != new
             || c.expires_at <= now
-            || c.expires_at > now + 120
+            || c.expires_at > now.saturating_add(120)
         {
             return Err(SyncError::Protocol);
         }

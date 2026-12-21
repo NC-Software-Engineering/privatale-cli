@@ -1,6 +1,20 @@
-# P16: native device takeover, version 1
+# Device takeover for Linux and web, version 1
 
-Experimental wire contract, enabled only by the isolated private local replica-set test host (`--serve-streams`). Production and Cosmos do not map these endpoints. The Linux command `privatale account takeover --token-file FILE` requires an unlocked profile and a previously sealed binding obtained from `GET /devices/v1/binding?deviceId=…` with the old session. The new bearer is independently identified by `GET /devices/v1/session` (`ownerId`, `sessionId`). The agent verifies the new binding before persisting the new bearer; rerunning with the same token reconciles a lost reply. If the old binding was never saved and the old session is inactive, use account join instead. Both operations require TLS and the same authenticated new native session. Identity, not the request body, supplies its owner and session ID. Never log proofs, tokens, private keys or challenge bodies. Responses are not cacheable.
+The in-memory reference server supports this contract. The synthetic
+origin is `https://reference.invalid`. The reference transport serializes
+identity checks and device updates under one server lock. Its session
+revocation hook simulates an authoritative end of the old session.
+Production deployment requires the same atomicity at the identity boundary.
+
+The web Worker stores the verified binding in the encrypted journal
+manifest. Offline unlock uses the existing device without a server call.
+After a new login the Worker uses the authenticated origin, previous
+binding and device secret. It verifies the new binding before saving it.
+An active old session or a foreign device returns `DeviceMismatch`.
+Retrying the same successful session reconciles a lost reply. The tag
+stream uses the same device. No token belongs in the manifest.
+
+The Linux command `privatale account takeover --token-file FILE` requires an unlocked profile and a previously sealed binding obtained from `GET /devices/v1/binding?deviceId=…` with the old session. The new bearer is independently identified by `GET /devices/v1/session` (`ownerId`, `sessionId`). The agent verifies the new binding before persisting the new bearer; rerunning with the same token reconciles a lost reply. If the old binding was never saved and the old session is inactive, use account join instead. Both operations require TLS and the same authenticated new session. Identity, not the request body, supplies its owner and session ID. Never log proofs, tokens, private keys or challenge bodies. Responses are not cacheable.
 
 1. `POST /devices/v1/takeover/challenge` accepts `{"deviceId":"<uuid>"}`. Require an active device with an immutable registered X25519 key, a different session binding and an authoritatively inactive old session. An expired bearer alone is insufficient. On success respond 200 with `ownerId`, `deviceId`, `oldSessionId`, `newSessionId`, `challengeId` (canonical lowercase UUID strings), `expiresAt` (integer Unix seconds) and `frame` (unpadded base64url). Generate a random challenge ID, 32-byte random proof and fresh ephemeral key per issue. Lifetime at most 120 seconds. Keep only a verifier of the proof, bound to the context, until consumption/expiry.
 2. Only open a challenge obtained in response to the client's own takeover request; compare the owner, device and new session with local authenticated expectations. Never decrypt user-supplied frames for others. `POST /devices/v1/takeover/confirm` accepts `challengeId` and `proof` (32 bytes, unpadded base64url). Compare the verifier in constant time. Recheck expiry (`now < expiresAt`), owner, session validity and device eligibility. Consume and replace the expected old binding atomically; two competing confirmations cannot both succeed. No progress or key fields change. Return 204 only on confirmed success. Missing or invalid authentication: 401; unavailable Identity: fail closed; never expose the reason another owner's device is ineligible. No fallback to ordinary device registration on failed confirmation.

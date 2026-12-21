@@ -22,6 +22,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+reference-server = []
+
 [dependencies]
 privatale-core = { path = "../privatale-core", version = "=0.1.0", features=["documents"] }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -38,3 +41,8 @@ ureq = { version = "=3.5.0", default-features = false, features = ["rustls-no-pr
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(getrandom_backend, values("linux_raw"))'] }
+
+[[example]]
+name="web-journal"
+crate-type=["cdylib"]
+required-features=["reference-server"]

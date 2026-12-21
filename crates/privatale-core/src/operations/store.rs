@@ -190,12 +190,13 @@ pub trait ReviewStore: Store {
 
 use crate::sync_item_v1;
 use std::collections::BTreeSet;
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct EncryptedItem {
     pub context: sync_item_v1::Context,
     pub ciphertext: Vec<u8>,
 }
 /// One queued item ([`Outbox::queued`]).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Queued {
     pub item: EncryptedItem,
     /// `baseSeq` of an `epoch` item (sync-v1 §3).
@@ -204,7 +205,7 @@ pub struct Queued {
     /// was never stored.
     pub sent: bool,
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Delivery {
     pub seq: u64,
     pub item: EncryptedItem,
@@ -342,3 +343,5 @@ pub trait ReplicationStore: ApplyStore {
     fn parked_items(&self) -> Result<u64, Error>;
     fn notice_count(&self) -> Result<u64, Error>;
 }
+
+pub(crate) mod payload;

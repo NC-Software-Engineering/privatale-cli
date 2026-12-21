@@ -20,7 +20,8 @@
 use crate::references::Document;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum LinkTarget {
     /// A typed address inside the current owner.
     Internal(Document),
@@ -30,7 +31,8 @@ pub enum LinkTarget {
     Blocked,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Column {
     None,
     Left,
@@ -38,7 +40,8 @@ pub enum Column {
     Right,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Element {
     Paragraph,
     Heading(u8),
@@ -60,7 +63,8 @@ pub enum Element {
     Plain,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Node {
     Open(Element),
     Close,
@@ -71,6 +75,19 @@ pub enum Node {
     HardBreak,
     Rule,
     Checkbox(bool),
+}
+
+/// Flat arena with child indexes keeps serialization bounded in stack depth.
+/// Leaves use the same safe text/link policy as the event stream.
+#[derive(Debug, serde::Serialize)]
+pub struct Tree {
+    pub roots: Vec<usize>,
+    pub nodes: Vec<TreeNode>,
+}
+#[derive(Debug, serde::Serialize)]
+pub struct TreeNode {
+    pub node: Node,
+    pub children: Vec<usize>,
 }
 
 pub struct Markdown<'a> {
@@ -84,6 +101,32 @@ impl<'a> Markdown<'a> {
     /// trailing spaces, front-matter-looking text and unpaired Markdown markers.
     pub fn source(&self) -> &'a str {
         self.source
+    }
+    pub fn tree(&self) -> Tree {
+        let mut tree = Tree {
+            roots: vec![],
+            nodes: vec![],
+        };
+        let mut stack: Vec<usize> = vec![];
+        for node in self.iter_nodes() {
+            if node == Node::Close {
+                stack.pop();
+                continue;
+            }
+            let i = tree.nodes.len();
+            match stack.last() {
+                Some(parent) => tree.nodes[*parent].children.push(i),
+                None => tree.roots.push(i),
+            }
+            if matches!(node, Node::Open(_)) {
+                stack.push(i);
+            }
+            tree.nodes.push(TreeNode {
+                node,
+                children: vec![],
+            });
+        }
+        tree
     }
     pub fn nodes(&self) -> Vec<Node> {
         self.iter_nodes().collect()
@@ -184,4 +227,51 @@ fn link_target(url: &str) -> LinkTarget {
     } else {
         LinkTarget::ConfirmationRequired(url.to_owned())
     }
+}
+
+#[test]
+fn arena_replays_the_safe_event_stream() {
+    fn flatten(tree: &Tree, ids: &[usize], out: &mut Vec<Node>) {
+        for &id in ids {
+            let n = &tree.nodes[id];
+            out.push(n.node.clone());
+            flatten(tree, &n.children, out);
+            if matches!(n.node, Node::Open(_)) {
+                out.push(Node::Close)
+            }
+        }
+    }
+    let source = r#"# Heading
+
+> *em* **strong** ~~strike~~ `code`
+> next\
+> hard
+
+1. [x] task
+2. [ ] open
+
+---
+
+| A | B | C | D |
+| :-- | :-: | --: | -- |
+| 1 | 2 | 3 | 4 |
+
+~~~rust
+fn example(){}
+~~~
+
+[doc](privatale:journal/0123456789abcdef0123456789abcdef) [web](https://example.org)
+![alt](https://tracker.invalid) [bad](javascript:blocked) <b>text</b>"#;
+    let md = Markdown::new(source);
+    let tree = md.tree();
+    let mut flat = vec![];
+    flatten(&tree, &tree.roots, &mut flat);
+    assert_eq!(flat, md.nodes());
+    assert!(
+        flat.iter()
+            .any(|e| matches!(e, Node::Open(Element::Link(LinkTarget::Internal(_)))))
+    );
+    let text = serde_json::to_string(&tree).unwrap();
+    assert!(text.contains("privatale:journal/0123456789abcdef0123456789abcdef"));
+    assert!(!text.contains("tracker.invalid") && !text.contains("javascript:"));
 }

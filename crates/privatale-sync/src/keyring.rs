@@ -21,11 +21,15 @@
 //!
 //! Version 1 is the profile's own AMK, kept in the agent's locked memory.
 //! Later versions live here and in the sealed account file.
+#[cfg(target_os = "linux")]
+use crate::sync_v1::wire::b64_encode;
 use crate::sync_v1::{
     client::{Client, Exchange, SyncError},
-    wire::{DeviceInfo, Envelope, b64_decode, b64_encode, parse_uuid, uuid_string},
+    wire::{DeviceInfo, Envelope, b64_decode, parse_uuid, uuid_string},
 };
-use privatale_core::{amk_v1, native_store::SyncStore};
+use privatale_core::amk_v1;
+#[cfg(target_os = "linux")]
+use privatale_core::native_store::SyncStore;
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
@@ -82,6 +86,7 @@ impl Ring {
         self.newer.iter().map(|(v, k)| (*v, **k)).collect()
     }
     /// Let the store open items of every version this ring holds.
+    #[cfg(target_os = "linux")]
     pub fn install(&self, store: &mut SyncStore, root: &[u8; 32]) -> crate::Result<()> {
         store.add_key(1, root).map_err(|_| "E_STORE")?;
         for (v, k) in &self.newer {
@@ -270,6 +275,7 @@ pub struct Rotation {
 
 /// KEY-07/CONF-13 (§6.1): pick up versions others created, then rotate to the
 /// next one. `recovery` is (recoveryId, recovery public key).
+#[cfg(target_os = "linux")]
 pub fn rotate<E: Exchange>(
     ring: &mut Ring,
     root: &[u8; 32],
@@ -317,6 +323,7 @@ pub fn revocation_state(
 
 /// Check the authenticated account version before the round's first upload.
 /// Concurrent readers target the same deterministic successor envelopes.
+#[cfg(target_os = "linux")]
 pub fn reconcile_self_revocations<E: Exchange>(
     ring: &mut Ring,
     root: &[u8; 32],
@@ -353,6 +360,7 @@ pub fn reconcile_self_revocations<E: Exchange>(
 
 /// One rotation attempt to `version`; on a concurrent winner its AMK is
 /// adopted. Public for tests of that race.
+#[cfg(target_os = "linux")]
 pub fn rotate_to<E: Exchange>(
     ring: &mut Ring,
     root: &[u8; 32],
@@ -365,6 +373,7 @@ pub fn rotate_to<E: Exchange>(
     rotate_listed(ring, root, client, owner, recovery, version, devices)
 }
 
+#[cfg(target_os = "linux")]
 fn rotate_listed<E: Exchange>(
     ring: &mut Ring,
     root: &[u8; 32],

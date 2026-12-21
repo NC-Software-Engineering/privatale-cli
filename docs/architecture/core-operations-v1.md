@@ -11,11 +11,35 @@ commands that use these operations.
 The contract version is `coreApiVersion` 1. It equals the request `version`
 that the agent accepts today.
 
+## Worker session and notifications
+
+The portable Worker session is `operations::account::web::Session`.
+A fresh or locked session returns `E_LOCKED` before invoking a data
+operation. Password and recovery unlock use the encrypted profile.
+A successful unlock needs no transport. A later login with a new session
+uses [device takeover](../protocol/device-takeover-v1.md).
+
+Drain `Session::take_events` after each operation, including errors.
+Events are ordered within one session and carry no document body or key.
+
+| Event | Meaning |
+| --- | --- |
+| `{"type":"documentChanged","id":"…"}` | One per changed document after a successful transaction. Keeping a conflict copy changes two IDs. Replay, opening existing rows and rejected writes produce none. |
+| `{"type":"syncChanged","state":"running"}` | A text sync round started. Its final state is `idle` on success or `interrupted` on failure. |
+| `{"type":"unlocked"}`, `{"type":"locked"}` | The session changed state. Repeating lock is a no-op. |
+
+`Markdown::tree()` returns `roots` and a flat `nodes` array. Each root
+and child is a zero-based node index. Visit the node, visit its children
+in order and emit a close event for an opening node to recover the event
+stream. Treat HTML as text. Internal links are canonical document addresses.
+An external link requires confirmation. Image nodes contain alt children
+only. These notifications and views do not change the Linux socket format.
+
 ## Where an operation is implemented
 
 The shared layer is the module `operations` of `privatale-core`. It compiles
 for every target, the browser included, and reaches the data only through a
-set of store traits implemented by the native store. `RecordStore` provides
+set of store traits implemented by the native and [browser stores](../protocol/storage-web-v1.md). `RecordStore` provides
 record access, `ModuleStore` adds ID pagination, and `Store` adds journal
 projections and synchronization. A host turns a request into
 one call of the layer and serializes the result. The checks of an operation,

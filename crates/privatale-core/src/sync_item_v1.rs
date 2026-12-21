@@ -29,6 +29,7 @@ pub const MAX_INLINE: usize = 1_048_576;
 pub const MAX_BODY: usize = 1_032_180;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "documents", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum Kind {
     Change = 1,
@@ -38,7 +39,8 @@ pub enum Kind {
     Embedding = 5,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "documents", derive(serde::Serialize, serde::Deserialize))]
 pub struct Context {
     /// All UUID fields are raw network-order bytes, never platform Guid layout.
     pub owner_id: [u8; 16],

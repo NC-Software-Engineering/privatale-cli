@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 NC Software Engineering
+//
+// This file is part of privatale-cli.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//! Text-only replication in a Worker. A host supplies the authenticated exchange.
+use crate::{
+    keyring::{self, KeyError, RevocationState, Ring},
+    machine::{Driver, Failure, Machine, Summary},
+    sync_v1::client::{Client, Exchange},
+};
+use privatale_core::{
+    operations::{
+        events::{Event, SyncState},
+        store::{Error, RecordStore, ReplicationStore},
+    },
+    web_store::{Mailbox, WebStore},
+};
+use std::collections::BTreeSet;
+use zeroize::Zeroizing;
+
+pub struct Web;
+fn key_error(e: KeyError) -> Failure {
+    match e {
+        KeyError::Sync(s) => s.into(),
+        KeyError::Missing => Failure::MissingKey,
+        KeyError::Crypto => Failure::Crypto,
+        KeyError::RecoveryRecipientMissing => Failure::RecoveryRecipientMissing,
+    }
+}
+impl<E: Exchange> Driver<E> for Web {
+    type Store = WebStore;
+    type Dir = Mailbox;
+    type Ring = Ring;
+    type Media = ();
+    type Inbox = Mailbox;
+    type Outbox = Mailbox;
+    fn inbox(dir: &Mailbox, _: [u8; 16]) -> Result<Mailbox, Error> {
+        Ok(dir.clone())
+    }
+    fn outbox(dir: &Mailbox, _: [u8; 16]) -> Result<Mailbox, Error> {
+        Ok(dir.clone())
+    }
+    fn current(m: &Machine<'_, E, Self>) -> (Zeroizing<[u8; 32]>, u32) {
+        let (k, v) = m.ring.current(m.amk);
+        (Zeroizing::new(*k), v)
+    }
+    fn install(m: &mut Machine<'_, E, Self>) -> Result<(), Failure> {
+        for v in m.store.version() + 1..=m.ring.max() {
+            m.store
+                .add_version(v, m.ring.get(m.amk, v).ok_or(Failure::MissingKey)?)
+                .map_err(|_| Failure::Store)?;
+        }
+        Ok(())
+    }
+    fn fetch_keys(m: &mut Machine<'_, E, Self>) -> Result<bool, Failure> {
+        let n = keyring::fetch(m.ring, m.amk, m.client, m.owner).map_err(key_error)?;
+        Self::install(m)?;
+        Ok(n > 0)
+    }
+    fn check_revocations(m: &mut Machine<'_, E, Self>) -> Result<Vec<String>, Failure> {
+        Self::fetch_keys(m)?;
+        let mut warnings = vec![];
+        for d in m.client.devices()? {
+            match keyring::revocation_state(m.ring, m.amk, m.owner, &d) {
+                Some(RevocationState::Pending) => return Err(Failure::RecoveryRecipientMissing),
+                Some(RevocationState::Unverified) => warnings.push(d.device_id),
+                _ => {}
+            }
+        }
+        Ok(warnings)
+    }
+    fn upload_media(
+        _: &mut Machine<'_, E, Self>,
+        _: &mut Summary,
+    ) -> Result<BTreeSet<[u8; 16]>, Failure> {
+        Ok(BTreeSet::new())
+    }
+    fn release_media(_: &mut Machine<'_, E, Self>, _: &mut Summary) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn purge_expired(m: &mut Machine<'_, E, Self>, _: &mut Summary) -> Result<(), Failure> {
+        let (amk, version) = Self::current(m);
+        m.store
+            .purge_expired(
+                privatale_core::operations::Key { amk: &amk, version },
+                m.now,
+            )
+            .map_err(|_| Failure::Store)
+    }
+}
+fn check<E: Exchange>(store: &WebStore, client: &Client<E>) -> Result<(), Failure> {
+    if store.replica().device_id != client.device() || store.stream_id() != client.stream_id() {
+        return Err(Failure::Store);
+    }
+    Ok(())
+}
+/// A new profile registers once. Further logins require the saved binding.
+pub fn register<E: Exchange>(
+    store: &mut WebStore,
+    client: &mut Client<E>,
+    secret: &[u8; 32],
+) -> Result<(), Failure> {
+    check(store, client)?;
+    if store.account_id() != store.stream_id() || store.binding().is_some() {
+        return Err(Failure::Store);
+    }
+    let version = store.version();
+    let amk = store.key(version).ok_or(Failure::MissingKey)?;
+    keyring::register(client, store.stream_id(), secret, &amk, version).map_err(key_error)?;
+    let id = client.registered_binding()?.ok_or(Failure::Store)?;
+    store.save_binding(id).map_err(|_| Failure::Store)
+}
+pub fn takeover<E: Exchange>(
+    store: &mut WebStore,
+    client: &mut Client<E>,
+    secret: &[u8; 32],
+    origin: &str,
+    now: u64,
+) -> Result<(), Failure> {
+    check(store, client)?;
+    let old = store.binding().ok_or(Failure::Store)?;
+    let new = client.takeover(old, secret, origin, now)?;
+    store.save_binding(new).map_err(|_| Failure::Store)
+}
+pub fn sync<E: Exchange>(
+    store: &mut WebStore,
+    client: &mut Client<E>,
+    secret: &[u8; 32],
+    now: u64,
+) -> Result<Summary, Failure> {
+    check(store, client)?;
+    if store.binding().is_none() {
+        return Err(Failure::Store);
+    }
+    let root = store.key(1).ok_or(Failure::MissingKey)?;
+    let mut ring = Ring::new(&[], Some(*secret));
+    for v in 2..=store.version() {
+        ring.insert(v, &*store.key(v).ok_or(Failure::MissingKey)?);
+    }
+    let mailbox = store.mailbox();
+    store.events().push(Event::SyncChanged {
+        state: SyncState::Running,
+    });
+    let result = Machine::<E, Web> {
+        dir: &mailbox,
+        owner: store.account_id(),
+        store,
+        amk: &root,
+        ring: &mut ring,
+        client,
+        now,
+        purge_trash: true,
+        media: None,
+    }
+    .round();
+    store.events().push(Event::SyncChanged {
+        state: if result.is_ok() {
+            SyncState::Idle
+        } else {
+            SyncState::Interrupted
+        },
+    });
+    result
+}
+
+pub fn sync_tags<E: Exchange>(
+    store: &mut WebStore,
+    client: &mut Client<E>,
+    secret: &[u8; 32],
+    now: u64,
+) -> Result<Summary, Failure> {
+    if store.account_id() != client.stream_id() || store.stream_id() == store.account_id() {
+        return Err(Failure::Store);
+    }
+    client.select_stream(Some(store.stream_id()));
+    let result = sync(store, client, secret, now);
+    client.select_stream(None);
+    result
+}
+
+use crate::sync_v1::wire::{Envelope, b64_decode, b64_encode, parse_uuid, uuid_string};
+use privatale_core::operations::account;
+
+/// Publish the confirmed recovery envelope before registering the device key.
+/// If the reply was lost, verify the existing envelope before proceeding.
+pub fn publish_root<E: Exchange>(
+    store: &WebStore,
+    client: &mut Client<E>,
+    id: [u8; 16],
+    confirmation: &account::Confirmation,
+) -> Result<(), Failure> {
+    check(store, client)?;
+    let owner = store.account_id();
+    if owner != store.stream_id() {
+        return Err(Failure::Store);
+    }
+    let root = store.key(1).ok_or(Failure::MissingKey)?;
+    let verify = |bytes: &[u8]| {
+        account::verify_confirmation(
+            &account::recovery_context(owner, id),
+            &confirmation.code,
+            &root,
+            bytes,
+        )
+        .map_err(|_| Failure::Crypto)
+    };
+    verify(&confirmation.sealed)?;
+    let name = uuid_string(&id);
+    let (authenticated, existing) = client.enrollment()?;
+    if authenticated != owner {
+        return Err(Failure::Store);
+    }
+    if let Some(e) = existing {
+        if e.envelope_id != name
+            || e.recipient_id != name
+            || e.recipient_type != "recovery"
+            || e.key_version != 1
+        {
+            return Err(Failure::Crypto);
+        }
+        return verify(&b64_decode(&e.ciphertext).map_err(|_| Failure::Crypto)?);
+    }
+    client.put_envelopes(vec![Envelope {
+        envelope_id: name.clone(),
+        recipient_id: name,
+        key_version: 1,
+        recipient_type: "recovery".into(),
+        ciphertext: b64_encode(&confirmation.sealed),
+    }])?;
+    Ok(())
+}
+
+/// Read-only join. A bad code must never create a new device or profile.
+pub fn recover<E: Exchange>(
+    client: &mut Client<E>,
+    expected: [u8; 16],
+    code: &str,
+) -> Result<account::Joined, Failure> {
+    let secret = account::parse_code(code).map_err(|_| Failure::Crypto)?;
+    let (owner, root) = client.enrollment()?;
+    if owner != expected || client.stream_id() != owner {
+        return Err(Failure::Store);
+    }
+    let e = root.ok_or(Failure::MissingKey)?;
+    if e.recipient_id != e.envelope_id {
+        return Err(Failure::Crypto);
+    }
+    account::join(
+        owner,
+        &secret,
+        &[e],
+        |r| (&r.recipient_type, r.key_version),
+        |r| {
+            Ok((
+                parse_uuid(&r.envelope_id).map_err(|_| "E_SYNC_PROTOCOL")?,
+                b64_decode(&r.ciphertext).map_err(|_| "E_SYNC_PROTOCOL")?,
+            ))
+        },
+    )
+    .map_err(|_| Failure::Crypto)
+}
