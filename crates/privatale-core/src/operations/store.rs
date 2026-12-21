@@ -187,3 +187,158 @@ pub trait ReviewStore: Store {
         now: u64,
     ) -> Result<SyncReviewResolution, Error>;
 }
+
+use crate::sync_item_v1;
+use std::collections::BTreeSet;
+#[derive(Clone)]
+pub struct EncryptedItem {
+    pub context: sync_item_v1::Context,
+    pub ciphertext: Vec<u8>,
+}
+/// One queued item ([`Outbox::queued`]).
+pub struct Queued {
+    pub item: EncryptedItem,
+    /// `baseSeq` of an `epoch` item (sync-v1 §3).
+    pub base_seq: Option<u64>,
+    /// It was part of a push request, whatever the answer: an item never sent
+    /// was never stored.
+    pub sent: bool,
+}
+#[derive(Clone)]
+pub struct Delivery {
+    pub seq: u64,
+    pub item: EncryptedItem,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApplyResult {
+    Applied(u64),
+    Quarantined(u64),
+    Gap,
+    /// The item cannot be applied yet and stays in the inbox; the cursor did
+    /// not move.
+    PendingDependencies,
+    /// The item cannot be applied yet (it depends on one not received, or
+    /// its content is not valid). It is kept apart and the cursor passed it;
+    /// only its document waits.
+    Waiting(u64),
+    /// A pulled epoch or purge needs the user's review. Notices were saved,
+    /// the item is kept apart and the cursor passed it: only its document
+    /// waits, and its later items queue behind it.
+    NeedsReview(u64),
+}
+/// Why the server refused a pushed item (sync-v1 §5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    DocPurged,
+    StaleEpoch,
+    StaleBase,
+    EpochAhead,
+    ItemConflict,
+    BlobMissing,
+}
+/// What [`ApplyStore::checkpoint_document`] did with one document.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DocumentReset {
+    Installed,
+    /// Authenticated ciphertext retained for a future reader.
+    Parked,
+    /// The document is unchanged; its review does not block the checkpoint.
+    NeedsReview,
+    /// The snapshot did not decrypt (KEY-03); nothing changed.
+    Unverified,
+}
+pub const LARGE_MAGIC: &[u8; 4] = b"PTL1";
+/// Bounded resource profile of a blob-backed item: the decrypted body is held
+/// in memory, so it is capped well below the 64 MiB queue budget.
+pub const MAX_LARGE_BODY: usize = 16 * 1024 * 1024;
+const HEADER: usize = 45;
+
+/// The blob id and the `PTB1` stream of a locally stored large item.
+pub fn large_parts(ciphertext: &[u8]) -> Option<([u8; 16], &[u8])> {
+    if ciphertext.len() < 20 + HEADER || &ciphertext[..4] != LARGE_MAGIC {
+        return None;
+    }
+    Some((ciphertext[4..20].try_into().ok()?, &ciphertext[20..]))
+}
+
+/// Rebuild the local form from a downloaded blob. The stream is unverified
+/// until the store opens it.
+pub fn large_join(blob_id: [u8; 16], stream: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20 + stream.len());
+    out.extend_from_slice(LARGE_MAGIC);
+    out.extend_from_slice(&blob_id);
+    out.extend_from_slice(stream);
+    out
+}
+
+/// Read a fresh view after each acknowledgment.
+pub trait Outbox {
+    fn queued(&self) -> Result<Vec<Queued>, Error>;
+}
+/// Persist a delivery before applying or acknowledging it.
+pub trait Inbox {
+    fn receive(&mut self, delivery: &Delivery) -> Result<bool, Error>;
+}
+/// The cursor is advanced only together with a durable disposition.
+pub trait ApplyStore {
+    fn cursor(&self) -> Result<u64, Error>;
+    fn apply_next_at(
+        &mut self,
+        amk: &[u8; 32],
+        version: u32,
+        created_at: u64,
+    ) -> Result<ApplyResult, Error>;
+    fn begin_checkpoint(&mut self) -> Result<(), Error>;
+    fn checkpoint_document(
+        &mut self,
+        covers: u64,
+        snapshot: Option<&Delivery>,
+        id: DocumentId,
+        amk: &[u8; 32],
+        version: u32,
+        created_at: u64,
+    ) -> Result<DocumentReset, Error>;
+    fn finish_checkpoint(&mut self, covers: u64) -> Result<(), Error>;
+}
+/// Durable state transitions used by the replication machine.
+pub trait ReplicationStore: ApplyStore {
+    fn stream_id(&self) -> [u8; 16];
+    fn transition_holds(&self) -> Result<BTreeSet<[u8; 16]>, Error>;
+    fn mark_sent(&mut self, items: &[[u8; 16]]) -> Result<(), Error>;
+    fn acknowledge_at(
+        &mut self,
+        item: [u8; 16],
+        seq: u64,
+        amk: &[u8; 32],
+        version: u32,
+    ) -> Result<(), Error>;
+    fn refused(&mut self, item: [u8; 16], why: Refusal) -> Result<bool, Error>;
+
+    fn quarantine_next(&mut self) -> Result<Option<u64>, Error>;
+    fn relieve_waiting(
+        &mut self,
+        amk: &[u8; 32],
+        version: u32,
+        at: u64,
+        through: u64,
+    ) -> Result<bool, Error>;
+    fn skip_empty(&mut self, through: u64) -> Result<u64, Error>;
+    fn compaction_due(&self, changes: u64, bytes: u64) -> Result<Vec<DocumentId>, Error>;
+    fn compaction_snapshot(
+        &mut self,
+        id: DocumentId,
+        amk: &[u8; 32],
+        version: u32,
+    ) -> Result<Option<EncryptedItem>, Error>;
+    fn snapshot_settled(&mut self, item: [u8; 16], seq: Option<u64>) -> Result<(), Error>;
+    fn inflight_snapshots(&self) -> Result<Vec<EncryptedItem>, Error>;
+    fn forget_requests(&self) -> Result<u64, Error>;
+    fn initial_snapshot(&self) -> Result<Option<EncryptedItem>, Error>;
+    fn verify_device_progress(&mut self, server_seq: u64) -> Result<(), Error>;
+    fn retry_waiting(&mut self, amk: &[u8; 32], version: u32, now: u64) -> Result<(), Error>;
+    fn waiting_items(&self) -> Result<u64, Error>;
+    fn waiting_reviews(&self) -> Result<u64, Error>;
+    fn prepare_forgets(&mut self, amk: &[u8; 32], version: u32) -> Result<u64, Error>;
+    fn parked_items(&self) -> Result<u64, Error>;
+    fn notice_count(&self) -> Result<u64, Error>;
+}

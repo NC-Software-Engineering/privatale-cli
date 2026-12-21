@@ -143,3 +143,127 @@ impl crate::operations::tags::TagMigrationStore for SyncStore {
         SyncStore::finish_tag_names(self, id, revision)
     }
 }
+
+impl store::Outbox for LockedMailbox {
+    fn queued(&self) -> Result<Vec<Queued>, Error> {
+        LockedMailbox::queued(self)
+    }
+}
+impl store::Inbox for MailboxTransport {
+    fn receive(&mut self, d: &Delivery) -> Result<bool, Error> {
+        MailboxTransport::receive(self, d)
+    }
+}
+impl store::ApplyStore for SyncStore {
+    fn cursor(&self) -> Result<u64, Error> {
+        SyncStore::cursor(self)
+    }
+    fn apply_next_at(
+        &mut self,
+        amk: &[u8; 32],
+        version: u32,
+        created_at: u64,
+    ) -> Result<ApplyResult, Error> {
+        SyncStore::apply_next_at(self, amk, version, created_at)
+    }
+    fn begin_checkpoint(&mut self) -> Result<(), Error> {
+        SyncStore::begin_checkpoint(self)
+    }
+    fn checkpoint_document(
+        &mut self,
+        covers: u64,
+        snapshot: Option<&Delivery>,
+        id: DocumentId,
+        amk: &[u8; 32],
+        version: u32,
+        created_at: u64,
+    ) -> Result<DocumentReset, Error> {
+        SyncStore::checkpoint_document(self, covers, snapshot, id, amk, version, created_at)
+    }
+    fn finish_checkpoint(&mut self, covers: u64) -> Result<(), Error> {
+        SyncStore::finish_checkpoint(self, covers)
+    }
+}
+impl store::ReplicationStore for SyncStore {
+    fn stream_id(&self) -> [u8; 16] {
+        SyncStore::stream_id(self)
+    }
+    fn transition_holds(&self) -> Result<BTreeSet<[u8; 16]>, Error> {
+        SyncStore::transition_holds(self)
+    }
+    fn mark_sent(&mut self, items: &[[u8; 16]]) -> Result<(), Error> {
+        SyncStore::mark_sent(self, items)
+    }
+    fn acknowledge_at(
+        &mut self,
+        item: [u8; 16],
+        seq: u64,
+        amk: &[u8; 32],
+        version: u32,
+    ) -> Result<(), Error> {
+        SyncStore::acknowledge_at(self, item, seq, amk, version)
+    }
+    fn refused(&mut self, item: [u8; 16], why: Refusal) -> Result<bool, Error> {
+        SyncStore::refused(self, item, why)
+    }
+
+    fn quarantine_next(&mut self) -> Result<Option<u64>, Error> {
+        SyncStore::quarantine_next(self)
+    }
+    fn relieve_waiting(
+        &mut self,
+        amk: &[u8; 32],
+        version: u32,
+        at: u64,
+        through: u64,
+    ) -> Result<bool, Error> {
+        SyncStore::relieve_waiting(self, amk, version, at, through)
+    }
+    fn skip_empty(&mut self, through: u64) -> Result<u64, Error> {
+        SyncStore::skip_empty(self, through)
+    }
+    fn compaction_due(&self, changes: u64, bytes: u64) -> Result<Vec<DocumentId>, Error> {
+        SyncStore::compaction_due(self, changes, bytes)
+    }
+    fn compaction_snapshot(
+        &mut self,
+        id: DocumentId,
+        amk: &[u8; 32],
+        version: u32,
+    ) -> Result<Option<EncryptedItem>, Error> {
+        SyncStore::compaction_snapshot(self, id, amk, version)
+    }
+    fn snapshot_settled(&mut self, item: [u8; 16], seq: Option<u64>) -> Result<(), Error> {
+        SyncStore::snapshot_settled(self, item, seq)
+    }
+    fn inflight_snapshots(&self) -> Result<Vec<EncryptedItem>, Error> {
+        SyncStore::inflight_snapshots(self)
+    }
+    fn forget_requests(&self) -> Result<u64, Error> {
+        SyncStore::forget_requests(self)
+    }
+    fn initial_snapshot(&self) -> Result<Option<EncryptedItem>, Error> {
+        SyncStore::initial_snapshot(self)
+    }
+    fn verify_device_progress(&mut self, server_seq: u64) -> Result<(), Error> {
+        SyncStore::verify_device_progress(self, server_seq)
+    }
+    fn retry_waiting(&mut self, amk: &[u8; 32], version: u32, now: u64) -> Result<(), Error> {
+        SyncStore::retry_waiting(self, amk, version, now)
+    }
+    fn waiting_items(&self) -> Result<u64, Error> {
+        SyncStore::waiting_items(self)
+    }
+    fn waiting_reviews(&self) -> Result<u64, Error> {
+        SyncStore::waiting_reviews(self)
+    }
+    fn prepare_forgets(&mut self, amk: &[u8; 32], version: u32) -> Result<u64, Error> {
+        SyncStore::prepare_forgets(self, amk, version)
+    }
+    fn parked_items(&self) -> Result<u64, Error> {
+        SyncStore::parked_items(self)
+    }
+    fn notice_count(&self) -> Result<u64, Error> {
+        self.notices().map(|n| n.len() as u64)
+    }
+}

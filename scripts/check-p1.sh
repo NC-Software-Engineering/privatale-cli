@@ -27,10 +27,12 @@ python3 tests/oracles/check_v1_vectors.py
 cargo fmt --all --check
 cargo test --workspace --locked --offline
 cargo clippy --workspace --locked --offline --all-targets -- -D warnings
+# Build the import-free fixtures with core alone. Workspace selection also
+# enables the documents feature of the sync client and pulls in wasm-bindgen.
 cargo build -p privatale-core --locked --offline --lib --target wasm32-unknown-unknown
-cargo build --locked --offline --example framing-vectors --target wasm32-unknown-unknown
-cargo build --locked --offline --example browser-bridge --target wasm32-unknown-unknown
-cargo build --locked --offline --example browser-v1 --target wasm32-unknown-unknown
+cargo build -p privatale-core --locked --offline --example framing-vectors --target wasm32-unknown-unknown
+cargo build -p privatale-core --locked --offline --example browser-bridge --target wasm32-unknown-unknown
+cargo build -p privatale-core --locked --offline --example browser-v1 --target wasm32-unknown-unknown
 cargo build --locked --offline --bin privatale-prototype
 node tests/web/wasm.mjs
 node --experimental-vm-modules --test tests/web/browser-nonce.test.mjs tests/web/browser-bridge.test.mjs tests/web/browser-v1.test.mjs

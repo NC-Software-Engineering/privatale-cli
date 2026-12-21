@@ -24,7 +24,7 @@ pub type EntropySource<'a> = dyn FnMut(&mut [u8]) -> Result<(), sync_item_v1::Er
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn os_fill(bytes: &mut [u8]) -> Result<(), sync_item_v1::Error> {
-    getrandom::fill(bytes).map_err(|_| sync_item_v1::Error::EntropyUnavailable)
+    ports::EntropySource::fill(&mut ports::OsEntropy, bytes)
 }
 
 pub mod amk_v1;
@@ -50,6 +50,7 @@ pub mod markdown;
 pub mod native_store;
 #[cfg(feature = "documents")]
 pub mod operations;
+pub mod ports;
 #[cfg(feature = "documents")]
 pub mod record;
 #[cfg(feature = "documents")]

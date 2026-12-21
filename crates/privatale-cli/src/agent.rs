@@ -36,7 +36,7 @@ use std::{
         },
     },
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 mod access;
 pub(crate) mod allocation;
@@ -146,7 +146,8 @@ impl operations::Host for Clock {
         now_ms().map_err(Code::from)
     }
     fn new_id(&self) -> operations::Result<[u8; 16]> {
-        crate::uuid().map_err(Code::from)
+        privatale_core::ports::new_id(&mut privatale_core::ports::OsEntropy)
+            .map_err(|_| Code::from("E_ENTROPY"))
     }
 }
 
@@ -690,12 +691,8 @@ fn call_with(p: &Paths, request: &Request, fd: Option<std::os::fd::BorrowedFd>) 
     Ok(r)
 }
 fn now_ms() -> Result<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .safe("E_CLOCK")?
-        .as_millis()
-        .try_into()
-        .safe("E_CLOCK")
+    use privatale_core::ports::{Clock as _, SystemClock};
+    SystemClock.unix_ms().safe("E_CLOCK")
 }
 fn deep_doctor(p: &Paths, c: &Config, a: &Active) -> Result<Reply> {
     use privatale_core::native_store::{Error as StoreError, IntegrityStatus, database_integrity};

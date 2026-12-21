@@ -108,19 +108,7 @@ pub fn key_proof(
     amk_v1::hkdf_key(amk, None, &info)
 }
 
-pub fn self_revocation_proof(
-    amk: &[u8; 32],
-    version: u32,
-    owner: [u8; 16],
-    device: [u8; 16],
-) -> Zeroizing<[u8; 32]> {
-    let mut info = b"privatale/self-revoke/v1\0".to_vec();
-    info.extend(owner);
-    info.extend(device);
-    info.extend(version.to_le_bytes());
-    amk_v1::hkdf_key(amk, None, &info)
-}
-
+pub use crate::sync_v1::client::self_revocation_proof;
 pub fn proof_matches(a: &[u8; 32], b: &[u8]) -> bool {
     if b.len() != 32 {
         return false;
@@ -392,7 +380,7 @@ fn rotate_listed<E: Exchange>(
     }
     let previous = Zeroizing::new(*ring.get(root, version - 1).ok_or(KeyError::Missing)?);
     let mut amk = Zeroizing::new([0u8; 32]);
-    getrandom::fill(amk.as_mut()).map_err(|_| KeyError::Crypto)?;
+    privatale_core::os_fill(amk.as_mut()).map_err(|_| KeyError::Crypto)?;
     let mut envelopes = Vec::new();
     let mut skipped = 0;
     let seal = |id: [u8; 16], recipient: [u8; 16], pk: &[u8; 32]| {

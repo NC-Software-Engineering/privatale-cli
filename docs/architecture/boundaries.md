@@ -16,16 +16,25 @@ SQLCipher state and a separate ciphertext outbox with atomic cursor commits.
 See the [actual scope and missing lifecycle](p2-local-state.md); neither feature
 is a complete product journal/sync API. The Loro and columnar backports are part of this
 public source; SQLCipher is target-gated and must not enter the WASM boundary.
-The following ports describe the future boundary, not existing Rust traits or
-working endpoints:
 
-| Port | Public policy | Host capability |
+The host interfaces live in `privatale-core::ports`. Storage traits are defined
+in `operations::store` and re-exported by the ports module with `documents`.
+
+| Trait | Responsibility | Linux implementation |
 | --- | --- | --- |
-| SyncTransport | Versioned protocol, validation, ordering, retry/deduplication and epoch handling | Bounded authenticated HTTP bytes, cancellation/deadline, typed failures |
-| SessionProvider | No authentication secrets in document serialization | Obtain/clear transport authorization; never hand credentials to UI logs |
-| SecureKeyStore | Key lifecycle, lock and key-version rules | OS-protected storage and availability notifications |
-| EntropySource | Required fresh randomness, reject failure | OS CSPRNG or browser Web Crypto; no deterministic fallback |
-| Storage/FileSystem | Atomic operations, commit boundaries, conflict/quarantine policy | Platform storage calls with explicit durability and failure semantics |
+| `SyncTransport` | Exchange bounded JSON or binary requests and typed failures | `privatale-sync::sync_v1::http::HttpExchange` over ureq |
+| `SessionProvider` | Supply the bearer and renew within the same device session | A fixed `Zeroizing<String>` reports authentication failure if renewal is unavailable |
+| `SecureKeyStore` | Protect the marker and unlock into host-owned key memory | CLI `profile::ProfileKeys` wraps Secret Service or headless password envelopes |
+| `EntropySource` | Fill random bytes or abort the operation | `OsEntropy` uses getrandom |
+| `Clock` | Read Unix milliseconds or report a clock error | `SystemClock` uses the system clock |
+| `RecordStore`, `Store`, `ApplyStore`, `ReplicationStore`, `Inbox`, `Outbox` | Commit records and queued changes together, authenticate deliveries, maintain checkpoints and cursors | `native_store::SyncStore` over SQLCipher, `MailboxTransport` and `LockedMailbox` |
+
+`privatale-sync::machine::Machine` advances a round through push, pull and
+maintenance using the typed client. Dropping a round leaves the next round
+to resume from durable store state. The Linux driver in `sync_engine`
+provides key installation, revocation checks, media and mailbox access.
+The WASM build includes the machine and client. A browser host must provide
+its own driver, storage and transport.
 
 The CLI's platform adapters belong here. App adapters may live with the UI but
 must not duplicate cryptography, conflict resolution or file policy. The server

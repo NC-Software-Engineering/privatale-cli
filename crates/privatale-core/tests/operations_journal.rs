@@ -81,6 +81,12 @@ struct Fake {
     clock_fails: Cell<bool>,
     ids_fail: Cell<bool>,
 }
+impl privatale_core::ports::EntropySource for &Fake {
+    fn fill(&mut self, bytes: &mut [u8]) -> Result<(), privatale_core::sync_item_v1::Error> {
+        bytes[0] = 1;
+        Err(privatale_core::sync_item_v1::Error::EntropyUnavailable)
+    }
+}
 impl Host for Fake {
     fn now_ms(&self) -> operations::Result<u64> {
         if self.clock_fails.get() {
@@ -91,7 +97,7 @@ impl Host for Fake {
     }
     fn new_id(&self) -> operations::Result<DocumentId> {
         if self.ids_fail.get() {
-            return Err("E_ENTROPY".into());
+            return privatale_core::ports::new_id(&mut { self }).map_err(|_| "E_ENTROPY".into());
         }
         self.ids.set(self.ids.get() + 1);
         Ok([self.ids.get(); 16])
@@ -747,6 +753,25 @@ fn show_json_and_view_report_links_as_the_stores_know_them() {
     assert_eq!(described.unwrap().backlinks, None);
 }
 
+#[test]
+fn entropy_failure_leaves_both_the_account_and_outbox_empty() {
+    let f = Fixture::new();
+    let store = f.account();
+    let host = Fake::default();
+    host.ids_fail.set(true);
+    assert_eq!(
+        journal::draft(&store, &host, "2026-03-06", "new", None).err(),
+        Some("E_ENTROPY".into())
+    );
+    assert!(store.document_ids(1).unwrap().is_empty());
+    assert!(
+        privatale_core::native_store::LockedMailbox::open(&f.0.join("db"), OWNER)
+            .unwrap()
+            .queued()
+            .unwrap()
+            .is_empty()
+    );
+}
 #[test]
 fn a_failing_clock_or_random_source_stops_the_operation_before_it_stores() {
     let f = Fixture::new();

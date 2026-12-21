@@ -22,6 +22,7 @@ use crate::{
 use privatale_core::{
     amk_v1,
     native_store::{Store, SyncStore},
+    ports::{KeyStoreError, SecureKeyStore},
 };
 pub use privatale_sync::profile::BUDGET;
 use serde::{Deserialize, Serialize};
@@ -243,19 +244,73 @@ fn binding(p: &Paths) -> Result<(PathBuf, u64, u64)> {
 }
 pub use privatale_core::operations::account::password_policy;
 
-fn marker_envelope(c: &Config, k: &mut Keys, password: &str) -> Result<Vec<u8>> {
-    if c.headless {
-        amk_v1::password_seal(
-            &c.context(c.credential),
-            password.as_bytes(),
-            k.marker(),
-            false,
-        )
-        .safe("E_KEY_WRAP")
-    } else {
-        crate::secret_service::set(&c.credential, k.bytes())?;
-        Ok(Vec::new())
+struct ProfileKeys<'a> {
+    config: &'a Config,
+    password: &'a str,
+}
+fn key_error(error: KeyStoreError) -> &'static str {
+    match error {
+        KeyStoreError::Unlock => "E_UNLOCK",
+        KeyStoreError::Wrap => "E_KEY_WRAP",
+        KeyStoreError::Backend => "E_BACKEND",
+        KeyStoreError::Service(code) => code,
     }
+}
+impl SecureKeyStore for ProfileKeys<'_> {
+    type Keys = Keys;
+    fn protect_marker(&self, k: &mut Keys) -> std::result::Result<Vec<u8>, KeyStoreError> {
+        let (c, password) = (self.config, self.password);
+        if c.headless {
+            amk_v1::password_seal(
+                &c.context(c.credential),
+                password.as_bytes(),
+                k.marker(),
+                false,
+            )
+            .map_err(|_| KeyStoreError::Wrap)
+        } else {
+            crate::secret_service::set(&c.credential, k.bytes()).map_err(KeyStoreError::Service)?;
+            Ok(Vec::new())
+        }
+    }
+    fn unlock_into(
+        &self,
+        marker_envelope: &[u8],
+        k: &mut Keys,
+    ) -> std::result::Result<(), KeyStoreError> {
+        let (c, password) = (self.config, self.password);
+        if c.headless {
+            let amk =
+                amk_v1::password_open(&c.context(c.store_id), password.as_bytes(), &c.envelope)
+                    .map_err(|_| KeyStoreError::Unlock)?;
+            let marker = amk_v1::password_open(
+                &c.context(c.credential),
+                password.as_bytes(),
+                marker_envelope,
+            )
+            .map_err(|_| KeyStoreError::Unlock)?;
+            k.bytes()[..32].copy_from_slice(&*amk);
+            k.bytes()[32..].copy_from_slice(&*marker);
+        } else {
+            if !password.is_empty() {
+                return Err(KeyStoreError::Backend);
+            }
+            let b = crate::secret_service::get(&c.credential).map_err(KeyStoreError::Service)?;
+            if b.as_bytes().len() != 64 {
+                return Err(KeyStoreError::Unlock);
+            }
+            k.bytes().copy_from_slice(b.as_bytes());
+        }
+        Ok(())
+    }
+}
+fn marker_envelope(c: &Config, k: &mut Keys, password: &str) -> Result<Vec<u8>> {
+    ProfileKeys {
+        config: c,
+        password,
+    }
+    .protect_marker(k)
+    .map_err(key_error)
 }
 fn persist_vault(
     p: &Paths,
@@ -301,28 +356,12 @@ pub(crate) fn unlock_into(p: &Paths, c: &Config, password: &str, k: &mut Keys) -
         return Err("E_RESTORE_REQUIRED");
     }
 
-    if c.headless {
-        let amk = amk_v1::password_open(&c.context(c.store_id), password.as_bytes(), &c.envelope)
-            .safe("E_UNLOCK")?;
-        let marker = amk_v1::password_open(
-            &c.context(c.credential),
-            password.as_bytes(),
-            &v.marker_envelope,
-        )
-        .safe("E_UNLOCK")?;
-        k.bytes()[..32].copy_from_slice(&*amk);
-        k.bytes()[32..].copy_from_slice(&*marker);
-    } else {
-        if !password.is_empty() {
-            return Err("E_BACKEND");
-        }
-        let b = crate::secret_service::get(&c.credential)?;
-        if b.as_bytes().len() != 64 {
-            return Err("E_UNLOCK");
-        }
-        k.bytes().copy_from_slice(b.as_bytes());
+    ProfileKeys {
+        config: c,
+        password,
     }
-    Ok(())
+    .unlock_into(&v.marker_envelope, k)
+    .map_err(key_error)
 }
 pub(crate) fn init(p: &Paths, headless: bool, password: &str) -> Result<Zeroizing<String>> {
     let code = Zeroizing::new(crate::random()?);

@@ -29,30 +29,8 @@ use crate::{blob_v1, sync_item_v1};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
-pub const LARGE_MAGIC: &[u8; 4] = b"PTL1";
-/// Bounded resource profile of a blob-backed item: the decrypted body is held
-/// in memory, so it is capped well below the 64 MiB queue budget.
-pub const MAX_LARGE_BODY: usize = 16 * 1024 * 1024;
+pub use crate::operations::store::{LARGE_MAGIC, MAX_LARGE_BODY, large_join, large_parts};
 const HEADER: usize = 45;
-
-/// The blob id and the `PTB1` stream of a locally stored large item.
-pub fn large_parts(ciphertext: &[u8]) -> Option<([u8; 16], &[u8])> {
-    if ciphertext.len() < 20 + HEADER || &ciphertext[..4] != LARGE_MAGIC {
-        return None;
-    }
-    Some((ciphertext[4..20].try_into().ok()?, &ciphertext[20..]))
-}
-
-/// Rebuild the local form from a downloaded blob. The stream is unverified
-/// until the store opens it.
-pub fn large_join(blob_id: [u8; 16], stream: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(20 + stream.len());
-    out.extend_from_slice(LARGE_MAGIC);
-    out.extend_from_slice(&blob_id);
-    out.extend_from_slice(stream);
-    out
-}
-
 /// Exact local length of a large item whose stream header says `padded`, or
 /// None when it is outside the bounded profile.
 fn large_len(padded: u64) -> Option<usize> {

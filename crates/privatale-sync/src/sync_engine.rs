@@ -36,171 +36,22 @@
 //! references one reaches the server first (a file that cannot be uploaded
 //! holds back only its record); a purged record's files are deleted once its
 //! purge marker is stored (sync-v1 §7.1).
+use privatale_core::sync_item_v1::Kind;
+const MAX_DOCUMENTS: usize = 100_000;
 use crate::keyring::{self, KeyError, Ring};
 use crate::media::{Media, Upload};
-use crate::sync_v1::client::{
-    CHECKPOINT_ATTEMPTS, Client, Exchange, MAX_CHECKPOINT_PAGES, PushStatus, SyncError,
+
+pub use crate::machine::{COMPACT_BYTES, COMPACT_CHANGES, Failure, Summary};
+use crate::machine::{Driver, Machine, store_err};
+use crate::sync_v1::client::{Client, Exchange, SyncError};
+use privatale_core::native_store::{
+    Error as StoreError, LockedMailbox, MailboxTransport, SyncStore,
 };
-use privatale_core::{
-    blob_v1,
-    native_store::{
-        ApplyResult, Delivery, DocumentReset, EncryptedItem, Error as StoreError, LockedMailbox,
-        MAX_LARGE_ITEM_BODY, MailboxTransport, Refusal, SyncStore, large_join, large_parts,
-    },
-    sync_item_v1::Kind,
-};
-use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::Path;
 use zeroize::Zeroizing;
-
-const PUSH_BATCH: usize = 32;
-/// Request body budget of one push (the server limit is 4 MiB, §5.1): inline
-/// payloads travel as base64, blob-backed items as a short reference.
-const PUSH_BUDGET: usize = (4 << 20) - (64 << 10);
-const ITEM_OVERHEAD: usize = 512;
-
-/// Wire size estimate of one queued item in a push body.
-fn wire_size(ciphertext: &[u8]) -> usize {
-    if large_parts(ciphertext).is_some() {
-        ITEM_OVERHEAD
-    } else {
-        ciphertext.len().div_ceil(3) * 4 + ITEM_OVERHEAD
-    }
-}
-
-/// Consecutive batches of at most `PUSH_BATCH` items and `PUSH_BUDGET` bytes.
-fn batches(items: &[EncryptedItem]) -> Vec<&[EncryptedItem]> {
-    let mut out = Vec::new();
-    let (mut start, mut bytes) = (0, 0);
-    for (i, item) in items.iter().enumerate() {
-        let n = wire_size(&item.ciphertext);
-        if i > start && (i - start == PUSH_BATCH || bytes + n > PUSH_BUDGET) {
-            out.push(&items[start..i]);
-            (start, bytes) = (i, 0);
-        }
-        bytes += n;
-    }
-    if start < items.len() {
-        out.push(&items[start..]);
-    }
-    out
-}
-const PULL_LIMIT: u32 = 128;
-const MAX_PAGES: usize = 10_000;
-/// The store's own bound on listed documents.
-const MAX_DOCUMENTS: usize = 100_000;
-const CHUNK: u64 = crate::sync_v1::wire::MAX_CHUNK_BYTES as u64;
-/// STO-05: compact after more than 200 changes or 256 KiB since the last snapshot.
-pub const COMPACT_CHANGES: u64 = 200;
-pub const COMPACT_BYTES: u64 = 256 * 1024;
-
-#[derive(Default, Serialize, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct Summary {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub unverified_revocations: Vec<String>,
-    pub pushed: u64,
-    pub duplicates: u64,
-    /// Items the server refused (purged document, stale epoch, ...). A refused
-    /// epoch of a forget request is made again, a refused purge marker of an
-    /// already purged record is done; others stay queued until the pull
-    /// converts them (rebase or conflict copy). Other records keep going.
-    pub rejected: u64,
-    /// Items still queued after the round: refused and not yet converted, or
-    /// waiting for their record's attachment files.
-    pub held: u64,
-    /// Attachment files not uploaded (over the media quota, or unreadable
-    /// here); their records' items wait, the rest of the round goes on.
-    pub media_held: u64,
-    /// Epochs made for forget-history requests (sync-v1 §5.7).
-    pub forgets: u64,
-    /// Forget requests still waiting for their epoch to be stored (not made
-    /// yet, refused and to be made again, or a record holding an item this
-    /// device cannot read: it has not seen it, Н11).
-    pub forgets_waiting: u64,
-    pub received: u64,
-    pub applied: u64,
-    pub quarantined: u64,
-    /// Authenticated items waiting for a compatible reader in this stream.
-    pub parked: u64,
-    pub resets: u64,
-    /// Snapshots uploaded by this round (STO-05).
-    pub compacted: u64,
-    /// Records purged by this round after 30 days in the trash (CONF-06).
-    pub purged: u64,
-    /// Attachment files uploaded by this round (CONF-12).
-    pub media_uploaded: u64,
-    /// Attachment files of purged records deleted on the server.
-    pub media_released: u64,
-    pub needs_review: bool,
-    pub notices: u64,
-    pub cursor: u64,
-    pub pending_dependencies: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Failure {
-    Sync(SyncError),
-    Store,
-    /// Applying a privacy transition requires removing the previous copy.
-    MigrationBackup,
-    /// Durable receipt continued, but the waiting limit prevented application.
-    WaitingLimit,
-    Crypto,
-    /// An item needs an AMK version with no envelope for this device.
-    MissingKey,
-    RecoveryRecipientMissing,
-    /// The server saw later items from this device than its local state
-    /// knows: a restored or cloned database (CONF-10).
-    RestoreRequired,
-    /// A referenced attachment file is missing or unreadable here, so the
-    /// item that adds it cannot be sent (CONF-12).
-    Media,
-}
-
-impl From<SyncError> for Failure {
-    fn from(e: SyncError) -> Self {
-        Failure::Sync(e)
-    }
-}
-
-fn store_err<T>(r: Result<T, StoreError>) -> Result<T, Failure> {
-    r.map_err(|e| match e {
-        StoreError::Crypto => Failure::Crypto,
-        StoreError::MissingKey => Failure::MissingKey,
-        StoreError::RestoreRequired => Failure::RestoreRequired,
-        StoreError::MigrationBackup => Failure::MigrationBackup,
-        _ => Failure::Store,
-    })
-}
-
-/// Exact `PTB1` stream length from its header, within the bounded profile.
-fn stream_len(header: &[u8]) -> Option<u64> {
-    if header.len() < 45 || &header[..4] != b"PTB1" {
-        return None;
-    }
-    let padded = u64::from_le_bytes(header[37..45].try_into().ok()?);
-    let max = blob_v1::sizes(MAX_LARGE_ITEM_BODY as u64).ok()?.0;
-    (padded <= max).then(|| 45 + padded + 40 * padded.div_ceil(blob_v1::CHUNK as u64))
-}
-
-pub struct Engine<'a, E: Exchange> {
-    pub dir: &'a Path,
-    pub owner: [u8; 16],
-    pub store: &'a mut SyncStore,
-    /// AMK version 1 (the profile AMK); newer versions are in `ring`.
-    pub amk: &'a [u8; 32],
-    pub ring: &'a mut Ring,
-    pub client: &'a mut Client<E>,
-    pub now: u64,
-    /// Also purge records that spent 30 days in the trash (CONF-06); the
-    /// caller limits how often, as it reads every record.
-    pub purge_trash: bool,
-    /// Local attachment files; `None` for a profile without media.
-    pub media: Option<&'a Media>,
-}
-
+pub struct Linux;
+pub type Engine<'a, E> = Machine<'a, E, Linux>;
 struct ReleaseCheck {
     position: (u64, u64),
     files: BTreeSet<([u8; 16], [u8; 16])>,
@@ -292,22 +143,35 @@ pub fn begin_release<E: Exchange>(
     ReleaseCheck::confirm(store, media, client)?.recheck(store, media, Some(module_key))
 }
 
-impl<E: Exchange> Engine<'_, E> {
+impl<E: Exchange> Driver<E> for Linux {
+    type Dir = Path;
+    type Store = SyncStore;
+    type Ring = Ring;
+    type Media = Media;
+    type Outbox = LockedMailbox;
+    type Inbox = MailboxTransport;
+    fn inbox(dir: &Path, owner: [u8; 16]) -> Result<Self::Inbox, StoreError> {
+        MailboxTransport::open(dir, owner)
+    }
+    fn outbox(dir: &Path, owner: [u8; 16]) -> Result<Self::Outbox, StoreError> {
+        LockedMailbox::open(dir, owner)
+    }
+    fn install(m: &mut Machine<'_, E, Self>) -> Result<(), Failure> {
+        m.ring.install(m.store, m.amk).map_err(|_| Failure::Store)
+    }
     /// The newest AMK version, copied so the store can be borrowed mutably.
-    fn current(&self) -> (Zeroizing<[u8; 32]>, u32) {
-        let (k, v) = self.ring.current(self.amk);
+    fn current(m: &Machine<'_, E, Self>) -> (Zeroizing<[u8; 32]>, u32) {
+        let (k, v) = m.ring.current(m.amk);
         (Zeroizing::new(*k), v)
     }
 
     /// CONF-13: open this device's envelopes for newer versions. False when
     /// none was added (the item stays unapplied).
-    fn fetch_keys(&mut self) -> Result<bool, Failure> {
-        match keyring::fetch(self.ring, self.amk, self.client, self.owner) {
+    fn fetch_keys(m: &mut Machine<'_, E, Self>) -> Result<bool, Failure> {
+        match keyring::fetch(m.ring, m.amk, m.client, m.owner) {
             Ok(0) | Err(KeyError::Missing) => Ok(false),
             Ok(_) => {
-                self.ring
-                    .install(self.store, self.amk)
-                    .map_err(|_| Failure::Store)?;
+                m.ring.install(m.store, m.amk).map_err(|_| Failure::Store)?;
                 Ok(true)
             }
             Err(KeyError::Sync(e)) => Err(e.into()),
@@ -316,394 +180,27 @@ impl<E: Exchange> Engine<'_, E> {
         }
     }
 
-    /// Replace a pulled blob reference by the downloaded stream.
-    fn materialize(&mut self, d: &mut Delivery) -> Result<(), Failure> {
-        let c = &d.item.ciphertext;
-        if c.len() != 20 || &c[..4] != privatale_core::native_store::LARGE_MAGIC {
-            return Ok(());
-        }
-        let blob: [u8; 16] = c[4..20].try_into().expect("stub");
-        let first = self.client.get_chunk(blob, 0)?;
-        let total = stream_len(&first).ok_or(Failure::Sync(SyncError::Protocol))?;
-        // Every chunk has its exact size (§7): an empty or short one is a
-        // protocol error, never a reason to ask again.
-        let chunk = |n: u64| (total - n * CHUNK).min(CHUNK) as usize;
-        if first.len() != chunk(0) {
-            return Err(Failure::Sync(SyncError::Protocol));
-        }
-        let mut stream = first;
-        for n in 1..total.div_ceil(CHUNK) {
-            let next = self.client.get_chunk(blob, n)?;
-            if next.len() != chunk(n) {
-                return Err(Failure::Sync(SyncError::Protocol));
-            }
-            stream.extend(next);
-        }
-        d.item.ciphertext = large_join(blob, &stream);
-        Ok(())
-    }
-
-    fn upload(&mut self, ciphertext: &[u8]) -> Result<(), Failure> {
-        if let Some((blob, stream)) = large_parts(ciphertext) {
-            self.client.upload_blob(blob, stream)?;
-        }
-        Ok(())
-    }
-
-    /// Push the outbox in queue order (sync-v1 §5.1). The server stops at a
-    /// refusal; the rest is sent again without the refused item's record, so
-    /// one record never holds back the others. `held` records wait for their
-    /// attachment files — but not what was already sent once (its files were
-    /// there then, and its outcome must be learnt) nor a purge marker, which
-    /// needs no file (Н22). A transition hold is separate and starts only once
-    /// the transition has been pulled, so an earlier refusal can be followed
-    /// by one more push to learn a definitive result under that hold. Returns
-    /// the items refused by this push: still queued ones are known not to be stored.
-    fn push(
-        &mut self,
-        s: &mut Summary,
-        held: &BTreeSet<[u8; 16]>,
-    ) -> Result<BTreeSet<[u8; 16]>, Failure> {
-        let mailbox = store_err(LockedMailbox::open(self.dir, self.owner))?;
-        let mut waiting: BTreeSet<[u8; 16]> = BTreeSet::new();
-        let mut refused = BTreeSet::new();
-        // Every request settles at least its first item, so this ends.
-        loop {
-            // Н16: an epoch queued before `baseSeq` existed claims nothing
-            // seen (0), so the server never lets it delete an unseen item.
-            let transition_holds = store_err(self.store.transition_holds())?;
-            let (items, bases): (Vec<EncryptedItem>, Vec<Option<u64>>) =
-                store_err(mailbox.queued())?
-                    .into_iter()
-                    .filter(|q| {
-                        let doc = &q.item.context.doc_id;
-                        !transition_holds.contains(&q.item.context.item_id)
-                            && !waiting.contains(doc)
-                            && (!held.contains(doc) || q.sent || q.item.context.kind == Kind::Purge)
-                    })
-                    .map(|q| {
-                        let legacy = q.item.context.kind == Kind::Epoch && q.base_seq.is_none();
-                        (q.item, if legacy { Some(0) } else { q.base_seq })
-                    })
-                    .unzip();
-            if items.is_empty() {
-                return Ok(refused);
-            }
-            let mut again = false;
-            let mut start = 0;
-            for batch in batches(&items) {
-                for item in batch {
-                    self.upload(&item.ciphertext)?;
-                }
-                let ids: Vec<[u8; 16]> = batch.iter().map(|i| i.context.item_id).collect();
-                store_err(self.store.mark_sent(&ids))?;
-                let (outcomes, _) = self
-                    .client
-                    .push_based(batch, &bases[start..start + batch.len()])?;
-                for (o, item) in outcomes.into_iter().zip(batch) {
-                    let why = match (o.status, o.seq) {
-                        (PushStatus::Stored, Some(seq)) | (PushStatus::Duplicate, Some(seq)) => {
-                            if o.status == PushStatus::Stored {
-                                s.pushed += 1;
-                            } else {
-                                s.duplicates += 1;
-                            }
-                            let (amk, v) = self.current();
-                            store_err(self.store.acknowledge_at(o.item_id, seq, &amk, v))?;
-                            continue;
-                        }
-                        (PushStatus::NotProcessed, _) => {
-                            again = true;
-                            continue;
-                        }
-                        (PushStatus::DocPurged, _) => Refusal::DocPurged,
-                        (PushStatus::StaleEpoch, _) => Refusal::StaleEpoch,
-                        (PushStatus::StaleBase, _) => Refusal::StaleBase,
-                        (PushStatus::EpochAhead, _) => Refusal::EpochAhead,
-                        (PushStatus::ItemConflict, _) => Refusal::ItemConflict,
-                        (PushStatus::BlobMissing, _) => Refusal::BlobMissing,
-                        _ => return Err(Failure::Sync(SyncError::Protocol)),
-                    };
-                    s.rejected += 1;
-                    refused.insert(o.item_id);
-                    again = true;
-                    if !store_err(self.store.refused(o.item_id, why))? {
-                        waiting.insert(item.context.doc_id);
-                    }
-                }
-                start += batch.len();
-                if again {
-                    break;
-                }
-            }
-            if !again {
-                return Ok(refused);
-            }
-        }
-    }
-
-    /// One document of a full sync. A snapshot sealed with a version this
-    /// device has no envelope for is left like one that does not decrypt
-    /// (KEY-03): the next pull brings it again and puts it aside.
-    fn install_document(
-        &mut self,
-        covers: u64,
-        snapshot: Option<&Delivery>,
-        doc: [u8; 16],
-    ) -> Result<DocumentReset, Failure> {
-        let mut fetched = false;
-        loop {
-            let (amk, v) = self.current();
-            match self
-                .store
-                .checkpoint_document(covers, snapshot, doc, &amk, v, self.now)
-            {
-                Err(StoreError::MissingKey) if !fetched => {
-                    fetched = true;
-                    match self.fetch_keys() {
-                        Ok(_) | Err(Failure::Crypto) => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Err(StoreError::MissingKey) => return Ok(DocumentReset::Unverified),
-                other => return store_err(other),
-            }
-        }
-    }
-
-    /// Full sync from the server checkpoint (CONF-09), page by page and one
-    /// document at a time, so memory holds one page and one document however
-    /// large the account is (STO-06). The cursor moves to `covers` only after
-    /// the last page; a `covers` that changes between pages (a compaction ran)
-    /// starts it over. Review holds only the affected record.
-    fn reset(&mut self, s: &mut Summary, rebuilding: bool) -> Result<(), Failure> {
-        s.resets += 1;
-        let cursor = store_err(self.store.cursor())?;
-        'attempt: for _ in 0..CHECKPOINT_ATTEMPTS {
-            store_err(self.store.begin_checkpoint())?;
-            let mut after = None;
-            let mut covers = None;
-            for _ in 0..MAX_CHECKPOINT_PAGES {
-                let page = self.client.checkpoint_page_checked(after)?;
-                let c = page.covers;
-                match covers {
-                    // Inactivity expiry (SYNC-08) with a cursor already past
-                    // `covers`: nothing after the cursor was removed, so the
-                    // local state is the full sync result.
-                    None if c < cursor => return Ok(()),
-                    None => covers = Some(c),
-                    Some(first) if first != c => continue 'attempt,
-                    Some(_) => {}
-                }
-                for mut d in page.snapshots {
-                    self.materialize(&mut d)?;
-                    let doc = d.item.context.doc_id;
-                    let outcome = self.install_document(c, Some(&d), doc)?;
-                    if rebuilding
-                        && matches!(
-                            outcome,
-                            DocumentReset::Unverified | DocumentReset::NeedsReview
-                        )
-                    {
-                        return Err(Failure::RestoreRequired);
-                    }
-                }
-                for doc in page.purged {
-                    self.install_document(c, None, doc)?;
-                }
-                let Some(next) = page.next_doc else {
-                    return store_err(self.store.finish_checkpoint(c));
-                };
-                after = Some(next);
-            }
-            return Err(Failure::Sync(SyncError::Protocol));
-        }
-        Err(Failure::Sync(SyncError::Transient))
-    }
-
-    /// Apply received items in sequence; skip only numbers the pages attested
-    /// empty. False: stopped on missing dependencies or a needed review.
-    fn drain(&mut self, through: u64, s: &mut Summary) -> Result<bool, Failure> {
-        loop {
-            let (amk, v) = self.current();
-            let next = match self.store.apply_next_at(&amk, v, self.now) {
-                Err(StoreError::MissingKey) => match self.fetch_keys() {
-                    Ok(true) => continue,
-                    // KEY-03: no envelope delivers the version (it is not
-                    // genuine, or this device was left out of a rotation and
-                    // must join again), or this device's envelope failed
-                    // verification: the item can never be opened
-                    // authentically; keep it aside and move on.
-                    Ok(false) | Err(Failure::Crypto) => {
-                        if store_err(self.store.quarantine_next())?.is_some() {
-                            s.quarantined += 1;
-                        }
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                },
-                other => store_err(other)?,
-            };
-            match next {
-                ApplyResult::Applied(_) => s.applied += 1,
-                ApplyResult::Quarantined(_) => s.quarantined += 1,
-                // Kept apart; its document waits, the rest go on.
-                ApplyResult::Waiting(_) => {}
-                ApplyResult::PendingDependencies => {
-                    match self.store.relieve_waiting(&amk, v, self.now, through) {
-                        Ok(true) => continue,
-                        Err(StoreError::MissingKey) if self.fetch_keys()? => continue,
-                        other => {
-                            store_err(other)?;
-                        }
-                    }
-                    s.pending_dependencies = true;
-                    return Ok(false);
-                }
-                // Kept apart for the user; its document waits, the rest go on.
-                ApplyResult::NeedsReview(_) => s.needs_review = true,
-                ApplyResult::Gap => {
-                    let before = store_err(self.store.cursor())?;
-                    if store_err(self.store.skip_empty(through))? == before {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Receive all pages, including after any completed checkpoint.
-    fn pull(&mut self, s: &mut Summary, acknowledge: bool) -> Result<(), Failure> {
-        let mut transport = store_err(MailboxTransport::open(self.dir, self.owner))?;
-        let mut resets = 0;
-        // Pages are contiguous from the cursor, so everything through `since`
-        // is durably received and attested even while an item waits for a
-        // later one (a newer epoch's covering snapshot, causal dependencies).
-        let mut since = store_err(self.store.cursor())?;
-        for _ in 0..MAX_PAGES {
-            let page = match self.client.pull(since, PULL_LIMIT) {
-                Err(SyncError::CursorExpired { .. }) if resets < 2 => {
-                    resets += 1;
-                    self.reset(s, !acknowledge)?;
-                    since = store_err(self.store.cursor())?;
-                    continue;
-                }
-                other => other?,
-            };
-            // Everything in (since, last] is received and attested by the page.
-            let mut last = since;
-            for mut d in page.deliveries {
-                self.materialize(&mut d)?;
-                let received = match transport.receive(&d) {
-                    // T1: a page of large items can exceed the inbox budget;
-                    // apply what is queued to make room, then retry once.
-                    Err(StoreError::QueueFull) => {
-                        self.drain(last, s)?;
-                        transport.receive(&d)
-                    }
-                    other => other,
-                };
-                if store_err(received)? {
-                    s.received += 1;
-                }
-                last = d.seq;
-            }
-            s.pending_dependencies = false;
-            let drained = self.drain(page.next_since, s)?;
-            let cursor = store_err(self.store.cursor())?;
-            if acknowledge && cursor > 0 && cursor < page.head_seq {
-                self.client.ack(cursor)?;
-            }
-            if !page.more {
-                // Fetching the last page does not prove that its restore was applied.
-                // Stop before maintenance, leaving both inbox and cursor intact.
-                return if drained {
-                    Ok(())
-                } else {
-                    Err(Failure::WaitingLimit)
-                };
-            }
-            if drained && cursor < page.next_since {
-                return Err(Failure::Sync(SyncError::Protocol));
-            }
-            since = page.next_since;
-        }
-        Err(Failure::Sync(SyncError::Protocol))
-    }
-
-    /// STO-05/SYNC-07: upload a snapshot for every document whose log grew past
-    /// the limits. The server deletes what it covers only after storing it.
-    fn compact(&mut self, s: &mut Summary) -> Result<(), Failure> {
-        for id in store_err(self.store.compaction_due(COMPACT_CHANGES, COMPACT_BYTES))? {
-            let (amk, v) = self.current();
-            let Some(item) = store_err(self.store.compaction_snapshot(id, &amk, v))? else {
-                continue;
-            };
-            self.upload(&item.ciphertext)?;
-            match self.client.snapshot(&item) {
-                Ok((seq, _)) => {
-                    // CONF-10: the server counts this seq as ours.
-                    store_err(self.store.snapshot_settled(item.context.item_id, Some(seq)))?;
-                    s.compacted += 1;
-                }
-                // The next pull brings the purge marker or the new epoch.
-                Err(SyncError::DocPurged | SyncError::StaleEpoch) => {
-                    store_err(self.store.snapshot_settled(item.context.item_id, None))?;
-                }
-                // Kept: the next round sends it again (`retry_snapshots`).
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
-    }
-
-    /// CONF-10: a compaction snapshot whose response was lost is sent again
-    /// (a stored one answers `duplicate` with its seq), so its seq counts as
-    /// this device's and the server finishes what it started (Н6).
-    fn retry_snapshots(&mut self, s: &mut Summary) -> Result<(), Failure> {
-        for item in store_err(self.store.inflight_snapshots())? {
-            self.upload(&item.ciphertext)?;
-            let seq = match self.client.snapshot(&item) {
-                Ok((seq, dup)) => {
-                    if !dup {
-                        s.compacted += 1;
-                    }
-                    Some(seq)
-                }
-                // Refused for good: nothing of it is stored.
-                Err(
-                    SyncError::DocPurged
-                    | SyncError::StaleEpoch
-                    | SyncError::InvalidRequest
-                    | SyncError::Conflict
-                    | SyncError::BlobMissing
-                    | SyncError::NotFound,
-                ) => None,
-                Err(e) => return Err(e.into()),
-            };
-            store_err(self.store.snapshot_settled(item.context.item_id, seq))?;
-        }
-        Ok(())
-    }
-
     /// CONF-12: upload every attachment file still due, before any push.
     /// A file that no record references (an interrupted attach, a purged
     /// record) is dropped instead.
-    fn upload_media(&mut self, s: &mut Summary) -> Result<BTreeSet<[u8; 16]>, Failure> {
+    fn upload_media(
+        m: &mut Machine<'_, E, Self>,
+        s: &mut Summary,
+    ) -> Result<BTreeSet<[u8; 16]>, Failure> {
         let mut held = BTreeSet::new();
-        let Some(media) = self.media else {
+        let Some(media) = m.media else {
             return Ok(held);
         };
         for crate::media::Pending { doc, blob, sha } in
             media.pending().map_err(|_| Failure::Media)?
         {
-            let referenced = store_err(self.store.attached_blobs(doc))?
-                .is_some_and(|blobs| blobs.contains(&blob));
+            let referenced =
+                store_err(m.store.attached_blobs(doc))?.is_some_and(|blobs| blobs.contains(&blob));
             if !referenced {
                 media.discard(doc, blob);
                 continue;
             }
-            match media.upload(self.client, doc, blob, sha) {
+            match media.upload(m.client, doc, blob, sha) {
                 Ok(()) => s.media_uploaded += 1,
                 // Only this record waits (its items must not reach the server
                 // before the file, sync-v1 §7.1); the rest of the round goes
@@ -721,19 +218,19 @@ impl<E: Exchange> Engine<'_, E> {
     /// CONF-12/CONF-06: delete the files of records purged here (locally or
     /// by a pulled marker). Only with nothing left to send, so a local
     /// purge's marker is already stored when its files go.
-    fn release_media(&mut self, s: &mut Summary) -> Result<(), Failure> {
-        let Some(media) = self.media else {
+    fn release_media(m: &mut Machine<'_, E, Self>, s: &mut Summary) -> Result<(), Failure> {
+        let Some(media) = m.media else {
             return Ok(());
         };
         let marked: BTreeSet<[u8; 16]> =
-            store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.outbox()))?
+            store_err(LockedMailbox::open(m.dir, m.owner).and_then(|m| m.outbox()))?
                 .iter()
                 .filter(|i| i.context.kind == Kind::Purge)
                 .map(|i| i.context.doc_id)
                 .collect();
-        for doc in media.retired(self.store).map_err(|_| Failure::Media)? {
+        for doc in media.retired(m.store).map_err(|_| Failure::Media)? {
             if !marked.contains(&doc) {
-                s.media_released += media.release(self.client, doc)?;
+                s.media_released += media.release(m.client, doc)?;
             }
         }
         Ok(())
@@ -741,17 +238,17 @@ impl<E: Exchange> Engine<'_, E> {
 
     /// CONF-06: purge every record that has been in the trash for 30 days.
     /// Its purge marker then syncs like any other item.
-    fn purge_expired(&mut self, s: &mut Summary) -> Result<(), Failure> {
-        for id in store_err(self.store.document_ids(MAX_DOCUMENTS))? {
-            let Some(d) = store_err(self.store.purge_due(id, self.now))? else {
+    fn purge_expired(m: &mut Machine<'_, E, Self>, s: &mut Summary) -> Result<(), Failure> {
+        for id in store_err(m.store.document_ids(MAX_DOCUMENTS))? {
+            let Some(d) = store_err(m.store.purge_due(id, m.now))? else {
                 continue;
             };
-            if let Some(media) = self.media {
+            if let Some(media) = m.media {
                 let blobs = d.blobs.as_deref().ok_or(Failure::Media)?;
                 media.note_purge(id, blobs).map_err(|_| Failure::Media)?;
             }
-            let (amk, v) = self.current();
-            match self.store.purge(id, d.revision, &amk, v, self.now) {
+            let (amk, v) = Self::current(m);
+            match m.store.purge(id, d.revision, &amk, v, m.now) {
                 Ok(()) => s.purged += 1,
                 // Н17: it holds an item this device has not seen (another
                 // device's restore, perhaps): it waits, never deleted unseen.
@@ -762,57 +259,16 @@ impl<E: Exchange> Engine<'_, E> {
         Ok(())
     }
 
-    /// CONF-10: with nothing left to send, every item the server holds from
-    /// this device was acknowledged here. A higher `pushedSeq` means this
-    /// database is an older copy (a restore or a clone): the store refuses to
-    /// write until it is restored with a new peer identity.
-    /// What is still queued must be known not to be stored: refused by the last
-    /// push, durably refused while waiting for a transition, or never sent
-    /// (e.g. a record held for its files). An unanswered attempt might have
-    /// been stored, so the check waits.
-    /// Without `refused` (Н23: before this round's own housekeeping writes,
-    /// whose acknowledgement would hide the lag), only transition-held items
-    /// may remain queued, and no forget request may wait. True when it ran.
-    fn verify_progress(&mut self, refused: Option<&BTreeSet<[u8; 16]>>) -> Result<bool, Failure> {
-        let queue = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.queued()))?;
-        let holds = store_err(self.store.transition_holds())?;
-        let mut remaining = queue
-            .iter()
-            .filter(|q| !holds.contains(&q.item.context.item_id));
-        let unknown = match refused {
-            Some(refused) => {
-                remaining.any(|q| q.sent && !refused.contains(&q.item.context.item_id))
-            }
-            None => remaining.next().is_some() || store_err(self.store.forget_requests())? > 0,
-        };
-        if unknown
-            || store_err(self.store.initial_snapshot())?.is_some()
-            || !store_err(self.store.inflight_snapshots())?.is_empty()
-        {
-            return Ok(false);
-        }
-        if self.store.stream_id() != self.owner {
-            let progress = self
-                .client
-                .stream_progress()?
-                .ok_or(Failure::Sync(SyncError::Protocol))?;
-            store_err(
-                self.store
-                    .verify_device_progress(*progress.get(&self.store.stream_id()).unwrap_or(&0)),
-            )?;
-            return Ok(true);
-        }
-        let me = crate::sync_v1::wire::uuid_string(&self.client.device());
-        let d = self
-            .client
-            .devices()?
-            .into_iter()
-            .find(|d| d.device_id == me)
-            .ok_or(Failure::Sync(SyncError::Protocol))?;
-        store_err(self.store.verify_device_progress(d.pushed_seq))?;
-        Ok(true)
+    fn check_revocations(m: &mut Machine<'_, E, Self>) -> Result<Vec<String>, Failure> {
+        keyring::reconcile_self_revocations(m.ring, m.amk, m.client, m.owner).map_err(|e| match e {
+            KeyError::Missing => Failure::MissingKey,
+            KeyError::RecoveryRecipientMissing => Failure::RecoveryRecipientMissing,
+            KeyError::Crypto => Failure::Crypto,
+            KeyError::Sync(e) => e.into(),
+        })
     }
-
+}
+impl<E: Exchange> Machine<'_, E, Linux> {
     /// Reconstruct offline-accessible records and authenticate each ciphertext
     /// file. No pushes, compaction, purge, or server acknowledgments during import.
     pub fn rebuild_released(
@@ -857,109 +313,14 @@ impl<E: Exchange> Engine<'_, E> {
         }
         Ok(())
     }
-
-    fn check_revocations(&mut self) -> Result<Vec<String>, Failure> {
-        keyring::reconcile_self_revocations(self.ring, self.amk, self.client, self.owner).map_err(
-            |e| match e {
-                KeyError::Missing => Failure::MissingKey,
-                KeyError::RecoveryRecipientMissing => Failure::RecoveryRecipientMissing,
-                KeyError::Crypto => Failure::Crypto,
-                KeyError::Sync(e) => e.into(),
-            },
-        )
-    }
-
-    /// Refresh account keys without reading or writing the paused journal on the server.
-    pub fn keys_only(&mut self) -> Result<Summary, Failure> {
-        let unverified_revocations = self.check_revocations()?;
-        self.fetch_keys()?;
-        Ok(Summary {
-            unverified_revocations,
-            cursor: store_err(self.store.cursor())?,
-            ..Summary::default()
-        })
-    }
-
-    /// Push, pull, purge what spent 30 days in the trash, compact, make the
-    /// epochs of waiting forget requests (after the pull, so they cover what
-    /// this device has seen, sync-v1 §5.7), then
-    /// push again so work produced by the pull (rebased edits, conflict
-    /// copies) is not left behind.
-    pub fn round(&mut self) -> Result<Summary, Failure> {
-        if self.client.stream_id() != self.store.stream_id() {
-            return Err(Failure::Store);
-        }
-        let unverified_revocations = self.check_revocations()?;
-        self.ring
-            .install(self.store, self.amk)
-            .map_err(|_| Failure::Store)?;
-        let mut s = Summary {
-            unverified_revocations,
-            ..Default::default()
-        };
-        // An interrupted checkpoint may be followed by ordinary pull rather
-        // than another reset. Discard only its provisional reviews first.
-        store_err(self.store.begin_checkpoint())?;
-        // A restored module can contain fresh-looking edits. Detect a newer
-        // server position before a file upload or push can mask that gap.
-        let checked_before_push =
-            self.store.stream_id() != self.owner && self.verify_progress(Some(&BTreeSet::new()))?;
-        let held = self.upload_media(&mut s)?;
-        while let Some(item) = store_err(self.store.initial_snapshot())? {
-            if held.contains(&item.context.doc_id) {
-                return Err(Failure::Media);
-            }
-            self.upload(&item.ciphertext)?;
-            let (seq, duplicate) = self.client.initial_snapshot(&item)?;
-            store_err(self.store.snapshot_settled(item.context.item_id, Some(seq)))?;
-            if duplicate {
-                s.duplicates += 1;
-            } else {
-                s.pushed += 1;
-            }
-        }
-        self.push(&mut s, &held)?;
-        let verified = checked_before_push || self.verify_progress(None)?;
-        // What waited for a review or for its turn is tried again first.
-        let (amk, v) = self.current();
-        store_err(self.store.retry_waiting(&amk, v, self.now))?;
-        self.pull(&mut s, true)?;
-        // Reached only after the last page drained without hitting the waiting limit.
-        // The store fences purge and compaction for each waiting record.
-        if self.purge_trash {
-            self.purge_expired(&mut s)?;
-        }
-        self.retry_snapshots(&mut s)?;
-        self.compact(&mut s)?;
-        // Whatever way the pull ended: a record that still waits is reported.
-        if store_err(self.store.waiting_items())? > 0 {
-            s.pending_dependencies = true;
-        }
-        if store_err(self.store.waiting_reviews())? > 0 {
-            s.needs_review = true;
-        }
-        let (amk, v) = self.current();
-        s.forgets = store_err(self.store.prepare_forgets(&amk, v))?;
-        let refused = self.push(&mut s, &held)?;
-        if !verified {
-            self.verify_progress(Some(&refused))?;
-        }
-        self.release_media(&mut s)?;
-        s.held = store_err(LockedMailbox::open(self.dir, self.owner).and_then(|m| m.outbox()))?
-            .len() as u64;
-        s.forgets_waiting = store_err(self.store.forget_requests())?;
-        s.notices = store_err(self.store.notices())?.len() as u64;
-        s.cursor = store_err(self.store.cursor())?;
-        s.parked = store_err(self.store.parked_items())?;
-        Ok(s)
-    }
 }
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::media::Fetch;
+    use crate::sync_v1::client::PushStatus;
     use crate::sync_v1::{client::Shared, conformance::owner_bytes, server::DAY};
+    use privatale_core::operations::store::{Delivery, EncryptedItem};
     use privatale_core::{
         documents::{
             AttachmentId, AttachmentMetadata, AttachmentSpec, DocumentId, Entry, ReviewChoice,
@@ -991,11 +352,62 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.base);
         }
     }
+
+    #[test]
+    fn expired_web_session_resumes_the_same_device_round() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Session {
+            token: Zeroizing<String>,
+            expired: Arc<AtomicBool>,
+        }
+        impl privatale_core::ports::SessionProvider for Session {
+            fn bearer(&self) -> &str {
+                if self.expired.load(Ordering::SeqCst) {
+                    "expired"
+                } else {
+                    &self.token
+                }
+            }
+            fn refresh(&mut self) -> Result<(), SyncError> {
+                assert!(self.expired.swap(false, Ordering::SeqCst));
+                Ok(())
+            }
+        }
+        let server = Shared::new();
+        let expired = Arc::new(AtomicBool::new(false));
+        let mut a = dev_session(
+            &server,
+            |s| s,
+            |token| Session {
+                token,
+                expired: expired.clone(),
+            },
+        );
+        let id = a.add("renewal");
+        expired.store(true, Ordering::SeqCst);
+        assert_eq!(a.round().pushed, 1);
+        let mut b = dev(&server);
+        b.round();
+        assert_eq!(b.text(id).as_deref(), Some("renewal"));
+    }
     fn dev(server: &Shared) -> Dev {
         dev_via(server, |s| s)
     }
     /// A device whose requests go through `wrap` (a misbehaving server).
     fn dev_via<E: Exchange>(server: &Shared, wrap: impl FnOnce(Shared) -> E) -> Dev<E> {
+        dev_session(server, wrap, |token| token)
+    }
+    fn dev_session<
+        E: Exchange,
+        S: privatale_core::ports::SessionProvider + Send + Sync + 'static,
+    >(
+        server: &Shared,
+        wrap: impl FnOnce(Shared) -> E,
+        session: impl FnOnce(Zeroizing<String>) -> S,
+    ) -> Dev<E> {
         let base = std::env::temp_dir().join(format!(
             "privatale-engine-{}",
             crate::hex(&crate::uuid().unwrap())
@@ -1019,7 +431,12 @@ mod tests {
         .unwrap();
         let token = format!("engine-{}", crate::hex(&crate::uuid().unwrap()));
         server.0.lock().unwrap().issue_session(owner(), &token);
-        let mut client = Client::new(wrap(server.clone()), Zeroizing::new(token), device, owner());
+        let mut client = Client::with_session(
+            wrap(server.clone()),
+            session(Zeroizing::new(token)),
+            device,
+            owner(),
+        );
         // Every device registers its envelope key with a version-1 proof.
         let secret: [u8; 32] = crate::random().unwrap();
         keyring::register(&mut client, owner(), &secret, &AMK, 1).unwrap();
