@@ -300,6 +300,50 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
         5 => privatale_core::format_v1::open(&[3; 32], &[1; 16], 2, &input[1..])
             .map(|floor| floor.to_le_bytes().to_vec())
             .unwrap_or_default(),
+        6 => {
+            let password = std::str::from_utf8(&input[1..]).unwrap();
+            privatale_core::operations::account::password_policy(password)
+                .err()
+                .unwrap_or("ok")
+                .as_bytes()
+                .to_vec()
+        }
+        7 => {
+            use privatale_core::operations::account::{format_code, parse_code};
+            let text = std::str::from_utf8(&input[1..]).unwrap();
+            match parse_code(text) {
+                Ok(code) => format_code(&code).as_bytes().to_vec(),
+                Err(error) => error.as_bytes().to_vec(),
+            }
+        }
+        8 => {
+            use privatale_core::{recovery_v1, sync_item_v1::Error};
+            let mut entropy = Some(&input[1..]);
+            let frame = recovery_v1::seal_profile_amk_with_entropy(
+                &[1; 32],
+                [2; 16],
+                [3; 16],
+                &[4; 32],
+                &mut |dest| {
+                    let supplied = entropy.take().ok_or(Error::EntropyUnavailable)?;
+                    if supplied.len() != dest.len() {
+                        return Err(Error::EntropyUnavailable);
+                    }
+                    dest.copy_from_slice(supplied);
+                    Ok(())
+                },
+            );
+            match frame {
+                Err(Error::EntropyUnavailable) => b"E_ENTROPY".to_vec(),
+                Ok(bytes) => {
+                    let key =
+                        recovery_v1::open_profile_amk(&[1; 32], [2; 16], [3; 16], &bytes).unwrap();
+                    assert_eq!(*key, [4; 32]);
+                    b"ok".to_vec()
+                }
+                Err(e) => panic!("unexpected profile sealing error: {e:?}"),
+            }
+        }
         _ => panic!("invalid synthetic test operation"),
     }
 }

@@ -69,8 +69,18 @@ pub fn seal_profile_amk(
     store: [u8; 16],
     amk: &[u8; 32],
 ) -> Result<Vec<u8>, Error> {
+    seal_profile_amk_with_entropy(code, owner, store, amk, &mut crate::os_fill)
+}
+
+pub fn seal_profile_amk_with_entropy(
+    code: &[u8; 32],
+    owner: [u8; 16],
+    store: [u8; 16],
+    amk: &[u8; 32],
+    fill: &mut crate::EntropySource<'_>,
+) -> Result<Vec<u8>, Error> {
     let pk = amk_v1::device_public_key(&profile_secret(code, owner, store))?;
-    amk_v1::device_seal(&profile_context(owner, store), &store, &pk, amk)
+    amk_v1::device_seal_with_entropy(&profile_context(owner, store), &store, &pk, amk, fill)
 }
 
 pub fn open_profile_amk(
@@ -91,11 +101,21 @@ pub fn open_profile_amk(
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn profile_envelope_rejects_substitution() {
         let (code, owner, store, amk) = ([1; 32], [2; 16], [3; 16], [4; 32]);
-        let mut frame = seal_profile_amk(&code, owner, store, &amk).unwrap();
+        assert_eq!(
+            seal_profile_amk_with_entropy(&code, owner, store, &amk, &mut |buf| {
+                buf[0] = 1;
+                Err(Error::EntropyUnavailable)
+            }),
+            Err(Error::EntropyUnavailable)
+        );
+        let mut frame = seal_profile_amk_with_entropy(&code, owner, store, &amk, &mut |buf| {
+            buf.fill(5);
+            Ok(())
+        })
+        .unwrap();
         assert!(!frame.windows(amk.len()).any(|window| window == amk));
         assert!(*open_profile_amk(&code, owner, store, &frame).unwrap() == amk);
         for (c, o, s) in [

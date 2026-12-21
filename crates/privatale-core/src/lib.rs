@@ -17,6 +17,16 @@
 //! P1 cryptography profiles and experimental P2 document and Linux storage modules.
 //! The P2 disk format is experimental.
 
+/// Host entropy port. Fill the entire buffer with fresh cryptographic randomness
+/// or return EntropyUnavailable, including after a partial write. Browser hosts
+/// must use Web Crypto. No operation retries with a deterministic source.
+pub type EntropySource<'a> = dyn FnMut(&mut [u8]) -> Result<(), sync_item_v1::Error> + 'a;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn os_fill(bytes: &mut [u8]) -> Result<(), sync_item_v1::Error> {
+    getrandom::fill(bytes).map_err(|_| sync_item_v1::Error::EntropyUnavailable)
+}
+
 pub mod amk_v1;
 #[cfg(feature = "documents")]
 pub mod backup_v1;

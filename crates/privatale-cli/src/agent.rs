@@ -1573,8 +1573,13 @@ fn dispatch(
             &r.body,
         )?,
         "account-takeover" => {
-            crate::account::takeover(p, config.as_ref().ok_or("E_PROFILE")?, &a.keys, &r.token)?;
-            Reply::success("confirmed".into())
+            let result = crate::account::takeover(
+                p,
+                config.as_ref().ok_or("E_PROFILE")?,
+                &a.keys,
+                &r.token,
+            )?;
+            Reply::success(result.into())
         }
         "account-confirm" => {
             let c = config.as_ref().ok_or("E_PROFILE")?;

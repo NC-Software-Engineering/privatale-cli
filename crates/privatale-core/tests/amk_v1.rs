@@ -43,6 +43,13 @@ pub fn amk_full_vectors() {
         let t = f[1].parse().unwrap();
         let secret = hex(f[2]);
         let coins = hex(f[3]);
+        let mut rest = coins.as_slice();
+        let mut fill = |out: &mut [u8]| {
+            let (bytes, next) = rest.split_at(out.len());
+            out.copy_from_slice(bytes);
+            rest = next;
+            Ok(())
+        };
         let c = context(&hex(f[4]));
         let extra = hex(f[5]);
         let amk = hex(f[6]).try_into().unwrap();
@@ -53,14 +60,7 @@ pub fn amk_full_vectors() {
                 let device = extra[..16].try_into().unwrap();
                 let pk = extra[16..].try_into().unwrap();
                 (
-                    a::fixture_device_seal(
-                        &c,
-                        device,
-                        pk,
-                        &amk,
-                        coins.as_slice().try_into().unwrap(),
-                    )
-                    .unwrap(),
+                    a::device_seal_with_entropy(&c, device, pk, &amk, &mut fill).unwrap(),
                     a::device_open(&c, device, secret.as_slice().try_into().unwrap(), &expected)
                         .unwrap(),
                 )
@@ -68,11 +68,11 @@ pub fn amk_full_vectors() {
             "recovery" => {
                 assert_eq!(&*a::hkdf_key(&secret, None, &hex(f[7])), &hex(f[8])[..]);
                 (
-                    a::fixture_recovery_seal(
+                    a::recovery_seal_with_entropy(
                         &c,
                         secret.as_slice().try_into().unwrap(),
                         &amk,
-                        coins.as_slice().try_into().unwrap(),
+                        &mut fill,
                     )
                     .unwrap(),
                     a::recovery_open(&c, secret.as_slice().try_into().unwrap(), &expected).unwrap(),
@@ -84,20 +84,13 @@ pub fn amk_full_vectors() {
                     &hex(f[8])[..]
                 );
                 (
-                    a::fixture_password_seal(
-                        &c,
-                        &secret,
-                        &amk,
-                        coins[..16].try_into().unwrap(),
-                        coins[16..].try_into().unwrap(),
-                        t,
-                    )
-                    .unwrap(),
+                    a::password_seal_with_entropy(&c, &secret, &amk, t == 4, &mut fill).unwrap(),
                     a::password_open(&c, &secret, &expected).unwrap(),
                 )
             }
             _ => panic!(),
         };
+        assert!(rest.is_empty());
         assert_eq!(sealed, expected);
         assert_eq!(*opened, amk);
         count += 1;

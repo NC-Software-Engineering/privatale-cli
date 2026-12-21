@@ -107,7 +107,7 @@ pub(crate) fn verify_recovery_code(
         };
     }
     if let Some(pending) = account.pending_recovery.as_ref() {
-        return if subtle_eq(pending, code) == 1 {
+        return if shared::subtle_eq(pending, code) == 1 {
             Ok(())
         } else {
             Err("E_RECOVERY_CODE")
@@ -140,7 +140,7 @@ pub(crate) fn verify_recovery_code(
         &bytes,
     )
     .safe("E_RECOVERY_CODE")?;
-    if subtle_eq(&recovered, k.amk()) == 1 {
+    if shared::subtle_eq(&recovered, k.amk()) == 1 {
         Ok(())
     } else {
         Err("E_RECOVERY_CODE")
@@ -210,45 +210,9 @@ pub fn load(p: &Paths, c: &Config, k: &Keys) -> Result<Option<Account>> {
     Ok(Some(a))
 }
 
-/// 32 bytes as 16 dash-separated groups of four lowercase hex digits.
-pub fn format_code(secret: &[u8; 32]) -> Zeroizing<String> {
-    let hex = Zeroizing::new(crate::hex(secret));
-    let mut out = Zeroizing::new(String::with_capacity(79));
-    for (i, chunk) in hex.as_bytes().chunks(4).enumerate() {
-        if i > 0 {
-            out.push('-');
-        }
-        out.push_str(std::str::from_utf8(chunk).expect("hex"));
-    }
-    out
-}
-
-/// Accepts the printed form with or without dashes/spaces, any case.
-pub fn parse_code(code: &str) -> Result<Zeroizing<[u8; 32]>> {
-    let digits: Zeroizing<String> = Zeroizing::new(
-        code.chars()
-            .filter(|c| !matches!(c, '-' | ' '))
-            .map(|c| c.to_ascii_lowercase())
-            .collect(),
-    );
-    if digits.len() != 64 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("E_RECOVERY_CODE");
-    }
-    let mut out = Zeroizing::new([0u8; 32]);
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&digits[i * 2..i * 2 + 2], 16).safe("E_RECOVERY_CODE")?;
-    }
-    Ok(out)
-}
-
-pub(crate) fn recovery_context(owner: [u8; 16], envelope: [u8; 16]) -> amk_v1::Context {
-    amk_v1::Context {
-        owner_id: owner,
-        envelope_id: envelope,
-        format_version: 1,
-        amk_version: 1,
-    }
-}
+use privatale_core::operations::account as shared;
+pub(crate) use shared::recovery_context;
+pub use shared::{format_code, parse_code};
 
 pub fn client(
     server: &str,
@@ -345,21 +309,14 @@ pub fn create(
     ca: &str,
     token: &str,
 ) -> Result<Zeroizing<String>> {
-    if p.config().exists() {
-        return Err("E_EXISTS");
-    }
+    shared::require_new_profile(p.config().exists())?;
     let device = pending_device(p)?;
     let mut remote = client(server, ca, token, device, [0; 16])?;
     let owner = remote.account().map_err(sync_error)?;
-    if remote
-        .envelopes(1)
-        .map_err(sync_error)?
-        .iter()
-        .any(|e| e.recipient_type == "recovery")
-    {
-        return Err("E_ACCOUNT_EXISTS");
-    }
-    create_for_owner(p, headless, password, server, ca, token, owner, device)
+    let rows = remote.envelopes(1).map_err(sync_error)?;
+    shared::create(rows.iter().map(|e| e.recipient_type.as_str()), || {
+        create_for_owner(p, headless, password, server, ca, token, owner, device)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -374,53 +331,53 @@ pub(crate) fn create_for_owner(
     device: [u8; 16],
 ) -> Result<Zeroizing<String>> {
     let secret = Zeroizing::new(crate::random::<32>()?);
-    let code = format_code(&secret);
-    let recovery_envelope = crate::uuid()?;
-    let keys = crate::profile::create(
-        p,
-        headless,
-        password,
-        owner,
-        device,
-        crate::profile::Origin::NewAccount {
-            code: &secret,
-            id: recovery_envelope,
-        },
-    )?;
-    let c = Config::read(p)?;
-    let a = Account {
-        version: 1,
-        server: server.into(),
-        ca_pem: ca.into(),
-        token: token.into(),
-        recovery_envelope,
-        pending_recovery: Some(*secret),
-        keys: Vec::new(),
-        device_secret: None,
-        device_proof_version: None,
-        device_key_registered: false,
-        recovery_public: Some(recovery_public(&secret, owner, recovery_envelope)?),
-    };
-    save(p, &c, &keys, &a)?;
-    clear_pending_device(p);
-    Ok(code)
+    shared::provision(secret, crate::uuid, |secret, recovery_envelope| {
+        let keys = crate::profile::create(
+            p,
+            headless,
+            password,
+            owner,
+            device,
+            crate::profile::Origin::NewAccount {
+                code: secret,
+                id: recovery_envelope,
+            },
+        )?;
+        let c = Config::read(p)?;
+        let a = Account {
+            version: 1,
+            server: server.into(),
+            ca_pem: ca.into(),
+            token: token.into(),
+            recovery_envelope,
+            pending_recovery: Some(*secret),
+            keys: Vec::new(),
+            device_secret: None,
+            device_proof_version: None,
+            device_key_registered: false,
+            recovery_public: Some(recovery_public(secret, owner, recovery_envelope)?),
+        };
+        save(p, &c, &keys, &a)?;
+        clear_pending_device(p);
+        Ok(())
+    })
 }
 
 /// KEY-05: the account is not active until the user re-enters the code. Only
 /// then is the recovery envelope uploaded and the pending secret forgotten.
 pub fn confirm(p: &Paths, c: &Config, k: &Keys, code: &str) -> Result<()> {
     let mut a = load(p, c, k)?.ok_or("E_NO_ACCOUNT")?;
-    let given = parse_code(code)?;
-    let pending = a.pending_recovery.ok_or("E_ALREADY_CONFIRMED")?;
-    if subtle_eq(&pending, &given) != 1 {
-        return Err("E_RECOVERY_CODE");
-    }
-    let sealed = amk_v1::recovery_seal(
-        &recovery_context(c.owner, a.recovery_envelope),
-        &pending,
+    let context = recovery_context(c.owner, a.recovery_envelope);
+    let shared::Confirmation {
+        code: given,
+        sealed,
+    } = shared::confirm(
+        code,
+        a.pending_recovery.as_ref(),
+        &context,
         k.amk(),
-    )
-    .safe("E_KEY_WRAP")?;
+        &mut privatale_core::os_fill,
+    )?;
     let mut remote = client(&a.server, &a.ca_pem, &a.token, c.device, c.owner)?;
     let id = uuid_string(&a.recovery_envelope);
     let envelope = Envelope {
@@ -446,29 +403,13 @@ pub fn confirm(p: &Paths, c: &Config, k: &Keys, code: &str) -> Result<()> {
                 })
                 .ok_or("E_ACCOUNT_CONFLICT")?;
             let bytes = b64_decode(&row.ciphertext).map_err(|_| "E_ACCOUNT_CONFLICT")?;
-            let key = amk_v1::recovery_open(
-                &recovery_context(c.owner, a.recovery_envelope),
-                &pending,
-                &bytes,
-            )
-            .safe("E_ACCOUNT_CONFLICT")?;
-            if subtle_eq(&key, k.amk()) != 1 {
-                return Err("E_ACCOUNT_CONFLICT");
-            }
+            shared::verify_confirmation(&context, &given, k.amk(), &bytes)?;
         }
         Err(e) => return Err(sync_error(e)),
     }
     a.recovery_public = Some(recovery_public(&given, c.owner, a.recovery_envelope)?);
     a.pending_recovery = None;
     save(p, c, k, &a)
-}
-
-fn subtle_eq(a: &[u8; 32], b: &[u8; 32]) -> u8 {
-    let mut d = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        d |= x ^ y;
-    }
-    u8::from(d == 0)
 }
 
 /// Another profile joins with the recovery code: fetch the recovery envelope,
@@ -482,51 +423,40 @@ pub fn join(
     token: &str,
     code: &str,
 ) -> Result<()> {
-    if p.config().exists() {
-        return Err("E_EXISTS");
-    }
+    shared::require_new_profile(p.config().exists())?;
     let secret = parse_code(code)?;
     let device = pending_device(p)?;
     let mut remote = client(server, ca, token, device, [0; 16])?;
     let owner = remote.account().map_err(sync_error)?;
-    let mut amk = None;
-    let mut envelope_id = [0; 16];
     let envelopes = remote.envelopes(1).map_err(sync_error)?;
-    for e in &envelopes {
-        if e.recipient_type != "recovery" || e.key_version != 1 {
-            continue;
-        }
-        let id = crate::sync_v1::wire::parse_uuid(&e.envelope_id).map_err(|_| "E_SYNC_PROTOCOL")?;
-        let bytes = b64_decode(&e.ciphertext).map_err(|_| "E_SYNC_PROTOCOL")?;
-        if let Ok(k) = amk_v1::recovery_open(&recovery_context(owner, id), &secret, &bytes) {
-            amk = Some(k);
-            envelope_id = id;
-            break;
-        }
-    }
-    let amk = amk.ok_or("E_RECOVERY_CODE")?;
+    let shared::Joined { amk, envelope_id } = shared::join(
+        owner,
+        &secret,
+        &envelopes,
+        |e| (&e.recipient_type, e.key_version),
+        |e| {
+            let id =
+                crate::sync_v1::wire::parse_uuid(&e.envelope_id).map_err(|_| "E_SYNC_PROTOCOL")?;
+            let bytes = b64_decode(&e.ciphertext).map_err(|_| "E_SYNC_PROTOCOL")?;
+            Ok((id, bytes))
+        },
+    )?;
     // CONF-13/§6.1: later AMK versions are sealed to the recovery key, each
     // with the previous version.
     let recovery_key = keyring::recovery_secret_key(&secret, owner, envelope_id);
     let mut ring = Ring::default();
     // §6: a full page may hold more versions; ask again above the highest one
     // adopted.
-    let mut envelopes = envelopes;
-    loop {
-        let before = ring.max();
-        keyring::join_chain(
-            &mut ring,
-            &amk,
-            owner,
-            &envelopes,
-            envelope_id,
-            &recovery_key,
-        )?;
-        if envelopes.len() < keyring::MAX_LISTED_ENVELOPES || ring.max() == before {
-            break;
-        }
-        envelopes = remote.envelopes(ring.max() + 1).map_err(sync_error)?;
-    }
+    shared::adopt_pages(
+        envelopes,
+        keyring::MAX_LISTED_ENVELOPES,
+        ring.max(),
+        |page| {
+            keyring::join_chain(&mut ring, &amk, owner, page, envelope_id, &recovery_key)?;
+            Ok(ring.max())
+        },
+        |next| remote.envelopes(next).map_err(sync_error),
+    )?;
     let floor =
         privatale_sync::account_format::reconcile(&mut remote, &owner, &amk, &mut ring, 0, 0)
             .map_err(format_error)?;
@@ -571,7 +501,7 @@ pub fn join(
     Ok(())
 }
 
-pub fn takeover(p: &Paths, c: &Config, k: &Keys, token: &str) -> Result<()> {
+pub fn takeover(p: &Paths, c: &Config, k: &Keys, token: &str) -> Result<&'static str> {
     let mut a = load(p, c, k)?.ok_or("E_NO_ACCOUNT")?;
     let path = p.root().join("device-binding.pte");
     let mut ctx = context(c);
@@ -584,43 +514,48 @@ pub fn takeover(p: &Paths, c: &Config, k: &Keys, token: &str) -> Result<()> {
         )
         .safe("E_ACCOUNT")?,
     );
-    if plain.len() != 32 || plain[..16] != c.device {
-        return Err("E_ACCOUNT");
-    }
-    let uri: ureq::http::Uri = a.server.parse().safe("E_SERVER")?;
-    if uri.scheme_str() != Some("https") || uri.query().is_some() || !matches!(uri.path(), "" | "/")
-    {
-        return Err("E_SERVER");
-    }
-    let host = uri.host().ok_or("E_SERVER")?.to_ascii_lowercase();
-    let origin = match uri.port_u16() {
-        None | Some(443) => format!("https://{host}"),
-        Some(port) => format!("https://{host}:{port}"),
-    };
-    let mut remote = client(&a.server, &a.ca_pem, token, c.device, c.owner)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .safe("E_CLOCK")?
-        .as_secs();
-    let new = remote
-        .takeover(
-            plain[16..].try_into().map_err(|_| "E_ACCOUNT")?,
-            a.device_secret.as_ref().ok_or("E_ACCOUNT")?,
-            &origin,
-            now,
-        )
-        .map_err(sync_error)?;
-    a.token.zeroize();
-    a.token = token.into();
-    save(p, c, k, &a)?;
-    let sealed = envelope::seal_with_nonce(
-        &key(c, k),
-        &crate::random()?,
-        &ctx,
-        &[c.device, new].concat(),
+    shared::takeover(
+        c.device,
+        &plain,
+        &mut a,
+        |a, old| {
+            let uri: ureq::http::Uri = a.server.parse().safe("E_SERVER")?;
+            if uri.scheme_str() != Some("https")
+                || uri.query().is_some()
+                || !matches!(uri.path(), "" | "/")
+            {
+                return Err("E_SERVER");
+            }
+            let host = uri.host().ok_or("E_SERVER")?.to_ascii_lowercase();
+            let origin = match uri.port_u16() {
+                None | Some(443) => format!("https://{host}"),
+                Some(port) => format!("https://{host}:{port}"),
+            };
+            let mut remote = client(&a.server, &a.ca_pem, token, c.device, c.owner)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .safe("E_CLOCK")?
+                .as_secs();
+            remote
+                .takeover(
+                    old,
+                    a.device_secret.as_ref().ok_or("E_ACCOUNT")?,
+                    &origin,
+                    now,
+                )
+                .map_err(sync_error)
+        },
+        |a| {
+            a.token.zeroize();
+            a.token = token.into();
+            save(p, c, k, a)
+        },
+        |binding| {
+            let sealed = envelope::seal_with_nonce(&key(c, k), &crate::random()?, &ctx, binding)
+                .safe("E_ACCOUNT")?;
+            secure::replace(&path, &sealed)
+        },
     )
-    .safe("E_ACCOUNT")?;
-    secure::replace(&path, &sealed)
 }
 // A separate sealed file keeps the legacy account.pte JSON readable by older binaries.
 fn remember_binding<E: Exchange>(
@@ -698,32 +633,61 @@ pub fn rotate<E: Exchange>(
     ring: &mut Ring,
     client: &mut Client<E>,
 ) -> Result<keyring::Rotation> {
-    ensure_device_key(p, c, k, a, client)?;
-    ring.device_secret = a.device_secret.map(Zeroizing::new);
-    let recovery = a.recovery_public.ok_or("E_RECOVERY_KEY")?;
-    let r = keyring::rotate(
+    shared::rotate(&mut RotationHost {
+        p,
+        c,
+        k,
+        a,
         ring,
-        k.amk(),
         client,
-        c.owner,
-        (a.recovery_envelope, recovery),
-    );
-    // Keep versions adopted before a failure too (fetch, a concurrent
-    // winner); §6.2: declare them only once they are saved.
-    if ring.changed {
-        a.keys = ring.export();
-        save(p, c, k, a)?;
-        ring.changed = false;
-        let _ = client.declare_held(ring.max());
+    })
+}
+
+struct RotationHost<'a, E: Exchange> {
+    p: &'a Paths,
+    c: &'a Config,
+    k: &'a Keys,
+    a: &'a mut Account,
+    ring: &'a mut Ring,
+    client: &'a mut Client<E>,
+}
+impl<E: Exchange> shared::Rotation for RotationHost<'_, E> {
+    type Output = keyring::Rotation;
+    fn prepare(&mut self) -> Result<[u8; 32]> {
+        ensure_device_key(self.p, self.c, self.k, self.a, self.client)?;
+        self.ring.device_secret = self.a.device_secret.map(Zeroizing::new);
+        self.a.recovery_public.ok_or("E_RECOVERY_KEY")
     }
-    let rotation = r.map_err(|e| match e {
-        keyring::KeyError::Sync(e) => sync_error(e),
-        keyring::KeyError::Missing => "E_KEY_MISSING",
-        keyring::KeyError::RecoveryRecipientMissing => "E_RECOVERY_KEY",
-        keyring::KeyError::Crypto => "E_KEY_WRAP",
-    })?;
-    check_format_on(p, c, k, client, ring, 0)?;
-    Ok(rotation)
+    fn rotate(&mut self, recovery: [u8; 32]) -> Result<Self::Output> {
+        keyring::rotate(
+            self.ring,
+            self.k.amk(),
+            self.client,
+            self.c.owner,
+            (self.a.recovery_envelope, recovery),
+        )
+        .map_err(|e| match e {
+            keyring::KeyError::Sync(e) => sync_error(e),
+            keyring::KeyError::Missing => "E_KEY_MISSING",
+            keyring::KeyError::RecoveryRecipientMissing => "E_RECOVERY_KEY",
+            keyring::KeyError::Crypto => "E_KEY_WRAP",
+        })
+    }
+    fn changed(&self) -> bool {
+        self.ring.changed
+    }
+    fn save(&mut self) -> Result<()> {
+        self.a.keys = self.ring.export();
+        save(self.p, self.c, self.k, self.a)?;
+        self.ring.changed = false;
+        Ok(())
+    }
+    fn declare(&mut self) {
+        let _ = self.client.declare_held(self.ring.max());
+    }
+    fn check_format(&mut self) -> Result<()> {
+        check_format_on(self.p, self.c, self.k, self.client, self.ring, 0)
+    }
 }
 
 #[cfg(test)]
@@ -751,9 +715,9 @@ mod tests {
         ] {
             assert!(parse_code(bad).is_err(), "{bad}");
         }
-        assert_eq!(subtle_eq(&secret, &secret), 1);
+        assert_eq!(shared::subtle_eq(&secret, &secret), 1);
         let mut other = secret;
         other[31] ^= 1;
-        assert_eq!(subtle_eq(&secret, &other), 0);
+        assert_eq!(shared::subtle_eq(&secret, &other), 0);
     }
 }

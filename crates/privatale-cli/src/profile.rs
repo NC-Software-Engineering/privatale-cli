@@ -241,33 +241,8 @@ fn binding(p: &Paths) -> Result<(PathBuf, u64, u64)> {
         m.ino(),
     ))
 }
-pub fn password_policy(password: &str) -> Result<()> {
-    const COMMON: &[&str] = &[
-        "password1234",
-        "password12345",
-        "password123456",
-        "123456789012",
-        "1234567890123",
-        "12345678901234",
-        "123456789012345",
-        "1234567890123456",
-        "qwertyuiop12",
-        "qwertyuiop123",
-        "iloveyou1234",
-        "adminadmin12",
-        "letmein12345",
-        "welcome12345",
-        "changeme1234",
-    ];
-    if password.chars().count() < 12
-        || password.len() > 1024
-        || COMMON.contains(&password.to_lowercase().as_str())
-        || password.chars().all(|c| password.starts_with(c))
-    {
-        return Err("E_WEAK_PASSWORD");
-    }
-    Ok(())
-}
+pub use privatale_core::operations::account::password_policy;
+
 fn marker_envelope(c: &Config, k: &mut Keys, password: &str) -> Result<Vec<u8>> {
     if c.headless {
         amk_v1::password_seal(

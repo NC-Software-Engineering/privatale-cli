@@ -174,10 +174,19 @@ pub fn seal_with_nonce(
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn seal(amk: &[u8; 32], context: &Context, body: &[u8]) -> Result<Vec<u8>, Error> {
+    seal_with_entropy(amk, context, body, &mut crate::os_fill)
+}
+
+pub fn seal_with_entropy(
+    amk: &[u8; 32],
+    context: &Context,
+    body: &[u8],
+    fill: &mut crate::EntropySource<'_>,
+) -> Result<Vec<u8>, Error> {
     validate(context)?;
     inline_size(body.len() as u64)?;
-    let mut nonce = [0; 24];
-    getrandom::fill(&mut nonce).map_err(|_| Error::EntropyUnavailable)?;
+    let mut nonce = Zeroizing::new([0; 24]);
+    fill(nonce.as_mut())?;
     seal_with_nonce(amk, context, &nonce, body)
 }
 

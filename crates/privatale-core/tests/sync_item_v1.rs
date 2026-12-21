@@ -78,7 +78,11 @@ pub fn v1_golden_vectors() {
         let aad = v1::aad(&ctx, &nonce).unwrap();
         assert_eq!(aad, hex(f[13]));
         assert_eq!(
-            v1::seal_with_nonce(&amk, &ctx, &nonce, &body).unwrap(),
+            v1::seal_with_entropy(&amk, &ctx, &body, &mut |n| {
+                n.copy_from_slice(&nonce);
+                Ok(())
+            })
+            .unwrap(),
             expected
         );
         assert_eq!(v1::open(&amk, &ctx, &expected).unwrap(), body);
@@ -232,4 +236,15 @@ fn v1_linux_seal() {
     let b = v1::seal(&amk, &ctx, b"synthetic").unwrap();
     assert_ne!(&a[4..28], &b[4..28]);
     assert_eq!(v1::open(&amk, &ctx, &a).unwrap(), b"synthetic");
+}
+
+#[test]
+fn entropy_failure_does_not_emit_an_item() {
+    assert_eq!(
+        v1::seal_with_entropy(&[1; 32], &context(), b"test", &mut |n| {
+            n[0] = 1;
+            Err(Error::EntropyUnavailable)
+        }),
+        Err(Error::EntropyUnavailable)
+    );
 }

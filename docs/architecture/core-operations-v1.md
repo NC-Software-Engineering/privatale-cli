@@ -29,6 +29,8 @@ their order and the code of each failure are in the layer.
 | `contacts` | `operations::contacts` reads and writes contacts, checks links and resolves competing edits to a field. Restore uses the journal revision checks. |
 | `modules-release` | `operations::release` validates selection and builds the group result. The host checks readiness, synchronizes and releases the files. |
 | unlock and restore migrations | `operations::migration` orders journal tags, finance and contacts and supplies the required floor. The host opens stores and records or publishes the floor. |
+| Password policy and recovery codes | `operations::account` validates new passwords and formats and reads recovery codes. |
+| `account-create`, `account-confirm`, `account-join`, `rotate`, `account-takeover` | `operations::account` checks recovery recipients, authenticates the recovery key, orders key adoption and rotation, and validates the device binding before exchange. The agent supplies storage, credentials, the clock and the sync client. |
 | every other operation | the agent |
 
 The agent still does these parts of a journal operation, because they need
@@ -45,6 +47,20 @@ something outside the journal's own store:
 - whether the profile has an account, for `forget`.
 
 The layer decides when each of these is needed and what its result means.
+
+### Account operation order
+
+- Creation checks for an existing profile before allocating a device. A recovery recipient on the account prevents provisioning. The code is returned only after saving the pending credential.
+- Confirmation parses the code before checking pending state. A retry after a conflicting upload must authenticate the stored envelope and recover the same key before clearing the pending credential.
+- Joining selects the first authenticated version-one recovery envelope. Another full page is fetched only if the adopted key version advanced. The host checks the format floor before creating the profile.
+- Rotation persists adopted keys before declaring them, including after a failed rotation. A failed save prevents declaration.
+- Takeover checks the device in the authenticated binding, exchanges the previous session, saves the new token and writes the replacement binding in that order. Only then does it return `confirmed`.
+
+The recovery code contains 32 bytes printed as 16 lowercase groups of four
+hex digits separated by dashes. Parsing accepts either case and ignores
+ASCII spaces and dashes. Sealing operations take an `EntropySource` that must
+fill each request completely. Linux uses the OS source. A browser host must
+supply Web Crypto and propagate failures.
 
 ## Versioning
 
@@ -596,9 +612,9 @@ are ordered by random values too, so those steps show one root or one row.
 The operations tests prepare a pending sync review and a completed module
 release directly in the store. They check the JSON for the non-empty
 `sync-reviews` list, successful `resolve-sync-review` and completed
-`modules-release`. These cases are outside the CLI transcripts. A successful
-`account takeover` also remains outside the transcripts because it requires
-a device binding that an enrolled device lacks.
+`modules-release`. These cases are outside the CLI transcripts. The account operation test supplies a synthetic device binding and records
+the successful `account takeover` result in plain text and JSON. The CLI
+transcripts cover the refusal for an enrolled device without a binding.
 
 After an intended change, run the test or the script with
 `PRIVATALE_WRITE_OUTPUT=<directory>`, review the new file and replace the

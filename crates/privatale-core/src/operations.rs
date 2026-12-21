@@ -25,6 +25,7 @@
 //! the random source through [`Host`]. It opens no file and no connection.
 use crate::documents::DocumentId;
 
+pub mod account;
 pub mod contacts;
 pub mod finance;
 pub mod journal;

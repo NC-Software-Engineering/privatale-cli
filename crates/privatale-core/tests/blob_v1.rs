@@ -75,9 +75,13 @@ pub fn blob_full_vectors() {
         let base = hex(f[2]).try_into().unwrap();
         let c = ctx(cls, &hex(f[3]));
         assert_eq!(c.bytes().unwrap(), hex(f[3]));
-        let stream = hex(f[4]).try_into().unwrap();
+        let stream = hex(f[4]);
         let body = hex(f[5]);
-        let mut e = Encoder::fixture_new(c.clone(), &base, len, &stream).unwrap();
+        let mut e = Encoder::new_with_entropy(c.clone(), &base, len, &mut |id| {
+            id.copy_from_slice(&stream);
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(e.header().as_slice(), hex(f[7]));
         let mut r = Reader::new(c.clone(), &base, &e.header()).unwrap();
         let records: Vec<_> = f[9].split(';').map(hex).collect();
@@ -86,10 +90,10 @@ pub fn blob_full_vectors() {
         for record in records {
             let size = e.next_body_len().unwrap();
             let actual = e
-                .fixture_next(
-                    &body[offset..offset + size],
-                    record[..24].try_into().unwrap(),
-                )
+                .next_with_entropy(&body[offset..offset + size], &mut |nonce| {
+                    nonce.copy_from_slice(&record[..24]);
+                    Ok(())
+                })
                 .unwrap();
             assert_eq!(actual, record);
             let prefix = r.authenticated_prefix(&record).unwrap();

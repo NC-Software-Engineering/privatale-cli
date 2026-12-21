@@ -418,18 +418,13 @@ pub fn password_open(c: &Context, password: &[u8], e: &[u8]) -> Result<Zeroizing
     aad.extend(&e[..56]);
     decrypt(&k, e[32..56].try_into().unwrap(), &aad, &e[56..])
 }
-#[cfg(any(target_os = "linux", test))]
-fn fresh<const N: usize>(
-    fill: &mut impl FnMut(&mut [u8]) -> Result<(), Error>,
-) -> Result<Zeroizing<[u8; N]>, Error> {
+fn fresh<const N: usize>(fill: &mut crate::EntropySource<'_>) -> Result<Zeroizing<[u8; N]>, Error> {
     let mut b = Zeroizing::new([0; N]);
     fill(b.as_mut())?;
     Ok(b)
 }
 #[cfg(target_os = "linux")]
-fn os_fill(b: &mut [u8]) -> Result<(), Error> {
-    getrandom::fill(b).map_err(|_| Error::EntropyUnavailable)
-}
+use crate::os_fill;
 #[cfg(target_os = "linux")]
 pub fn device_seal(
     c: &Context,
@@ -437,8 +432,17 @@ pub fn device_seal(
     pk: &[u8; 32],
     amk: &[u8; 32],
 ) -> Result<Vec<u8>, Error> {
+    device_seal_with_entropy(c, device, pk, amk, &mut os_fill)
+}
+pub fn device_seal_with_entropy(
+    c: &Context,
+    device: &[u8; 16],
+    pk: &[u8; 32],
+    amk: &[u8; 32],
+    fill: &mut crate::EntropySource<'_>,
+) -> Result<Vec<u8>, Error> {
     c.bytes()?;
-    let coins = fresh::<32>(&mut os_fill)?;
+    let coins = fresh::<32>(fill)?;
     fixture_device_seal(c, device, pk, amk, &coins)
 }
 #[cfg(target_os = "linux")]
@@ -449,20 +453,29 @@ pub fn chained_device_seal(
     amk: &[u8; 32],
     previous: &[u8; 32],
 ) -> Result<Vec<u8>, Error> {
+    chained_device_seal_with_entropy(c, device, pk, amk, previous, &mut os_fill)
+}
+pub fn chained_device_seal_with_entropy(
+    c: &Context,
+    device: &[u8; 16],
+    pk: &[u8; 32],
+    amk: &[u8; 32],
+    previous: &[u8; 32],
+    fill: &mut crate::EntropySource<'_>,
+) -> Result<Vec<u8>, Error> {
     c.bytes()?;
-    let coins = fresh::<32>(&mut os_fill)?;
+    let coins = fresh::<32>(fill)?;
     fixture_chained_device_seal(c, device, pk, amk, previous, &coins)
 }
 #[cfg(target_os = "linux")]
 pub fn recovery_seal(c: &Context, secret: &[u8; 32], amk: &[u8; 32]) -> Result<Vec<u8>, Error> {
-    recovery_with_entropy(c, secret, amk, &mut os_fill)
+    recovery_seal_with_entropy(c, secret, amk, &mut os_fill)
 }
-#[cfg(any(target_os = "linux", test))]
-fn recovery_with_entropy(
+pub fn recovery_seal_with_entropy(
     c: &Context,
     secret: &[u8; 32],
     amk: &[u8; 32],
-    fill: &mut impl FnMut(&mut [u8]) -> Result<(), Error>,
+    fill: &mut crate::EntropySource<'_>,
 ) -> Result<Vec<u8>, Error> {
     c.bytes()?;
     let nonce = fresh::<24>(fill)?;
@@ -475,7 +488,7 @@ pub fn password_seal(
     amk: &[u8; 32],
     upgrade: bool,
 ) -> Result<Vec<u8>, Error> {
-    password_with_entropy(c, password, amk, upgrade, &mut os_fill)
+    password_seal_with_entropy(c, password, amk, upgrade, &mut os_fill)
 }
 
 /// One PTW1 wrapping operation prepared before the caller locks all future
@@ -503,13 +516,12 @@ impl PreparedPasswordWrap {
         seal_password_with_key(c, &key, value, &self.salt, &self.nonce, 3)
     }
 }
-#[cfg(any(target_os = "linux", test))]
-fn password_with_entropy(
+pub fn password_seal_with_entropy(
     c: &Context,
     password: &[u8],
     amk: &[u8; 32],
     upgrade: bool,
-    fill: &mut impl FnMut(&mut [u8]) -> Result<(), Error>,
+    fill: &mut crate::EntropySource<'_>,
 ) -> Result<Vec<u8>, Error> {
     let t = if upgrade { 4 } else { 3 };
     c.bytes()?;
@@ -521,10 +533,18 @@ fn password_with_entropy(
 /// RFC 9180 PTP1 transport; callers construct the canonical context per device-takeover-v1.
 #[cfg(target_os = "linux")]
 pub fn p16_seal(pk: &[u8; 32], context: &[u8], proof: &[u8; 32]) -> Result<Vec<u8>, Error> {
+    p16_seal_with_entropy(pk, context, proof, &mut os_fill)
+}
+pub fn p16_seal_with_entropy(
+    pk: &[u8; 32],
+    context: &[u8],
+    proof: &[u8; 32],
+    fill: &mut crate::EntropySource<'_>,
+) -> Result<Vec<u8>, Error> {
     let info = [b"privatale/p16/proof/v1\0".as_slice(), context].concat();
     let pk = <X as Kem>::PublicKey::from_bytes(pk).map_err(|_| Error::InvalidContext)?;
     let mut rng = Coins {
-        bytes: fresh::<32>(&mut os_fill)?,
+        bytes: fresh::<32>(fill)?,
         used: false,
     };
     let (enc, mut ctx) = hpke::setup_sender_with_rng::<ChaCha20Poly1305, HkdfSha256, X>(
@@ -573,9 +593,17 @@ mod tests {
                 }
                 Err(Error::EntropyUnavailable)
             };
-            assert!(recovery_with_entropy(&c, &[1; 32], &[2; 32], &mut fail).is_err());
-            assert!(password_with_entropy(&c, b"pass", &[2; 32], false, &mut fail).is_err());
-            assert!(fresh::<32>(&mut fail).is_err());
+            assert!(recovery_seal_with_entropy(&c, &[1; 32], &[2; 32], &mut fail).is_err());
+            assert!(password_seal_with_entropy(&c, b"pass", &[2; 32], false, &mut fail).is_err());
+            let pk = device_public_key(&[3; 32]).unwrap();
+            assert_eq!(
+                device_seal_with_entropy(&c, &[4; 16], &pk, &[1; 32], &mut fail),
+                Err(Error::EntropyUnavailable)
+            );
+            assert_eq!(
+                p16_seal_with_entropy(&pk, b"test", &[2; 32], &mut fail),
+                Err(Error::EntropyUnavailable)
+            );
         }
         let mut calls = 0;
         let mut fail_second = |b: &mut [u8]| {
@@ -587,7 +615,9 @@ mod tests {
                 Ok(())
             }
         };
-        assert!(password_with_entropy(&c, b"pass", &[2; 32], false, &mut fail_second).is_err());
+        assert!(
+            password_seal_with_entropy(&c, b"pass", &[2; 32], false, &mut fail_second).is_err()
+        );
         assert_eq!(calls, 2);
     }
     #[test]
@@ -601,7 +631,11 @@ mod tests {
             amk_version: 2,
             format_version: 1,
         };
-        let e = fixture_chained_device_seal(&c, &dev, &pk, &amk, &previous, &[7; 32]).unwrap();
+        let e = chained_device_seal_with_entropy(&c, &dev, &pk, &amk, &previous, &mut |buf| {
+            buf.fill(7);
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(e.len(), 308);
         assert_eq!(
             *chained_device_open(&c, &dev, &sk, &e, &previous).unwrap(),
