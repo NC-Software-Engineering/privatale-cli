@@ -24,3 +24,4 @@ bash scripts/check-p2-dependencies.sh
 cargo test --locked --offline --workspace --all-features
 node scripts/check-p2-runtime.mjs
 sh scripts/check-web-journal.sh
+bash scripts/build-worker.sh --test

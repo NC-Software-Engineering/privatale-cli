@@ -21,7 +21,6 @@
 //!
 //! Version 1 is the profile's own AMK, kept in the agent's locked memory.
 //! Later versions live here and in the sealed account file.
-#[cfg(target_os = "linux")]
 use crate::sync_v1::wire::b64_encode;
 use crate::sync_v1::{
     client::{Client, Exchange, SyncError},
@@ -379,9 +378,29 @@ fn rotate_listed<E: Exchange>(
     root: &[u8; 32],
     client: &mut Client<E>,
     owner: [u8; 16],
-    (recovery_id, recovery_key): ([u8; 16], [u8; 32]),
+    recovery: ([u8; 16], [u8; 32]),
     version: u32,
     devices: Vec<DeviceInfo>,
+) -> Result<Rotation, KeyError> {
+    rotate_with_entropy(
+        ring,
+        root,
+        client,
+        owner,
+        recovery,
+        (version, devices),
+        &mut privatale_core::os_fill,
+    )
+}
+
+pub(crate) fn rotate_with_entropy<E: Exchange>(
+    ring: &mut Ring,
+    root: &[u8; 32],
+    client: &mut Client<E>,
+    owner: [u8; 16],
+    (recovery_id, recovery_key): ([u8; 16], [u8; 32]),
+    (version, devices): (u32, Vec<DeviceInfo>),
+    fill: &mut privatale_core::EntropySource<'_>,
 ) -> Result<Rotation, KeyError> {
     // Every envelope of `version` is sealed with the AMK of `version - 1`.
     if ring.device_secret.is_none() || version != ring.max() + 1 {
@@ -389,16 +408,17 @@ fn rotate_listed<E: Exchange>(
     }
     let previous = Zeroizing::new(*ring.get(root, version - 1).ok_or(KeyError::Missing)?);
     let mut amk = Zeroizing::new([0u8; 32]);
-    privatale_core::os_fill(amk.as_mut()).map_err(|_| KeyError::Crypto)?;
+    fill(amk.as_mut()).map_err(|_| KeyError::Crypto)?;
     let mut envelopes = Vec::new();
     let mut skipped = 0;
-    let seal = |id: [u8; 16], recipient: [u8; 16], pk: &[u8; 32]| {
-        amk_v1::chained_device_seal(
+    let mut seal = |id: [u8; 16], recipient: [u8; 16], pk: &[u8; 32]| {
+        amk_v1::chained_device_seal_with_entropy(
             &context(owner, id, version),
             &recipient,
             pk,
             &amk,
             &previous,
+            fill,
         )
         .map_err(|_| KeyError::Crypto)
     };

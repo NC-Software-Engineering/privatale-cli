@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 NC Software Engineering
+#
+# This file is part of privatale-cli.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, version 3.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+"""Generate and validate the Worker contract, independently of low-level glue."""
+from pathlib import Path
+import hashlib
+import re
+import sys
+
+root = Path(__file__).resolve().parents[1]
+web = root / 'platforms/web'
+version = 1
+# Each operation has one request fragment and one result.
+api = {
+    'status': ('{}', '"uninitialized" | "locked" | "unlocked"'),
+    'create': ('{password:string}', '{code:string}'),
+    'confirm': ('{code:string}', 'true'),
+    'join': ('{code:string, password:string}', 'true'),
+    'unlock': ('({password:string,code?:never}|{code:string,password?:never})', 'true'),
+    'lock': ('{}','true'),
+    'devices': ('{}','Device[]'),
+    'takeover': ('{}','true'),
+    'rotate-key': ('{confirmed:true}','true'),
+    'revoke': ('{id:string,confirmed:true}','true'),
+    'sync': ('{}','{journal:Sync,tags:Sync}'),
+    'add': ('{date:string,body:string,parent?:string,tags?:string[]}', 'string'),
+    'show': ('Id','Text'),
+    'begin-edit': ('Id','Text'),
+    'describe': ('Id','Row & {text:string}'),
+    'markdown': ('{body:string}','Tree'),
+    'list': ('{}','Row[]'),
+    'calendar': ('{page?:PageRequest}','Page<Row>'),
+    'trash-list': ('{page?:PageRequest}','Page<Row>'),
+    'search': ('{query:string,mode?:"query"|""}','{ids:string[]}'),
+    'edit': ('Write & {body:string}','string'),
+    'edit-replace': ('Write & {patch:{find:string,replace:string}}','string'),
+    'edit-date': ('Write & {date:string}','string'),
+    'move': ('Write & {parent:string|null}','string'),
+    'remove': ('Write','true'),
+    'trash-restore': ('Write','true'),
+    'forget': ('Write','string'),
+    'purge': ('Write','true'),
+    'purge-discard-unapplied': ('Write','true'),
+    'sync-reviews': ('{}','Review[]'),
+    'resolve-sync-review': ('Write & {sequence:Decimal,choice:"accept-remote"|"keep-copy"}','{copy:string|null,followersDeferred:boolean}'),
+    'tags': ('{limit?:number,cursor?:string}','Page<Tag>'),
+    'tag-create': ('{name:string,parent?:string}','Tag'),
+    'tag-rename': ('Id & {name:string}','Tag'),
+    'tag-move': ('Id & {parent:string|null}','Tag'),
+    'tag-delete': ('Id','Tag'),
+    'tag-purge': ('Id & {confirmed:true}','Id & {purged:true}'),
+    'set-tag': ('Write & {tag:string,present:boolean}','true')
+}
+types = """
+export type Decimal = `${bigint}`
+type Id = {id:string}
+type Write = Id & {revision:Decimal}
+type Text = {body:string,revision:Decimal}
+type Row = Write & {date:string,deleted:boolean,needsReview:boolean,copyOf?:string,copyOfRevision?:Decimal,
+  purgeEligibleAt?:Decimal,parent?:string|null,depth?:Decimal,storedParent?:string|null,parentState?:string|null}
+type PageRequest = {limit?:number, cursor?:string, parent?:string, tree?:boolean, undated?:boolean, since?:string, until?:string, tag?:string}
+type Page<T> = {items:T[],nextCursor:string|null}
+type Tag = Id & {name:string|null,status:string,parent?:string|null,aliasOf:string|null}
+type Device = Id & {this:boolean,status:string,lastSeenAt:string,stale:boolean}
+type Review = {source:string,revision:Decimal,sequence:Decimal,purge:boolean}
+type Sync = Record<'pushed'|'duplicates'|'rejected'|'held'|'mediaHeld'|'forgets'|'forgetsWaiting'|'received'|'applied'|
+  'quarantined'|'parked'|'resets'|'compacted'|'purged'|'mediaUploaded'|'mediaReleased'|'notices'|'cursor',Decimal>
+  & {unverifiedRevocations?:string[], needsReview:boolean,pendingDependencies:boolean}
+type Element = 'paragraph'|'quote'|'item'|'tableHead'|'tableRow'|'tableCell'|'emphasis'|'strong'|'strikethrough'|'imageAlt'|'plain'
+  | {heading:number}|{codeBlock:string}|{list:Decimal|null}|{table:('left'|'right'|'center'|'none')[]}
+  | {link:'blocked'|{internal:string}|{confirmationRequired:string}}
+export type Tree = {roots:number[],nodes:{node:'rule'|'softBreak'|'hardBreak'|{open:Element}|{text:string}|{code:string}|{checkbox:boolean},children:number[]}[]}
+export type JournalEvent = {type:'documentChanged',id:string}|{type:'syncChanged',state:'running'|'idle'|'interrupted'}|{type:'locked'|'unlocked'}
+export type Failure = {code:`E_${string}`}
+export type Reply<T> = ({ok:true,value:T}|{ok:false,error:Failure}) & {events:JournalEvent[]}
+"""
+for index, name in enumerate(('Inputs','Results')):
+    types += f'export interface {name} {{\n'
+    for op, pair in api.items():
+        types += f"  '{op}': {pair[index]}\n"
+    types += '}\n'
+types += """
+export type Command<K extends keyof Inputs = keyof Inputs> = K extends keyof Inputs ? {op:K} & Inputs[K] : never
+export interface Journal {
+  readonly coreApiVersion: VERSION
+  request<C extends Command>(command:C,bearer?:string):Promise<Reply<Results[C['op']]>>
+  close():void
+}
+export function openJournal():Promise<Journal>
+""".replace('VERSION',str(version))
+rust = (root/'crates/privatale-wasm/src/lib.rs').read_text()
+if not re.search(r'fn version\(\)\s*->\s*u32\s*\{\s*'+str(version)+r'\s*}',rust):
+    sys.exit('Worker API version mismatch')
+arms = re.findall(r'^\s*((?:"[a-z-]+"(?:\s*\|\s*)?)+)\s*=>', rust, re.M)
+commands = {op for arm in arms for op in re.findall(r'"([a-z-]+)"', arm)}
+commands.update(re.findall(r'cmd == "([a-z-]+)"',rust))
+if commands != set(api):
+    sys.exit(f'Worker operation mismatch {sorted(commands ^ set(api))}')
+header = '\n'.join((web/'client.mjs').read_text().splitlines()[:16])
+content = header+'\n// Generated by scripts/web-types.py\n'+types
+contract = (root/'docs/architecture/core-operations-v1.md').read_bytes()
+digest = hashlib.sha256(contract+b'\0'+content.encode()).hexdigest()
+lock = web/f'contract-v{version}.sha256'
+if not lock.exists() and '--generate' in sys.argv:
+    lock.write_text(digest+'\n')
+if lock.read_text().strip() != digest:
+    sys.exit('Worker contract changed. Increment coreApiVersion before generation.')
+dest = web/'client.d.mts'
+if '--generate' in sys.argv:
+    dest.write_text(content)
+if dest.read_text()!=content:
+    sys.exit('Stale TypeScript declarations')
+print(f'PASS coreApiVersion {version}, {len(api)} operations')

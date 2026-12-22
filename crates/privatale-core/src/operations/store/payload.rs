@@ -18,6 +18,7 @@
 //! Inline and blob-backed sync envelopes shared by both stores.
 use super::{Error, MAX_LARGE_BODY, large_join, large_parts};
 use crate::{blob_v1, sync_item_v1};
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 const HEADER: usize = 45;
 /// Exact local length of a large item whose stream header says `padded`, or
@@ -121,4 +122,134 @@ pub(crate) fn open_item(
         return Err(Error::Crypto);
     }
     Ok(std::mem::take(&mut *body))
+}
+
+/// The AMK versions a store can open; new items use `version`.
+pub(crate) struct Ring<'a> {
+    stream: Option<[u8; 16]>,
+    pub amk: &'a [u8; 32],
+    pub version: u32,
+    older: &'a BTreeMap<u32, Zeroizing<[u8; 32]>>,
+}
+
+impl<'a> Ring<'a> {
+    pub fn new(
+        amk: &'a [u8; 32],
+        version: u32,
+        older: &'a BTreeMap<u32, Zeroizing<[u8; 32]>>,
+    ) -> Self {
+        Self {
+            amk,
+            version,
+            older,
+            stream: None,
+        }
+    }
+    pub(crate) fn in_stream(mut self, id: [u8; 16]) -> Self {
+        self.stream = Some(id);
+        self
+    }
+    fn get(&self, version: u32) -> Result<&[u8; 32], Error> {
+        if version == self.version {
+            return Ok(self.amk);
+        }
+        self.older
+            .get(&version)
+            .map(|k| &**k)
+            .ok_or(Error::MissingKey)
+    }
+    #[cfg(feature = "native-store")]
+    pub fn holds(&self, version: u32) -> bool {
+        self.get(version).is_ok()
+    }
+    pub fn open(&self, c: &sync_item_v1::Context, ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
+        let base = crate::stream_v1::item_base(
+            self.get(c.key_version)?,
+            &c.owner_id,
+            &self.stream.unwrap_or(c.owner_id),
+        );
+        let mut bytes = open_item(&base, c, ciphertext)?;
+        if c.kind == sync_item_v1::Kind::Purge {
+            return Ok(bytes);
+        }
+        if !bytes.starts_with(b"PTT1") {
+            if self.codec(c)?.is_some_and(|codec| !codec.accepts_legacy) {
+                return Err(Error::UnsupportedBody);
+            }
+            return Ok(bytes);
+        }
+        if !matches!(
+            c.kind,
+            sync_item_v1::Kind::Change | sync_item_v1::Kind::Snapshot
+        ) || bytes.len() <= 10
+        {
+            return Err(Error::InvalidDocument);
+        }
+        let word = |at| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+        let descriptor = (word(4), word(6), word(8));
+        if descriptor.0 == 0 || descriptor.1 == 0 || descriptor.2 == 0 {
+            return Err(Error::InvalidDocument);
+        }
+        let expected = self.body_header(c)?;
+        let finance_v1 = expected == crate::stream_v1::FINANCE_HEADER && descriptor == (2, 1, 1);
+        let contacts_v1 = expected == crate::stream_v1::CONTACTS_HEADER && descriptor == (3, 1, 1);
+        if expected.is_empty() || (!bytes.starts_with(expected) && !finance_v1 && !contacts_v1) {
+            return Err(Error::UnsupportedBody);
+        }
+        if !bytes[10..].starts_with(b"loro") {
+            return Err(Error::InvalidDocument);
+        }
+        bytes.drain(..10);
+        Ok(bytes)
+    }
+    fn codec(
+        &self,
+        c: &sync_item_v1::Context,
+    ) -> Result<Option<crate::stream_v1::ModuleCodec>, Error> {
+        if !matches!(
+            c.kind,
+            sync_item_v1::Kind::Change | sync_item_v1::Kind::Snapshot
+        ) {
+            return Ok(None);
+        }
+        let Some(stream) = self.stream.filter(|id| id != &c.owner_id) else {
+            return Ok(Some(crate::stream_v1::JOURNAL_CODEC));
+        };
+        let key = self.get(1)?;
+        Ok(crate::stream_v1::codecs().find_map(|(label, codec)| {
+            (stream == crate::stream_v1::module_id(key, &c.owner_id, label)).then_some(codec)
+        }))
+    }
+    fn body_header(&self, c: &sync_item_v1::Context) -> Result<&'static [u8], Error> {
+        Ok(self
+            .codec(c)?
+            .map_or(&[][..], |codec| codec.header.as_slice()))
+    }
+    #[cfg(feature = "native-store")]
+    pub(crate) fn body_limit(&self, c: &sync_item_v1::Context) -> Result<usize, Error> {
+        Ok(MAX_LARGE_BODY - self.body_header(c)?.len())
+    }
+    pub fn seal_with_entropy(
+        &self,
+        c: &sync_item_v1::Context,
+        body: &[u8],
+        fill: &mut crate::EntropySource<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        if c.key_version != self.version {
+            return Err(Error::Crypto);
+        }
+        let base =
+            crate::stream_v1::item_base(self.amk, &c.owner_id, &self.stream.unwrap_or(c.owner_id));
+        let header = self.body_header(c)?;
+        if header.is_empty() {
+            return seal_item(&base, c, body, fill);
+        }
+        if body.len() > MAX_LARGE_BODY - header.len() {
+            return Err(Error::Crypto);
+        }
+        let mut framed = Zeroizing::new(Vec::with_capacity(header.len() + body.len()));
+        framed.extend_from_slice(header);
+        framed.extend_from_slice(body);
+        seal_item(&base, c, &framed, fill)
+    }
 }

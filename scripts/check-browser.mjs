@@ -25,6 +25,10 @@ import { fileURLToPath } from 'node:url';
 import { EventEmitter, once } from 'node:events';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+if (process.argv.includes('--journal')) {
+  const {journalCheck} = await import('../tests/web/journal-check.mjs');
+  process.exit(await journalCheck());
+}
 if (process.argv.includes('--storage')) {
   const { runStorageCheck } = await import('../tests/web/storage-check.mjs');
   process.exit(await runStorageCheck(process.argv.slice(2)));
@@ -121,4 +125,8 @@ try {
   await stop(browser);
   await stop(server);
   await rm(profile, { recursive: true, force: true });
+}
+if (!process.exitCode && !process.argv.includes('--prototype')) {
+  const {journalCheck} = await import('../tests/web/journal-check.mjs');
+  process.exitCode = await journalCheck();
 }

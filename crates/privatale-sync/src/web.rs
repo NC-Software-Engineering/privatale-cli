@@ -134,6 +134,89 @@ pub fn takeover<E: Exchange>(
     let new = client.takeover(old, secret, origin, now)?;
     store.save_binding(new).map_err(|_| Failure::Store)
 }
+/// Import later versions before registering a recovered device.
+pub fn resume_join<E: Exchange>(
+    store: &mut WebStore,
+    client: &mut Client<E>,
+    id: [u8; 16],
+    code: &[u8; 32],
+) -> Result<(), Failure> {
+    check(store, client)?;
+    let owner = store.account_id();
+    if client.account()? != owner {
+        return Err(Failure::Store);
+    }
+    let root = store.key(1).ok_or(Failure::MissingKey)?;
+    let key = keyring::recovery_secret_key(code, owner, id);
+    let pk = privatale_core::amk_v1::device_public_key(&key).map_err(|_| Failure::Crypto)?;
+    let mut ring = Ring::new(&[], None);
+    account::adopt_pages(
+        client.envelopes(1)?,
+        keyring::MAX_LISTED_ENVELOPES,
+        1,
+        |page| {
+            keyring::join_chain(&mut ring, &root, owner, page, id, &key)?;
+            Ok(ring.max())
+        },
+        |next| client.envelopes(next).map_err(|_| "E_SYNC_PROTOCOL"),
+    )
+    .map_err(|_| Failure::Crypto)?;
+    install_versions(store, &ring, &root)?;
+    store.save_recipient((id, pk)).map_err(|_| Failure::Store)
+}
+
+fn install_versions(store: &mut WebStore, ring: &Ring, root: &[u8; 32]) -> Result<(), Failure> {
+    for v in 2..=ring.max() {
+        store
+            .add_version(v, ring.get(root, v).ok_or(Failure::MissingKey)?)
+            .map_err(|_| Failure::Store)?;
+    }
+    Ok(())
+}
+
+pub fn rotate<E: Exchange>(
+    store: &mut WebStore,
+    client: &mut Client<E>,
+    secret: &[u8; 32],
+    fill: &mut privatale_core::EntropySource<'_>,
+) -> Result<(), Failure> {
+    check(store, client)?;
+    let owner = store.account_id();
+    let recipient = store
+        .recovery_recipient()
+        .ok_or(Failure::RecoveryRecipientMissing)?;
+    let root = store.key(1).ok_or(Failure::MissingKey)?;
+    let mut ring = Ring::new(&[], Some(*secret));
+    for v in 2..=store.version() {
+        ring.insert(v, &*store.key(v).ok_or(Failure::MissingKey)?);
+    }
+    keyring::fetch(&mut ring, &root, client, owner).map_err(key_error)?;
+    let version = ring.max() + 1;
+    let devices = client.devices()?;
+    if let Some(id) = store.pending_revoke()
+        && !devices
+            .iter()
+            .any(|d| d.device_id == uuid_string(&id) && d.status == "revoked")
+    {
+        return Err(Failure::Store);
+    }
+    let rotation = keyring::rotate_with_entropy(
+        &mut ring,
+        &root,
+        client,
+        owner,
+        recipient,
+        (version, devices),
+        fill,
+    )
+    .map_err(key_error)?;
+    install_versions(store, &ring, &root)?;
+    if !rotation.won {
+        return Err(Failure::MissingKey);
+    }
+    store.set_pending_revoke(None).map_err(|_| Failure::Store)
+}
+
 pub fn sync<E: Exchange>(
     store: &mut WebStore,
     client: &mut Client<E>,

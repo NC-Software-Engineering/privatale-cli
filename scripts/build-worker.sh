@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 NC Software Engineering
+#
+# This file is part of privatale-cli.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, version 3.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+set -eu
+cd "$(dirname "$0")/.."
+python3 -B scripts/web-types.py
+tool=.tools/bin/wasm-bindgen
+test "$("$tool" --version)" = 'wasm-bindgen 0.2.130'
+target=${CARGO_TARGET_DIR:-target}
+out="$target/worker"
+cargo clippy --locked --offline --target wasm32-unknown-unknown -p privatale-wasm -- -D warnings
+cargo build --offline --locked --target wasm32-unknown-unknown --release -p privatale-wasm
+"$tool" --target web --out-dir "$out" "$target/wasm32-unknown-unknown/release/privatale_wasm.wasm"
+cp platforms/web/*.mjs platforms/web/client.d.mts "$out/"
+mkdir -p "$out/sqlite"
+cp platforms/web/vendor/sqlite-wasm/* "$out/sqlite/"
+wc -c "$out/privatale_wasm_bg.wasm" | tee "$out/size.txt"
+if [ "${1:-}" = --test ]; then
+  cargo build --offline --locked --release -p privatale-sync --example b32-memory-server
+  node tests/web/binding.mjs "$out" "$target/release/examples/b32-memory-server"
+fi

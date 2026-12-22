@@ -644,3 +644,45 @@ After an intended change, run the test or the script with
 `PRIVATALE_WRITE_OUTPUT=<directory>`, review the new file and replace the
 recorded one. A change that alters a transcript is a contract change if it
 matches one of the cases under Versioning.
+
+## Worker API v1
+
+The public module is [client.mjs](../../platforms/web/client.mjs). Its
+[generated declarations](../../platforms/web/client.d.mts) specify all inputs
+and results. Use `await openJournal()`, then `await journal.request(command,
+bearer)`. The command discriminant is `op`. A successful reply has
+`{ok:true,value,events}`. Failure has `{ok:false,error:{code},events}`.
+Read `journal.coreApiVersion` before sending commands. A second tab fails
+to open with `E_OTHER_TAB`. Call `close()` to terminate the Worker.
+
+- Create with a password, display the returned recovery code once and use
+  `confirm` with the re-entered code. A saved but unconfirmed profile can
+  be unlocked to retry confirmation. Use `join` with a code and a new local
+  password after eviction. An existing profile is never replaced by join.
+- Unlock takes exactly one of password and code. Lock clears the session.
+  Network commands require a current bearer for the same origin. The
+  Worker supplies the takeover origin and retains no bearer across calls.
+  `devices` lists IDs, status, last seen time and staleness. Revoke needs
+  explicit confirmation. The boolean `this` identifies the calling device.
+  Revoking it returns `E_REVOKE_SELF`. Revocation rotates the account key.
+  If interrupted, retry the same revoke. `E_ROTATION_REQUIRED` blocks
+  journal access while it is pending. A confirmed `rotate-key` can also
+  rotate independently. Sync returns separate journal and tag summaries.
+- Use `add`, `show`, `describe`, `begin-edit`, `edit`, `edit-replace`,
+  `edit-date`, `move`, `remove`, `trash-restore`, `forget`, `purge` and
+  `purge-discard-unapplied` with the journal semantics above. Document writes
+  require the revision read by the caller. A null move parent means root.
+  `list`, `calendar`, `trash-list`, `search`, `sync-reviews` and
+  `resolve-sync-review` share the journal selectors and cursors. The
+  text-only Worker refuses operations requiring media deletion or copying.
+- Use `tags`, `tag-create`, `tag-rename`, `tag-move`, `tag-delete`,
+  `tag-purge` and `set-tag` for catalogue and membership changes.
+  `markdown` returns the safe tree described above.
+- IDs are strings. Revisions, sequences, counters and Unix seconds are
+  unsigned decimal strings. Ordered list starts are decimal strings. Page limits and Markdown child indexes are
+  numbers. Request text uses Unicode scalar values. No secrets are included
+  in diagnostics. The recovery code is an intentional result of creation.
+
+The version lock covers this document and the generated types. After a
+contract change increment the binding and generator version and run
+`python3 scripts/web-types.py --generate`. Keep earlier version locks.

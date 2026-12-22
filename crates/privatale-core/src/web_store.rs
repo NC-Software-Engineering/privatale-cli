@@ -95,6 +95,10 @@ struct Progress {
     #[serde(default)]
     binding: Option<Id>,
     #[serde(default)]
+    recovery_recipient: Option<(Id, [u8; 32])>,
+    #[serde(default)]
+    pending_revoke: Option<Id>,
+    #[serde(default)]
     versions: Vec<EncryptedItem>,
     #[serde(default)]
     digests: Vec<(Id, [u8; 32])>,
@@ -285,8 +289,9 @@ impl Ledger {
             key_version: key.version,
             covers_up_to_seq: covers,
         };
-        let base = crate::stream_v1::item_base(key.amk, &self.owner, &self.stream);
-        let ciphertext = payload::seal_item(&base, &context, body, &mut |b| self.entropy.fill(b))?;
+        let ciphertext = payload::Ring::new(key.amk, key.version, &self.keys)
+            .in_stream(self.stream)
+            .seal_with_entropy(&context, body, &mut |b| self.entropy.fill(b))?;
         Ok(EncryptedItem {
             context,
             ciphertext,
@@ -545,6 +550,22 @@ impl WebStore {
     }
     pub fn version(&self) -> u32 {
         *self.ledger.borrow().keys.last_key_value().unwrap().0
+    }
+    pub fn recovery_recipient(&self) -> Option<(Id, [u8; 32])> {
+        self.ledger.borrow().progress.recovery_recipient
+    }
+    pub fn save_recipient(&mut self, recipient: (Id, [u8; 32])) -> Result<(), Error> {
+        let mut next = self.progress();
+        next.recovery_recipient = Some(recipient);
+        self.commit(next)
+    }
+    pub fn pending_revoke(&self) -> Option<Id> {
+        self.ledger.borrow().progress.pending_revoke
+    }
+    pub fn set_pending_revoke(&mut self, id: Option<Id>) -> Result<(), Error> {
+        let mut next = self.progress();
+        next.pending_revoke = id;
+        self.commit(next)
     }
     pub fn add_version(&mut self, version: u32, amk: &[u8; 32]) -> Result<(), Error> {
         let mut l = self.ledger.borrow_mut();
@@ -921,6 +942,48 @@ mod tests {
         )
     }
     #[test]
+    fn journal_and_tags_emit_the_registered_wire_headers() {
+        let journal = open(&Rc::new(MemoryStorage::default())).unwrap();
+        for (is_tags, type_id) in [(false, 4), (true, 5)] {
+            let store = WebStore::open_stream(
+                Rc::new(MemoryStorage::default()),
+                [1; 16],
+                [2; 16],
+                &AMK,
+                journal.budget(),
+                Box::new(crate::ports::OsEntropy),
+                is_tags,
+            )
+            .unwrap();
+            let mut entry =
+                Entry::create([9; 16], 1, store.replica(), store.budget(), 1, "", "").unwrap();
+            if is_tags {
+                crate::documents::tags::Tag::initialize(&mut entry, "Sample", None).unwrap();
+            }
+            let mut ledger = store.ledger.borrow_mut();
+            let base = crate::stream_v1::item_base(&AMK, &ledger.owner, &ledger.stream);
+            for (kind, covers) in [(Kind::Change, None), (Kind::Snapshot, Some(1))] {
+                let packet = if kind == Kind::Change {
+                    entry.changes_since(&Default::default()).unwrap()
+                } else {
+                    entry.snapshot().unwrap()
+                };
+                let item = ledger
+                    .make([9; 16], 1, kind, covers, &packet.bytes, KEY)
+                    .unwrap();
+                // Inspect the plaintext before the shared decoder removes the header.
+                // Two web clients alone would also agree on a missing header.
+                let raw = payload::open_item(&base, &item.context, &item.ciphertext).unwrap();
+                assert_eq!(
+                    &raw[..10],
+                    &[b'P', b'T', b'T', b'1', 0, type_id, 0, 1, 0, 1]
+                );
+                assert_eq!(&raw[10..], packet.bytes);
+            }
+        }
+    }
+
+    #[test]
     fn migrate_once_and_fail_closed_on_unknown_layout() {
         let disk = Rc::new(MemoryStorage::default());
         let mut s = open(&disk).unwrap();
@@ -961,10 +1024,12 @@ mod tests {
         let disk = Rc::new(MemoryStorage::default());
         let mut s = open(&disk).unwrap();
         let id = [8; 16];
+        let entry = Entry::create(id, 1, s.replica(), s.budget(), 1, "", "waiting").unwrap();
+        let change = entry.changes_since(&Default::default()).unwrap();
         let item = s
             .ledger
             .borrow_mut()
-            .make(id, 1, Kind::Change, None, b"waiting", KEY)
+            .make(id, 1, Kind::Change, None, &change.bytes, KEY)
             .unwrap();
         let mut p = s.progress();
         p.pending = (1..=WAITING_LIMIT as u64)

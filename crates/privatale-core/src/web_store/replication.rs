@@ -31,16 +31,9 @@ impl WebStore {
             return Err(Error::WrongOwner);
         }
         let ledger = self.ledger.borrow();
-        let amk = if c.key_version == key.version {
-            key.amk
-        } else {
-            ledger.keys.get(&c.key_version).ok_or(Error::MissingKey)?
-        };
-        let bytes = payload::open_item(
-            &crate::stream_v1::item_base(amk, &ledger.owner, &ledger.stream),
-            c,
-            &d.item.ciphertext,
-        )?;
+        let bytes = payload::Ring::new(key.amk, key.version, &ledger.keys)
+            .in_stream(ledger.stream)
+            .open(c, &d.item.ciphertext)?;
         if c.kind == Kind::Purge && !bytes.is_empty() {
             return Err(Error::InvalidDocument);
         }

@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 NC Software Engineering
+//
+// This file is part of privatale-cli.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+import init, { prepare, reply, coreApiVersion } from './privatale_wasm.js';
+import { attach } from './host.mjs';
+
+export async function connect(store, send, source) {
+  const wasm = await init(source ? {module_or_path: source} : undefined);
+  attach(wasm, store, send);
+  const run = WebAssembly.promising(wasm.execute);
+  let tail = Promise.resolve();
+  let failed = false;
+  function request(command) {
+    // Suspended Rust frames hold mutable session borrows until run resolves.
+    const next = tail.then(async () => {
+      if (failed) throw new Error('E_WORKER');
+      prepare(JSON.stringify(command));
+      await run();
+      return JSON.parse(reply());
+    }).catch(() => {
+      failed = true;
+      return {ok:false, error:{code:'E_WORKER'}, events:[]};
+    });
+    tail = next;
+    return next;
+  }
+  return {request, coreApiVersion:coreApiVersion()};
+}

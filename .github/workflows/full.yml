@@ -89,6 +89,7 @@ jobs:
             sudo prlimit --pid "$$" --memlock=67108864:67108864
           fi
           bash scripts/check-p2.sh
+          node scripts/check-browser.mjs --journal
       - name: Real browser storage probe
         if: matrix.phase == 'p2'
         run: node scripts/check-browser.mjs --storage
@@ -97,7 +98,7 @@ jobs:
         run: bash scripts/check-p4.sh
       - name: Real browser
         if: matrix.phase == 'p1'
-        run: node scripts/check-browser.mjs
+        run: node scripts/check-browser.mjs --prototype
   entropy-control:
     name: glibc vDSO entropy control
     # glibc 2.41+ and Linux 6.11+ are needed for the libc positive control.

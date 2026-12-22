@@ -23,7 +23,7 @@ pub const TEST_MODULES: &[&str] = &["test-record", "test-record-2", "test-record
 
 /// The journal uses the owner's existing v1 stream ID and encryption domain.
 pub const JOURNAL: &str = "journal";
-#[cfg(feature = "native-store")]
+#[cfg(feature = "documents")]
 pub(crate) const JOURNAL_CODEC: ModuleCodec = ModuleCodec {
     header: b"PTT1\x00\x04\x00\x01\x00\x01",
     accepts_legacy: true,

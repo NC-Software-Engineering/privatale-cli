@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 NC Software Engineering
+#
+# This file is part of privatale-cli.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, version 3.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+"""Private pipes carry test instructions. Only sync traffic reaches the TLS host."""
+import http.client
+import json
+import ssl
+import sys
+
+
+def serve(host, pv, account, password, tokens, root):
+    seen = []
+    markers = []
+
+    def observe(*frames):
+        seen.extend(frames)
+
+    host.observe = observe
+    tls = ssl.create_default_context(cafile=str(root / "ca.pem"))
+
+    def cli(*args, stdin=b""):
+        return pv("b", *args, stdin=stdin).decode()
+
+    def dispatch(q):
+        action = q["action"]
+        if action == "relay":
+            conn = http.client.HTTPSConnection("127.0.0.1", host.server_port, context=tls, timeout=60)
+            try:
+                conn.request(q["method"], q["path"], bytes(q["body"]), {
+                    "Authorization": "Bearer " + tokens[q["slot"]], "Content-Type": "application/json"})
+                response = conn.getresponse()
+                return [response.status, list(response.read())]
+            finally:
+                conn.close()
+        if action == "join":
+            markers.extend(v.encode() for v in q["markers"])
+            cli(*account("b", "join"), "--code-stdin", stdin=password + q["code"].encode() + b"\n")
+            cli("unlock", "--password-stdin", stdin=password)
+        elif action == "add":
+            args = ["add", "--date", q["date"]]
+            if "parent" in q:
+                args.extend(["--parent", q["parent"]])
+            if "tag" in q:
+                args.extend(["--tag", q["tag"]])
+            return cli(*args, stdin=q["body"].encode()).strip()
+        elif action == "sync":
+            cli("sync")
+        elif action == "read":
+            return cli("show", q["id"]).rstrip("\n")
+        elif action == "children":
+            return json.loads(cli("--json", "list", "--parent", q["id"]))["items"]
+        elif action == "search":
+            return json.loads(cli("--json", "search", "--query", stdin=q["query"].encode()))["ids"]
+        elif action == "date":
+            cli("edit", q["id"], "--date", q["date"])
+        elif action == "edit":
+            rev = json.loads(cli("--json", "show", q["id"]))["revision"]
+            cli("edit", q["id"], "--find", "--replace", "--if-revision", str(rev),
+                stdin=json.dumps({"find": q["find"], "replace": q["replace"]}).encode())
+        elif action == "forget":
+            cli("forget", q["id"])
+        elif action == "reviews":
+            return json.loads(cli("sync-reviews"))
+        elif action == "resolve":
+            cli("resolve-sync-review", q["source"], "--sequence", str(q["sequence"]),
+                "--revision", str(q["revision"]), "--choice", "accept-remote", "--yes")
+        elif action == "verify":
+            if not markers or not seen or any(m in part for m in markers for part in seen):
+                raise ValueError("wire canary")
+        else:
+            raise ValueError("unknown fixture command")
+        return True
+
+    print(json.dumps({"ready": True}), flush=True)
+    for line in sys.stdin:
+        try:
+            result = dispatch(json.loads(line))
+        except Exception as exc:
+            # Never include arguments, tokens, response bodies or exception text.
+            trace = exc.__traceback__
+            while trace.tb_next and trace.tb_next.tb_frame.f_code.co_filename == __file__:
+                trace = trace.tb_next
+            category = "TLS verification" if isinstance(exc, ssl.SSLCertVerificationError) else "command"
+            print(f"Web peer {category} failed at peer.py line {trace.tb_lineno}", file=sys.stderr)
+            raise
+        print(json.dumps(result), flush=True)

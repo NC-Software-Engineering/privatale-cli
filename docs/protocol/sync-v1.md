@@ -649,6 +649,8 @@ The registered tuple (1, 1, 1) uses a Loro payload in the `test-record` module
 stream derived from the owner's version-one AMK. Tuple (2, 1, 1) is registered
 for the finance stream and carries a Loro payload with module-owned posting and
 version fields. Finance requires this typed body for each Change and Snapshot.
+The tag catalogue (label `tags`) requires tuple (5, 1, 1) on every Change and
+Snapshot. Both native and web clients use this header before the Loro payload.
 Tuple (4, 1, 1) identifies the journal (label `journal`, stream ID equal to
 owner ID). New journal Change and Snapshot bodies use this tuple. Unmarked
 legacy journal and test records use the existing decoder. The journal identity's
