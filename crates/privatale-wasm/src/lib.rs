@@ -53,6 +53,8 @@ unsafe extern "C" {
     fn receive(ptr: *mut u8, len: usize) -> i32;
 }
 struct Browser;
+mod files;
+mod modules;
 impl EntropySource for Browser {
     fn fill(
         &mut self,
@@ -313,12 +315,24 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
     }
     let now = Browser.now_ms()? / 1000;
     match cmd {
+        "contact-create" | "contact-show" | "contact-list" | "contact-set" | "contact-resolve"
+        | "contact-link" | "contact-unlink" | "contact-delete" | "finance-account"
+        | "finance-posting" | "finance-show" | "finance-list" | "finance-balance"
+        | "finance-correct" | "finance-resolve" => modules::run(cmd, v, s, k),
+        "backup" | "export-json" => files::archive(cmd, v, s, &mut c),
+        "attachment-add" | "attachment-get" | "attachment-preview" | "attachment-list"
+        | "media-cache" => files::media(cmd, v, s, k, &mut c),
         "sync" => {
             let summary = web::sync(s, &mut c, secret, now).map_err(failure)?;
-            let tags = tag_store(s, |t| {
-                web::sync_tags(t, &mut c, secret, now).map_err(failure)
-            })?;
-            Ok(json!({"journal":summary,"tags":tags}))
+            let mut sync = |label| {
+                s.with_module(label, Rc::new(Disk(label)), Box::new(Browser), |m| {
+                    web::sync_module(m, &mut c, secret, now).map_err(failure)
+                })
+            };
+            let tags = sync("tags")?;
+            let contacts = sync("contacts")?;
+            let finance = sync("finance")?;
+            Ok(json!({"journal":summary,"tags":tags,"contacts":contacts,"finance":finance}))
         }
         "takeover" => {
             web::takeover(s, &mut c, secret, req(v, "origin")?, now).map_err(failure)?;
@@ -573,7 +587,7 @@ thread_local! {
 }
 #[wasm_bindgen(js_name=coreApiVersion)]
 pub fn version() -> u32 {
-    1
+    4
 }
 #[wasm_bindgen]
 pub fn prepare(input: String) {

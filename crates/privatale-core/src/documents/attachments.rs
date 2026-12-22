@@ -104,6 +104,43 @@ impl Entry {
         spec: &AttachmentSpec,
         file_name: Option<&str>,
     ) -> Result<(), Error> {
+        self.add_with_preview(spec, file_name, None)
+    }
+    /// A bounded JPEG travels inside the encrypted attachment metadata.
+    pub fn attachment_preview(&self, id: AttachmentId) -> Result<Option<Vec<u8>>, Error> {
+        let Some(node) = self.attachment_node(id)? else {
+            return Ok(None);
+        };
+        if node.get("thumbnail").is_none() {
+            return Ok(None);
+        }
+        let text = scalar(&node, "thumbnail")?;
+        if text.len() > 131072 || !text.len().is_multiple_of(2) {
+            return Err(Error::InvalidAttachment);
+        }
+        text.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| {
+                u8::from_str_radix(
+                    std::str::from_utf8(p).map_err(|_| Error::InvalidAttachment)?,
+                    16,
+                )
+                .map_err(|_| Error::InvalidAttachment)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+    pub fn add_with_preview(
+        &mut self,
+        spec: &AttachmentSpec,
+        file_name: Option<&str>,
+        preview: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        if preview.is_some_and(|p| p.len() > 65536 || !p.starts_with(&[255, 216, 255])) {
+            return Err(Error::InvalidAttachment);
+        }
         let file_name = file_name.and_then(attachment_file_name);
         self.ensure_live()?;
         if spec.id == [0; 16] || !valid_mime(&spec.mime) {
@@ -128,6 +165,9 @@ impl Entry {
                     ("fileKey", hex(spec.file_key.as_bytes())),
                 ] {
                     node.insert(key, value).map_err(|_| Error::Crdt)?;
+                }
+                if let Some(p) = preview {
+                    node.insert("thumbnail", hex(p)).map_err(|_| Error::Crdt)?;
                 }
                 if let Some(name) = file_name {
                     node.insert("fileName", name).map_err(|_| Error::Crdt)?;
@@ -172,7 +212,11 @@ impl Entry {
                 copy.set_privacy(PrivacyFlag::EncryptedOnly, privacy.encrypted_only)?;
                 for m in self.attachments()?.into_values() {
                     if let Some(spec) = attachments(&m)? {
-                        copy.add_named_attachment(&spec, m.file_name.as_deref())?;
+                        copy.add_with_preview(
+                            &spec,
+                            m.file_name.as_deref(),
+                            self.attachment_preview(m.id)?.as_deref(),
+                        )?;
                         if m.deleted {
                             let at = self
                                 .deletion_time(ReviewTarget::Attachment(m.id))?
@@ -275,6 +319,12 @@ impl Entry {
     pub(super) fn validate_attachments(&self) -> Result<(), Error> {
         let mut text_bytes = self.markdown().len();
         for (id, metadata) in self.attachments()? {
+            if self
+                .attachment_preview(id)?
+                .is_some_and(|p| !p.starts_with(&[255, 216, 255]))
+            {
+                return Err(Error::InvalidAttachment);
+            }
             if id == [0; 16] || !valid_mime(&metadata.mime) {
                 return Err(Error::InvalidAttachment);
             }

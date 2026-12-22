@@ -133,8 +133,14 @@ pub(crate) struct Coins {
 #[cfg(all(feature = "documents", target_os = "linux"))]
 impl Coins {
     pub(crate) fn from_os() -> Result<Self, Error> {
+        Self::with_entropy(&mut os_fill)
+    }
+}
+#[cfg(feature = "documents")]
+impl Coins {
+    pub(crate) fn with_entropy(fill: &mut crate::EntropySource<'_>) -> Result<Self, Error> {
         Ok(Self {
-            bytes: fresh::<32>(&mut os_fill)?,
+            bytes: fresh::<32>(fill)?,
             used: false,
         })
     }

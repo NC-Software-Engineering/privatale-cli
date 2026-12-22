@@ -10,7 +10,12 @@ node scripts/check-browser.mjs --journal
 
 The first command writes a self-contained module directory to
 `target/worker`, including the verified SQLite distribution and the Wasm
-size in bytes. Its Node test needs JSPI and node:sqlite. The second runs
+size in bytes. Its Node test needs JSPI, node:sqlite, libsodium and a Python
+environment with [the pinned oracle dependencies](../../tests/oracles/requirements.txt).
+The two measurement runs use a lazy synthetic profile of 10,000 entries
+with 1 KiB of text each and a counting output stream. They report the peak
+linear memory of the Wasm encoder and the process high-water mark on Linux.
+They exclude the SQLite database, document index and browser UI. The second command runs
 headless Chrome with the real CLI and an ephemeral loopback reference
 server. The CLI needs the same isolated test environment and locked memory
 limit as the host integration suite.
@@ -48,3 +53,20 @@ Keep passwords, recovery codes, tokens and journal contents out of logs.
 The caller owns the recovery code returned at creation. Closing the Worker
 releases its lock. An origin eviction requires a new join with the recovery
 code and sync. Unsynced local edits cannot be recovered after eviction.
+
+Worker API v4 syncs contacts, finance, tags and the journal. Amounts use
+decimal strings. Only the boolean value `true` enables `showSensitive` on
+reads or `includeSensitive` on an explicitly confirmed JSON export.
+
+Pass a Blob to `attachment-add` with the current document revision and a live
+session bearer. For PNG, JPEG, WebP and GIF images the Worker stores a bounded
+JPEG preview in the encrypted record. `attachment-preview` reads that local
+preview. Files uploaded without one can still be opened with `attachment-get`.
+Use `media-cache` to set the encrypted chunk budget for the current session.
+This API does not yet support purging or making conflict copies with media.
+
+Use a transferable WritableStream for downloads, previews, `backup` and
+`export-json`. Write into a temporary destination and publish only after
+both stream closure and a successful reply. A backup needs a recovery
+code and access to any missing media chunks. The JSON file includes
+attachment metadata. It contains plaintext and requires `confirmed: true`.

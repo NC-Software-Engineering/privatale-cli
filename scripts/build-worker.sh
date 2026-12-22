@@ -32,4 +32,7 @@ wc -c "$out/privatale_wasm_bg.wasm" | tee "$out/size.txt"
 if [ "${1:-}" = --test ]; then
   cargo build --offline --locked --release -p privatale-sync --example b32-memory-server
   node tests/web/binding.mjs "$out" "$target/release/examples/b32-memory-server"
+  cargo build --offline --locked --target wasm32-unknown-unknown --release -p privatale-core --example web-archives --features documents
+  "$tool" --target web --out-dir "$target/measure" "$target/wasm32-unknown-unknown/release/examples/web_archives.wasm"
+  for op in backup export-json; do node tests/web/archives.mjs "$target/measure" "$op"; done
 fi

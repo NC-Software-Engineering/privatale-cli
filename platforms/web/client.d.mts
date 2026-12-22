@@ -18,6 +18,9 @@
 
 export type Decimal = `${bigint}`
 type Id = {id:string}
+type Field = "name"|"email"|"phone"
+type Contact = Id & {deleted:boolean,needsReview:boolean,fields?:Partial<Record<Field,Record<string,string>>>,links?:Record<string,string>,hiddenSensitive?:Decimal}
+type Finance = Write & {date:string,header:Record<string,unknown>,needsReview:boolean,agreedVersion:string,heads:Array<Id & {value?:string}>,value?:string,hiddenSensitive?:Decimal}
 type Write = Id & {revision:Decimal}
 type Text = {body:string,revision:Decimal}
 type Row = Write & {date:string,deleted:boolean,needsReview:boolean,copyOf?:string,copyOfRevision?:Decimal,
@@ -38,6 +41,28 @@ export type JournalEvent = {type:'documentChanged',id:string}|{type:'syncChanged
 export type Failure = {code:`E_${string}`}
 export type Reply<T> = ({ok:true,value:T}|{ok:false,error:Failure}) & {events:JournalEvent[]}
 export interface Inputs {
+  'contact-create': {name:string,date:string}
+  'contact-show': Id & {showSensitive?:boolean}
+  'contact-list': {page?:PageRequest,showSensitive?:boolean}
+  'contact-set': Id & {field:Field,value:string}
+  'contact-link': Id & {target:string}
+  'contact-unlink': Id & {target:string}
+  'contact-delete': Id
+  'contact-resolve': Id & {field:Field,heads:string[],choose:string}
+  'finance-account': {name:string,date:string,currency:string,scale:number,tag?:string}
+  'finance-posting': {date:string,debit?:string,credit?:string,amount:string,tag?:string}
+  'finance-show': Id & {showSensitive?:boolean}
+  'finance-list': {page?:PageRequest,showSensitive?:boolean}
+  'finance-balance': Id & {showSensitive?:boolean}
+  'finance-correct': Id & {base:string,value:string}
+  'finance-resolve': Id & {heads:string[],choose:string}
+  'backup': {code:string,output:WritableStream<Uint8Array>}
+  'export-json': {confirmed:true,includeSensitive?:boolean,filters?:{since?:string,until?:string,tag?:string,module?:string},output:WritableStream<Uint8Array>}
+  'attachment-add': Write & {file:Blob,name?:string,mime:string,caption?:string}
+  'attachment-get': Id & {attachment:string,output:WritableStream<Uint8Array>}
+  'attachment-preview': Id & {attachment:string,output:WritableStream<Uint8Array>}
+  'attachment-list': Id
+  'media-cache': {bytes:Decimal}
   'status': {}
   'create': {password:string}
   'confirm': {code:string}
@@ -78,6 +103,28 @@ export interface Inputs {
   'set-tag': Write & {tag:string,present:boolean}
 }
 export interface Results {
+  'contact-create': Contact
+  'contact-show': Contact
+  'contact-list': Page<Row & Record<string,unknown>>
+  'contact-set': Contact
+  'contact-link': Contact
+  'contact-unlink': Contact
+  'contact-delete': Contact
+  'contact-resolve': Contact
+  'finance-account': Finance
+  'finance-posting': Finance
+  'finance-show': Finance
+  'finance-list': Page<Row & Record<string,unknown>>
+  'finance-balance': {account:string,currency:string,scale:Decimal,balance?:string,hiddenSensitive?:Decimal}
+  'finance-correct': Finance
+  'finance-resolve': Finance
+  'backup': true
+  'export-json': true
+  'attachment-add': string
+  'attachment-get': true
+  'attachment-preview': true
+  'attachment-list': Array<Id & {mime:string,size:Decimal,name:string|null,caption:string,preview:boolean}>
+  'media-cache': true
   'status': "uninitialized" | "locked" | "unlocked"
   'create': {code:string}
   'confirm': true
@@ -88,7 +135,7 @@ export interface Results {
   'takeover': true
   'rotate-key': true
   'revoke': true
-  'sync': {journal:Sync,tags:Sync}
+  'sync': {journal:Sync,tags:Sync,contacts:Sync,finance:Sync}
   'add': string
   'show': Text
   'begin-edit': Text
@@ -120,7 +167,7 @@ export interface Results {
 
 export type Command<K extends keyof Inputs = keyof Inputs> = K extends keyof Inputs ? {op:K} & Inputs[K] : never
 export interface Journal {
-  readonly coreApiVersion: 1
+  readonly coreApiVersion: 4
   request<C extends Command>(command:C,bearer?:string):Promise<Reply<Results[C['op']]>>
   close():void
 }

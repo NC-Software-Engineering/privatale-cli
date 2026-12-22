@@ -31,7 +31,7 @@ use crate::{
 };
 use privatale_core::{
     Sha256Stream,
-    blob_v1::{self, Context, Encoder, Reader},
+    blob_v1::{self, Encoder},
     native_store::{
         AttachmentOmission, Error as StoreError, PreparedReviewCopy, ReviewAttachment, ReviewBlob,
         SyncReview, SyncReviewResolution, SyncStore,
@@ -47,8 +47,8 @@ use std::{
 use zeroize::Zeroizing;
 
 /// One record of the stream: nonce, 64 KiB of padded plaintext, tag.
+#[cfg(test)]
 const RECORD: usize = 24 + blob_v1::CHUNK + 16;
-const HEADER: usize = 45;
 
 /// An upload still due: the record, the blob and its ciphertext SHA-256.
 pub struct Pending {
@@ -106,15 +106,7 @@ fn review_store_error(e: StoreError) -> &'static str {
     }
 }
 
-fn context(owner: [u8; 16], doc: DocumentId, blob: [u8; 16]) -> Context {
-    Context::Media {
-        owner_id: owner,
-        doc_id: doc,
-        blob_id: blob,
-        format_version: 1,
-    }
-}
-
+use crate::media_stream::context;
 /// Ciphertext length of a `size`-byte file and its number of records.
 fn stream_size(size: u64) -> Result<(u64, u64)> {
     let (_, records, total) = blob_v1::sizes(size).safe("E_LIMIT")?;
@@ -172,37 +164,28 @@ fn open_stream(
     doc: DocumentId,
     m: &AttachmentMetadata,
     file: &mut File,
-    mut consume: impl FnMut(&[u8]) -> std::result::Result<(), Fetch>,
+    consume: impl FnMut(&[u8]) -> std::result::Result<(), Fetch>,
 ) -> std::result::Result<(), Fetch> {
-    let (total, records) = stream_size(m.size).map_err(|_| Fetch::Crypto)?;
+    let (total, _) = stream_size(m.size).map_err(|_| Fetch::Crypto)?;
     if file.metadata().map_err(|_| Fetch::Io("E_MEDIA"))?.len() != total {
         return Err(Fetch::Crypto);
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|_| Fetch::Io("E_MEDIA"))?;
-    let mut header = [0; HEADER];
-    if !fill(file, &mut header).map_err(Fetch::Io)? {
-        return Err(Fetch::Crypto);
-    }
-    let mut reader = Reader::new(
-        context(owner, doc, m.blob_id),
-        m.file_key.as_bytes(),
-        &header,
+    crate::media_stream::read(
+        owner,
+        doc,
+        m,
+        file,
+        |io| {
+            if io {
+                Fetch::Io("E_INPUT")
+            } else {
+                Fetch::Crypto
+            }
+        },
+        consume,
     )
-    .map_err(|_| Fetch::Crypto)?;
-    let padded = total - HEADER as u64 - 40 * records;
-    let mut buf = Zeroizing::new(vec![0; RECORD]);
-    for i in 0..records {
-        let len = 40 + (padded - i * blob_v1::CHUNK as u64).min(blob_v1::CHUNK as u64) as usize;
-        if !fill(file, &mut buf[..len]).map_err(Fetch::Io)? {
-            return Err(Fetch::Crypto);
-        }
-        let body = reader
-            .authenticated_prefix(&buf[..len])
-            .map_err(|_| Fetch::Crypto)?;
-        consume(&body)?;
-    }
-    reader.finish().map_err(|_| Fetch::Crypto)
 }
 
 pub use privatale_core::operations::journal::ReviewAction;

@@ -93,3 +93,9 @@ name = "web-store-probe"
 crate-type = ["cdylib"]
 required-features = ["documents"]
 test = false
+
+[[example]]
+name = "web-archives"
+crate-type = ["cdylib"]
+required-features = ["documents"]
+test = false

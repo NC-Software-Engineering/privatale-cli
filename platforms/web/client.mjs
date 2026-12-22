@@ -31,7 +31,8 @@ export function openJournal() {
       const id = ++serial;
       return new Promise(resolve => {
         pending.set(id,resolve);
-        worker.postMessage({id,command,bearer});
+        try {worker.postMessage({id,command,bearer},command.output?[command.output]:[]);}
+        catch {pending.delete(id);resolve({ok:false,error:{code:'E_FILE'},events:[]});}
       });
     }
     worker.onerror = event => { event.preventDefault(); stop('E_WORKER'); };

@@ -170,7 +170,7 @@ fn exercise() {
                 journal::draft(s, &Crypto, "2031-07-19", "Синьо хвърчило", None).unwrap();
             let cat = s.with_tags(tags_disk.clone(), Box::new(Crypto), |t| {
                 tags::set_named(t, &Crypto, k, draft.entry_mut(), "Тайна")?;
-                web::sync_tags(t, &mut a, secret, NOW).unwrap();
+                web::sync_module(t, &mut a, secret, NOW).unwrap();
                 tags::catalog(t, false)
             })?;
             let id = format_id(&journal::add(s, &Crypto, k, draft).unwrap());
@@ -292,7 +292,7 @@ fn exercise() {
             web::sync(&mut joined, &mut other, &sk, NOW).unwrap();
             let recovered_catalog =
                 joined.with_tags(Rc::new(MemoryStorage::default()), Box::new(Crypto), |t| {
-                    web::sync_tags(t, &mut other, &sk, NOW).unwrap();
+                    web::sync_module(t, &mut other, &sk, NOW).unwrap();
                     tags::catalog(t, false)
                 })?;
             let found = journal::search(&joined, "query", "tag:Тайна", || {

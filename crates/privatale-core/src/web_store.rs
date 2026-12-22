@@ -400,7 +400,7 @@ impl WebStore {
         if owner == META || device == META {
             return Err(Error::InvalidIdentity);
         }
-        Self::open_stream(disk, owner, device, amk, budget, entropy, false)
+        Self::open_stream(disk, owner, device, amk, budget, entropy, None)
     }
     pub fn account_id(&self) -> Id {
         self.ledger.borrow().owner
@@ -412,25 +412,48 @@ impl WebStore {
         entropy: Box<dyn EntropySource>,
         run: impl FnOnce(&mut WebStore) -> crate::operations::Result<T>,
     ) -> crate::operations::Result<T> {
-        let mut tags = Self::open_stream(
+        self.with_module(crate::stream_v1::TAGS, disk, entropy, run)
+    }
+    pub fn module(
+        &self,
+        label: &str,
+        disk: Rc<dyn Storage>,
+        entropy: Box<dyn EntropySource>,
+    ) -> crate::operations::Result<Self> {
+        use crate::stream_v1::{CONTACTS, FINANCE, TAGS};
+        if !matches!(label, TAGS | CONTACTS | FINANCE) {
+            return Err("E_MODULE".into());
+        }
+        let mut store = Self::open_stream(
             disk,
             self.account_id(),
             self.replica.device_id,
             &*self.key(1).ok_or("E_LOCKED")?,
             self.budget,
             entropy,
-            true,
+            Some(label),
         )
         .map_err(|_| "E_STORE")?;
         for v in 2..=self.version() {
-            tags.add_version(v, &*self.key(v).ok_or("E_LOCKED")?)
+            store
+                .add_version(v, &*self.key(v).ok_or("E_LOCKED")?)
                 .map_err(|_| "E_STORE")?;
         }
         if let Some(binding) = self.binding()
-            && tags.binding() != Some(binding)
+            && store.binding() != Some(binding)
         {
-            tags.save_binding(binding)?;
+            store.save_binding(binding)?;
         }
+        Ok(store)
+    }
+    pub fn with_module<T>(
+        &mut self,
+        label: &str,
+        disk: Rc<dyn Storage>,
+        entropy: Box<dyn EntropySource>,
+        run: impl FnOnce(&mut WebStore) -> crate::operations::Result<T>,
+    ) -> crate::operations::Result<T> {
+        let mut tags = self.module(label, disk, entropy)?;
         let result = run(&mut tags);
         for event in tags.events.take() {
             self.events.push(event)
@@ -444,10 +467,10 @@ impl WebStore {
         amk: &[u8; 32],
         budget: Budget,
         entropy: Box<dyn EntropySource>,
-        tags: bool,
+        module: Option<&str>,
     ) -> Result<Self, Error> {
-        let stream = if tags {
-            crate::stream_v1::module_id(amk, &owner, crate::stream_v1::TAGS)
+        let stream = if let Some(label) = module {
+            crate::stream_v1::module_id(amk, &owner, label)
         } else {
             owner
         };
@@ -952,7 +975,7 @@ mod tests {
                 &AMK,
                 journal.budget(),
                 Box::new(crate::ports::OsEntropy),
-                is_tags,
+                is_tags.then_some(crate::stream_v1::TAGS),
             )
             .unwrap();
             let mut entry =

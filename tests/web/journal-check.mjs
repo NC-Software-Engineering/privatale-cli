@@ -160,7 +160,7 @@ export async function journalCheck() {
     async function start(){
       for(let i=0;i<40;i++){
         const result=await open(page);
-        if(result===1)return;
+        if(result===4)return;
         if(result!=='E_OTHER_TAB')throw new Error('Worker initialization '+result);
         await sleep(100);
       }
@@ -185,6 +185,61 @@ export async function journalCheck() {
     stage('CLI join');
     await native('join',{code,markers:secrets});
     const root=await exchangeJournal(run,native,{marker,day,tag},stage);
+    stage('browser attachment upload');
+    const revision=(await run('show',{id:root})).revision;
+    const upload=await chrome.evaluate(page,`journal.request({op:'attachment-add',id:${JSON.stringify(root)},
+      revision:${JSON.stringify(revision)},mime:'application/octet-stream',
+      file:new Blob([${JSON.stringify(marker)}.repeat(5000)])},${JSON.stringify(bearer)})`);
+    check(upload.ok);
+    await run('sync');await native('sync');
+    stage('CLI attachment read and upload');
+    const attachment=await native('media',{id:root,attachment:upload.value});
+    await run('sync');
+    stage('browser attachment download');
+    check(await chrome.evaluate(page,`(async()=>{
+      const chunks=[];
+      const {promise,resolve}=Promise.withResolvers();
+      const output=new WritableStream({write:b=>chunks.push(b),close:()=>resolve(true),abort:()=>resolve(false)});
+      const reply=await journal.request({op:'attachment-get',id:${JSON.stringify(root)},
+        attachment:${JSON.stringify(attachment)},output},${JSON.stringify(bearer)});
+      return reply.ok && await promise && await new Blob(chunks).text()===${JSON.stringify(marker)}.repeat(4000);
+    })()`));
+    stage('image preview in encrypted record');
+    const picture=await chrome.evaluate(page,`(async()=>{
+      const id=${JSON.stringify(root)}, token=${JSON.stringify(bearer)};
+      const revision=(await journal.request({op:'show',id},token)).value.revision;
+      const canvas=new OffscreenCanvas(48,24);
+      canvas.getContext('2d').fillRect(5,5,20,10);
+      const file=await canvas.convertToBlob({type:'image/png'});
+      const added=await journal.request({op:'attachment-add',id,revision,file,mime:file.type},token);
+      if(!added.ok)return false;
+      const chunks=[];
+      const {promise,resolve}=Promise.withResolvers();
+      const output=new WritableStream({write:b=>chunks.push(b),close:()=>resolve(true),abort:()=>resolve(false)});
+      const reply=await journal.request({op:'attachment-preview',id,attachment:added.value,output},token);
+      if(!reply.ok || !await promise)return false;
+      const thumb=await createImageBitmap(new Blob(chunks,{type:'image/jpeg'}));
+      const valid=thumb.width===160 && thumb.height===80;
+      thumb.close();
+      return valid;
+    })()`);
+    check(picture);
+    await run('sync');await native('sync');
+    await native('enable-modules');
+    // The CLI synchronizes the whole profile through its own command.
+    const modulePeer=(op,args)=>op==='sync' ? native('sync') : native('module',{op,...args});
+    await exchangeModules(run,modulePeer,stage);
+    stage('CLI backup verify, Python decryptor and export oracle');
+    const capture=op=>chrome.evaluate(page,`(async()=>{
+      const chunks=[];
+      const {promise,resolve}=Promise.withResolvers();
+      const output=new WritableStream({write:b=>chunks.push(b),close:()=>resolve(true),abort:()=>resolve(false)});
+      const reply=await journal.request({op:${JSON.stringify(op)},code:${JSON.stringify(code)},
+        confirmed:true,output},${JSON.stringify(bearer)});
+      return reply.ok && await promise && Array.from(new Uint8Array(await new Blob(chunks).arrayBuffer()));
+    })()`);
+    const backup=await capture('backup'), exported=await capture('export-json');
+    check(backup && exported && await native('archives',{backup,export:exported,code}));
     stage('traffic before reload');
     check(requests>0&&!exposed);
     check(await native('verify'));
@@ -312,4 +367,48 @@ export async function exchangeJournal(run,native,{marker,day,tag},stage){
       check(JSON.stringify(ids)===JSON.stringify(await native('search',{query})));
     }
     return root;
+}
+
+export async function exchangeModules(run,peer,stage){
+  const date='2031-07-18';
+  const create=async(op,name,call)=>call(op,{date,name,currency:'EUR',scale:2});
+  stage('contacts and finance both directions');
+  const person=await create('contact-create','Web Example',run);
+  const account=await create('finance-account','Web Wallet',run);
+  const posting=await run('finance-posting',{date,credit:account.id,amount:'12.34'});
+  const contact=await create('contact-create','Native Example',peer);
+  const nativeAccount=await create('finance-account','Native Wallet',peer);
+  const income=await peer('finance-posting',{date,credit:nativeAccount.id,amount:'42.10'});
+  const sync=async()=>{await run('sync');await peer('sync');await run('sync');};
+  stage('sync new contacts and financial records');
+  await sync();
+  stage('read contacts and financial records on both devices');
+  for(const [read,who,what,name,value] of [
+    [peer,person,posting,'Web Example','12.34'],[run,contact,income,'Native Example','42.10']]){
+    check(Object.values((await read('contact-show',{id:who.id})).fields.name).includes(name));
+    check((await read('finance-show',{id:what.id})).value===value);
+  }
+  check((await run('contact-list')).items.some(r=>r.id===person.id));
+  check((await run('finance-list')).items.some(r=>r.id===posting.id));
+  stage('concurrent field and amount versions');
+  for(const [call,value,amount] of [[run,'left','15.50'],[peer,'right','18.00']]){
+    await call('contact-set',{id:person.id,field:'name',value});
+    await call('finance-correct',{id:posting.id,base:posting.id,value:amount});
+  }
+  await sync();
+  for(const call of [run,peer]){
+    const names=(await call('contact-show',{id:person.id})).fields.name;
+    check(Object.values(names).sort().join(',')==='left,right');
+    const versions=await call('finance-show',{id:posting.id});
+    check(versions.needsReview && versions.heads.map(h=>h.value).sort().join(',')==='15.50,18.00');
+  }
+  stage('resolve concurrent contact and finance versions');
+  const names=(await run('contact-show',{id:person.id})).fields.name;
+  const heads=(await run('finance-show',{id:posting.id})).heads.map(h=>h.id);
+  await run('contact-resolve',{id:person.id,field:'name',heads:Object.keys(names),choose:Object.keys(names)[0]});
+  await run('finance-resolve',{id:posting.id,heads,choose:heads[0]});
+  await sync();
+  check(!(await peer('contact-show',{id:person.id})).needsReview);
+  check(!(await peer('finance-show',{id:posting.id})).needsReview);
+  check((await run('finance-balance',{id:account.id})).balance===(await peer('finance-show',{id:posting.id})).value);
 }

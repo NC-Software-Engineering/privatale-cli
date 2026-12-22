@@ -19,6 +19,7 @@ import http.client
 import json
 import ssl
 import sys
+from pathlib import Path
 
 
 def serve(host, pv, account, password, tokens, root):
@@ -40,7 +41,8 @@ def serve(host, pv, account, password, tokens, root):
             conn = http.client.HTTPSConnection("127.0.0.1", host.server_port, context=tls, timeout=60)
             try:
                 conn.request(q["method"], q["path"], bytes(q["body"]), {
-                    "Authorization": "Bearer " + tokens[q["slot"]], "Content-Type": "application/json"})
+                    "Authorization": "Bearer " + tokens[q["slot"]], "Content-Type": (
+                        "application/octet-stream" if "/chunks/" in q["path"] else "application/json")})
                 response = conn.getresponse()
                 return [response.status, list(response.read())]
             finally:
@@ -56,6 +58,52 @@ def serve(host, pv, account, password, tokens, root):
             if "tag" in q:
                 args.extend(["--tag", q["tag"]])
             return cli(*args, stdin=q["body"].encode()).strip()
+        elif action == "enable-modules":
+            for label in ("contacts", "finance"):
+                cli(label, "enable")
+        elif action == "module":
+            def view(*args, stdin=b""):
+                return json.loads(cli("--json", *args, stdin=stdin))
+            op = q["op"]
+            if op == "contact-create":
+                return view("contacts", "create", stdin=q["name"].encode())
+            if op == "finance-account":
+                return view("finance", "account", q["name"], "--currency", q["currency"],
+                            "--scale", str(q["scale"]))
+            if op == "finance-posting":
+                return view("finance", "income", q["credit"], q["amount"])
+            if op in ("contact-show", "finance-show"):
+                return view("contacts" if op == "contact-show" else "finance", "show", q["id"])
+            if op == "contact-set":
+                cli("contacts", "set", q["id"], q["field"], stdin=q["value"].encode())
+            elif op == "finance-correct":
+                cli("finance", "correct", q["id"], q["value"], "--base", q["base"])
+            else:
+                raise ValueError("unexpected module operation")
+        elif action == "archives":
+            archive = root / "browser.ptb"
+            archive.write_bytes(bytes(q["backup"]))
+            code = q["code"].encode()
+            cli("backup", "verify", archive, "--code-stdin", stdin=code + b"\n")
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "oracles"))
+            from check_backup_vectors import decrypt_cli_archive
+            from export_json_v1_oracle import read
+            if not decrypt_cli_archive(code, archive):
+                raise ValueError("empty backup")
+            export = root / "browser.json"
+            export.write_bytes(bytes(q["export"]))
+            read(export)
+            return True
+        elif action == "media":
+            path = root / "from-browser.bin"
+            cli("attachment", "get", q["id"], q["attachment"], "--out", path)
+            if path.read_bytes() != markers[0] * 5000:
+                raise ValueError("media mismatch")
+            source = root / "from-cli.bin"
+            source.write_bytes(markers[0] * 4000)
+            aid = cli("attachment", "add", q["id"], source).strip()
+            cli("sync")
+            return aid
         elif action == "sync":
             cli("sync")
         elif action == "read":

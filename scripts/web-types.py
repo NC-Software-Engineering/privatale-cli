@@ -22,9 +22,31 @@ import sys
 
 root = Path(__file__).resolve().parents[1]
 web = root / 'platforms/web'
-version = 1
+version = 4
 # Each operation has one request fragment and one result.
 api = {
+    'contact-create': ('{name:string,date:string}','Contact'),
+    'contact-show': ('Id & {showSensitive?:boolean}','Contact'),
+    'contact-list': ('{page?:PageRequest,showSensitive?:boolean}','Page<Row & Record<string,unknown>>'),
+    'contact-set': ('Id & {field:Field,value:string}','Contact'),
+    'contact-link': ('Id & {target:string}','Contact'),
+    'contact-unlink': ('Id & {target:string}','Contact'),
+    'contact-delete': ('Id','Contact'),
+    'contact-resolve': ('Id & {field:Field,heads:string[],choose:string}','Contact'),
+    'finance-account': ('{name:string,date:string,currency:string,scale:number,tag?:string}','Finance'),
+    'finance-posting': ('{date:string,debit?:string,credit?:string,amount:string,tag?:string}','Finance'),
+    'finance-show': ('Id & {showSensitive?:boolean}','Finance'),
+    'finance-list': ('{page?:PageRequest,showSensitive?:boolean}','Page<Row & Record<string,unknown>>'),
+    'finance-balance': ('Id & {showSensitive?:boolean}','{account:string,currency:string,scale:Decimal,balance?:string,hiddenSensitive?:Decimal}'),
+    'finance-correct': ('Id & {base:string,value:string}','Finance'),
+    'finance-resolve': ('Id & {heads:string[],choose:string}','Finance'),
+    'backup': ('{code:string,output:WritableStream<Uint8Array>}','true'),
+    'export-json': ('{confirmed:true,includeSensitive?:boolean,filters?:{since?:string,until?:string,tag?:string,module?:string},output:WritableStream<Uint8Array>}','true'),
+    'attachment-add': ('Write & {file:Blob,name?:string,mime:string,caption?:string}','string'),
+    'attachment-get': ('Id & {attachment:string,output:WritableStream<Uint8Array>}','true'),
+    'attachment-preview': ('Id & {attachment:string,output:WritableStream<Uint8Array>}','true'),
+    'attachment-list': ('Id','Array<Id & {mime:string,size:Decimal,name:string|null,caption:string,preview:boolean}>'),
+    'media-cache': ('{bytes:Decimal}','true'),
     'status': ('{}', '"uninitialized" | "locked" | "unlocked"'),
     'create': ('{password:string}', '{code:string}'),
     'confirm': ('{code:string}', 'true'),
@@ -35,7 +57,7 @@ api = {
     'takeover': ('{}','true'),
     'rotate-key': ('{confirmed:true}','true'),
     'revoke': ('{id:string,confirmed:true}','true'),
-    'sync': ('{}','{journal:Sync,tags:Sync}'),
+    'sync': ('{}','{journal:Sync,tags:Sync,contacts:Sync,finance:Sync}'),
     'add': ('{date:string,body:string,parent?:string,tags?:string[]}', 'string'),
     'show': ('Id','Text'),
     'begin-edit': ('Id','Text'),
@@ -67,6 +89,9 @@ api = {
 types = """
 export type Decimal = `${bigint}`
 type Id = {id:string}
+type Field = "name"|"email"|"phone"
+type Contact = Id & {deleted:boolean,needsReview:boolean,fields?:Partial<Record<Field,Record<string,string>>>,links?:Record<string,string>,hiddenSensitive?:Decimal}
+type Finance = Write & {date:string,header:Record<string,unknown>,needsReview:boolean,agreedVersion:string,heads:Array<Id & {value?:string}>,value?:string,hiddenSensitive?:Decimal}
 type Write = Id & {revision:Decimal}
 type Text = {body:string,revision:Decimal}
 type Row = Write & {date:string,deleted:boolean,needsReview:boolean,copyOf?:string,copyOfRevision?:Decimal,

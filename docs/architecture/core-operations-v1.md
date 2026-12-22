@@ -686,3 +686,21 @@ to open with `E_OTHER_TAB`. Call `close()` to terminate the Worker.
 The version lock covers this document and the generated types. After a
 contract change increment the binding and generator version and run
 `python3 scripts/web-types.py --generate`. Keep earlier version locks.
+
+### Worker API v2 additions
+
+Upload a Blob with attachment-add under a live bearer. The encrypted stream
+is committed before the record references it. A small JPEG preview for browser
+image uploads travels with the encrypted record. Files without a preview return
+E_NOT_FOUND from attachment-preview. Get and preview transfer a WritableStream.
+Publish output only after success, discard it on abort. Reads fetch missing
+encrypted chunks on demand. media-cache sets the Worker cache budget in bytes
+(default 500000000, zero disables it). Upload staging is separate from the cache.
+
+### Worker API v3 additions
+
+backup requires a verified recovery code and writes a v1 archive including encrypted media. export-json requires confirmed=true and emits single-file v1 with attachment metadata and optional filters. Sensitive fields require includeSensitive=true. Both accept a transferable WritableStream with backpressure. Discard partial output on failure (E_BACKUP, E_EXPORT or E_FILE).
+
+### Worker API v4 additions
+
+sync includes contacts and finance alongside journal and tags. contact-create, contact-set, contact-link, contact-unlink, contact-delete, finance-account, finance-posting and finance-correct return the default filtered view. contact-show/list and finance-show/list/balance accept showSensitive (only literal true opts in). contact-resolve and finance-resolve require all current heads and a chosen version. Fields follow the same revision 2 descriptors as native. No existing field is marked sensitive. Dates are supplied by the caller and monetary values are decimal strings.

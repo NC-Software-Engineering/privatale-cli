@@ -22,7 +22,33 @@ export function storage(db) {
       PRIMARY KEY(stream,id)) WITHOUT ROWID`);
   if (db.selectValue('PRAGMA integrity_check') !== 'ok') throw new Error('E_STORE');
   const sql = (statement, bind) => db.exec({sql:statement, bind});
+  db.exec(`CREATE TABLE IF NOT EXISTS chunks(seq INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, body BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS stage(name TEXT PRIMARY KEY, body BLOB NOT NULL); DELETE FROM stage;`);
+  let limit=500_000_000;
+  function trim(){
+    let size=Number(db.selectValue('SELECT coalesce(sum(length(body)),0) FROM chunks'));
+    while(size>limit){
+      size-=Number(db.selectValue('SELECT length(body) FROM chunks ORDER BY seq LIMIT 1'));
+      db.exec('DELETE FROM chunks WHERE seq=(SELECT min(seq) FROM chunks)');
+    }
+  }
+  function cache(action,name,data){
+    if(action===0)return sql('INSERT OR REPLACE INTO stage VALUES(?,?)',[name,data]);
+    if(action===1)return db.selectValue('SELECT body FROM stage WHERE name=?',[name]);
+    if(action===4)return db.exec('DELETE FROM stage');
+    if(action===5){
+      limit=Number(name.split('/')[1]);
+      return trim();
+    }
+    const body=action===3?db.selectValue('SELECT body FROM chunks WHERE name=?',[name]):data;
+    if(body&&body.length<=limit){
+      sql('INSERT OR REPLACE INTO chunks(name,body) VALUES(?,?)',[name,body]);
+      trim();
+    }
+    return body;
+  }
   return (op, stream, value, changes) => {
+    if(op==='cache')return cache(stream,value,changes);
     if (op === 'profile') {
       if (stream === 'get') {
         const bytes = db.selectValue('SELECT body FROM profile WHERE id=1');

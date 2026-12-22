@@ -26,8 +26,10 @@
 use crate::documents::DocumentId;
 
 pub mod account;
+pub mod backup;
 pub mod contacts;
 pub mod events;
+pub mod export;
 pub mod finance;
 pub mod journal;
 pub mod migration;

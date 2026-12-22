@@ -22,7 +22,7 @@ async function send(method, path, body) {
     throw new Error('E_SYNC_AUTH');
   const res = await fetch(path, {
     method, redirect:'error', credentials:'omit', cache:'no-store', mode:'same-origin',
-    headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+    headers:{Authorization:'Bearer '+token,'Content-Type':path.includes('/chunks/')?'application/octet-stream':'application/json'},
     body:body === null ? undefined : Uint8Array.from(body),
     signal:AbortSignal.timeout(60000)
   });

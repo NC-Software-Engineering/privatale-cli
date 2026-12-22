@@ -34,6 +34,7 @@ pub mod keyring;
 pub mod machine;
 #[cfg(target_os = "linux")]
 pub mod media;
+pub mod media_stream;
 #[cfg(target_os = "linux")]
 pub mod profile;
 #[cfg(target_os = "linux")]

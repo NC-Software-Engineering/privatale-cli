@@ -15,7 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 import init, { prepare, reply, coreApiVersion } from './privatale_wasm.js';
-import { attach } from './host.mjs';
+import { attach, beginFiles, endFiles } from './host.mjs';
 
 export async function connect(store, send, source) {
   const wasm = await init(source ? {module_or_path: source} : undefined);
@@ -27,9 +27,19 @@ export async function connect(store, send, source) {
     // Suspended Rust frames hold mutable session borrows until run resolves.
     const next = tail.then(async () => {
       if (failed) throw new Error('E_WORKER');
-      prepare(JSON.stringify(command));
-      await run();
-      return JSON.parse(reply());
+      const fileError={ok:false,error:{code:'E_FILE'},events:[]};
+      let result, input;
+      try {
+        try {input=await beginFiles(command);}
+        catch {return fileError;}
+        prepare(JSON.stringify(input));
+        await run();
+        result=JSON.parse(reply());
+      } finally {
+        try {await endFiles(result?.ok===true);}
+        catch {result=fileError;}
+      }
+      return result;
     }).catch(() => {
       failed = true;
       return {ok:false, error:{code:'E_WORKER'}, events:[]};

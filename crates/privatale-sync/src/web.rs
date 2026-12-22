@@ -258,7 +258,7 @@ pub fn sync<E: Exchange>(
     result
 }
 
-pub fn sync_tags<E: Exchange>(
+pub fn sync_module<E: Exchange>(
     store: &mut WebStore,
     client: &mut Client<E>,
     secret: &[u8; 32],
