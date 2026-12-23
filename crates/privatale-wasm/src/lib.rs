@@ -93,7 +93,10 @@ fn receive_bytes(n: i32) -> std::result::Result<Vec<u8>, Error> {
 fn call(input: impl Serialize) -> std::result::Result<Vec<u8>, Error> {
     let b = serde_json::to_vec(&input).map_err(|_| Error::Io)?;
     // SAFETY: io synchronously consumes the encoded control message.
-    receive_bytes(unsafe { io(b.as_ptr(), b.len()) })
+    match unsafe { io(b.as_ptr(), b.len()) } {
+        -2 => Err(Error::StaleRevision),
+        n => receive_bytes(n),
+    }
 }
 struct Disk(&'static str);
 impl Disk {
@@ -229,7 +232,12 @@ fn unlock(s: &mut Session, p: &Profile, c: Credential<'_>) -> Result<()> {
         Rc::new(Disk("journal")),
         LIMIT,
         Box::new(Browser),
-    )
+    )?;
+    s.run(|store, _, _| {
+        let ids: Vec<_> = store.uploads().iter().map(|u| u.blob).collect();
+        let _ = call(("prune-uploads", ids));
+        Ok(())
+    })
 }
 fn random() -> Result<Zeroizing<[u8; 32]>> {
     let mut b = Zeroizing::new([0; 32]);
@@ -359,13 +367,24 @@ fn check_format(store: &mut WebStore, c: &mut Client<Browser>, secret: &[u8; 32]
     Ok(())
 }
 fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Result<V> {
+    s.enable_module_cache();
     use privatale_sync::sync_v1::wire::{parse_uuid, uuid_string};
     let device = s.replica().device_id;
     let mut c = client(s.replica().device_id, s.account_id());
     if cmd == "profile-status" {
+        let mut unsent = s.unsent_count();
+        if s.binding().is_some()
+            && privatale_sync::account_format::writable(s.minimum_format()).is_ok()
+        {
+            for label in ["tags", "contacts", "finance"] {
+                unsent += s.with_module(label, Rc::new(Disk(label)), Box::new(Browser), |m| {
+                    Ok(m.unsent_count())
+                })?;
+            }
+        }
         return Ok(
             json!({"confirmed":s.binding().is_some(),"rotationPending":s.pending_revoke().is_some(),
-            "formatChecked":s.minimum_format()!=0,"quarantined":s.quarantine_count().to_string()}),
+            "unsent":unsent.to_string(),"formatChecked":s.minimum_format()!=0,"quarantined":s.quarantine_count().to_string()}),
         );
     }
     privatale_sync::account_format::writable(s.minimum_format())?;
@@ -431,11 +450,13 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
             call(("profile", "replace", &p, &replacement)).map_err(|_| Code::STORE)?;
             Ok(json!(true))
         }
+        "upload-status"=>Ok(V::Array(s.uploads().iter().map(|u|json!({"id":op::format_id(&u.document),"attachment":op::format_id(&u.attachment),"state":"pending"})).collect())),
         "backup" | "export-json" => files::archive(cmd, v, s, &mut c),
         "attachment-add" | "attachment-get" | "attachment-preview" | "attachment-list"
         | "media-cache" => files::media(cmd, v, s, k, &mut c),
         "sync" => {
             check_format(s, &mut c, secret)?;
+            files::drain(s,&mut c)?;
             let summary = web::sync(s, &mut c, secret, now).map_err(failure)?;
             let mut sync = |label| {
                 s.with_module(label, Rc::new(Disk(label)), Box::new(Browser), |m| {
@@ -697,7 +718,7 @@ thread_local! {
 }
 #[wasm_bindgen(js_name=coreApiVersion)]
 pub fn version() -> u32 {
-    5
+    6
 }
 #[wasm_bindgen]
 pub fn prepare(input: String) {
@@ -722,12 +743,18 @@ pub extern "C" fn execute() {
         }
     });
     use zeroize::Zeroize;
-    for key in ["password", "newPassword", "code"] {
-        if let Some(V::String(text)) = request.get_mut(key) {
-            text.zeroize()
+    fn clear(value: &mut V) {
+        match value {
+            V::String(text) => text.zeroize(),
+            V::Object(fields) => fields.values_mut().for_each(clear),
+            V::Array(values) => values.iter_mut().for_each(clear),
+            _ => {}
         }
     }
+    clear(&mut request);
+    let mut reply = reply;
     BUFFER.with(|b| *b.borrow_mut() = Zeroizing::new(reply.to_string()));
+    clear(&mut reply);
 }
 #[wasm_bindgen]
 pub fn reply() -> String {

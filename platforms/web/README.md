@@ -54,12 +54,14 @@ The caller owns the recovery code returned at creation. Closing the Worker
 releases its lock. An origin eviction requires a new join with the recovery
 code and sync. Unsynced local edits cannot be recovered after eviction.
 
-Worker API v5 syncs contacts, finance, tags and the journal. Amounts use
+Worker API v6 syncs contacts, finance, tags and the journal. Amounts use
 decimal strings. Only the boolean value `true` enables `showSensitive` on
 reads or `includeSensitive` on an explicitly confirmed JSON export.
 
-Pass a Blob to `attachment-add` with the current document revision and a live
-session bearer. For PNG, JPEG, WebP and GIF images the Worker attempts to store a bounded
+Pass a Blob to `attachment-add` with the current document revision. Success
+means local acceptance. With a bearer the Worker also attempts immediate
+delivery. Display pending files from `upload-status` and retry with `sync`
+after reconnecting. Never re-add a file to retry a pending upload. For PNG, JPEG, WebP and GIF images the Worker attempts to store a bounded
 JPEG preview in the encrypted record. `attachment-preview` reads that local
 preview. Files uploaded without one can still be opened with `attachment-get`.
 Use `media-cache` to set the encrypted chunk budget across sessions.
@@ -82,5 +84,16 @@ bearer for the same session. A 401 can trigger one renewal per command with
 a ten-second deadline. The server must reject unauthorized requests before
 any effect. Never log the callback result. The public client terminates the
 Worker after successful lock and starts a fresh locked Worker on demand.
-A lock request aborts an in-flight upload fetch. Current uploads still require
-a live connection and callers must retain the original file until success.
+A lock request interrupts upload preparation and in-flight sync or upload
+fetches. Keep the original file until local acceptance. If a reply is lost,
+inspect the document and pending uploads before repeating a command.
+The Worker drops file and credential references, clears mutable scratch
+buffers and releases the session. JavaScript strings, structured clones,
+browser internals and data already returned to the page cannot be reliably
+wiped. The host must clear its own UI, tokens and references on lock.
+
+Use `storageStatus(journal,{request:true,previouslyEnrolled:true})` when
+the host independently knows a profile existed. Surface `eviction-risk`,
+`unsent-changes` and `possible-data-loss` to the user. An unavailable
+unsent count is null. A new client without an external enrollment signal
+cannot distinguish first use from complete origin deletion.

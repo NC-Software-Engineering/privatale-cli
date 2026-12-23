@@ -80,7 +80,7 @@ impl Storage for MemoryStorage {
     }
 }
 const META: Id = [0; 16];
-const LAYOUT: u32 = 2;
+const LAYOUT: u32 = 3;
 const PAGE: usize = 512 * 1024;
 const QUEUE_LIMIT: usize = 4096;
 const WAITING_LIMIT: usize = 1024;
@@ -96,6 +96,19 @@ fn fits<'a>(mut items: impl Iterator<Item = &'a EncryptedItem>, limit: usize) ->
         })
         .is_some()
 }
+/// Stored only in the authenticated local manifest. The body is already
+/// encrypted by blob-v1 and may be replayed byte-for-byte after a crash.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upload {
+    pub document: Id,
+    pub attachment: Id,
+    pub blob: Id,
+    pub total: u64,
+    pub digest: [u8; 32],
+    pub chunks: Vec<[u8; 32]>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Progress {
@@ -118,8 +131,14 @@ struct Progress {
     cursor: u64,
     own: u64,
     retired: BTreeSet<Id>,
-    queue: Vec<Queued>,
-    inbox: BTreeMap<u64, Delivery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    uploads: Vec<Rc<Upload>>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    queue_offset: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    inbox_offset: u32,
+    queue: Vec<Rc<Queued>>,
+    inbox: BTreeMap<u64, Rc<Delivery>>,
     quarantine: Vec<Delivery>,
     pending: Vec<Delivery>,
     reviews: Vec<Delivery>,
@@ -139,7 +158,7 @@ impl Progress {
             .iter()
             .chain(&self.reviews)
             .chain(&self.provisional)
-            .chain(self.inbox.values())
+            .chain(self.inbox.values().map(Rc::as_ref))
             .any(|d| d.item.context.doc_id == id)
     }
     fn cancel(&mut self, id: Id) {
@@ -327,7 +346,9 @@ impl Outbox for Mailbox {
             .borrow()
             .progress
             .queue
-            .clone())
+            .iter()
+            .map(|q| (**q).clone())
+            .collect())
     }
 }
 impl Inbox for Mailbox {
@@ -350,7 +371,7 @@ impl Inbox for Mailbox {
             return Ok(false);
         }
         let mut next = l.progress.clone();
-        next.inbox.insert(d.seq, d.clone());
+        next.inbox.insert(d.seq, Rc::new(d.clone()));
         l.commit(next, Updates::new())?;
         Ok(true)
     }
@@ -404,6 +425,7 @@ pub struct WebStore {
     rows: BTreeMap<Id, Cached>,
     index: search::Index,
     events: Events,
+    modules: Option<BTreeMap<String, Self>>,
 }
 impl WebStore {
     pub fn open(
@@ -444,7 +466,7 @@ impl WebStore {
         if !matches!(label, TAGS | CONTACTS | FINANCE) {
             return Err("E_MODULE".into());
         }
-        let mut store = Self::open_stream(
+        let store = Self::open_stream(
             disk,
             self.account_id(),
             self.replica.device_id,
@@ -454,7 +476,10 @@ impl WebStore {
             Some(label),
         )
         .map_err(open_error)?;
-        for v in 2..=self.version() {
+        self.refresh_module(store)
+    }
+    fn refresh_module(&self, mut store: Self) -> crate::operations::Result<Self> {
+        for v in (store.version()..self.version()).map(|n| n + 1) {
             store
                 .add_version(v, &*self.key(v).ok_or("E_LOCKED")?)
                 .map_err(|_| "E_STORE")?;
@@ -466,6 +491,35 @@ impl WebStore {
         }
         Ok(store)
     }
+    /// Only for a session holding the exclusive lock on a fixed set of disks.
+    pub fn enable_module_cache(&mut self) {
+        self.modules.get_or_insert_with(BTreeMap::new);
+    }
+    pub fn cached_module(&self, label: &str) -> crate::operations::Result<&Self> {
+        self.modules
+            .as_ref()
+            .and_then(|m| m.get(label))
+            .ok_or_else(|| "E_MODULE".into())
+    }
+    pub fn take_module(
+        &mut self,
+        label: &str,
+        disk: Rc<dyn Storage>,
+        entropy: Box<dyn EntropySource>,
+    ) -> crate::operations::Result<Self> {
+        if let Some(m) = self.modules.as_mut().and_then(|all| all.remove(label)) {
+            return self.refresh_module(m);
+        }
+        self.module(label, disk, entropy)
+    }
+    pub fn put_module(&mut self, mut module: Self) {
+        for event in module.events.take() {
+            self.events.push(event)
+        }
+        if let Some(all) = self.modules.as_mut() {
+            all.insert(module.label.clone(), module);
+        }
+    }
     pub fn with_module<T>(
         &mut self,
         label: &str,
@@ -473,11 +527,9 @@ impl WebStore {
         entropy: Box<dyn EntropySource>,
         run: impl FnOnce(&mut WebStore) -> crate::operations::Result<T>,
     ) -> crate::operations::Result<T> {
-        let mut module = self.module(label, disk, entropy)?;
+        let mut module = self.take_module(label, disk, entropy)?;
         let result = run(&mut module);
-        for event in module.events.take() {
-            self.events.push(event)
-        }
+        self.put_module(module);
         result
     }
     fn open_stream(
@@ -506,7 +558,7 @@ impl WebStore {
             entropy,
             progress: Progress::default(),
         };
-        let mut migrate = false;
+        let migrate;
         if let Some(meta) = rows.remove(&META) {
             let meta = ledger.unseal(META, &meta)?;
             #[derive(Deserialize)]
@@ -520,16 +572,13 @@ impl WebStore {
             }
             let mut p: Progress =
                 serde_json::from_slice(&meta).map_err(|_| Error::InvalidSchema)?;
-            if version.layout < LAYOUT {
-                if !p.pages.is_empty() {
-                    return Err(Error::InvalidSchema);
-                }
-                p.layout = LAYOUT;
-                migrate = true;
-            } else {
+            if version.layout >= 2 {
                 ledger.unpack(&mut p, &mut rows)?;
+            } else if !p.pages.is_empty() {
+                return Err(Error::InvalidSchema);
             }
-            if p.layout != LAYOUT || p.peer == 0 || p.peer == u64::MAX {
+            migrate = version.layout < LAYOUT;
+            if p.queue_offset >= 16 || p.inbox_offset >= 16 || p.peer == 0 || p.peer == u64::MAX {
                 return Err(Error::InvalidSchema);
             }
             for item in &p.versions {
@@ -587,6 +636,7 @@ impl WebStore {
             rows: BTreeMap::new(),
             index: search::Index::default(),
             events: Events::default(),
+            modules: None,
         };
         for (id, bytes) in rows {
             let saved = store.decode(id, &bytes)?;
@@ -594,10 +644,111 @@ impl WebStore {
             store.publish(id, Some(staged));
         }
         if migrate {
-            let p = store.progress();
+            let mut p = store.progress();
+            p.layout = LAYOUT;
             store.commit(p)?;
         }
         Ok(store)
+    }
+    pub fn unsent_count(&self) -> usize {
+        self.ledger.borrow().progress.queue.len()
+    }
+    pub fn uploads(&self) -> Vec<Rc<Upload>> {
+        self.ledger.borrow().progress.uploads.clone()
+    }
+    pub fn complete_upload(&mut self, blob: Id) -> Result<(), Error> {
+        let mut next = self.progress();
+        next.uploads.retain(|u| u.blob != blob);
+        self.commit(next)
+    }
+    pub fn attach_local(
+        &mut self,
+        e: &Entry,
+        revision: u64,
+        key: Key,
+        upload: Upload,
+    ) -> Result<(), Error> {
+        let file = e
+            .attachment(upload.attachment)
+            .map_err(invalid)?
+            .ok_or(Error::InvalidDocument)?;
+        let (_, _, total) = crate::blob_v1::sizes(file.size).map_err(|_| Error::InvalidDocument)?;
+        if file.deleted
+            || file.blob_id != upload.blob
+            || upload.document != e.id()
+            || total != upload.total
+            || upload.chunks.is_empty()
+        {
+            return Err(Error::InvalidDocument);
+        }
+        self.commit_local(e, Some(revision), key, Some(upload))
+    }
+    fn commit_local(
+        &mut self,
+        e: &Entry,
+        expected: Option<u64>,
+        key: Key,
+        upload: Option<Upload>,
+    ) -> Result<(), Error> {
+        let id = e.id();
+        if e.replica() != self.replica || id == META {
+            return Err(Error::InvalidIdentity);
+        }
+        if self.is_retired(id)? {
+            return Err(Error::WrongEpoch);
+        }
+        let old = self.load(id)?;
+        if old.as_ref().map(|r| r.revision) != expected {
+            return Err(Error::StaleRevision);
+        }
+        let version = if let Some(row) = old {
+            if row.entry.epoch() != e.epoch() {
+                return Err(Error::WrongEpoch);
+            }
+            let v = row.entry.version();
+            if !matches!(
+                v.partial_cmp(&e.version()),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            ) {
+                return Err(Error::StaleRevision);
+            }
+            v
+        } else {
+            Default::default()
+        };
+        let mut p = self.progress();
+        if let Some(upload) = upload {
+            if p.uploads.len() >= QUEUE_LIMIT {
+                return Err(Error::QueueFull);
+            }
+            if p.uploads.iter().any(|u| u.blob == upload.blob) {
+                return Err(Error::InvalidIdentity);
+            }
+            p.uploads.push(Rc::new(upload));
+        }
+        if p.queue
+            .iter()
+            .any(|q| q.item.context.doc_id == id && q.item.context.kind == Kind::Epoch)
+        {
+            return Err(Error::Unseen);
+        }
+        if !p.forget.contains(&id) {
+            let delta = e.changes_since(&version).map_err(invalid)?;
+            let item = self.ledger.borrow_mut().make(
+                id,
+                e.epoch(),
+                Kind::Change,
+                None,
+                &delta.bytes,
+                key,
+            )?;
+            p.queue.push(Rc::new(Queued {
+                item,
+                base_seq: None,
+                sent: false,
+            }));
+        }
+        self.write(p, &[(id, Some(e))])
     }
     fn progress(&self) -> Progress {
         self.ledger.borrow().progress.clone()
@@ -779,56 +930,7 @@ impl RecordStore for WebStore {
         Ok(self.ledger.borrow().progress.retired.contains(&id))
     }
     fn local_commit(&mut self, e: &Entry, expected: Option<u64>, key: Key) -> Result<(), Error> {
-        let id = e.id();
-        if e.replica() != self.replica || id == META {
-            return Err(Error::InvalidIdentity);
-        }
-        if self.is_retired(id)? {
-            return Err(Error::WrongEpoch);
-        }
-        let old = self.load(id)?;
-        if old.as_ref().map(|r| r.revision) != expected {
-            return Err(Error::StaleRevision);
-        }
-        let version = if let Some(row) = old {
-            if row.entry.epoch() != e.epoch() {
-                return Err(Error::WrongEpoch);
-            }
-            let v = row.entry.version();
-            if !matches!(
-                v.partial_cmp(&e.version()),
-                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-            ) {
-                return Err(Error::StaleRevision);
-            }
-            v
-        } else {
-            Default::default()
-        };
-        let mut p = self.progress();
-        if p.queue
-            .iter()
-            .any(|q| q.item.context.doc_id == id && q.item.context.kind == Kind::Epoch)
-        {
-            return Err(Error::Unseen);
-        }
-        if !p.forget.contains(&id) {
-            let delta = e.changes_since(&version).map_err(invalid)?;
-            let item = self.ledger.borrow_mut().make(
-                id,
-                e.epoch(),
-                Kind::Change,
-                None,
-                &delta.bytes,
-                key,
-            )?;
-            p.queue.push(Queued {
-                item,
-                base_seq: None,
-                sent: false,
-            });
-        }
-        self.write(p, &[(id, Some(e))])
+        self.commit_local(e, expected, key, None)
     }
     fn purge_confirmed(
         &mut self,
@@ -857,11 +959,11 @@ impl RecordStore for WebStore {
             self.ledger
                 .borrow_mut()
                 .make(id, row.entry.epoch(), Kind::Purge, None, &[], key)?;
-        p.queue.push(Queued {
+        p.queue.push(Rc::new(Queued {
             item,
             base_seq: None,
             sent: false,
-        });
+        }));
         self.write(p, &[(id, None)])
     }
 }
@@ -1099,17 +1201,109 @@ mod tests {
         assert!(matches!(open(&disk), Err(Error::NewerLayout)));
         assert_eq!(disk.read().unwrap(), image);
     }
+    struct Reject(Rc<MemoryStorage>);
+    impl Storage for Reject {
+        fn read(&self) -> Result<(u64, Rows), Error> {
+            self.0.read()
+        }
+        fn commit(&self, _: u64, _: Updates) -> Result<(), Error> {
+            Err(Error::Io)
+        }
+    }
+
     #[test]
-    fn layout_one_migrates_atomically_with_unpushed_data() {
-        struct Reject(Rc<MemoryStorage>);
-        impl Storage for Reject {
-            fn read(&self) -> Result<(u64, Rows), Error> {
-                self.0.read()
-            }
-            fn commit(&self, _: u64, _: Updates) -> Result<(), Error> {
-                Err(Error::Io)
+    fn layout_two_reorders_inbox_atomically_and_fifo_pages_survive_drain() {
+        let disk = Rc::new(MemoryStorage::default());
+        let mut s = open(&disk).unwrap();
+        let mut state = s.progress();
+        state.layout = 2;
+        let mut legacy = Updates::new();
+        let mut queue = Vec::new();
+        let mut incoming = Vec::new();
+        for seq in 1u64..=40 {
+            let item = s
+                .ledger
+                .borrow_mut()
+                .make([9; 16], 1, Kind::Change, None, b"offline", KEY)
+                .unwrap();
+            incoming.push((
+                seq,
+                Delivery {
+                    seq,
+                    item: item.clone(),
+                },
+            ));
+            queue.push(Queued {
+                item,
+                base_seq: None,
+                sent: false,
+            });
+        }
+        incoming.reverse();
+        for (name, blocks) in [
+            (
+                "queue",
+                queue
+                    .chunks(16)
+                    .map(|row| serde_json::to_vec(row).unwrap())
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "inbox",
+                incoming
+                    .chunks(16)
+                    .map(|row| serde_json::to_vec(row).unwrap())
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            for data in blocks {
+                let id = s.ledger.borrow_mut().random().unwrap();
+                let sealed = s.ledger.borrow_mut().seal(id, &data).unwrap();
+                state
+                    .pages
+                    .entry(name.into())
+                    .or_default()
+                    .push((id, crate::sha256(&sealed)));
+                legacy.insert(id, Some(sealed));
             }
         }
+        let data = serde_json::to_vec(&state).unwrap();
+        legacy.insert(META, Some(s.ledger.borrow_mut().seal(META, &data).unwrap()));
+        disk.commit(1, legacy).unwrap();
+        let before = disk.read().unwrap();
+        assert!(matches!(
+            WebStore::open(
+                Rc::new(Reject(disk.clone())),
+                [1; 16],
+                [2; 16],
+                &AMK,
+                s.budget(),
+                Box::new(crate::ports::OsEntropy)
+            ),
+            Err(Error::Io)
+        ));
+        assert_eq!(disk.read().unwrap(), before);
+        s = open(&disk).unwrap();
+        for seq in 1..=40 {
+            let mut p = s.progress();
+            assert_eq!(p.layout, LAYOUT);
+            assert!(p.queue[0].as_ref() == &queue[seq - 1]);
+            assert!(p.inbox[&(seq as u64)].as_ref() == &incoming[40 - seq].1);
+            let old = p.pages.clone();
+            p.queue.remove(0);
+            p.inbox.remove(&(seq as u64));
+            s.commit(p).unwrap();
+            s = open(&disk).unwrap();
+            for label in ["queue", "inbox"] {
+                let new = s.progress();
+                let pages = new.pages.get(label).map_or(&[][..], Vec::as_slice);
+                assert!(old[label].iter().skip(1).all(|page| pages.contains(page)));
+            }
+        }
+        assert!(s.progress().pages.is_empty());
+    }
+    #[test]
+    fn layout_one_migrates_atomically_with_unpushed_data() {
         let disk = Rc::new(MemoryStorage::default());
         let mut s = open(&disk).unwrap();
         let id = [8; 16];
@@ -1210,7 +1404,7 @@ mod tests {
                 "review" => state.reviews.push(delivery),
                 "checkpoint" => state.provisional.push(delivery),
                 _ => {
-                    state.inbox.insert(1, delivery);
+                    state.inbox.insert(1, Rc::new(delivery));
                 }
             }
             store.commit(state).unwrap();
@@ -1226,8 +1420,57 @@ mod tests {
                     "{bucket}"
                 );
                 assert_eq!(disk.read().unwrap(), before);
-                assert!(reopened.load(id).unwrap().is_some());
+                reopened = open(&disk).unwrap();
+                assert_eq!(reopened.load(id).unwrap().unwrap().revision, rev);
             }
+        }
+    }
+    #[test]
+    fn full_outbox_rejects_writes_in_every_stream_without_events() {
+        for label in [None, Some("tags"), Some("finance"), Some("contacts")] {
+            let disk = Rc::new(MemoryStorage::default());
+            let mut store = WebStore::open_stream(
+                disk.clone(),
+                [1; 16],
+                [2; 16],
+                &AMK,
+                open(&Rc::new(MemoryStorage::default())).unwrap().budget(),
+                Box::new(crate::ports::OsEntropy),
+                label,
+            )
+            .unwrap();
+            let e = Entry::create(
+                [8; 16],
+                1,
+                store.replica(),
+                store.budget(),
+                1,
+                "",
+                "example",
+            )
+            .unwrap();
+            let item = store
+                .ledger
+                .borrow_mut()
+                .make(e.id(), 1, Kind::Change, None, b"example", KEY)
+                .unwrap();
+            let mut state = store.progress();
+            let queued = Rc::new(Queued {
+                item,
+                base_seq: None,
+                sent: false,
+            });
+            state.queue = vec![queued; QUEUE_LIMIT];
+            store.ledger.borrow_mut().progress = state;
+            let before = disk.read().unwrap();
+            let error = store.local_commit(&e, None, KEY).unwrap_err();
+            assert_eq!(error, Error::QueueFull, "{label:?}");
+            assert_eq!(
+                crate::operations::journal::store_code(error),
+                crate::operations::Code::QUEUE_FULL
+            );
+            assert_eq!(before, disk.read().unwrap());
+            assert!(store.events.take().is_empty());
         }
     }
     #[test]
@@ -1257,10 +1500,10 @@ mod tests {
         let seq = p.cursor + 1;
         p.inbox.insert(
             seq,
-            Delivery {
+            Rc::new(Delivery {
                 seq,
                 item: item.clone(),
-            },
+            }),
         );
         s.commit(p).unwrap();
         let image = disk.read().unwrap();
@@ -1271,14 +1514,12 @@ mod tests {
         assert_eq!(s.cursor().unwrap(), seq - 1);
         assert_eq!(image, disk.read().unwrap());
         let mut p = s.progress();
-        p.queue = vec![
-            Queued {
-                item,
-                base_seq: None,
-                sent: false
-            };
-            QUEUE_LIMIT + 1
-        ];
+        let queued = Rc::new(Queued {
+            item,
+            base_seq: None,
+            sent: false,
+        });
+        p.queue = vec![queued; QUEUE_LIMIT + 1];
         assert!(matches!(s.commit(p), Err(Error::QueueFull)));
         assert_eq!(image, disk.read().unwrap());
     }

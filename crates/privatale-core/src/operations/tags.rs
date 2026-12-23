@@ -94,14 +94,6 @@ pub fn reconcile(store: &mut impl ModuleStore, key: Key) -> Result<()> {
     Ok(())
 }
 
-fn commit_error(error: Error) -> Code {
-    match error {
-        Error::QueueFull => Code::QUEUE_FULL,
-        Error::MigrationBackup => Code::MIGRATION_BACKUP,
-        _ => Code::STORE,
-    }
-}
-
 /// Create a tag for a name that the caller has already looked up.
 fn create_tag(
     store: &mut impl ModuleStore,
@@ -124,7 +116,7 @@ fn create_tag(
     Tag::initialize(&mut entry, name, parent).map_err(|_| Code::DOCUMENT)?;
     store
         .local_commit(&entry, None, key)
-        .map_err(commit_error)?;
+        .map_err(super::journal::store_code)?;
     Ok(id)
 }
 
@@ -229,13 +221,7 @@ pub fn purge(
     }
     store
         .purge_confirmed(id, item.revision, key, host.now_ms()? / 1000, false)
-        .map_err(|err| {
-            if err == Error::MigrationBackup {
-                Code::MIGRATION_BACKUP
-            } else {
-                Code::STORE
-            }
-        })?;
+        .map_err(super::journal::store_code)?;
     Ok(json!({"id":format_id(&id),"purged":true}))
 }
 
@@ -375,7 +361,7 @@ pub fn migrate_names(
                     .map_err(|_| Code::DOCUMENT)?;
                 store
                     .commit_migrated_tags(&item.entry, item.revision, key)
-                    .map_err(commit_error)?
+                    .map_err(super::journal::store_code)?
             };
             store
                 .finish_tag_names(id, revision)

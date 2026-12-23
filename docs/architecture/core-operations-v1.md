@@ -10,7 +10,7 @@ guide](p3-linux-cli.md) and [the sync CLI guide](p4-sync-cli.md) describe the
 commands that use these operations.
 
 The CLI agent accepts request `version` 1. The Worker has its own
-`coreApiVersion`, currently 5. Earlier Worker sections describe the history
+`coreApiVersion`, currently 6. Earlier Worker sections describe the history
 of this separate API.
 
 ## Worker session and notifications
@@ -688,7 +688,7 @@ to open with `E_OTHER_TAB`. Call `close()` to terminate the Worker.
   numbers. Request text uses Unicode scalar values. No secrets are included
   in diagnostics. The recovery code is an intentional result of creation.
 
-In v5 call `journal.request({op:'capabilities'})` before using optional
+From v5 call `journal.request({op:'capabilities'})` before using optional
 operations. It returns an array of supported operation names even when locked.
 A missing profile confirmation returns `E_PROFILE_CONFIRM_REQUIRED`.
 An operation requiring explicit consent returns `E_CONFIRM_REQUIRED`.
@@ -696,7 +696,7 @@ After upgrading an existing profile, sync once if `E_FORMAT_CHECK_REQUIRED`
 is returned. `E_FORMAT_OUTDATED` requires a newer client. A closed or failed
 Worker returns `E_WORKER`. A live locked session returns `E_LOCKED`.
 
-The v5 baseline records shared types and operation signatures. Add operations
+Each version baseline records shared types and operation signatures. Add operations
 without changing existing signatures. For incompatible changes increment
 the binding and generator version. Run `python3 scripts/web-types.py --generate`
 and keep all earlier baselines and hashes.
@@ -728,6 +728,23 @@ profile only. Passwords use exact UTF-8 bytes without normalization. The other
 devices, recovery code and records are unchanged. Invalid current credentials
 return `E_UNLOCK`. A failed atomic update returns `E_STORE` and keeps the
 previous envelope. A successful update returns true.
+
+### Worker API v6 local attachments
+
+`attachment-add` returns the attachment ID after a durable local commit.
+The v2 requirement for an active connection no longer applies. A bearer
+allows immediate delivery. Network failure leaves the upload available
+locally. `upload-status` returns pending document and attachment IDs.
+`sync` retries encrypted chunks and commits the blob before publishing
+the document. Retry sync after interruptions. A damaged pending chunk
+returns `E_MEDIA` and retains the queue. A storage failure before acceptance
+leaves the document revision unchanged. Lock may interrupt preparation
+with `E_FILE` or cancel queued network work with `E_LOCKED`.
+
+`profile-status.unsent` counts queued changes across the four streams of an
+active, format-compatible profile. Pending uploads are reported separately.
+A count represents operations, so multiple edits may refer to one document.
+The CLI protocol remains v1.
 
 ### Worker failures and host actions
 
@@ -809,7 +826,7 @@ Every request also contains the operation name in `op`.
 | `markdown` | `{body:string}` | `Tree` |
 | `media-cache` | `{bytes:Decimal}` | `true` |
 | `move` | `Write & {parent:string\|null}` | `string` |
-| `profile-status` | `{}` | `{confirmed:boolean,rotationPending:boolean,formatChecked:boolean,quarantined:Decimal}` |
+| `profile-status` | `{}` | `{confirmed:boolean,rotationPending:boolean,formatChecked:boolean,quarantined:Decimal,unsent:Decimal}` |
 | `purge` | `Write` | `true` |
 | `purge-discard-unapplied` | `Write` | `true` |
 | `remove` | `Write` | `true` |
@@ -832,4 +849,5 @@ Every request also contains the operation name in `op`.
 | `trash-list` | `{page?:PageRequest}` | `Page<Row>` |
 | `trash-restore` | `Write` | `true` |
 | `unlock` | `({password:string,code?:never}\|{code:string,password?:never})` | `true` |
+| `upload-status` | `{}` | `Array<Id & {attachment:string,state:'pending'}>` |
 <!-- end worker signatures -->

@@ -23,11 +23,12 @@ import sys
 
 root = Path(__file__).resolve().parents[1]
 web = root / 'platforms/web'
-version = 5
+version = 6
 # Each operation has one request fragment and one result.
 api = {
     'change-password': ('{password:string,newPassword:string}', 'true'),
-    'profile-status': ('{}','{confirmed:boolean,rotationPending:boolean,formatChecked:boolean,quarantined:Decimal}'),
+    'profile-status': ('{}','{confirmed:boolean,rotationPending:boolean,formatChecked:boolean,quarantined:Decimal,unsent:Decimal}'),
+    'upload-status': ('{}',"Array<Id & {attachment:string,state:'pending'}>"),
     'capabilities': ('{}','string[]'),
     'contact-create': ('{name:string,date:string}','Contact'),
     'contact-show': ('Id & {showSensitive?:boolean}','Contact'),
@@ -130,6 +131,9 @@ export interface Journal {
   close():void
 }
 export function storagePersistence(request?:boolean):Promise<'persistent'|'best-effort'|'unknown'>
+export function storageStatus(journal:Journal,options?:{request?:boolean,previouslyEnrolled?:boolean}):Promise<{
+  persistence:'persistent'|'best-effort'|'unknown',unsent:Decimal|null,warnings:Array<'eviction-risk'|'unsent-changes'|'possible-data-loss'>
+}>
 export function openJournal(options?:{renew?:()=>Promise<string|undefined>}):Promise<Journal>
 """.replace('VERSION',str(version))
 shared += types[types.index('export type Command<'):]

@@ -183,7 +183,7 @@ impl ApplyStore for WebStore {
     ) -> Result<ApplyResult, Error> {
         let mut p = self.progress();
         let seq = p.cursor + 1;
-        let Some(d) = p.inbox.remove(&seq) else {
+        let Some(d) = p.inbox.remove(&seq).map(Rc::unwrap_or_clone) else {
             return Ok(ApplyResult::Gap);
         };
         p.cursor = seq;
@@ -295,11 +295,13 @@ impl ReplicationStore for WebStore {
     fn mark_sent(&mut self, ids: &[Id]) -> Result<(), Error> {
         let mut p = self.progress();
         for id in ids {
-            p.queue
-                .iter_mut()
-                .find(|q| q.item.context.item_id == *id)
-                .ok_or(Error::InvalidSequence)?
-                .sent = true;
+            Rc::make_mut(
+                p.queue
+                    .iter_mut()
+                    .find(|q| q.item.context.item_id == *id)
+                    .ok_or(Error::InvalidSequence)?,
+            )
+            .sent = true;
         }
         self.commit(p)
     }
@@ -317,7 +319,7 @@ impl ReplicationStore for WebStore {
         let Some(i) = p.queue.iter().position(|q| q.item.context.item_id == item) else {
             return Ok(());
         };
-        let q = p.queue.remove(i);
+        let q = Rc::unwrap_or_clone(p.queue.remove(i));
         p.own = p.own.max(seq);
         let id = q.item.context.doc_id;
         if q.item.context.kind == Kind::Epoch {
@@ -336,7 +338,7 @@ impl ReplicationStore for WebStore {
             .iter()
             .position(|q| q.item.context.item_id == item)
             .ok_or(Error::InvalidSequence)?;
-        let q = &mut p.queue[i];
+        let q = Rc::make_mut(&mut p.queue[i]);
         q.sent = false;
         let done = matches!(
             (q.item.context.kind, why),
@@ -352,7 +354,7 @@ impl ReplicationStore for WebStore {
     fn quarantine_next(&mut self) -> Result<Option<u64>, Error> {
         let mut p = self.progress();
         let seq = p.cursor + 1;
-        let Some(d) = p.inbox.remove(&seq) else {
+        let Some(d) = p.inbox.remove(&seq).map(Rc::unwrap_or_clone) else {
             return Ok(None);
         };
         p.cursor = seq;
@@ -511,11 +513,11 @@ impl ReplicationStore for WebStore {
                 &packet.bytes,
                 Key { amk, version },
             )?;
-            p.queue.push(Queued {
+            p.queue.push(Rc::new(Queued {
                 item,
                 base_seq: Some(p.cursor),
                 sent: false,
-            });
+            }));
             count += 1;
         }
         if count > 0 {
@@ -595,11 +597,11 @@ impl ReviewStore for WebStore {
                 &packet.bytes,
                 key,
             )?;
-            p.queue.push(Queued {
+            p.queue.push(Rc::new(Queued {
                 item,
                 sent: false,
                 base_seq: None,
-            });
+            }));
             changes.push((new, Some(&entry)));
         }
         self.write(p, &changes)?;

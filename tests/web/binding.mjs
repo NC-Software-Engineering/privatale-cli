@@ -17,6 +17,7 @@
 import {exchangeJournal,exchangeModules,snapshot,recoverJournal,evictJournal} from './journal-check.mjs';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
+import {sqliteAdapter,checkInterrupt} from './interrupt.mjs';
 import {resolve,join} from 'node:path';
 import {cpSync,readFileSync,mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -38,38 +39,41 @@ writeFileSync(join(temp,'renewal'),renewal,{mode:0o600});
 const server = spawn(process.argv[3],[join(temp,'token'),join(temp,'second'),join(temp,'third'),join(temp,'renewal')],{env:{...process.env,B32_TEST_REVOKE_FILE:revokeFile},stdio:['pipe','pipe','inherit']});
 const lines = createInterface({input:server.stdout})[Symbol.asyncIterator]();
 const db = new DatabaseSync(':memory:');
-const wrap = db => ({
-  exec(q) {
-    if(typeof q === 'string') return db.exec(q);
-    const s = db.prepare(q.sql);
-    if(q.callback) for(const row of s.all(...q.bind)) q.callback(Object.values(row));
-    else s.run(...q.bind);
-  },
-  selectValue(sql,bind=[]) {
-    const row=db.prepare(sql).get(...bind);
-    return row && Object.values(row)[0];
-  }
-});
-const adapter=(db,media=db)=>storage(wrap(db),media===db?undefined:wrap(media));
+const adapter=(db,media=db)=>sqliteAdapter(storage,db,media);
 const media=new DatabaseSync(':memory:');
 const password='Only for synthetic tests 2026!';
 let trace='';
 try {
   const transport = token => async(method,path,body)=>{
     if(body)body=Array.from(body);
-    trace+=JSON.stringify([method,path,body]);
+    if(!process.argv.includes('--measure'))trace+=JSON.stringify([method,path,body]);
     server.stdin.write(JSON.stringify([method,path,token,body??[]])+'\n');
     return JSON.parse((await lines.next()).value);
   };
   const bytes = readFileSync(join(out,'privatale_wasm_bg.wasm'));
   const {readResponse,beginFiles,endFiles}=await import(join(out,'host.mjs'));
   assert.deepEqual(await readResponse(new Response(Uint8Array.of(7))),Uint8Array.of(7));
+  const fragments=new ReadableStream({start(controller){
+    for(let i=0;i<8193;i++)controller.enqueue(Uint8Array.of(i));
+    controller.close();
+  }});
+  assert.deepEqual(await readResponse(new Response(fragments)),Uint8Array.from({length:8193},(_,i)=>i));
   const large=new ReadableStream({start(controller){
     controller.enqueue(new Uint8Array(16<<20));
     controller.enqueue(Uint8Array.of(0));
   }});
   await assert.rejects(readResponse(new Response(large)),/E_SYNC_PROTOCOL/);
+  const compressed=await new Response(new Blob([new Uint8Array((16<<20)+1)]).stream()
+    .pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+  const expanded=new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'));
+  await assert.rejects(readResponse(new Response(expanded,{headers:{'Content-Length':String(compressed.byteLength)}})),/E_SYNC_PROTOCOL/);
   const decoder=globalThis.createImageBitmap;
+  globalThis.createImageBitmap=()=>new Promise(()=>{});
+  const controller=new AbortController();
+  const stalled=beginFiles({op:'attachment-add',file:new Blob(['abc'],{type:'image/png'})},controller.signal);
+  controller.abort();
+  await assert.rejects(stalled,/E_FILE/);
+  await endFiles(false);
   globalThis.createImageBitmap=async()=>{throw Error('invalid image');};
   const command=await beginFiles({op:'attachment-add',file:new Blob(['abc'],{type:'image/png'})});
   assert.equal(command.size,'3');
@@ -92,8 +96,15 @@ try {
   assert.equal(disk('next'),null);
   disk('finish','synthetic');
   let current=transport(token);
-  const core = await connect(disk,(...args)=>current(...args),bytes);
-  assert.equal(core.coreApiVersion,5);
+  let written=0;
+  const opens={};
+  function measured(op,stream,value,...args){
+    if(op==='begin'&&value===null)opens[stream]=(opens[stream]||0)+1;
+    if(op==='put')written+=value?.length||0;
+    return disk(op,stream,value,...args);
+  }
+  const core = await connect(measured,(...args)=>current(...args),bytes);
+  assert.equal(core.coreApiVersion,6);
   async function run(op,args={},error) {
     const response=await core.request({op,...args});
     const changes=response.events.filter(e=>e.type==='documentChanged');
@@ -113,6 +124,53 @@ try {
   assert.equal((await run('profile-status')).confirmed,false);
   await run('confirm',{code});
   assert.equal((await run('profile-status')).formatChecked,true);
+  if(process.argv.includes('--measure')){
+    let records=0;
+    async function measure(op,args={}){
+      written=0;
+      const start=performance.now();
+      await run(op,args);
+      console.log(JSON.stringify({records,op,bytes:written,ms:+(performance.now()-start).toFixed(2),opens,peakKiB:process.resourceUsage().maxRSS}));
+    }
+    const add={date:'2026-03-20',body:'synthetic'.repeat(12)};
+    await run('sync');
+    const initial={...opens};
+    for(const size of [10,100,1000]){
+      while(records<size-1){
+        await run('add',add);
+        if(++records%50===0)await run('sync');
+      }
+      await run('sync');
+      records++;
+      await measure('add',add);
+      await measure('sync');
+      await measure('backup',{code,output:new WritableStream()});
+      assert.deepEqual(opens,initial);
+    }
+    process.exitCode=0;
+    server.stdin.end();
+    server.kill();
+    rmSync(temp,{recursive:true,force:true});
+    process.exit(0);
+  }
+  if(!process.argv[4])await checkInterrupt(db,out,password);
+  const date='2026-03-20', name='Write failure';
+  for(const [stream,op,args] of [
+    ['journal','add',{date,body:name}],['tags','tag-create',{name}],
+    ['contacts','contact-create',{date,name}],['finance','finance-account',{date,name,currency:'EUR',scale:2}]
+  ]){
+    const baseline=(await run('profile-status')).unsent;
+    db.exec("CREATE TRIGGER quota BEFORE INSERT ON records WHEN NEW.stream='"+stream+"' BEGIN SELECT RAISE(ABORT,'quota'); END");
+    await run(op,args,'E_STORE');
+    db.exec('DROP TRIGGER quota');
+    const old=db.prepare("SELECT generation FROM control WHERE stream=?").get(stream)?.generation;
+    db.prepare("INSERT OR REPLACE INTO control VALUES(?,'9999999')").run(stream);
+    await run(op,args,'E_STALE_REVISION');
+    if(old===undefined)db.prepare('DELETE FROM control WHERE stream=?').run(stream);
+    else db.prepare('UPDATE control SET generation=? WHERE stream=?').run(old,stream);
+    assert.equal((await run('profile-status')).unsent,baseline);
+  }
+  console.log('PASS quota and stale generation in all four streams');
   const updated='New local synthetic password 2026!';
   await run('change-password',{password:'incorrect',newPassword:updated},'E_UNLOCK');
   db.exec("CREATE TRIGGER broken BEFORE UPDATE ON profile BEGIN SELECT RAISE(ABORT,'failure'); END");
@@ -224,6 +282,67 @@ try {
   assert(reads()>readsAfterInsert);
   await run('sync');
   console.log('PASS streaming and encrypted LRU refetch');
+  const doc=await run('add',{date:'2026-03-23',body:'queued file'});
+  const largeFile=new Blob([new Uint8Array((4<<20)+17).fill(77)]);
+  const args={id:doc,revision:'1',file:largeFile,mime:'application/octet-stream'};
+  const count=()=>db.prepare('SELECT count(*) n FROM outgoing').get().n;
+  const online=current;
+  let attempts=0;
+  current=async()=>{attempts++;throw Error('offline');};
+  for(const table of ['outgoing','records']){
+    db.exec("CREATE TRIGGER quota BEFORE INSERT ON "+table+" BEGIN SELECT RAISE(ABORT,'quota'); END");
+    await run('attachment-add',args,'E_STORE');
+    db.exec('DROP TRIGGER quota');
+    assert.equal(count(),0);
+    assert.deepEqual(await run('upload-status'),[]);
+  }
+  assert.equal(attempts,0);
+  const queued=await run('attachment-add',args);
+  assert(attempts>0&&count()>1);
+  const pending=[{id:doc,attachment:queued,state:'pending'}];
+  assert.deepEqual(await run('upload-status'),pending);
+  assert(BigInt((await run('profile-status')).unsent)>0n);
+  const retained=count();
+  const part=db.prepare('SELECT blob,body FROM outgoing WHERE part=0').get();
+  assert(!Buffer.from(part.body).includes(Buffer.alloc(256,77)));
+  db.exec('UPDATE outgoing SET body=zeroblob(length(body)) WHERE part=0');
+  current=online;
+  await run('sync',{},'E_MEDIA');
+  assert.deepEqual(await run('upload-status'),pending);
+  db.prepare('UPDATE outgoing SET body=? WHERE blob=? AND part=0').run(part.body,part.blob);
+  current=async()=>{throw Error('offline');};
+  disk('cache',7,'0/0',Uint8Array.of(9));
+  await run('media-cache',{bytes:'0'});
+  await run('lock');
+  await run('unlock',{password});
+  assert.equal(count(),retained);
+  assert.deepEqual(await run('upload-status'),pending);
+  const local=[];
+  await run('attachment-get',{id:doc,attachment:queued,output:new WritableStream({write:b=>local.push(b)})});
+  assert.deepEqual(Buffer.concat(local),Buffer.from(await largeFile.arrayBuffer()));
+  await run('sync',{},'E_SYNC_NETWORK');
+  let committed=false;
+  current=async(...args)=>{
+    const res=await online(...args);
+    if(args[1].endsWith('/commit')){committed=true;throw Error('lost reply');}
+    return res;
+  };
+  await run('sync',{},'E_SYNC_NETWORK');
+  assert(committed);
+  assert.deepEqual(await run('upload-status'),pending);
+  current=async(...args)=>{
+    const res=await online(...args);
+    if(args[1].endsWith('/commit'))db.exec("CREATE TRIGGER broken_ack BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'quota'); END");
+    return res;
+  };
+  await run('sync',{},'E_STORE');
+  db.exec('DROP TRIGGER broken_ack');
+  assert.deepEqual(await run('upload-status'),pending);
+  current=online;
+  await run('sync');
+  assert.equal(count(),0);
+  assert.deepEqual(await run('upload-status'),[]);
+  console.log('PASS offline attachment, quota rollback, restart, orphan cleanup and lost acknowledgement');
   const output=()=>new WritableStream({write(){throw Error('unexpected write')}});
   await run('export-json',{output:output()},'E_CONFIRM_REQUIRED');
   await run('backup',{output:output(),code:'a'.repeat(64)},'E_RECOVERY_CODE');
@@ -244,6 +363,7 @@ try {
   };
   await peer('join',{password,code});
   await peer('sync');
+  assert.deepEqual((await peer('attachment-list',{id:doc})).map(x=>x.id),[queued]);
   assert((await peer('show',{id:after})).body===body);
   const readsBeforePreview=reads();
   const thumb=[];

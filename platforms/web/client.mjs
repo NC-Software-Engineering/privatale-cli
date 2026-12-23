@@ -24,6 +24,19 @@ export async function storagePersistence(request=false) {
   }catch{return 'unknown';}
 }
 
+// The host supplies prior enrollment from outside this origin, if known.
+export async function storageStatus(journal,{request=false,previouslyEnrolled=false}={}){
+  const persistence=await storagePersistence(request);
+  const state=await journal.request({op:'status'});
+  const profile=state.ok&&state.value==='unlocked'?await journal.request({op:'profile-status'}):undefined;
+  const unsent=profile?.ok?profile.value.unsent:null;
+  const warnings=[];
+  if(persistence!=='persistent')warnings.push('eviction-risk');
+  if(unsent!=null && unsent!=='0')warnings.push('unsent-changes');
+  if(previouslyEnrolled&&state.ok&&state.value==='uninitialized')warnings.push('possible-data-loss');
+  return {persistence,unsent,warnings};
+}
+
 function start(renew) {
   return new Promise((resolve,reject) => {
     const worker = new Worker(new URL('./worker.mjs',import.meta.url),{type:'module'});
@@ -86,12 +99,13 @@ export async function openJournal({renew}={}) {
     }
   }
   async function request(command,bearer){
-    if(locking)await locking;
+    while(locking)await locking;
     if(closed)return failed();
     if(!active){
       starting??=restart().finally(()=>{starting=undefined;});
       try{await starting;}catch(e){return failed(e.code);}
       if(closed)return failed();
+      if(locking||!active)return request(command,bearer);
     }
     const current=active;
     const pending=current.request(command,bearer);

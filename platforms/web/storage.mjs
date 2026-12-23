@@ -87,7 +87,10 @@ function mediaCache(main,db,available){
 }
 
 export function storage(db,media=db,available=Infinity) {
+  db.exec('PRAGMA secure_delete=ON');
   db.exec(`CREATE TABLE IF NOT EXISTS profile(id INTEGER PRIMARY KEY CHECK(id=1), body BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS outgoing(blob TEXT, part INTEGER, body BLOB NOT NULL,
+      PRIMARY KEY(blob,part)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS control(stream TEXT PRIMARY KEY, generation TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS records(stream TEXT, id BLOB, body BLOB NOT NULL,
       PRIMARY KEY(stream,id)) WITHOUT ROWID`);
@@ -97,13 +100,28 @@ export function storage(db,media=db,available=Infinity) {
   try { cache=mediaCache(db,media,available); }
   catch {
     // A damaged or full cache must not prevent journal access. Keep its files
-    // intact. Reads can refetch authenticated chunks, staging must fail closed.
+    // intact. Downloads can refetch chunks. Outgoing uploads use the journal.
     cache=()=>{throw Error('E_STORE');};
   }
   // Exactly one synchronous transaction per Worker. Never suspend while it is open.
   let tx;
   return (op, stream, value, changes) => {
-    if(op==='cache')return cache(stream,value,changes);
+    if(op==='prune-uploads'){
+      // Only after authenticated open, under the exclusive profile lock.
+      const keep=new Set(stream.map(id=>id.join('.')));
+      const ids=[];
+      db.exec({sql:'SELECT DISTINCT blob FROM outgoing',bind:[],rowMode:'array',
+        callback:([id])=>ids.push(id)});
+      for(const id of ids)if(!keep.has(id))sql('DELETE FROM outgoing WHERE blob=?',[id]);
+      return null;
+    }
+    if(op==='cache'){
+      const [id,part]=value.split('/');
+      if(stream===7)return sql('INSERT INTO outgoing VALUES(?,?,?)',[id,Number(part),changes]);
+      if(stream===8)return db.selectValue('SELECT body FROM outgoing WHERE blob=? AND part=?',[id,Number(part)]);
+      if(stream===9)return sql('DELETE FROM outgoing WHERE blob=?',[id]);
+      return cache(stream,value,changes);
+    }
     if (op === 'profile') {
       if (stream === 'get') {
         const bytes = db.selectValue('SELECT body FROM profile WHERE id=1');

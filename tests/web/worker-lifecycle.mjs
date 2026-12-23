@@ -20,7 +20,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,copyFile,writeFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {openJournal,storagePersistence} from '../../platforms/web/client.mjs';
+import {openJournal,storagePersistence,storageStatus} from '../../platforms/web/client.mjs';
 
 const temp=await mkdtemp(join(tmpdir(),'worker-lifecycle-'));
 try{
@@ -29,7 +29,7 @@ try{
   await writeFile(join(temp,'storage.mjs'),'export async function openStore(){}');
   await writeFile(join(temp,'core.mjs'),`
     export async function connect(store,send){
-      return {coreApiVersion:5,async request({op}){
+      return {coreApiVersion:6,async request({op}){
         if(op==='lock')return {ok:true,value:true,events:[{type:'locked'}]};
         if(op==='status')return {ok:true,value:'locked',events:[]};
         try{
@@ -49,7 +49,10 @@ try{
       globalThis.postMessage=data=>queueMicrotask(()=>this.onmessage({data}));
       const endpoint={};
       globalThis.self=endpoint;
-      this.postMessage=data=>queueMicrotask(()=>endpoint.onmessage({data}));
+      this.postMessage=data=>queueMicrotask(()=>{
+        if(data.command?.op==='crash')this.onerror({preventDefault(){}});
+        else endpoint.onmessage({data});
+      });
       import(join(temp,'worker.mjs')+'?instance='+(++launches)).catch(error=>{throw error;});
     }
     terminate(){stops++;}
@@ -64,6 +67,12 @@ try{
   };
   assert.equal(await storagePersistence(),'best-effort');
   assert.equal(await storagePersistence(true),'persistent');
+  const empty={request:async()=>({ok:true,value:'uninitialized'})};
+  assert.deepEqual((await storageStatus(empty)).warnings,['eviction-risk']);
+  assert.deepEqual(await storageStatus(empty,{previouslyEnrolled:true,request:true}),
+    {persistence:'persistent',unsent:null,warnings:['possible-data-loss']});
+  const pending={request:async({op})=>({ok:true,value:op==='status'?'unlocked':{unsent:'2'}})};
+  assert.deepEqual((await storageStatus(pending)).warnings,['eviction-risk','unsent-changes']);
   const app=await openJournal({renew:async()=>++renewals===1?'fresh':'expired'});
   assert.equal((await app.request({op:'foreign'},'expired')).error.code,'E_SYNC_AUTH');
   assert.equal(calls,0);
@@ -73,13 +82,22 @@ try{
   assert.equal(calls,4);
   const uploading=app.request({op:'attachment-add'},'slow');
   await new Promise(resolve=>setImmediate(resolve));
+  const queued=app.request({op:'sync'},'slow');
   const locking=app.request({op:'lock'});
   const next=app.request({op:'status'});
   assert.equal((await uploading).ok,false);
+  assert.equal((await queued).error.code,'E_LOCKED');
   assert((await locking).ok);
   assert.equal((await next).value,'locked');
   assert.equal(stops,1);
   assert.equal(launches,2);
+  const sync=app.request({op:'sync'},'slow');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert((await app.request({op:'lock'})).ok);
+  assert.equal((await sync).ok,false);
+  assert.equal(stops,2);
+  assert.equal((await app.request({op:'crash'})).error.code,'E_WORKER');
+  assert.equal((await app.request({op:'status'})).error.code,'E_WORKER');
   app.close();
   assert.equal((await app.request({op:'status'})).error.code,'E_WORKER');
   console.log('PASS client lock, upload cancellation, renewal, persistence and origin checks');

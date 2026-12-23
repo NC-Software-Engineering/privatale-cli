@@ -38,7 +38,7 @@ function write(value) {
   return response.byteLength;
 }
 export function io(ptr, len) {
-  try { return write(storage(...read(ptr, len))); } catch { return -1; }
+  try { return write(storage(...read(ptr, len))); } catch(e) { return e.message==='E_STALE_REVISION'?-2:-1; }
 }
 export function row_io(action,id,ptr,len){
   try{
@@ -73,7 +73,7 @@ export async function readResponse(res){
   if(!res.body)return new Uint8Array();
   const reader=res.body.getReader();
   let total=0;
-  const parts=[];
+  let out=new Uint8Array(0);
   try {
     for(;;){
       const {done,value}=await reader.read();
@@ -83,13 +83,17 @@ export async function readResponse(res){
         await reader.cancel().catch(()=>{});
         throw Error('E_SYNC_PROTOCOL');
       }
-      parts.push(value);
+      // Bound allocation even for a response split into many tiny chunks.
+      if(total>out.length){
+        const capacity=Math.min(MAX_RESPONSE,Math.max(4096,total,2*out.length));
+        const grown=new Uint8Array(capacity);
+        grown.set(out);
+        out=grown;
+      }
+      out.set(value,total-value.byteLength);
     }
   }finally{reader.releaseLock();}
-  const out=new Uint8Array(total);
-  let offset=0;
-  for(const part of parts){out.set(part,offset);offset+=part.length;}
-  return out;
+  return out.subarray(0,total);
 }
 export function receive(ptr, len) {
   if (!response || len !== response.byteLength) return -1;
@@ -98,8 +102,21 @@ export function receive(ptr, len) {
   return 0;
 }
 
-let source, sink, cancelled;
-export async function beginFiles({file,output,...command}) {
+let source, sink, cancelled, signal;
+async function interruptible(work){
+  const current=signal;
+  if(!current)return work;
+  let abort;
+  try {
+    return await Promise.race([work,new Promise((_,reject)=>{
+      abort=()=>reject(Error('E_FILE'));
+      if(current.aborted)abort();
+      else current.addEventListener('abort',abort,{once:true});
+    })]);
+  } finally {current.removeEventListener('abort',abort);}
+}
+export async function beginFiles({file,output,...command},abortSignal) {
+  signal=abortSignal;
   source=file;
   sink=output?.getWriter();
   cancelled=false;
@@ -109,24 +126,27 @@ export async function beginFiles({file,output,...command}) {
     if(/^image\/(png|jpeg|webp|gif)$/i.test(file.type||command.mime||'') && typeof createImageBitmap==='function'){
       let image;
       try {
-        image=await createImageBitmap(file,{resizeWidth:160,resizeQuality:'high'});
+        image=await interruptible(createImageBitmap(file,{resizeWidth:160,resizeQuality:'high'}));
         const height=Math.max(1,Math.min(160,image.height));
         const width=Math.max(1,Math.round(image.width*height/image.height));
         const canvas=new OffscreenCanvas(width,height);
         canvas.getContext('2d').drawImage(image,0,0,width,height);
-        const preview=await canvas.convertToBlob({type:'image/jpeg',quality:0.72});
-        command.preview=Array.from(new Uint8Array(await preview.arrayBuffer()));
+        const preview=await interruptible(canvas.convertToBlob({type:'image/jpeg',quality:0.72}));
+        command.preview=Array.from(new Uint8Array(await interruptible(preview.arrayBuffer())));
       } catch {
         // Previews are optional. Keep the original file on decoder or canvas errors.
         delete command.preview;
       } finally {image?.close();}
     }
   }
+  if(signal?.aborted)throw Error('E_FILE');
   return command;
 }
 export async function endFiles(ok){
   const stream=sink;
-  source=sink=undefined;
+  source=sink=signal=undefined;
+  response?.fill(0);
+  response=null;
   if(stream) {
     try { if(ok&&!cancelled)await stream.close();else await stream.abort(); }
     finally {stream.releaseLock();}
@@ -135,9 +155,11 @@ export async function endFiles(ok){
 export const file_io=new WebAssembly.Suspending(async(mode,offset,ptr,len)=>{
   try {
     if(mode===0){
-      const chunk=await source.slice(offset,offset+len).arrayBuffer();
+      const chunk=await interruptible(source.slice(offset,offset+len).arrayBuffer());
       if(chunk.byteLength!==len)return -1;
-      bytes(ptr,len).set(new Uint8Array(chunk));
+      const input=new Uint8Array(chunk);
+      bytes(ptr,len).set(input);
+      input.fill(0);
     } else await sink.write(bytes(ptr,len).slice());
     return 0;
   }catch{cancelled=true;return -1;}
@@ -146,7 +168,7 @@ export function cache_io(action,key,n,ptr,len) {
   try {
     const name=Array.from(bytes(key,16)).join('.')+'/'+n;
     const value=storage('cache',action,name,bytes(ptr,len));
-    if(action===1||action===3){
+    if(action===1||action===3||action===8){
       if(!value)return 0;
       if(value.length>len)return -1;
       bytes(ptr,len).set(value);

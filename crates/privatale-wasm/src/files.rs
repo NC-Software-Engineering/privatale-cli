@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use super::*;
+use privatale_core::web_store::Upload;
 use privatale_core::{
     Sha256Stream,
     blob_v1::{self, Encoder},
@@ -68,7 +69,9 @@ impl Read for Download<'_> {
             let expected = (self.total - self.offset).min(MAX_CHUNK_BYTES as u64) as usize;
             self.data.resize(expected, 0);
             let err = || io::Error::other("media");
-            if cache(3, self.blob, n, &mut self.data).unwrap_or(0) != expected {
+            if cache(8, self.blob, n, &mut self.data).unwrap_or(0) != expected
+                && cache(3, self.blob, n, &mut self.data).unwrap_or(0) != expected
+            {
                 self.data = self
                     .client
                     .get_chunk(self.blob, n.into())
@@ -85,7 +88,8 @@ impl Read for Download<'_> {
         Ok(count)
     }
 }
-fn upload(c: &mut Client<Browser>, owner: Id, doc: Id, spec: &AttachmentSpec) -> Result<()> {
+fn stage(owner: Id, doc: Id, spec: &AttachmentSpec) -> Result<Upload> {
+    let mut chunks = Vec::new();
     let blob = spec.blob_id;
     let (_, count, total) = blob_v1::sizes(spec.size).map_err(|_| "E_LIMIT")?;
     let mut entropy = |b: &mut [u8]| Browser.fill(b);
@@ -114,7 +118,8 @@ fn upload(c: &mut Client<Browser>, owner: Id, doc: Id, spec: &AttachmentSpec) ->
         );
         if chunk.len() >= MAX_CHUNK_BYTES {
             hash.update(&chunk[..MAX_CHUNK_BYTES]);
-            cache(0, blob, n, &mut chunk[..MAX_CHUNK_BYTES])?;
+            chunks.push(privatale_core::sha256(&chunk[..MAX_CHUNK_BYTES]));
+            cache(7, blob, n, &mut chunk[..MAX_CHUNK_BYTES])?;
             chunk.drain(..MAX_CHUNK_BYTES);
             n += 1;
         }
@@ -122,23 +127,47 @@ fn upload(c: &mut Client<Browser>, owner: Id, doc: Id, spec: &AttachmentSpec) ->
     enc.finish().map_err(|_| "E_CRYPTO")?;
     if !chunk.is_empty() {
         hash.update(&chunk);
-        cache(0, blob, n, &mut chunk)?;
-        n += 1;
+        chunks.push(privatale_core::sha256(&chunk));
+        cache(7, blob, n, &mut chunk)?;
     }
-    c.start_blob(blob, Purpose::Media, total, n.into(), &hash.finish())
-        .map_err(remote)?;
-    let result = (|| {
-        chunk.resize(MAX_CHUNK_BYTES, 0);
-        for i in 0..n {
-            let len = cache(1, blob, i, &mut chunk)?;
-            c.put_chunk(blob, i.into(), &chunk[..len]).map_err(remote)?;
+    Ok(Upload {
+        document: doc,
+        attachment: spec.id,
+        blob,
+        total,
+        digest: hash.finish(),
+        chunks,
+    })
+}
+
+pub fn drain(s: &mut WebStore, c: &mut Client<Browser>) -> Result<()> {
+    for pending in s.uploads() {
+        if pending.chunks.len() as u64 != pending.total.div_ceil(MAX_CHUNK_BYTES as u64) {
+            return Err("E_MEDIA".into());
         }
-        c.commit_blob(blob).map_err(remote)
-    })();
-    if result.is_err() {
-        let _ = c.delete_blob(blob);
+        let blob = pending.blob;
+        let mut chunk = vec![0; MAX_CHUNK_BYTES];
+        c.start_blob(
+            blob,
+            Purpose::Media,
+            pending.total,
+            pending.chunks.len() as u64,
+            &pending.digest,
+        )
+        .map_err(remote)?;
+        for (i, digest) in pending.chunks.iter().enumerate() {
+            let len = cache(8, blob, i as u32, &mut chunk)?;
+            if len == 0 || &privatale_core::sha256(&chunk[..len]) != digest {
+                return Err("E_MEDIA".into());
+            }
+            c.put_chunk(blob, i as u64, &chunk[..len]).map_err(remote)?;
+        }
+        c.commit_blob(blob).map_err(remote)?;
+        // A lost response or failed local CAS retries the identical blob.
+        s.complete_upload(blob).map_err(j::store_code)?;
+        let _ = cache(9, blob, 0, &mut []);
     }
-    result
+    Ok(())
 }
 
 pub fn media(cmd: &str, v: &V, s: &mut WebStore, k: Key, c: &mut Client<Browser>) -> Result<V> {
@@ -175,13 +204,21 @@ pub fn media(cmd: &str, v: &V, s: &mut WebStore, k: Key, c: &mut Client<Browser>
         row.entry
             .add_with_preview(&spec, optional(v, "name")?, preview.as_deref())
             .map_err(|_| Code::DOCUMENT)?;
-        let result = upload(c, s.account_id(), id, &spec);
-        let _ = cache(4, spec.blob_id, 0, &mut []);
-        result?;
-        if let Err(e) = s.local_commit(&row.entry, Some(rev), k) {
-            let _ = c.delete_blob(spec.blob_id);
+        // No network side effects until both the local record and its
+        // upload descriptor are durable. Reclaim failed staging on next open.
+        if s.uploads().iter().any(|u| u.blob == spec.blob_id) {
+            return Err("E_STORE".into());
+        }
+        let pending = stage(s.account_id(), id, &spec).inspect_err(|_| {
+            let _ = cache(9, spec.blob_id, 0, &mut []);
+        })?;
+        if let Err(e) = s.attach_local(&row.entry, rev, k, pending) {
+            let _ = cache(9, spec.blob_id, 0, &mut []);
             return Err(j::store_code(e));
         }
+        // Success means durable local acceptance. Explicit sync reports
+        // transport failures and retries any outstanding uploads.
+        let _ = drain(s, c);
         return Ok(json!(op::format_id(&spec.id)));
     }
     row.entry
@@ -276,14 +313,15 @@ impl backup::Media for ArchiveMedia<'_> {
         )))
     }
 }
-pub fn archive(cmd: &str, v: &V, s: &WebStore, c: &mut Client<Browser>) -> Result<V> {
-    let module = |label| s.module(label, Rc::new(Disk(label)), Box::new(Browser));
-    let (tags, finance, contacts) = (module(TAGS)?, module(FINANCE)?, module(CONTACTS)?);
+pub fn archive(cmd: &str, v: &V, s: &mut WebStore, c: &mut Client<Browser>) -> Result<V> {
+    for label in [TAGS, FINANCE, CONTACTS] {
+        s.with_module(label, Rc::new(Disk(label)), Box::new(Browser), |_| Ok(()))?;
+    }
     let stores = [
-        (JOURNAL, s),
-        (CONTACTS, &contacts),
-        (FINANCE, &finance),
-        (TAGS, &tags),
+        (JOURNAL, &*s),
+        (CONTACTS, s.cached_module(CONTACTS)?),
+        (FINANCE, s.cached_module(FINANCE)?),
+        (TAGS, s.cached_module(TAGS)?),
     ];
     let mut out = io::BufWriter::with_capacity(65536, Output);
     if cmd == "backup" {

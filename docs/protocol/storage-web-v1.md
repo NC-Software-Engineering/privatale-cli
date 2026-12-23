@@ -42,11 +42,11 @@ mailbox handles. A binding must never export those buffers or the store.
   [platforms/web/vendor](../../platforms/web/vendor/README.md).
 - The origin private file system, through the SQLite VFS `opfs-sahpool`. This
   VFS needs no cross-origin isolation headers. It works only inside a Worker
-  and allows one connection.
+  and uses one connection per file.
 - The core runs in the same Worker. The page talks to the Worker with
   messages.
 
-## Storage port and layout 2
+## Storage port and layout 3
 
 The Worker stores all streams in one `journal.sqlite3`, keyed by stream
 label and record ID. The profile includes the owner, envelope ID and sealed
@@ -59,7 +59,8 @@ stream item base and account-associated data for wire items.
 
 | Logical table | Key | Value |
 | --- | --- | --- |
-| profile | active profile | JSON with owner, device, password, recovery and marker as byte arrays |
+| profile | active profile | JSON with owner and envelope IDs and serialized profile bytes containing owner, device, password wrap, recovery wrap and sealed marker |
+| outgoing | opaque blob ID and part number | encrypted blob-v1 chunk |
 | control | stream | unsigned generation, initially zero |
 | records | 16 zero bytes | sealed manifest |
 | records | nonzero 16-byte document ID | sealed revision, epoch and Loro snapshot |
@@ -85,8 +86,10 @@ versions, applied and acknowledged cursors, forget requests and retired IDs.
 The sealed directory lists the ID and SHA-256 of each sealed auxiliary row
 in order within its section. A row holds up to 128 document digests or
 compaction counters, or 16 queued pushes, deliveries, waiting items, reviews,
-quarantined items, provisional items or snapshots. The inbox uses descending
-sequence numbers. Document digests authenticate the sealed snapshot rows.
+quarantined items, provisional items, upload descriptors or snapshots. The inbox uses ascending
+sequence numbers. The manifest authenticates the offsets of the first
+outbox and inbox pages. Advancing either queue head leaves subsequent
+pages in place. Document digests authenticate the sealed snapshot rows.
 Every auxiliary row uses the same generation framing as a snapshot. Missing,
 substituted, duplicate and unreferenced rows invalidate the store.
 
@@ -103,9 +106,10 @@ manifest alone.
 
 The manifest also records the highest authenticated account format floor.
 A missing floor on an older device requires synchronization before editing.
-Opening layout 1 authenticates the manifest and all referenced snapshots,
-imports the snapshots, and publishes layout 2 and its auxiliary rows in a
-single generation change. A failed migration keeps the earlier generation,
+Opening layout 1 authenticates the manifest and all referenced snapshots.
+Layout 2 additionally verifies every auxiliary row and reads its descending
+inbox into sequence order. Both paths import the snapshots and publish
+layout 3 and its auxiliary rows in a single generation change. A failed migration keeps the earlier generation,
 including its outbox. The synthetic layout 0 fixture lacks a digest list.
 Only that path reconstructs it from the authenticated rows.
 See [the previous manifest](../../test-vectors/storage-web-v1/layout-0.json).
@@ -114,7 +118,7 @@ invalid frames fail closed. A recognized higher version returns
 `E_LAYOUT_OUTDATED`.
 
 The Worker uses a second SQLite file, `media.sqlite3`, for encrypted chunks
-and upload staging. Plaintext metadata includes opaque blob identifiers,
+and legacy transient staging rows. Plaintext metadata includes opaque blob identifiers,
 chunk numbers, ciphertext lengths, access order and the configured byte
 budget. On upgrade, the adapter copies and verifies both tables in a media
 transaction before retiring the originals in a journal transaction. A
@@ -122,7 +126,23 @@ failure leaves the journal usable and the original tables intact. A hit
 updates access metadata only. The byte limit applies to cached ciphertext,
 excluding staging and database overhead. On open it is capped at half the
 estimated free origin quota when available. Both files share the origin
-quota. Staging alone cannot resume an interrupted upload.
+quota. The journal enables SQLite secure_delete. Deleted ciphertext can
+still survive in rollback files, backups and underlying storage. Physical
+erasure is not guaranteed.
+
+The outgoing table in journal.sqlite3 holds encrypted chunks outside the
+evictable cache. Its row keys reveal the opaque blob ID, part index and
+ciphertext length. The authenticated descriptor contains document and
+attachment IDs, blob ID, total encrypted size and SHA-256 digests of the
+stream and each chunk. Commit that descriptor with the document and outbox
+after staging all chunks. At authenticated unlock remove unreferenced
+staging rows. A crash before local acceptance leaves no published change.
+A crash after acceptance permits retry with identical ciphertext. After
+remote commit, remove the descriptor before reclaiming its chunks. Losing
+an acknowledgement can repeat a request with the same blob ID. No remote
+upload begins for a rejected local transaction. Cache eviction never
+removes outgoing rows. All streams share the session's exclusive Web Lock.
+Opened modules reuse their authenticated state until lock or termination.
 Only generation zero with no rows initializes an empty stream.
 
 After origin eviction, authenticate again and use the recovery code to

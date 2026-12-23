@@ -39,7 +39,7 @@ pub fn run(cmd: &str, v: &V, s: &mut WebStore, k: Key) -> Result<V> {
         vec![]
     };
     let mut tags_store = if matches!(cmd, "finance-list" | "finance-account" | "finance-posting") {
-        Some(s.module("tags", Rc::new(Disk("tags")), Box::new(Browser))?)
+        Some(s.take_module("tags", Rc::new(Disk("tags")), Box::new(Browser))?)
     } else {
         None
     };
@@ -135,10 +135,8 @@ pub fn run(cmd: &str, v: &V, s: &mut WebStore, k: Key) -> Result<V> {
             _ => Err(Code::USAGE),
         },
     );
-    if let Some(mut tags) = tags_store {
-        for event in tags.events().take() {
-            s.events().push(event);
-        }
+    if let Some(tags) = tags_store {
+        s.put_module(tags);
     }
     result
 }

@@ -43,6 +43,7 @@ export type Reply<T> = ({ok:true,value:T}|{ok:false,error:Failure}) & {events:Jo
 export interface Inputs {
   'change-password': {password:string,newPassword:string}
   'profile-status': {}
+  'upload-status': {}
   'capabilities': {}
   'contact-create': {name:string,date:string}
   'contact-show': Id & {showSensitive?:boolean}
@@ -107,7 +108,8 @@ export interface Inputs {
 }
 export interface Results {
   'change-password': true
-  'profile-status': {confirmed:boolean,rotationPending:boolean,formatChecked:boolean,quarantined:Decimal}
+  'profile-status': {confirmed:boolean,rotationPending:boolean,formatChecked:boolean,quarantined:Decimal,unsent:Decimal}
+  'upload-status': Array<Id & {attachment:string,state:'pending'}>
   'capabilities': string[]
   'contact-create': Contact
   'contact-show': Contact
@@ -173,9 +175,12 @@ export interface Results {
 
 export type Command<K extends keyof Inputs = keyof Inputs> = K extends keyof Inputs ? {op:K} & Inputs[K] : never
 export interface Journal {
-  readonly coreApiVersion: 5
+  readonly coreApiVersion: 6
   request<C extends Command>(command:C,bearer?:string):Promise<Reply<Results[C['op']]>>
   close():void
 }
 export function storagePersistence(request?:boolean):Promise<'persistent'|'best-effort'|'unknown'>
+export function storageStatus(journal:Journal,options?:{request?:boolean,previouslyEnrolled?:boolean}):Promise<{
+  persistence:'persistent'|'best-effort'|'unknown',unsent:Decimal|null,warnings:Array<'eviction-risk'|'unsent-changes'|'possible-data-loss'>
+}>
 export function openJournal(options?:{renew?:()=>Promise<string|undefined>}):Promise<Journal>

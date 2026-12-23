@@ -135,7 +135,29 @@ export async function journalCheck() {
         const file=req.url.slice(1).split('?')[0];
         if(assets.has(file)) {
           res.setHeader('Content-Type',file.endsWith('.wasm')?'application/wasm':'text/javascript');
-          return res.end(await readFile(join(folder,file)));
+          const asset=await readFile(join(folder,file));
+          if(file==='storage.mjs'){
+            // Test server only. Stop after the writes and generation change,
+            // just before SQLite COMMIT, without yielding from the transaction.
+            const marker="      db.exec('COMMIT');\n      tx=undefined;";
+            check(asset.toString().includes(marker));
+            return res.end(asset.toString().replace(marker,`
+              if(self.location.search==='?interrupt' && self.interrupt && tx.write && stream==='journal'){
+                self.postMessage({type:'beforeCommit'});
+                const deadline=Date.now()+15000;
+                while(Date.now()<deadline){}
+                throw Error('test timeout');
+              }
+            `+marker));
+          }
+          if(file==='worker.mjs' && req.url.endsWith('?interrupt')){
+            return res.end(asset.toString()+`
+              self.addEventListener('message',e=>{
+                if(e.data.command?.op==='add')self.interrupt=true;
+              });
+            `);
+          }
+          return res.end(asset);
         }
         const slot=slots.get(req.headers.authorization);
         if(!slot) {res.writeHead(404);return res.end();}
@@ -165,7 +187,7 @@ export async function journalCheck() {
     async function start(){
       for(let i=0;i<40;i++){
         const result=await open(page);
-        if(result===5)return;
+        if(result===6)return;
         if(result!=='E_OTHER_TAB')throw new Error('Worker initialization '+result);
         await sleep(100);
       }
@@ -190,13 +212,21 @@ export async function journalCheck() {
     stage('CLI join');
     await native('join',{code,markers:secrets});
     const root=await exchangeJournal(run,native,{marker,day,tag},stage);
-    stage('browser attachment upload');
+    stage('offline browser attachment and restart');
     const revision=(await run('show',{id:root})).revision;
     const upload=await chrome.evaluate(page,`journal.request({op:'attachment-add',id:${JSON.stringify(root)},
       revision:${JSON.stringify(revision)},mime:'application/octet-stream',
-      file:new Blob([${JSON.stringify(marker)}.repeat(5000)])},${JSON.stringify(bearer)})`);
+      file:new Blob([${JSON.stringify(marker)}.repeat(5000)])})`);
     check(upload.ok);
-    await run('sync');await native('sync');
+    await run('lock');
+    await run('list',{},'E_LOCKED');
+    await run('unlock',{password});
+    const pending=await run('upload-status');
+    check(pending.length===1 && pending[0].attachment===upload.value && pending[0].id===root);
+    stage('browser attachment upload');
+    await run('sync');
+    check((await run('upload-status')).length===0);
+    await native('sync');
     stage('CLI attachment read and upload');
     const attachment=await native('media',{id:root,attachment:upload.value});
     await run('sync');
@@ -250,12 +280,31 @@ export async function journalCheck() {
     check(await native('verify'));
     stage('offline reload');
     const original=await snapshot(run), before=requests;
+    const pendingBefore=(await run('profile-status')).unsent;
     await chrome.closePage(page);
-    page=await chrome.page(url);await start();
+    stage('terminate OPFS Worker before commit');
+    page=await chrome.page(url);
+    check(await chrome.evaluate(page,`(async()=>{
+      await navigator.locks.request('privatale-journal-v1',()=>{});
+      return new Promise(resolve=>{
+        const worker=new Worker('/worker.mjs?interrupt',{type:'module'});
+        const timer=setTimeout(()=>finish(false),30000);
+        function finish(ok){clearTimeout(timer);worker.terminate();resolve(ok);}
+        worker.onerror=()=>finish(false);
+        worker.onmessage=({data})=>{
+          if(data.type==='ready')worker.postMessage({id:1,command:{op:'unlock',password:${JSON.stringify(password)}}});
+          else if(data.type==='reply'&&data.id===1&&data.response.ok)
+            worker.postMessage({id:2,command:{op:'add',date:'2026-03-20',body:'partial write'}});
+          else finish(data.type==='beforeCommit');
+        };
+      });
+    })()`));
+    await start();
     await run('list',{},'E_LOCKED');
     await run('unlock',{password});
     stage('reopened IDs, dates and text');
     check(await snapshot(run)===original);
+    check((await run('profile-status')).unsent===pendingBefore);
     stage('offline request count');
     check(requests===before);
     stage('encrypted OPFS');

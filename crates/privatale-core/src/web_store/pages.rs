@@ -14,7 +14,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-//! Layout 2 keeps the order and ciphertext hashes of auxiliary rows inside
+//! Layout 3 keeps the order and ciphertext hashes of auxiliary rows inside
 //! the sealed manifest. The same generation CAS covers all pages and records.
 use super::*;
 
@@ -93,35 +93,79 @@ impl Ledger {
         }
         pages!(digests, 128);
         pages!(changes, 128);
-        pages!(queue, 16);
+        pages!(uploads, 16);
         pages!(pending, 16);
         pages!(reviews, 16);
         pages!(quarantine, 16);
         pages!(provisional, 16);
         pages!(snapshots, 16);
-        // Drain from the lowest sequence. Group from the other end to keep
-        // earlier pages unchanged as the front of a pull batch is consumed.
-        let inbox: Vec<_> = next.inbox.iter().rev().collect();
-        let same: Vec<bool> = {
-            let old: Vec<_> = self.progress.inbox.iter().rev().collect();
-            inbox
-                .chunks(16)
-                .zip(old.chunks(16))
-                .map(|(a, b)| a == b)
-                .collect()
-        };
-        let mut refs = Vec::new();
-        for (idx, chunk) in inbox.chunks(16).enumerate() {
-            let unchanged = same.get(idx) == Some(&true);
-            refs.push(store_page(self, "inbox", idx, unchanged, &|| {
-                serde_json::to_vec(chunk)
-            })?);
+        // A FIFO can grow at the tail and shrink at the head in the same
+        // transaction. Preserve page boundaries when the first item moves.
+        // Equality of the complete slice is required to reuse a sealed row.
+        macro_rules! fifo {
+            ($name:literal,$offset:ident,$old:expr,$new:expr,$key:expr) => {{
+                let old = $old;
+                let new = $new;
+                let head = self.progress.$offset as usize;
+                let key = $key;
+                let removed = new
+                    .first()
+                    .and_then(|first| old.iter().position(|v| key(v) == key(first)))
+                    .unwrap_or(0);
+                let skipped = (head + removed) / 16;
+                let offset = if new.is_empty() {
+                    0
+                } else {
+                    (head + removed) % 16
+                };
+                next.$offset = offset as u32;
+                let mut refs = Vec::new();
+                let mut start = 0;
+                while start < new.len() {
+                    let idx = skipped + refs.len();
+                    let end = (start + 16).min(new.len());
+                    let end = if start == 0 {
+                        end.min(16 - offset)
+                    } else {
+                        end
+                    };
+                    let chunk = &new[start..end];
+                    let a = (idx * 16).saturating_sub(head);
+                    let b = ((idx + 1) * 16 - head).min(old.len());
+                    let same = self.progress.layout == LAYOUT && old.get(a..b) == Some(chunk);
+                    refs.push(store_page(self, $name, idx, same, &|| {
+                        serde_json::to_vec(chunk)
+                    })?);
+                    start = end;
+                }
+                if !refs.is_empty() {
+                    directory.insert($name.into(), refs);
+                }
+            }};
         }
-        if !refs.is_empty() {
-            directory.insert("inbox".into(), refs);
-        }
-        for (name, old) in &self.progress.pages {
-            for (id, _) in old.iter().skip(directory.get(name).map_or(0, Vec::len)) {
+        let old = self.progress.queue.clone();
+        fifo!("queue", queue_offset, old, &next.queue, |q: &Rc<Queued>| q
+            .item
+            .context
+            .item_id);
+        let old: Vec<_> = self
+            .progress
+            .inbox
+            .iter()
+            .map(|(&seq, d)| (seq, d.clone()))
+            .collect();
+        let new: Vec<_> = next
+            .inbox
+            .iter()
+            .map(|(&seq, d)| (seq, d.clone()))
+            .collect();
+        fifo!("inbox", inbox_offset, old, new, |v: &(
+            u64,
+            Rc<Delivery>
+        )| v.0);
+        let live: BTreeSet<_> = directory.values().flatten().map(|row| row.0).collect();
+        for (id, _) in self.progress.pages.values().flatten() {
+            if !live.contains(id) {
                 updates.insert(*id, None);
             }
         }
@@ -138,6 +182,7 @@ impl Ledger {
             digests,
             changes,
             queue,
+            uploads,
             pending,
             reviews,
             quarantine,
@@ -150,6 +195,7 @@ impl Ledger {
         if !p.digests.is_empty()
             || !p.changes.is_empty()
             || !p.queue.is_empty()
+            || !p.uploads.is_empty()
             || !p.pending.is_empty()
             || !p.reviews.is_empty()
             || !p.quarantine.is_empty()
@@ -177,6 +223,7 @@ impl Ledger {
                     "digests" => append!(digests),
                     "changes" => append!(changes),
                     "queue" => append!(queue),
+                    "uploads" => append!(uploads),
                     "pending" => append!(pending),
                     "reviews" => append!(reviews),
                     "quarantine" => append!(quarantine),
@@ -186,7 +233,7 @@ impl Ledger {
                         let batch: Vec<(u64, Delivery)> =
                             serde_json::from_slice(&data).map_err(|_| Error::InvalidSchema)?;
                         for (seq, d) in batch {
-                            if d.seq != seq || p.inbox.insert(seq, d).is_some() {
+                            if d.seq != seq || p.inbox.insert(seq, Rc::new(d)).is_some() {
                                 return Err(Error::InvalidSchema);
                             }
                         }

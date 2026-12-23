@@ -23,14 +23,14 @@ export async function connect(store, send, source) {
   const run = WebAssembly.promising(wasm.execute);
   let tail = Promise.resolve();
   let failed = false;
-  function request(command) {
+  function request(command,signal) {
     // Suspended Rust frames hold mutable session borrows until run resolves.
     const next = tail.then(async () => {
       if (failed) throw new Error('E_WORKER');
       const fileError={ok:false,error:{code:'E_FILE'},events:[]};
       let result, input;
       try {
-        try {input=await beginFiles(command);}
+        try {input=await beginFiles(command,signal);}
         catch {return fileError;}
         prepare(JSON.stringify(input));
         await run();

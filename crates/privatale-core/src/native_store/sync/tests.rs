@@ -3928,6 +3928,39 @@ fn review_kills_leave_only_the_selected_record_atomic_and_restart_followers_in_o
 }
 
 #[test]
+fn purge_discard_only_covers_classified_rows_after_restart() {
+    for reason in 1u8..=7 {
+        let f = Fixture::new();
+        let mut s = f.create();
+        bootstrap(&f, &mut s);
+        let mut d = s.load(ID).unwrap().unwrap();
+        d.entry.mark_deleted(5).unwrap();
+        s.local_commit(&d.entry, Some(d.revision), &A, 1).unwrap();
+        let rev = s.load(ID).unwrap().unwrap().revision;
+        s.store.db.execute("INSERT INTO mailbox.waiting(doc,seq,reason,kind,epoch,ciphertext) VALUES(?1,?2,?3,1,?4,X'FF')",
+            params![ID.as_slice(),10u64.to_be_bytes().as_slice(),reason,1u64.to_be_bytes().as_slice()]).unwrap();
+        for discard in [false, true] {
+            assert_eq!(
+                s.purge_confirmed(ID, rev, &A, 1, 9, discard),
+                if discard && matches!(reason, 6 | 7) {
+                    Ok(())
+                } else {
+                    Err(Error::Unseen)
+                }
+            );
+            drop(s);
+            s = f.open();
+            if discard && matches!(reason, 6 | 7) {
+                assert!(s.is_retired(ID).unwrap());
+            } else {
+                assert_eq!(s.load(ID).unwrap().unwrap().revision, rev);
+                assert_eq!(waiting_reasons(&s), [reason]);
+            }
+        }
+    }
+}
+
+#[test]
 fn abandon_and_confirmed_purge_preserve_transition_and_rollback_on_veto() {
     let f = Fixture::new();
     let mut s = f.create();

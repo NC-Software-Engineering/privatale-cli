@@ -40,6 +40,7 @@ async function send(method, path, body) {
   });
   if(res.status===401 && active.canRenew && !active.controller.signal.aborted){
     await res.body?.cancel();
+    if(active.controller.signal.aborted)throw Error('E_CANCELLED');
     await refresh();
     return send(method,path,body);
   }
@@ -53,22 +54,27 @@ else navigator.locks.request('privatale-journal-v1',{ifAvailable:true},async loc
   ({readResponse}=await import('./host.mjs'));
   const {connect} = await import('./core.mjs');
   const core = await connect(await openStore(), send);
-  let serial = Promise.resolve();
+  let serial = Promise.resolve(), epoch=0;
   self.onmessage = ({data:{id,command,bearer,type,canRenew}}) => {
     if(type==='renew'){
       if(active?.id===id)renewal?.(bearer);
       return;
     }
-    if(command.op==='lock' && active?.upload){
-      active.controller.abort();
-      renewal?.();
+    if(command.op==='lock'){
+      epoch++;
+      if(active?.upload){active.controller.abort(); renewal?.();}
     }
+    const queued=epoch;
     serial = serial.then(async () => {
-      active={id,canRenew,upload:command.op==='attachment-add',controller:new AbortController()};
+      active={id,canRenew,upload:['attachment-add','sync'].includes(command.op),controller:new AbortController()};
       token = bearer;
       try {
+        if(active.upload && queued!==epoch){
+          postMessage({type:'reply',id,response:{ok:false,error:{code:'E_LOCKED'},events:[]}});
+          return;
+        }
         if (command.op === 'takeover') command.origin = location.origin;
-        const response = await core.request(command);
+        const response = await core.request(command,active.controller.signal);
         postMessage({type:'reply', id, response});
         if (response.error?.code === 'E_WORKER') self.close();
       } finally { token = active = undefined; }
