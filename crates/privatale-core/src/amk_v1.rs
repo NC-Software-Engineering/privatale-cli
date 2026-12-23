@@ -162,7 +162,7 @@ impl rand_core::TryRng for Coins {
 }
 impl rand_core::TryCryptoRng for Coins {}
 /// Deterministic public fixture interface ONLY. Normal callers use device_seal.
-pub fn fixture_device_seal(
+pub(crate) fn fixture_device_seal(
     c: &Context,
     device: &[u8; 16],
     pk: &[u8; 32],
@@ -238,7 +238,7 @@ fn chained_psk(c: &Context, previous: &[u8; 32]) -> Result<(Zeroizing<[u8; 32]>,
 }
 /// Deterministic public fixture interface ONLY. Normal callers use
 /// `chained_device_seal`.
-pub fn fixture_chained_device_seal(
+pub(crate) fn fixture_chained_device_seal(
     c: &Context,
     device: &[u8; 16],
     pk: &[u8; 32],
@@ -305,7 +305,7 @@ pub fn chained_device_open(
     parse(&p)
 }
 /// Deterministic fixture interface, NOT an entropy-generating wrapper.
-pub fn fixture_recovery_seal(
+pub(crate) fn fixture_recovery_seal(
     c: &Context,
     secret: &[u8; 32],
     amk: &[u8; 32],
@@ -377,7 +377,7 @@ fn password_raw_key(
     Ok(raw)
 }
 /// t=3 default, t=4 explicit upgrade. Deterministic fixture/browser entropy boundary only.
-pub fn fixture_password_seal(
+pub(crate) fn fixture_password_seal(
     c: &Context,
     password: &[u8],
     amk: &[u8; 32],
@@ -427,6 +427,9 @@ pub fn password_open(c: &Context, password: &[u8], e: &[u8]) -> Result<Zeroizing
 fn fresh<const N: usize>(fill: &mut crate::EntropySource<'_>) -> Result<Zeroizing<[u8; N]>, Error> {
     let mut b = Zeroizing::new([0; N]);
     fill(b.as_mut())?;
+    if b.iter().all(|&x| x == 0) {
+        return Err(Error::EntropyUnavailable);
+    }
     Ok(b)
 }
 #[cfg(target_os = "linux")]

@@ -266,8 +266,8 @@ pub fn set_tag<S: Store>(
     revision: Option<u64>,
     key: Key,
     catalog: impl FnOnce(&mut S) -> Result<Catalog>,
-    tag: Option<&str>,
-    present: Option<bool>,
+    membership: (Option<&str>, Option<bool>),
+    host: &impl Host,
 ) -> Result<()> {
     let (_, mut saved) = open(store, id)?;
     saved
@@ -278,12 +278,14 @@ pub fn set_tag<S: Store>(
     if revision != Some(saved.revision) {
         return Err(Code::STALE_REVISION);
     }
+    let (tag, present) = membership;
     let tag = catalog(store)?
         .resolve(parse_id(tag.ok_or(Code::USAGE)?)?)
         .ok_or(Code::NOT_FOUND)?;
+    let present = present.ok_or(Code::USAGE)?;
     saved
         .entry
-        .set_tag_id(tag, present.ok_or(Code::USAGE)?)
+        .edit_at(host.now_ms()?, |e| e.set_tag_id(tag, present))
         .map_err(document_code)?;
     commit(store, &saved, key)
 }

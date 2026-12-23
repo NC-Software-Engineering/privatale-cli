@@ -189,6 +189,9 @@ pub fn seal_with_entropy(
     inline_size(body.len() as u64)?;
     let mut nonce = Zeroizing::new([0; 24]);
     fill(nonce.as_mut())?;
+    if nonce.iter().all(|&x| x == 0) {
+        return Err(Error::EntropyUnavailable);
+    }
     seal_with_nonce(amk, context, &nonce, body)
 }
 

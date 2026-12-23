@@ -779,6 +779,17 @@ Recovery codes allow ASCII hexadecimal digits, ASCII spaces and hyphens.
 Tabs, line breaks and nonbreaking spaces are rejected. Only display the code
 returned by create to its owner. JavaScript strings cannot be reliably wiped.
 
+### Credential bytes and capabilities
+
+Passwords use the exact UTF-8 bytes of the supplied Unicode string, with
+no trimming, normalization or case folding. For example, U+00E9 and
+U+0065 U+0301 are different passwords. Recovery codes contain 64 ASCII
+hex digits in either case. Only ASCII spaces and hyphens are ignored,
+including repeated separators at either end. Tabs, line breaks, NBSP
+and typographical dashes are invalid. An unknown tag can omit `aliasOf`.
+The CLI protocol stays at v1. Check Worker `coreApiVersion` for breaking
+changes and query `capabilities` for additive operations before use.
+
 ### Worker signatures
 
 The types below are defined in [client.d.mts](../../platforms/web/client.d.mts).

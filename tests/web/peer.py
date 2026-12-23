@@ -51,6 +51,10 @@ def serve(host, pv, account, password, tokens, root):
             markers.extend(v.encode() for v in q["markers"])
             cli(*account("b", "join"), "--code-stdin", stdin=password + q["code"].encode() + b"\n")
             cli("unlock", "--password-stdin", stdin=password)
+            # Current clients persist a binding and accept same-session retries.
+            cli("sync")
+            cli("account", "takeover", "--token-file", root / "b.token")
+            cli("account", "takeover", "--token-file", root / "b.token")
         elif action == "add":
             args = ["add", "--date", q["date"]]
             if "parent" in q:

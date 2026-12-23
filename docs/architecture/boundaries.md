@@ -36,7 +36,14 @@ provides key installation, revocation checks, media and mailbox access.
 The WASM build uses `privatale-sync::web::Web`, `WebStore` and the
 `Browser` exchange. The round performs I/O via its driver and client.
 The Worker serializes commands and uses JSPI for asynchronous HTTP and
-file streams. SQLite transactions and binary row transfers are synchronous.
+file streams when available. Without JSPI the host must serve the page
+and Worker with COOP `same-origin` and COEP `require-corp`. A nested
+module Worker owns Wasm and OPFS. Only it waits on Atomics while the
+outer Worker handles HTTP, cancellation, renewal and file streams.
+The JS adapter uses the generated thumbnail policy from the core.
+The sync client directly calls `Exchange`. `Round` orders phases and
+`Machine` executes them, including multiple requests during a pull.
+SQLite transactions and binary row transfers are synchronous.
 The browser consumes `operations::Host::now_ms` and `EntropySource`.
 `web_store::vault` uses `SecureKeyStore` for the local marker. The JS
 client supplies optional renewal on 401 independently of the Linux

@@ -40,7 +40,9 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           python3 -B scripts/web-types.py
+          python3 -B scripts/check-sync-boundary.py
           if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            python3 -B scripts/web-types.py --base "$BASE"
             git diff --exit-code --no-renames --diff-filter=MDT "$BASE" HEAD -- 'platforms/web/contract-v*'
           fi
       - name: Check Rust formatting

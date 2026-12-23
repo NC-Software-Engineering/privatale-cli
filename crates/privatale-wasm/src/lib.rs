@@ -233,11 +233,47 @@ fn unlock(s: &mut Session, p: &Profile, c: Credential<'_>) -> Result<()> {
         LIMIT,
         Box::new(Browser),
     )?;
-    s.run(|store, _, _| {
+    let result = s.run(|store, key, _| {
+        if store.binding().is_some() && store.minimum_format() == op::migration::REQUIRED {
+            migrate_streams(store, key)?;
+        }
         let ids: Vec<_> = store.uploads().iter().map(|u| u.blob).collect();
         let _ = call(("prune-uploads", ids));
         Ok(())
-    })
+    });
+    if result.is_err() {
+        s.lock();
+    }
+    result
+}
+fn migrate_streams(s: &mut WebStore, k: Key) -> Result<()> {
+    use op::{
+        migration::{Step, unlock},
+        tags::TagMigrationStore,
+    };
+    s.enable_module_cache();
+    let mut catalogue = s.take_module("tags", Rc::new(Disk("tags")), Box::new(Browser))?;
+    let mut migrate = |store: &mut WebStore| -> Result<bool> {
+        if store.pending_tag_names().map_err(j::store_code)?.is_empty() {
+            return Ok(true);
+        }
+        match tags::migrate_names(store, &mut catalogue, &Browser, k) {
+            // Leave convertible registers intact until the outbox drains.
+            Err(Code::QUEUE_FULL) => Ok(false),
+            other => other.map(|()| true),
+        }
+    };
+    let result = unlock(|step| {
+        match step {
+            Step::JournalTags => migrate(s),
+            Step::Module(label) => {
+                s.with_module(label, Rc::new(Disk(label)), Box::new(Browser), &mut migrate)
+            }
+        }
+        .map_err(Code::as_str)
+    });
+    s.put_module(catalogue);
+    result.map(|_| ()).map_err(Code::from)
 }
 fn random() -> Result<Zeroizing<[u8; 32]>> {
     let mut b = Zeroizing::new([0; 32]);
@@ -412,7 +448,7 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
     if s.binding().is_none() {
         return Err("E_PROFILE_CONFIRM_REQUIRED".into());
     }
-    if s.minimum_format() == 0
+    if s.minimum_format() < op::migration::REQUIRED
         && !matches!(
             cmd,
             "sync" | "devices" | "takeover" | "rotate-key" | "revoke"
@@ -457,7 +493,9 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
         "sync" => {
             check_format(s, &mut c, secret)?;
             files::drain(s,&mut c)?;
+            let before=s.version();
             let summary = web::sync(s, &mut c, secret, now).map_err(failure)?;
+            if s.version()!=before {check_format(s,&mut c,secret)?;}
             let mut sync = |label| {
                 s.with_module(label, Rc::new(Disk(label)), Box::new(Browser), |m| {
                     web::sync_module(m, &mut c, secret, now).map_err(failure)
@@ -466,6 +504,9 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
             let tags = sync("tags")?;
             let contacts = sync("contacts")?;
             let finance = sync("finance")?;
+            let version=s.version();
+            let amk=s.key(version).ok_or("E_LOCKED")?;
+            migrate_streams(s,Key{version,amk:&amk})?;
             Ok(json!({"journal":summary,"tags":tags,"contacts":contacts,"finance":finance}))
         }
         "takeover" => {
@@ -696,8 +737,8 @@ fn journal(cmd: &str, v: &V, s: &mut WebStore, k: Key) -> Result<V> {
                 rev()?,
                 k,
                 catalog,
-                v["tag"].as_str(),
-                v["present"].as_bool(),
+                (v["tag"].as_str(), v["present"].as_bool()),
+                &Browser,
             )?;
             Ok(json!(true))
         }

@@ -13,15 +13,25 @@ owner, session ID, binding and terminal revocation or expiry state. An old
 session qualifies as inactive only when it can neither authorize requests
 nor refresh credentials, including previously issued credentials. An
 unavailable identity service or an ambiguous state must prevent takeover.
+A missing session row, owner mismatch or expired access token alone does
+not prove inactivity. The identity authority checks terminal revocation,
+the credential epoch and both idle and absolute session expiry.
 Verify this condition again atomically with confirmation. Treat the public
 application origin as configured by the host, including any nondefault port.
 Never derive it from untrusted forwarding headers.
+
+Legacy CLI profiles without a sealed binding return `E_BINDING_REQUIRED`.
+Current clients save the binding at synchronization. Repeating takeover
+with the same bound session succeeds. This observable change is tested
+separately from the historical CLI transcript.
 
 The web Worker stores the verified binding in the encrypted journal
 manifest. Offline unlock uses the existing device without a server call.
 After a new login the Worker uses the authenticated origin, previous
 binding and device secret. It verifies the new binding before saving it.
-An active old session or a foreign device returns `DeviceMismatch`.
+A session response for a different owner fails locally with
+`E_SYNC_PROTOCOL` before a challenge is requested. An active old session
+or a foreign device returns `DeviceMismatch` (`E_SYNC_DEVICE`).
 Retrying the same successful session reconciles a lost reply. The tag
 stream uses the same device. No token belongs in the manifest.
 

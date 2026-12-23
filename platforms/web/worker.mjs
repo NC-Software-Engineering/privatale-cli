@@ -47,13 +47,15 @@ async function send(method, path, body) {
   return [res.status, await readResponse(res)];
 }
 function reject(code) { postMessage({type:'error',code}); }
-if(!navigator.locks || !navigator.storage?.getDirectory || !WebAssembly.Suspending || !WebAssembly.promising)
+const jspi=typeof WebAssembly.Suspending==='function' && typeof WebAssembly.promising==='function';
+if(!navigator.locks || !navigator.storage?.getDirectory || (!jspi && (typeof SharedArrayBuffer!=='function'||!self.crossOriginIsolated)))
   reject('E_UNSUPPORTED');
 else navigator.locks.request('privatale-journal-v1',{ifAvailable:true},async lock => {
   if (!lock) return reject('E_OTHER_TAB');
   ({readResponse}=await import('./host.mjs'));
-  const {connect} = await import('./core.mjs');
-  const core = await connect(await openStore(), send);
+  const core=jspi
+    ?await (await import('./core.mjs')).connect(await openStore(),send)
+    :await (await import('./bridge.mjs')).connectBridge(new Worker(new URL('./engine.mjs',import.meta.url),{type:'module'}),send);
   let serial = Promise.resolve(), epoch=0;
   self.onmessage = ({data:{id,command,bearer,type,canRenew}}) => {
     if(type==='renew'){

@@ -21,6 +21,7 @@ enum Effect {
     Replace(Box<Entry>),
     Retire,
     Replay,
+    Superseded,
     Wait,
     Review,
 }
@@ -34,7 +35,9 @@ impl WebStore {
         let bytes = payload::Ring::new(key.amk, key.version, &ledger.keys)
             .in_stream(ledger.stream)
             .open(c, &d.item.ciphertext)?;
-        if c.kind == Kind::Purge && !bytes.is_empty() {
+        if (c.kind == Kind::Purge && !bytes.is_empty())
+            || (c.kind == Kind::Epoch && !payload::is_shallow(&bytes))
+        {
             return Err(Error::InvalidDocument);
         }
         Ok(Packet {
@@ -47,20 +50,29 @@ impl WebStore {
         let packet = self.packet(d, key)?;
         let id = packet.doc_id;
         let c = &d.item.context;
-        if self.is_retired(id)? {
-            return Ok(Effect::Replay);
-        }
+        use payload::{Admission, admission};
+        let retired = self.is_retired(id)?;
         let mut row = self.load(id)?;
+        let route = admission(c, retired, row.as_ref().map(|r| r.entry.epoch()));
         let l = self.ledger.borrow();
         let p = &l.progress;
         let dirty = p.forget.contains(&id)
             || p.queue
                 .iter()
                 .any(|q| q.item.context.doc_id == id && q.item.context.item_id != c.item_id);
-        if !force && p.reviews.iter().any(|r| r.item.context.doc_id == id) {
+        if !force
+            && payload::waits_behind_transition(c, row.as_ref().map(|r| r.entry.epoch()))
+            && p.reviews.iter().any(|r| r.item.context.doc_id == id)
+        {
             return Ok(Effect::Wait);
         }
-        if c.kind == Kind::Purge {
+        if route == Admission::Superseded {
+            return Ok(Effect::Superseded);
+        }
+        if route == Admission::Purge && retired {
+            return Ok(Effect::Replay);
+        }
+        if route == Admission::Purge {
             return Ok(if dirty && !force {
                 Effect::Review
             } else {
@@ -70,6 +82,13 @@ impl WebStore {
         if c.kind == Kind::Embedding {
             return Err(Error::UnsupportedBody);
         }
+        let malformed = || {
+            if c.kind == Kind::Change && payload::undecodable(&packet) {
+                Ok(Effect::Wait)
+            } else {
+                Err(Error::InvalidDocument)
+            }
+        };
         let entry = match row.take() {
             None => match Entry::from_snapshot(&packet, self.replica, self.budget) {
                 Ok(e) => e,
@@ -79,13 +98,10 @@ impl WebStore {
                 {
                     return Ok(Effect::Wait);
                 }
-                Err(e) => return Err(invalid(e)),
+                Err(_) => return malformed(),
             },
             Some(mut old) => {
-                if packet.epoch < old.entry.epoch() {
-                    return Ok(Effect::Replay);
-                }
-                if packet.epoch > old.entry.epoch() {
+                if route == Admission::Advance {
                     if c.kind == Kind::Change {
                         return Ok(Effect::Wait);
                     }
@@ -102,7 +118,7 @@ impl WebStore {
                     match old.entry.apply(&packet) {
                         Ok(()) => {}
                         Err(documents::Error::PendingDependencies) => return Ok(Effect::Wait),
-                        Err(e) => return Err(invalid(e)),
+                        Err(_) => return malformed(),
                     }
                     if old.entry.version() == before {
                         return Ok(Effect::Replay);
@@ -142,7 +158,18 @@ impl WebStore {
                 self.write(p, &[(id, None)])?;
                 return Ok(ApplyResult::Applied(seq));
             }
-            Ok(Effect::Replay) => ApplyResult::Applied(seq),
+            Ok(Effect::Replay) => {
+                if d.item.context.kind == Kind::Purge {
+                    p.cancel(id);
+                }
+                ApplyResult::Applied(seq)
+            }
+            Ok(Effect::Superseded) => {
+                let mut receipt = d;
+                receipt.item.ciphertext.clear();
+                p.quarantine.push(receipt);
+                ApplyResult::Quarantined(seq)
+            }
             Ok(Effect::Review) => {
                 p.reviews.push(d);
                 ApplyResult::NeedsReview(seq)
@@ -250,7 +277,7 @@ impl ApplyStore for WebStore {
             Ok(Effect::Replace(e)) => {
                 self.write(p, &[(id, Some(&e))])?;
             }
-            Ok(Effect::Replay) => {}
+            Ok(Effect::Replay | Effect::Superseded) => {}
             Err(Error::Crypto | Error::InvalidDocument) => return Ok(DocumentReset::Unverified),
             Err(e) => return Err(e),
         }
@@ -358,7 +385,7 @@ impl ReplicationStore for WebStore {
             return Ok(None);
         };
         p.cursor = seq;
-        p.pending.push(d);
+        p.quarantine.push(d);
         self.commit(p)?;
         Ok(Some(seq))
     }
@@ -476,7 +503,9 @@ impl ReplicationStore for WebStore {
             let d = p.pending.remove(0);
             match self.apply_delivery(p.clone(), d.clone(), Key { amk, version }) {
                 Err(Error::MissingKey) => {
-                    p.pending.push(d);
+                    // Older manifests could keep a missing-key delivery here.
+                    // Give it the same disposition as quarantine_next.
+                    p.quarantine.push(d);
                     self.commit(p)?;
                 }
                 Ok(ApplyResult::Applied(_)) => {
@@ -526,7 +555,7 @@ impl ReplicationStore for WebStore {
         Ok(count)
     }
     fn notice_count(&self) -> Result<u64, Error> {
-        self.waiting_reviews()
+        Ok(self.waiting_reviews()? + self.quarantine_count() as u64)
     }
     fn parked_items(&self) -> Result<u64, Error> {
         Ok(self

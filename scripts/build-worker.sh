@@ -22,6 +22,12 @@ tool=.tools/bin/wasm-bindgen
 test "$("$tool" --version)" = 'wasm-bindgen 0.2.130'
 target=${CARGO_TARGET_DIR:-target}
 out="$target/worker"
+mkdir -p "$target"
+cargo tree --locked --offline --target wasm32-unknown-unknown -p privatale-wasm -e normal --prefix none > "$target/worker-dependencies.txt"
+if grep -Eq '^(ureq|tokio|reqwest|rusqlite|libsqlite3-sys|openssl-sys|oo7) ' "$target/worker-dependencies.txt"; then
+  echo 'Native dependency in Worker graph' >&2
+  exit 1
+fi
 cargo clippy --locked --offline --target wasm32-unknown-unknown -p privatale-wasm -- -D warnings
 cargo build --offline --locked --target wasm32-unknown-unknown --release -p privatale-wasm
 "$tool" --target web --out-dir "$out" "$target/wasm32-unknown-unknown/release/privatale_wasm.wasm"
@@ -34,6 +40,7 @@ if [ "${1:-}" = --test ]; then
   cargo build --offline --locked --release -p privatale-sync --example b32-memory-server
   node tests/web/worker-lifecycle.mjs
   node tests/web/sqlite-adapter.mjs
+  node tests/web/binding.mjs "$out" "$target/release/examples/b32-memory-server" --no-jspi
   node tests/web/binding.mjs "$out" "$target/release/examples/b32-memory-server" --public-fields
   node tests/web/binding.mjs "$out" "$target/release/examples/b32-memory-server"
   cargo build --offline --locked --target wasm32-unknown-unknown --release -p privatale-core --example web-archives --features documents

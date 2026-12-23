@@ -156,6 +156,17 @@ pub enum Failure {
     Media,
 }
 
+impl From<crate::keyring::KeyError> for Failure {
+    fn from(e: crate::keyring::KeyError) -> Self {
+        use crate::keyring::KeyError;
+        match e {
+            KeyError::Sync(s) => s.into(),
+            KeyError::Missing => Failure::MissingKey,
+            KeyError::Crypto => Failure::Crypto,
+            KeyError::RecoveryRecipientMissing => Failure::RecoveryRecipientMissing,
+        }
+    }
+}
 impl From<SyncError> for Failure {
     fn from(e: SyncError) -> Self {
         Failure::Sync(e)
@@ -658,55 +669,35 @@ impl<'a, E: Exchange, D: Driver<E>> Machine<'a, E, D> {
     /// push again so work produced by the pull (rebased edits, conflict
     /// copies) is not left behind.
     pub fn round(&mut self) -> Result<Summary, Failure> {
-        let mut round = self.start();
-        loop {
-            match round.advance()? {
-                Step::Continue(next) => round = next,
-                Step::Done(summary) => return Ok(summary),
-            }
+        let mut summary = Summary::default();
+        let mut held = BTreeSet::new();
+        let mut verified = false;
+        let mut plan = Round::default();
+        while let Some(action) = plan.next {
+            let more = self.perform(action, &mut summary, &mut held, &mut verified)?;
+            plan = plan.advance(more);
         }
+        Ok(summary)
     }
-    pub fn start(&mut self) -> Round<'_, 'a, E, D> {
-        Round {
-            machine: self,
-            phase: Phase::Push,
-            summary: Summary::default(),
-        }
-    }
-}
 
-/// A step consumes the previous state. On interruption, discard the round
-/// and start a fresh one from durable receipts and the committed cursor.
-pub struct Round<'r, 'a, E: Exchange, D: Driver<E>> {
-    machine: &'r mut Machine<'a, E, D>,
-    phase: Phase,
-    summary: Summary,
-}
-type Held = BTreeSet<[u8; 16]>;
-enum Phase {
-    Push,
-    Pull(Held, bool),
-    Maintain(Held, bool),
-}
-pub enum Step<R> {
-    Continue(R),
-    Done(Summary),
-}
-impl<E: Exchange, D: Driver<E>> Round<'_, '_, E, D> {
-    pub fn advance(self) -> Result<Step<Self>, Failure> {
-        let Self {
-            machine,
-            phase,
-            summary: mut s,
-        } = self;
-        let phase = match phase {
-            Phase::Push => {
+    // Only the executor owns the transport, keys and storage. An error
+    // discards this schedule; the next round starts from durable receipts.
+    fn perform(
+        &mut self,
+        action: Action,
+        s: &mut Summary,
+        held: &mut BTreeSet<[u8; 16]>,
+        verified: &mut bool,
+    ) -> Result<bool, Failure> {
+        let machine = self;
+        match action {
+            Action::Prepare => {
                 if machine.client.stream_id() != machine.store.stream_id() {
                     return Err(Failure::Store);
                 }
                 let unverified_revocations = D::check_revocations(machine)?;
                 D::install(machine)?;
-                s = Summary {
+                *s = Summary {
                     unverified_revocations,
                     ..Default::default()
                 };
@@ -715,10 +706,12 @@ impl<E: Exchange, D: Driver<E>> Round<'_, '_, E, D> {
                 store_err(machine.store.begin_checkpoint())?;
                 // A restored module can contain fresh-looking edits. Detect a newer
                 // server position before a file upload or push can mask that gap.
-                let checked_before_push = machine.store.stream_id() != machine.owner
+                *verified = machine.store.stream_id() != machine.owner
                     && machine.verify_progress(Some(&BTreeSet::new()))?;
-                let held = D::upload_media(machine, &mut s)?;
-                while let Some(item) = store_err(machine.store.initial_snapshot())? {
+            }
+            Action::Upload => *held = D::upload_media(machine, s)?,
+            Action::InitialSnapshot => {
+                if let Some(item) = store_err(machine.store.initial_snapshot())? {
                     if held.contains(&item.context.doc_id) {
                         return Err(Failure::Media);
                     }
@@ -734,28 +727,27 @@ impl<E: Exchange, D: Driver<E>> Round<'_, '_, E, D> {
                     } else {
                         s.pushed += 1;
                     }
+                    return Ok(true);
                 }
-                machine.push(&mut s, &held)?;
-                let verified = checked_before_push || machine.verify_progress(None)?;
-
-                Phase::Pull(held, verified)
             }
-            Phase::Pull(held, verified) => {
+            Action::Push => {
+                machine.push(s, held)?;
+                *verified = *verified || machine.verify_progress(None)?;
+            }
+            Action::Pull => {
                 // What waited for a review or for its turn is tried again first.
                 let (amk, v) = D::current(machine);
                 store_err(machine.store.retry_waiting(&amk, v, machine.now))?;
-                machine.pull(&mut s, true)?;
-
-                Phase::Maintain(held, verified)
+                machine.pull(s, true)?;
             }
-            Phase::Maintain(held, verified) => {
+            Action::Maintain => {
                 // Reached only after the last page drained without hitting the waiting limit.
                 // The store fences purge and compaction for each waiting record.
                 if machine.purge_trash {
-                    D::purge_expired(machine, &mut s)?;
+                    D::purge_expired(machine, s)?;
                 }
-                machine.retry_snapshots(&mut s)?;
-                machine.compact(&mut s)?;
+                machine.retry_snapshots(s)?;
+                machine.compact(s)?;
                 // Whatever way the pull ended: a record that still waits is reported.
                 if store_err(machine.store.waiting_items())? > 0 {
                     s.pending_dependencies = true;
@@ -765,25 +757,86 @@ impl<E: Exchange, D: Driver<E>> Round<'_, '_, E, D> {
                 }
                 let (amk, v) = D::current(machine);
                 s.forgets = store_err(machine.store.prepare_forgets(&amk, v))?;
-                let refused = machine.push(&mut s, &held)?;
-                if !verified {
+            }
+            Action::Commit => {
+                let refused = machine.push(s, held)?;
+                if !*verified {
                     machine.verify_progress(Some(&refused))?;
                 }
-                D::release_media(machine, &mut s)?;
+                D::release_media(machine, s)?;
                 s.held = store_err(D::outbox(machine.dir, machine.owner).and_then(|m| m.queued()))?
                     .len() as u64;
                 s.forgets_waiting = store_err(machine.store.forget_requests())?;
                 s.notices = store_err(machine.store.notice_count())?;
                 s.cursor = store_err(machine.store.cursor())?;
                 s.parked = store_err(machine.store.parked_items())?;
-
-                return Ok(Step::Done(s));
             }
-        };
-        Ok(Step::Continue(Self {
-            machine,
-            phase,
-            summary: s,
-        }))
+        }
+        Ok(false)
     }
+}
+
+/// Pure phase transitions, independent of the number of I/O calls made
+/// by an executor to complete an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Prepare,
+    Upload,
+    InitialSnapshot,
+    Push,
+    Pull,
+    Maintain,
+    Commit,
+}
+pub struct Round {
+    next: Option<Action>,
+}
+impl Default for Round {
+    fn default() -> Self {
+        Self {
+            next: Some(Action::Prepare),
+        }
+    }
+}
+impl Round {
+    pub fn action(&self) -> Option<Action> {
+        self.next
+    }
+    pub fn advance(self, more_snapshots: bool) -> Self {
+        use Action::*;
+        Self {
+            next: match self.next {
+                Some(Prepare) => Some(Upload),
+                Some(Upload) => Some(InitialSnapshot),
+                Some(InitialSnapshot) if more_snapshots => Some(InitialSnapshot),
+                Some(InitialSnapshot) => Some(Push),
+                Some(Push) => Some(Pull),
+                Some(Pull) => Some(Maintain),
+                Some(Maintain) => Some(Commit),
+                Some(Commit) | None => None,
+            },
+        }
+    }
+}
+#[test]
+fn round_orders_effects_and_repeats_only_initial_snapshots() {
+    use Action::*;
+    let mut plan = Round::default();
+    for (i, step) in [
+        Prepare,
+        Upload,
+        InitialSnapshot,
+        InitialSnapshot,
+        Push,
+        Pull,
+        Maintain,
+        Commit,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(plan.action(), Some(step));
+        plan = plan.advance(i == 2);
+    }
+    assert_eq!(plan.advance(true).action(), None);
 }

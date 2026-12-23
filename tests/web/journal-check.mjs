@@ -120,12 +120,14 @@ export async function journalCheck() {
     const slots=new Map([['Bearer '+randomBytes(24).toString('hex'),'a'],['Bearer '+randomBytes(24).toString('hex'),'c']]);
     let bearer=[...slots.keys()][0].slice(7);
     phase='loopback';
-    let url,exposed=false,requests=0;
-    const assets=new Set(['client.mjs','core.mjs','worker.mjs','host.mjs','storage.mjs',
+    let url,fallback=false,engineLoaded=false,exposed=false,requests=0;
+    const assets=new Set(['preview.mjs','engine.mjs','bridge.mjs','client.mjs','core.mjs','worker.mjs','host.mjs','storage.mjs',
       'privatale_wasm.js','privatale_wasm_bg.wasm','sqlite/index.mjs','sqlite/sqlite3.wasm','sqlite/sqlite3-opfs-async-proxy.js']);
     server=createServer(async(req,res)=>{
       try {
         check(req.headers.host===new URL(url).host);
+        res.setHeader('Cross-Origin-Opener-Policy','same-origin');
+        res.setHeader('Cross-Origin-Embedder-Policy','require-corp');
         res.setHeader('Cache-Control','no-store');
         res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; connect-src 'self'");
         if(req.url==='/') {
@@ -136,6 +138,10 @@ export async function journalCheck() {
         if(assets.has(file)) {
           res.setHeader('Content-Type',file.endsWith('.wasm')?'application/wasm':'text/javascript');
           const asset=await readFile(join(folder,file));
+          if(fallback && ['worker.mjs','host.mjs','engine.mjs'].includes(file)){
+            if(file==='engine.mjs')engineLoaded=true;
+            return res.end('WebAssembly.Suspending=WebAssembly.promising=undefined;\n'+asset.toString());
+          }
           if(file==='storage.mjs'){
             // Test server only. Stop after the writes and generation change,
             // just before SQLite COMMIT, without yielding from the transaction.
@@ -239,6 +245,14 @@ export async function journalCheck() {
         attachment:${JSON.stringify(attachment)},output},${JSON.stringify(bearer)});
       return reply.ok && await promise && await new Blob(chunks).text()===${JSON.stringify(marker)}.repeat(4000);
     })()`));
+    stage('CLI file without embedded preview');
+    check(await chrome.evaluate(page,`(async()=>{
+      let written=false;
+      const output=new WritableStream({write(){written=true}});
+      const reply=await journal.request({op:'attachment-preview',id:${JSON.stringify(root)},
+        attachment:${JSON.stringify(attachment)},output},${JSON.stringify(bearer)});
+      return !reply.ok && reply.error.code==='E_NOT_FOUND' && !written;
+    })()`));
     stage('image preview in encrypted record');
     const picture=await chrome.evaluate(page,`(async()=>{
       const id=${JSON.stringify(root)}, token=${JSON.stringify(bearer)};
@@ -307,6 +321,18 @@ export async function journalCheck() {
     check((await run('profile-status')).unsent===pendingBefore);
     stage('offline request count');
     check(requests===before);
+    stage('isolated Worker without JSPI');
+    await chrome.closePage(page);
+    fallback=true;
+    page=await chrome.page(url);
+    await start();
+    check(engineLoaded);
+    await run('unlock',{password});
+    check(await snapshot(run)===original);
+    check(requests===before);
+    await run('devices');
+    await run('lock');
+    fallback=false;
     stage('encrypted OPFS');
     await chrome.closePage(page);
     page=await chrome.page(url);
@@ -425,7 +451,7 @@ export async function exchangeJournal(run,native,{marker,day,tag},stage){
 
 export async function exchangeModules(run,peer,stage){
   const date='2031-07-18';
-  const create=async(op,name,call)=>call(op,{date,name,currency:'EUR',scale:2});
+  const create=async(op,name,call)=>call(op,op==='contact-create'?{date,name}:{date,name,currency:'EUR',scale:2});
   stage('contacts and finance both directions');
   const person=await create('contact-create','Web Example',run);
   const account=await create('finance-account','Web Wallet',run);

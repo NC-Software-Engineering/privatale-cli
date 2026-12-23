@@ -14,6 +14,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
+import {contract,extraCommands} from './contract.mjs';
 import {exchangeJournal,exchangeModules,snapshot,recoverJournal,evictJournal} from './journal-check.mjs';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
@@ -36,7 +37,9 @@ writeFileSync(join(temp,'third'),third,{mode:0o600});
 const renewal='synthetic-replacement';
 const revokeFile=join(temp,'revoked');
 writeFileSync(join(temp,'renewal'),renewal,{mode:0o600});
-const server = spawn(process.argv[3],[join(temp,'token'),join(temp,'second'),join(temp,'third'),join(temp,'renewal')],{env:{...process.env,B32_TEST_REVOKE_FILE:revokeFile},stdio:['pipe','pipe','inherit']});
+const foreign='unrelated-session';
+writeFileSync(join(temp,'foreign'),foreign,{mode:0o600});
+const server = spawn(process.argv[3],[join(temp,'token'),join(temp,'second'),join(temp,'third'),join(temp,'renewal'),'--other-owner',join(temp,'foreign')],{env:{...process.env,B32_TEST_REVOKE_FILE:revokeFile},stdio:['pipe','pipe','inherit']});
 const lines = createInterface({input:server.stdout})[Symbol.asyncIterator]();
 const db = new DatabaseSync(':memory:');
 const adapter=(db,media=db)=>sqliteAdapter(storage,db,media);
@@ -103,12 +106,25 @@ try {
     if(op==='put')written+=value?.length||0;
     return disk(op,stream,value,...args);
   }
+  if(process.argv.includes('--no-jspi')){
+    const {checkBridge}=await import('./bridge.mjs');
+    await checkBridge(out,current,password);
+  }else{
   const core = await connect(measured,(...args)=>current(...args),bytes);
   assert.equal(core.coreApiVersion,6);
+  const schema=contract(readFileSync(join(out,'client.d.mts'),'utf8'));
   async function run(op,args={},error) {
     const response=await core.request({op,...args});
+    schema.reply(op,response,args);
     const changes=response.events.filter(e=>e.type==='documentChanged');
     assert.equal(new Set(changes.map(e=>e.stream+'/'+e.id)).size,changes.length);
+    if(error && op!=='sync')assert.equal(changes.length,0,op);
+    if(!error && /^(contact-(create|set|resolve|delete)|finance-(account|posting|correct|resolve)|tag-(create|rename|move|delete))$/.test(op)){
+      const stream=op.startsWith('contact')?'contacts':op.startsWith('finance')?'finance':'tags';
+      assert.equal(changes.filter(e=>e.stream===stream&&e.id===response.value.id).length,1,op);
+    }
+    if(!error && op==='finance-account' && args.tag==='NestedFinance')
+      assert.deepEqual(changes.map(e=>e.stream).sort(),['finance','tags']);
     if(op==='set-tag')assert.deepEqual(changes.map(e=>e.stream),error?[]:['journal']);
     if (error) {
       assert(!response.ok && response.error.code===error,op+' '+response.error?.code);
@@ -117,12 +133,34 @@ try {
     return response.value;
   }
   await run('list',{},'E_LOCKED');
-  assert((await run('capabilities')).includes('set-tag'));
+  const names=await run('capabilities');
+  const declarations=readFileSync(join(out,'client.d.mts'),'utf8');
+  for(const kind of ['Inputs','Results']){
+    const block=declarations.split('export interface '+kind+' {')[1].split('\n}')[0];
+    assert.deepEqual(names,[...block.matchAll(/^  '([a-z-]+)':/gm)].map(x=>x[1]).sort());
+  }
+  assert.equal(await run('status'),'uninitialized');
+  for(const op of names){
+    if(['lock','status','capabilities','create','join','attachment-add'].includes(op))continue;
+    await run(op,{},op==='unlock'?'E_NO_ACCOUNT':'E_LOCKED');
+  }
+  await run('attachment-add',{},'E_FILE');
+  const random=crypto.getRandomValues;
+  try {
+    for(const fail of [()=>{throw Error()},buf=>buf.fill(0)]){
+      crypto.getRandomValues=fail;
+      await run('create',{password},'E_ENTROPY');
+      assert.equal(await run('status'),'uninitialized');
+    }
+  } finally {crypto.getRandomValues=random;}
   const {code}=await run('create',{password});
   await run('list',{},'E_PROFILE_CONFIRM_REQUIRED');
   await run('confirm',{code:'a'.repeat(64)},'E_RECOVERY_CODE');
   assert.equal((await run('profile-status')).confirmed,false);
-  await run('confirm',{code});
+  for(const separator of ['\t','\n','–','\u00a0']){
+    await run('confirm',{code:code+separator},'E_RECOVERY_CODE');
+  }
+  await run('confirm',{code:' -'+code.toUpperCase()+'- '});
   assert.equal((await run('profile-status')).formatChecked,true);
   if(process.argv.includes('--measure')){
     let records=0;
@@ -171,7 +209,7 @@ try {
     assert.equal((await run('profile-status')).unsent,baseline);
   }
   console.log('PASS quota and stale generation in all four streams');
-  const updated='New local synthetic password 2026!';
+  const updated='Néw local synthetic password 2026!';
   await run('change-password',{password:'incorrect',newPassword:updated},'E_UNLOCK');
   db.exec("CREATE TRIGGER broken BEFORE UPDATE ON profile BEGIN SELECT RAISE(ABORT,'failure'); END");
   await run('change-password',{password,newPassword:updated},'E_STORE');
@@ -181,6 +219,7 @@ try {
   await run('change-password',{password,newPassword:updated});
   await run('lock');
   await run('unlock',{password},'E_UNLOCK');
+  await run('unlock',{password:updated.normalize('NFD')},'E_UNLOCK');
   await run('unlock',{password:updated});
   await run('change-password',{password:updated,newPassword:password});
   if(['--fields','--public-fields'].includes(process.argv[4])){
@@ -222,6 +261,16 @@ try {
       {node:{code:'code'},children:[]}
     ]
   });
+  assert.deepEqual(await run('markdown',{body:'> **hi**\n\n---'}),{
+    roots:[0,4],nodes:[
+      {node:{open:'quote'},children:[1]},
+      {node:{open:'paragraph'},children:[2]},
+      {node:{open:'strong'},children:[3]},
+      {node:{text:'hi'},children:[]},
+      {node:'rule',children:[]}
+    ]
+  });
+  assert.deepEqual(await run('markdown',{body:''}),{roots:[],nodes:[]});
   const tree=await run('markdown',{body:'42. item'});
   assert.equal(tree.nodes[tree.roots[0]].node.open.list,'42');
   const body='BrowserCanary537b лято';
@@ -358,6 +407,7 @@ try {
   const joined = await (await import(join(other,'core.mjs'))).connect(adapter(db2),transport(second),bytes);
   const peer = async (op,args={})=>{
     const r=await joined.request({op,...args});
+    schema.reply(op,r,args);
     assert(r.ok,op+' '+r.error?.code);
     return r.value;
   };
@@ -396,7 +446,7 @@ try {
   await exchangeModules(run,peer,console.log);
   for(const op of ['backup','export-json']){
     const chunks=[];
-    await run(op,{code,confirmed:true,output:new WritableStream({write:b=>chunks.push(b)})});
+    await run(op,{...(op==='backup'?{code}:{confirmed:true}),output:new WritableStream({write:b=>chunks.push(b)})});
     assert(chunks.length && chunks.every(b=>b.length<=65536));
     writeFileSync(join(temp,op),Buffer.concat(chunks));
   }
@@ -422,7 +472,7 @@ read(root/'export-json')
   console.log('PASS Python archive decryption and JSON export oracle');
   const otherId=(await run('devices')).find(d=>!d.this).id;
   await run('revoke',{confirmed:true,id:otherId});
-  assert(!(await joined.request({op:'sync'})).ok);
+  assert.equal((await joined.request({op:'sync'})).error?.code,'E_SYNC_DEVICE');
   db2.close();
   await run('lock');
   await run('unlock',{password});
@@ -434,6 +484,9 @@ read(root/'export-json')
   const now=Date.now;
   Date.now=()=>1767225600000; // MemoryServer clock
   try {
+    current=transport(foreign);
+    await run('takeover',takeover,'E_SYNC_PROTOCOL');
+    current=transport(renewal);
     await run('takeover',{origin:'https://other.invalid'},'E_SYNC_PROTOCOL');
     db.exec("CREATE TRIGGER lost BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'failure'); END");
     await run('takeover',takeover,'E_STORE');
@@ -457,16 +510,21 @@ read(root/'export-json')
     const restored=await (await import(join(fresh,'core.mjs'))).connect(adapter(restoredDB),transport(third),bytes);
     await recoverJournal(async(op,args={})=>{
       const r=await restored.request({op,...args});
+      schema.reply(op,r,args);
       assert(r.ok,op+' '+r.error?.code);
       return r.value;
     },{password,code,original,tag:'NewTag',root},name=>console.log('recovery',name));
   } finally { restoredDB.close(); }
+  await extraCommands(run,date);
+  schema.complete();
+  console.log('PASS all Worker operation results');
   for(const secret of [body,password,updated,code,'Синьо']) {
     assert(!trace.includes(JSON.stringify(Array.from(Buffer.from(secret))).slice(1,-1)));
     for(const {body:bytes} of [...db.prepare('select body from records union all select body from profile').all(),...media.prepare('select body from chunks union all select body from stage').all()])
       assert(!Buffer.from(bytes).includes(secret));
   }
   console.log('PASS binding, SQLite, sync, lock and credential canaries');
+  }
   }
 } finally {media.close();db.close();server.stdin.end();server.kill();rmSync(temp,{recursive:true,force:true});}
 

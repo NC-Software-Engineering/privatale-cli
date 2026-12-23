@@ -17,6 +17,7 @@
 """Generate and validate the Worker contract, independently of low-level glue."""
 from pathlib import Path
 import hashlib
+import subprocess
 import json
 import re
 import sys
@@ -188,3 +189,46 @@ if '--generate' in sys.argv:
 if dest.read_text()!=content:
     sys.exit('Stale TypeScript declarations')
 print(f'PASS coreApiVersion {version}, {len(api)} operations')
+
+def compatible(before, after):
+    def split(source):
+        number = int(re.search(r'readonly coreApiVersion: (\d+)', source)[1])
+        fields = {}
+        for name in ('Inputs', 'Results'):
+            start = 'export interface '+name+' {\n'
+            prefix, rest = source.split(start)
+            body, tail = rest.split('\n}', 1)
+            fields[name] = dict(re.findall(r"^  '([a-z-]+)': (.+)$", body, re.M))
+            if len(fields[name]) != len(body.splitlines()):
+                raise ValueError('Unrecognized Worker signature')
+            source = prefix+start+tail
+        return number, fields, source[source.index('export type Decimal'):]
+    v, old, shared = split(before)
+    current, new, common = split(after)
+    return current > v or (current == v and shared == common and all(
+        new[kind].get(key) == value for kind in old for key,value in old[kind].items()))
+
+added = content.replace("  'status':", "  'extra': true\n  'status':")
+if (not compatible(content,added) or compatible(added,content)
+        or compatible(content,content.replace("'status': {}", "'status': Id"))
+        or compatible(content,content.replace('id:string','id:number'))):
+    sys.exit('Worker compatibility self-test failed')
+if '--base' in sys.argv:
+    ref = sys.argv[sys.argv.index('--base')+1]
+    path = dest.relative_to(root).as_posix()
+    if subprocess.check_output(['git','ls-tree',ref,'--',path],cwd=root):
+        previous = subprocess.check_output(['git','show',ref+':'+path],cwd=root,text=True)
+        if not compatible(previous,content):
+            sys.exit('Worker API regression against '+ref)
+
+policy = (root/'crates/privatale-core/src/documents/attachments.rs').read_text()
+values = {name.lower():json.loads(value.removeprefix('&')) for name,value in
+          re.findall(r'pub const PREVIEW_(\w+): [^=]+ =\s*([^;]+);',policy)}
+if set(values) != {'edge','quality_percent','mimes','type','limit'}:
+    sys.exit('Incomplete preview policy')
+module = web/'preview.mjs'
+source = header+'\nexport default '+json.dumps(values,indent=2)+';\n'
+if generate:
+    module.write_text(source)
+if module.read_text()!=source:
+    sys.exit('Stale preview policy')

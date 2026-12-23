@@ -44,7 +44,11 @@ try {
 
 Use one origin per profile. Web Locks exclude other tabs before OPFS opens.
 SQLite uses opfs-sahpool in a dedicated Worker. The browser needs Web
-Crypto and WebAssembly JavaScript Promise Integration (JSPI). The host
+Crypto and either WebAssembly JavaScript Promise Integration (JSPI) or
+a cross-origin isolated context with SharedArrayBuffer, Atomics and nested
+module Workers. For isolation serve COOP `same-origin` and COEP `require-corp`
+on the page and Worker responses. Missing prerequisites fail with
+`E_UNSUPPORTED` before opening storage. The host
 supplies a bearer per network command. Serve the sync routes at the same
 origin. Redirects and cookie authentication are disabled.
 

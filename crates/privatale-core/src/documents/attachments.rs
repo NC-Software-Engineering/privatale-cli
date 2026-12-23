@@ -15,6 +15,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Logical attachment metadata only. No blob I/O, fetch, rendering or key generation.
+/// Thumbnail defaults shared with host decoders via scripts/web-types.py.
+pub const PREVIEW_EDGE: u32 = 160;
+pub const PREVIEW_QUALITY_PERCENT: u32 = 72;
+pub const PREVIEW_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+pub const PREVIEW_TYPE: &str = "image/jpeg";
+pub const PREVIEW_LIMIT: usize = 65536;
+
 use super::lifecycle::ActivityKind;
 use super::*;
 use loro::{Container, ContainerTrait, ValueOrContainer};
@@ -138,7 +145,7 @@ impl Entry {
         file_name: Option<&str>,
         preview: Option<&[u8]>,
     ) -> Result<(), Error> {
-        if preview.is_some_and(|p| p.len() > 65536 || !p.starts_with(&[255, 216, 255])) {
+        if preview.is_some_and(|p| p.len() > PREVIEW_LIMIT || !p.starts_with(&[255, 216, 255])) {
             return Err(Error::InvalidAttachment);
         }
         let file_name = file_name.and_then(attachment_file_name);

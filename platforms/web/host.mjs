@@ -14,6 +14,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
+import policy from './preview.mjs';
 // Imported by the generated glue. Each Worker owns one instance.
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const encoder = new TextEncoder();
@@ -53,19 +54,28 @@ export function row_io(action,id,ptr,len){
     return 0;
   }catch{return -1;}
 }
-export const exchange = new WebAssembly.Suspending(async (ptr,len,body,size,status) => {
-  try {
-    const [code,data]=await transport(...read(ptr,len),body?bytes(body,size).slice():null);
-    if(data.length>MAX_RESPONSE)return -3;
-    new DataView(memory.buffer).setUint16(status>>>0,code,true);
-    response=data instanceof Uint8Array?data:Uint8Array.from(data);
-    return response.byteLength;
-  } catch(error) {
-    if(error.message==='E_SYNC_AUTH')return -2;
-    if(error.message==='E_SYNC_PROTOCOL')return -3;
-    return -1;
-  }
-});
+export const hasJSPI=typeof WebAssembly.Suspending==='function' && typeof WebAssembly.promising==='function';
+function finishExchange([code,data],status){
+  if(data.length>MAX_RESPONSE)return -3;
+  new DataView(memory.buffer).setUint16(status>>>0,code,true);
+  response=data instanceof Uint8Array?data:Uint8Array.from(data);
+  return response.byteLength;
+}
+function exchangeError(error){
+  if(error.message==='E_SYNC_AUTH')return -2;
+  if(error.message==='E_SYNC_PROTOCOL')return -3;
+  return -1;
+}
+function send(ptr,len,body,size){
+  return transport(...read(ptr,len),body?bytes(body,size).slice():null);
+}
+export const exchange=hasJSPI?new WebAssembly.Suspending(async (ptr,len,body,size,status)=>{
+  try{return finishExchange(await send(ptr,len,body,size),status);}
+  catch(e){return exchangeError(e);}
+}):(ptr,len,body,size,status)=>{
+  try{return finishExchange(send(ptr,len,body,size),status);}
+  catch(e){return exchangeError(e);}
+};
 
 // Match the native HTTP limit even without Content-Length or after decompression.
 const MAX_RESPONSE=16<<20;
@@ -123,15 +133,16 @@ export async function beginFiles({file,output,...command},abortSignal) {
   if(command.op==='attachment-add' && !(file instanceof Blob))throw Error('E_FILE');
   if(file) {
     command.size=String(file.size);
-    if(/^image\/(png|jpeg|webp|gif)$/i.test(file.type||command.mime||'') && typeof createImageBitmap==='function'){
+    if(policy.mimes.includes((file.type||command.mime||'').toLowerCase()) && typeof createImageBitmap==='function'){
       let image;
       try {
-        image=await interruptible(createImageBitmap(file,{resizeWidth:160,resizeQuality:'high'}));
-        const height=Math.max(1,Math.min(160,image.height));
+        image=await interruptible(createImageBitmap(file,{resizeWidth:policy.edge,resizeQuality:'high'}));
+        const height=Math.max(1,Math.min(policy.edge,image.height));
         const width=Math.max(1,Math.round(image.width*height/image.height));
         const canvas=new OffscreenCanvas(width,height);
         canvas.getContext('2d').drawImage(image,0,0,width,height);
-        const preview=await interruptible(canvas.convertToBlob({type:'image/jpeg',quality:0.72}));
+        const preview=await interruptible(canvas.convertToBlob({type:policy.type,quality:policy.quality_percent/100}));
+        if(preview.size>policy.limit || preview.type!==policy.type)throw Error("E_FILE");
         command.preview=Array.from(new Uint8Array(await interruptible(preview.arrayBuffer())));
       } catch {
         // Previews are optional. Keep the original file on decoder or canvas errors.
@@ -152,18 +163,34 @@ export async function endFiles(ok){
     finally {stream.releaseLock();}
   }
 }
-export const file_io=new WebAssembly.Suspending(async(mode,offset,ptr,len)=>{
-  try {
+export async function filePort(mode,offset,len,data){
+  try{
     if(mode===0){
       const chunk=await interruptible(source.slice(offset,offset+len).arrayBuffer());
-      if(chunk.byteLength!==len)return -1;
-      const input=new Uint8Array(chunk);
-      bytes(ptr,len).set(input);
-      input.fill(0);
-    } else await sink.write(bytes(ptr,len).slice());
-    return 0;
-  }catch{cancelled=true;return -1;}
-});
+      if(chunk.byteLength!==len)throw Error('E_FILE');
+      return new Uint8Array(chunk);
+    }
+    await sink.write(data);
+    return new Uint8Array();
+  }catch(e){cancelled=true;throw e;}
+}
+function copyInput(ptr,len,chunk){
+  if(chunk.byteLength!==len)return -1;
+  bytes(ptr,len).set(chunk);
+  chunk.fill(0);
+  return 0;
+}
+export const file_io=hasJSPI?new WebAssembly.Suspending(async(mode,offset,ptr,len)=>{
+  try {
+    const data=await filePort(mode,offset,len,mode?bytes(ptr,len).slice():null);
+    return mode?0:copyInput(ptr,len,data);
+  }catch{return -1;}
+}):(mode,offset,ptr,len)=>{
+  try {
+    const [,data]=transport('file',mode,offset,len,mode?bytes(ptr,len).slice():null);
+    return mode?0:copyInput(ptr,len,data);
+  }catch{return -1;}
+};
 export function cache_io(action,key,n,ptr,len) {
   try {
     const name=Array.from(bytes(key,16)).join('.')+'/'+n;

@@ -31,14 +31,6 @@ use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 pub struct Web;
-fn key_error(e: KeyError) -> Failure {
-    match e {
-        KeyError::Sync(s) => s.into(),
-        KeyError::Missing => Failure::MissingKey,
-        KeyError::Crypto => Failure::Crypto,
-        KeyError::RecoveryRecipientMissing => Failure::RecoveryRecipientMissing,
-    }
-}
 impl<E: Exchange> Driver<E> for Web {
     type Store = WebStore;
     type Dir = Mailbox;
@@ -67,7 +59,7 @@ impl<E: Exchange> Driver<E> for Web {
     fn fetch_keys(m: &mut Machine<'_, E, Self>) -> Result<bool, Failure> {
         let n = match keyring::fetch(m.ring, m.amk, m.client, m.owner) {
             Err(KeyError::Missing) => return Ok(false),
-            other => other.map_err(key_error)?,
+            other => other.map_err(Failure::from)?,
         };
         Self::install(m)?;
         Ok(n > 0)
@@ -79,7 +71,7 @@ impl<E: Exchange> Driver<E> for Web {
             keyring::reconcile_with_entropy(m.ring, m.amk, m.client, m.owner, &mut |buf| {
                 m.store.fill_entropy(buf)
             })
-            .map_err(key_error)?;
+            .map_err(Failure::from)?;
         Self::install(m)?;
         Ok(warnings)
     }
@@ -120,7 +112,7 @@ pub fn register<E: Exchange>(
     }
     let version = store.version();
     let amk = store.key(version).ok_or(Failure::MissingKey)?;
-    keyring::register(client, store.stream_id(), secret, &amk, version).map_err(key_error)?;
+    keyring::register(client, store.stream_id(), secret, &amk, version).map_err(Failure::from)?;
     let id = client.registered_binding()?.ok_or(Failure::Store)?;
     store.save_binding(id).map_err(|_| Failure::Store)
 }
@@ -192,7 +184,7 @@ pub fn rotate<E: Exchange>(
     for v in 2..=store.version() {
         ring.insert(v, &*store.key(v).ok_or(Failure::MissingKey)?);
     }
-    keyring::fetch(&mut ring, &root, client, owner).map_err(key_error)?;
+    keyring::fetch(&mut ring, &root, client, owner).map_err(Failure::from)?;
     let version = ring.max() + 1;
     let devices = client.devices()?;
     if let Some(id) = store.pending_revoke()
@@ -211,7 +203,7 @@ pub fn rotate<E: Exchange>(
         (version, devices),
         fill,
     )
-    .map_err(key_error)?;
+    .map_err(Failure::from)?;
     install_versions(store, &ring, &root)?;
     if !rotation.won {
         return Err(Failure::MissingKey);

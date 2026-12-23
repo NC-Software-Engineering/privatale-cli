@@ -179,7 +179,7 @@ pub struct Encoder {
 }
 impl Encoder {
     /// Deterministic fixture/browser entropy boundary, not a random-ID wrapper.
-    pub fn fixture_new(
+    pub(crate) fn fixture_new(
         context: Context,
         base: &[u8; 32],
         body: u64,
@@ -209,6 +209,9 @@ impl Encoder {
         sizes(body)?;
         let mut id = Zeroizing::new([0; 32]);
         fill(id.as_mut())?;
+        if id.iter().all(|&x| x == 0) {
+            return Err(Error::EntropyUnavailable);
+        }
         Self::fixture_new(context, base, body, &id)
     }
     pub fn header(&self) -> [u8; 45] {
@@ -221,7 +224,7 @@ impl Encoder {
         let end = (start + self.state.length() as u64).min(12 + self.state.body.unwrap());
         Ok(end.saturating_sub(start.max(12)) as usize)
     }
-    pub fn fixture_next(&mut self, body: &[u8], nonce: &[u8; 24]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn fixture_next(&mut self, body: &[u8], nonce: &[u8; 24]) -> Result<Vec<u8>, Error> {
         let r = self.encode(body, nonce);
         self.state.fail(r)
     }
@@ -261,6 +264,10 @@ impl Encoder {
         if let Err(e) = fill(nonce.as_mut()) {
             self.state.poisoned = true;
             return Err(e);
+        }
+        if *nonce == [0; 24] {
+            self.state.poisoned = true;
+            return Err(Error::EntropyUnavailable);
         }
         self.fixture_next(body, &nonce)
     }

@@ -2093,8 +2093,11 @@ impl SyncStore {
         if kind != sync_item_v1::Kind::Purge && queues(&tx, doc)? {
             // Rows a finished transition left behind go first.
             settle_quietly(&tx, doc, None, parts, keys, created_at)?;
-            let newer = !change && row(&tx, doc)?.is_some_and(|x| x.0 < packet.epoch);
-            if !newer && queues(&tx, doc)? {
+            if crate::operations::store::payload::waits_behind_transition(
+                &item.context,
+                row(&tx, doc)?.map(|x| x.0),
+            ) && queues(&tx, doc)?
+            {
                 if !keep_waiting(&tx, seq, &item, WAIT_BEHIND, !change)? {
                     return Ok(ApplyResult::PendingDependencies);
                 }
@@ -2171,11 +2174,13 @@ impl SyncStore {
         };
         // The document's epoch moved although the item itself waits.
         let mut moved = false;
+        use crate::operations::store::payload::{Admission, admission};
+        let route = admission(&item.context, retired, old.as_ref().map(|x| x.0));
         let step = if own_epoch == OwnEpoch::Completed {
             Step::Applied
         } else if own_epoch == OwnEpoch::Review {
             Step::Review
-        } else if kind == sync_item_v1::Kind::Purge {
+        } else if route == Admission::Purge {
             let at = created_at.ok_or(Error::WrongEpoch)?;
             if retired {
                 // Purged here too: a retired document queues nothing but its
@@ -2195,7 +2200,7 @@ impl SyncStore {
             } else {
                 Step::Review
             }
-        } else if retired || old.as_ref().is_some_and(|x| x.0 > packet.epoch) {
+        } else if route == Admission::Superseded {
             // CONF-08/CONF-06: superseded or purged text is not kept.
             tx.execute(
                 "INSERT INTO mailbox.quarantine(doc,item,device,version,kind,epoch,covers,ciphertext) VALUES(?1,?2,?3,?4,?5,?6,?7,X'')",
@@ -2216,7 +2221,7 @@ impl SyncStore {
                 &[],
             )?;
             Step::Quarantined
-        } else if let Some(current) = old.filter(|x| x.0 < packet.epoch) {
+        } else if let Some(current) = old.filter(|_| route == Admission::Advance) {
             let at = created_at.ok_or(Error::WrongEpoch)?;
             let start = if change {
                 epoch_start(&tx, &packet, seq, self.store.owner, keys)?
@@ -2381,9 +2386,7 @@ fn merge_whole(
 }
 /// True when the item's bytes are not a document update at all. Only then
 /// is a refused merge the item's own fault.
-fn undecodable(packet: &Packet) -> bool {
-    loro::LoroDoc::new().import(&packet.bytes).is_err()
-}
+use crate::operations::store::payload::undecodable;
 /// Keep a received item apart until it can be applied. False when there is
 /// no room (never when `must`). The first kept item moves both layout versions to 2, in the
 /// caller's transaction: a build from before this table reads the cursor as

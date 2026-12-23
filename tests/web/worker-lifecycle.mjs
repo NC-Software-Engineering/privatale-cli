@@ -24,7 +24,7 @@ import {openJournal,storagePersistence,storageStatus} from '../../platforms/web/
 
 const temp=await mkdtemp(join(tmpdir(),'worker-lifecycle-'));
 try{
-  for(const name of ['worker','host'])
+  for(const name of ['worker','host','preview','bridge'])
     await copyFile(new URL('../../platforms/web/'+name+'.mjs',import.meta.url),join(temp,name+'.mjs'));
   await writeFile(join(temp,'storage.mjs'),'export async function openStore(){}');
   await writeFile(join(temp,'core.mjs'),`
@@ -57,7 +57,8 @@ try{
     }
     terminate(){stops++;}
   };
-  globalThis.fetch=async(path,{headers,signal})=>{
+  globalThis.fetch=async(path,{headers,signal,redirect,mode,credentials,cache})=>{
+    assert.deepEqual([redirect,mode,credentials,cache],['error','same-origin','omit','no-store']);
     calls++;
     assert.equal(path,'/sync');
     if(headers.Authorization==='Bearer slow'){

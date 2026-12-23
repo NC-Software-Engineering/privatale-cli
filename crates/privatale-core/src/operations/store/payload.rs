@@ -20,6 +20,43 @@ use super::{Error, MAX_LARGE_BODY, large_join, large_parts};
 use crate::{blob_v1, sync_item_v1};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
+
+/// Common disposition of an authenticated incoming transition. The caller
+/// retains the storage transaction and any recovery-copy policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admission {
+    Purge,
+    Superseded,
+    Advance,
+    Merge,
+}
+
+pub(crate) fn admission(c: &sync_item_v1::Context, retired: bool, epoch: Option<u64>) -> Admission {
+    if c.kind == sync_item_v1::Kind::Purge {
+        Admission::Purge
+    } else if retired || epoch.is_some_and(|e| e > c.epoch) {
+        Admission::Superseded
+    } else if epoch.is_some_and(|e| e < c.epoch) {
+        Admission::Advance
+    } else {
+        Admission::Merge
+    }
+}
+
+/// A purge or the authenticated start of a newer epoch can supersede a
+/// pending transition. A change alone cannot establish the new epoch.
+pub(crate) fn waits_behind_transition(c: &sync_item_v1::Context, epoch: Option<u64>) -> bool {
+    use sync_item_v1::Kind;
+    c.kind != Kind::Purge && (c.kind == Kind::Change || epoch.is_none_or(|e| e >= c.epoch))
+}
+
+pub(crate) fn is_shallow(bytes: &[u8]) -> bool {
+    let shallow = loro::LoroDoc::new();
+    shallow.import(bytes).is_ok() && shallow.is_shallow()
+}
+pub(crate) fn undecodable(packet: &crate::documents::Packet) -> bool {
+    loro::LoroDoc::new().import(&packet.bytes).is_err()
+}
 const HEADER: usize = 45;
 /// Exact local length of a large item whose stream header says `padded`, or
 /// None when it is outside the bounded profile.

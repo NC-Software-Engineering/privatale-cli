@@ -174,9 +174,7 @@ impl<E: Exchange> Driver<E> for Linux {
                 m.ring.install(m.store, m.amk).map_err(|_| Failure::Store)?;
                 Ok(true)
             }
-            Err(KeyError::Sync(e)) => Err(e.into()),
-            Err(KeyError::Crypto) => Err(Failure::Crypto),
-            Err(KeyError::RecoveryRecipientMissing) => Err(Failure::RecoveryRecipientMissing),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -260,12 +258,7 @@ impl<E: Exchange> Driver<E> for Linux {
     }
 
     fn check_revocations(m: &mut Machine<'_, E, Self>) -> Result<Vec<String>, Failure> {
-        keyring::reconcile_self_revocations(m.ring, m.amk, m.client, m.owner).map_err(|e| match e {
-            KeyError::Missing => Failure::MissingKey,
-            KeyError::RecoveryRecipientMissing => Failure::RecoveryRecipientMissing,
-            KeyError::Crypto => Failure::Crypto,
-            KeyError::Sync(e) => e.into(),
-        })
+        keyring::reconcile_self_revocations(m.ring, m.amk, m.client, m.owner).map_err(Failure::from)
     }
 }
 impl<E: Exchange> Machine<'_, E, Linux> {

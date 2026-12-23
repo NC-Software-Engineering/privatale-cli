@@ -154,12 +154,17 @@ fn is_zero(v: &u32) -> bool {
 }
 impl Progress {
     fn waiting(&self, id: Id) -> bool {
-        self.pending
+        let installed = self.versions.len() + 1;
+        self.quarantine
             .iter()
-            .chain(&self.reviews)
-            .chain(&self.provisional)
-            .chain(self.inbox.values().map(Rc::as_ref))
-            .any(|d| d.item.context.doc_id == id)
+            .any(|d| d.item.context.doc_id == id && d.item.context.key_version as usize > installed)
+            || self
+                .pending
+                .iter()
+                .chain(&self.reviews)
+                .chain(&self.provisional)
+                .chain(self.inbox.values().map(Rc::as_ref))
+                .any(|d| d.item.context.doc_id == id)
     }
     fn cancel(&mut self, id: Id) {
         self.queue.retain(|q| q.item.context.doc_id != id);
@@ -378,6 +383,7 @@ impl Inbox for Mailbox {
 }
 
 struct Cached {
+    legacy_tags: bool,
     bytes: Vec<u8>,
     revision: u64,
     date: Option<JournalDateKey>,
@@ -408,6 +414,11 @@ impl Cached {
         };
         Ok(Staged {
             row: Self {
+                legacy_tags: e
+                    .tags()
+                    .map_err(invalid)?
+                    .keys()
+                    .any(|name| documents::tags::name_key(name).is_ok()),
                 bytes,
                 revision,
                 date,
@@ -977,6 +988,42 @@ impl WebStore {
             .ok_or(Error::StaleRevision)
     }
 }
+// The encrypted entry itself is the durable migration cursor. Publishing
+// the converted revision removes all convertible names in the same commit.
+impl crate::operations::tags::TagMigrationStore for WebStore {
+    fn pending_tag_names(&self) -> Result<Vec<Id>, Error> {
+        Ok(self
+            .rows
+            .iter()
+            .filter(|(_, r)| r.legacy_tags)
+            .map(|(&id, _)| id)
+            .take(64)
+            .collect())
+    }
+    fn commit_migrated_tags(
+        &mut self,
+        entry: &Entry,
+        revision: u64,
+        key: Key,
+    ) -> Result<u64, Error> {
+        self.local_commit(entry, Some(revision), key)?;
+        Ok(self
+            .rows
+            .get(&entry.id())
+            .ok_or(Error::InvalidDocument)?
+            .revision)
+    }
+    fn finish_tag_names(&mut self, id: Id, revision: u64) -> Result<(), Error> {
+        let row = self.rows.get(&id).ok_or(Error::InvalidDocument)?;
+        if row.revision != revision {
+            return Err(Error::StaleRevision);
+        }
+        if row.legacy_tags {
+            return Err(Error::InvalidDocument);
+        }
+        Ok(())
+    }
+}
 impl ModuleStore for WebStore {
     fn document_page(&self, after: Option<Id>) -> Result<Vec<Id>, Error> {
         Ok(self
@@ -1395,10 +1442,13 @@ mod tests {
             store.local_commit(&e, None, KEY).unwrap();
             let rev = store.load(id).unwrap().unwrap().revision;
             let mut state = store.progress();
-            let delivery = Delivery {
+            let mut delivery = Delivery {
                 seq: 1,
                 item: state.queue[0].item.clone(),
             };
+            if bucket == "missing-key" {
+                delivery.item.context.key_version = 2;
+            }
             match bucket {
                 "pending" => state.pending.push(delivery),
                 "review" => state.reviews.push(delivery),

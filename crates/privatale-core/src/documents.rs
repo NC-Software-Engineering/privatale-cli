@@ -43,7 +43,10 @@ mod epochs;
 mod hlc;
 mod lifecycle;
 pub use crate::record::{AttachmentId, AttachmentMetadata, Budget, DocumentId, FileKey};
-pub use attachments::{AttachmentSpec, Privacy, PrivacyFlag, attachment_file_name};
+pub use attachments::{
+    AttachmentSpec, PREVIEW_EDGE, PREVIEW_LIMIT, PREVIEW_MIMES, PREVIEW_QUALITY_PERCENT,
+    PREVIEW_TYPE, Privacy, PrivacyFlag, attachment_file_name,
+};
 pub use epochs::{
     CopyIdentity, EpochRecovery, RecoveryBase, RecoveryNotice, RecoveryReason, TextEdit,
 };

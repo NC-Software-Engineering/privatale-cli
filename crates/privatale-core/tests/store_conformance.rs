@@ -280,15 +280,7 @@ fn backends(run: impl Fn(&mut dyn ReplicaStore, &mut dyn Inbox, &dyn Outbox)) {
     native(|s, i, o| run(s, i, o));
 }
 fn native(run: impl FnOnce(&mut SyncStore, &mut dyn Inbox, &dyn Outbox)) {
-    let dir = Temp(std::env::temp_dir().join(format!(
-        "privatale-conformance-{}",
-        u128::from_be_bytes({
-            let mut buf = [0; 16];
-            getrandom::fill(&mut buf).unwrap();
-            buf
-        })
-    )));
-    fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
+    let dir = temp_dir();
     let db = dir.0.join("db");
     let mut s =
         SyncStore::new(Database::create(&db, &[5; 32], OWNER, DEVICE, [6; 32], LIMIT).unwrap())
@@ -382,4 +374,259 @@ fn journal_search_vectors() {
     )
     .unwrap();
     check(&mut web);
+}
+
+fn temp_dir() -> Temp {
+    let dir = Temp(std::env::temp_dir().join(format!(
+        "privatale-conformance-{}",
+        u128::from_be_bytes({
+            let mut buf = [0; 16];
+            getrandom::fill(&mut buf).unwrap();
+            buf
+        })
+    )));
+    fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
+    dir
+}
+
+fn browser(
+    disk: Rc<privatale_core::web_store::MemoryStorage>,
+) -> privatale_core::web_store::WebStore {
+    privatale_core::web_store::WebStore::open(
+        disk,
+        OWNER,
+        DEVICE,
+        &AMK,
+        LIMIT,
+        Box::new(privatale_core::ports::OsEntropy),
+    )
+    .unwrap()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 8, failure_persistence: None, ..Default::default() })]
+    #[test]
+    fn model_restarts_gaps_duplicates_and_invalid_rows(order in prop::collection::vec(0usize..8,8..32), corrupt in prop::array::uniform8(any::<bool>())) {
+        let disk=Rc::new(privatale_core::web_store::MemoryStorage::default());
+        let dir=temp_dir();
+        let db=dir.0.join("db");
+        let mut native=SyncStore::new(Database::create(&db,&[5;32],OWNER,DEVICE,[6;32],LIMIT).unwrap()).unwrap();
+        let mut web=browser(disk.clone());
+        let mut seen=BTreeSet::new();
+        let mut cursor=0;
+        let mut deliveries=Vec::new();
+        for (i,bad) in corrupt.iter().enumerate(){
+            let id=[10+i as u8;16];
+            let entry=Entry::create(id,1,cases::REMOTE,LIMIT,1,"2026-03-20",&format!("row {i}")).unwrap();
+            let ctx=Context{owner_id:OWNER,doc_id:id,item_id:[30+i as u8;16],device_id:cases::REMOTE.device_id,key_version:1,kind:Kind::Change,epoch:1,covers_up_to_seq:None};
+            let mut item=encrypted(ctx,&entry.snapshot().unwrap().bytes,cases::KEY);
+            if *bad{item.ciphertext[40]^=1;}
+            deliveries.push(Delivery{seq:i as u64+1,item});
+        }
+        let mut inbox=MailboxTransport::open(&db,OWNER).unwrap();
+        for (step,i) in order.into_iter().chain(0..8).enumerate(){
+            let expected=seen.insert(i);
+            assert_eq!(inbox.receive(&deliveries[i]).unwrap(),expected);
+            assert_eq!(web.mailbox().receive(&deliveries[i]).unwrap(),expected);
+            if step==4{
+                drop(native);
+                native=SyncStore::new(Database::open(&db,&[5;32],OWNER,DEVICE,[6;32],LIMIT).unwrap()).unwrap();
+                web=browser(disk.clone());
+            }
+            loop{
+                let next=if !seen.contains(&cursor){ApplyResult::Gap}
+                    else if corrupt[cursor]{ApplyResult::Quarantined(cursor as u64+1)}
+                    else{ApplyResult::Applied(cursor as u64+1)};
+                assert_eq!(native.apply_next_at(&AMK,1,1).unwrap(),next);
+                assert_eq!(web.apply_next_at(&AMK,1,1).unwrap(),next);
+                if next==ApplyResult::Gap{break;}
+                cursor+=1;
+            }
+            assert_eq!(native.cursor().unwrap(),cursor as u64);
+            assert_eq!(web.cursor().unwrap(),cursor as u64);
+        }
+        for (i,bad) in corrupt.iter().enumerate(){
+            let id=[10+i as u8;16];
+            let expected=(!bad).then(||format!("row {i}"));
+            for store in [&native as &dyn RecordStore,&web]{
+                assert_eq!(store.load(id).unwrap().map(|r|r.entry.markdown()),expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn multilingual_corpus_and_cursor_boundaries_match() {
+    use privatale_core::{
+        documents::query::Query,
+        operations::journal::{self, List, PageRequest},
+    };
+    let mut web = browser(Rc::new(Default::default()));
+    native(|native, _, _| {
+        let texts = [
+            "Café Αθήνα",
+            "София—сняг",
+            "CAFÉ 🍀 мляко",
+            "東京大学",
+            "O’Neill Straße",
+            "नमस्ते 中文测试",
+            "İstanbul",
+            "Кирилица-123",
+        ];
+        for i in 1u128..=256 {
+            let id = i.to_be_bytes();
+            for s in [&mut *native as &mut dyn RecordStore, &mut web] {
+                let mut e = Entry::create(
+                    id,
+                    1,
+                    s.replica(),
+                    LIMIT,
+                    1,
+                    &format!("2026-01-{:02}", 1 + i % 28),
+                    texts[i as usize % texts.len()],
+                )
+                .unwrap();
+                if i % 3 == 0 {
+                    e.set_tag("Синьо", true).unwrap();
+                }
+                s.local_commit(&e, None, cases::KEY).unwrap();
+            }
+        }
+        for q in [
+            "cafe",
+            "сняг",
+            "東京*",
+            "neill",
+            "straße",
+            "istanbul",
+            "123",
+            "中文*",
+            "tag:Синьо",
+        ] {
+            let q = Query::parse(q).unwrap();
+            let got = web.search_query(&q, None).unwrap();
+            assert!(!got.is_empty());
+            assert_eq!(got, native.search_query(&q, None).unwrap());
+        }
+        let mut req = PageRequest {
+            limit: Some(13),
+            ..Default::default()
+        };
+        let mut ids = BTreeSet::new();
+        loop {
+            let a = journal::page(native, &req, List::Journal, None).unwrap();
+            let b = journal::page(&web, &req, List::Journal, None).unwrap();
+            assert_eq!(a, b);
+            for row in a.items {
+                assert!(ids.insert(row.id));
+            }
+            req.cursor = a.next_cursor;
+            if req.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ids.len(), 256);
+    });
+}
+
+#[test]
+fn missing_version_quarantine_then_known_delivery_survives_restart() {
+    let dir = temp_dir();
+    let db = dir.0.join("db");
+    let disk = Rc::new(privatale_core::web_store::MemoryStorage::default());
+    let mut native =
+        SyncStore::new(Database::create(&db, &[5; 32], OWNER, DEVICE, [6; 32], LIMIT).unwrap())
+            .unwrap();
+    let mut web = browser(disk.clone());
+    let mut inbox = MailboxTransport::open(&db, OWNER).unwrap();
+    for (seq, version) in [(1, 2), (2, 1)] {
+        let id = [seq as u8 + 10; 16];
+        let entry = Entry::create(id, 1, cases::REMOTE, LIMIT, 1, "2026-03-20", "known").unwrap();
+        let ctx = Context {
+            owner_id: OWNER,
+            doc_id: id,
+            item_id: [20 + seq as u8; 16],
+            device_id: cases::REMOTE.device_id,
+            key_version: version,
+            kind: Kind::Change,
+            epoch: 1,
+            covers_up_to_seq: None,
+        };
+        let delivery = Delivery {
+            seq,
+            item: encrypted(
+                ctx,
+                &entry.snapshot().unwrap().bytes,
+                Key { amk: &AMK, version },
+            ),
+        };
+        inbox.receive(&delivery).unwrap();
+        web.mailbox().receive(&delivery).unwrap();
+    }
+    for store in [&mut native as &mut dyn ReplicationStore, &mut web] {
+        assert_eq!(store.apply_next_at(&AMK, 1, 1), Err(Error::MissingKey));
+        assert_eq!(store.cursor().unwrap(), 0);
+        assert_eq!(store.quarantine_next().unwrap(), Some(1));
+    }
+    drop(native);
+    let mut native =
+        SyncStore::new(Database::open(&db, &[5; 32], OWNER, DEVICE, [6; 32], LIMIT).unwrap())
+            .unwrap();
+    let mut web = browser(disk);
+    for store in [&mut native as &mut dyn ReplicationStore, &mut web] {
+        assert_eq!(store.cursor().unwrap(), 1);
+        assert_eq!(
+            store.apply_next_at(&AMK, 1, 1).unwrap(),
+            ApplyResult::Applied(2)
+        );
+    }
+    for store in [&native as &dyn RecordStore, &web] {
+        assert!(store.load([11; 16]).unwrap().is_none());
+        assert_eq!(
+            store.load([12; 16]).unwrap().unwrap().entry.markdown(),
+            "known"
+        );
+    }
+
+    let id = [12; 16];
+    let row = web.load(id).unwrap().unwrap();
+    let obsolete = row.entry.snapshot().unwrap();
+    for store in [&mut native as &mut dyn RecordStore, &mut web] {
+        let mut row = store.load(id).unwrap().unwrap();
+        row.entry.mark_deleted(100).unwrap();
+        store
+            .local_commit(&row.entry, Some(row.revision), cases::KEY)
+            .unwrap();
+        let rev = store.load(id).unwrap().unwrap().revision;
+        store
+            .purge_confirmed(id, rev, cases::KEY, 101, false)
+            .unwrap();
+    }
+    let ctx = Context {
+        owner_id: OWNER,
+        doc_id: id,
+        item_id: [44; 16],
+        device_id: cases::REMOTE.device_id,
+        key_version: 1,
+        kind: Kind::Change,
+        epoch: 1,
+        covers_up_to_seq: None,
+    };
+    let late = Delivery {
+        seq: 3,
+        item: encrypted(ctx, &obsolete.bytes, cases::KEY),
+    };
+    inbox.receive(&late).unwrap();
+    web.mailbox().receive(&late).unwrap();
+    for store in [&mut native as &mut dyn ReplicationStore, &mut web] {
+        assert_eq!(
+            store.apply_next_at(&AMK, 1, 102).unwrap(),
+            ApplyResult::Quarantined(3)
+        );
+        assert_eq!(store.cursor().unwrap(), 3);
+    }
+    for store in [&native as &dyn RecordStore, &web] {
+        assert!(store.load(id).unwrap().is_none());
+        assert!(store.is_retired(id).unwrap());
+    }
 }

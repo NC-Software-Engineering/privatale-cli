@@ -131,17 +131,30 @@ pub fn blob_boundaries_and_poison() {
     }
     let base = [9; 32];
     let c = media();
-    let mut e = Encoder::fixture_new(c.clone(), &base, 131061, &[1; 32]).unwrap();
+    let mut e = Encoder::new_with_entropy(c.clone(), &base, 131061, &mut |buf| {
+        buf.fill(1);
+        Ok(())
+    })
+    .unwrap();
     let header = e.header();
     let mut records = Vec::new();
     while let Ok(n) = e.next_body_len() {
         records.push(
-            e.fixture_next(&vec![7; n], &[records.len() as u8; 24])
-                .unwrap(),
+            e.next_with_entropy(&vec![7; n], &mut |buf| {
+                buf.fill(records.len() as u8 + 1);
+                Ok(())
+            })
+            .unwrap(),
         );
     }
     e.finish().unwrap();
-    assert!(e.fixture_next(&[], &[0; 24]).is_err());
+    assert!(
+        e.next_with_entropy(&[], &mut |buf| {
+            buf.fill(1);
+            Ok(())
+        })
+        .is_err()
+    );
     for order in [
         vec![1, 0, 2],
         vec![0, 0, 2],
@@ -198,9 +211,25 @@ pub fn blob_boundaries_and_poison() {
     }
     assert!(r.authenticated_prefix(&records[0]).is_err());
     assert!(r.finish().is_err());
-    let mut e = Encoder::fixture_new(c.clone(), &base, 0, &[1; 32]).unwrap();
-    assert!(e.fixture_next(&[1], &[1; 24]).is_err());
-    assert!(e.fixture_next(&[], &[1; 24]).is_err());
+    let mut e = Encoder::new_with_entropy(c.clone(), &base, 0, &mut |buf| {
+        buf.fill(1);
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        e.next_with_entropy(&[1], &mut |buf| {
+            buf.fill(1);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(
+        e.next_with_entropy(&[], &mut |buf| {
+            buf.fill(1);
+            Ok(())
+        })
+        .is_err()
+    );
     assert!(e.finish().is_err());
 }
 #[cfg_attr(test, test)]
@@ -305,9 +334,18 @@ pub fn blob_late_padding_and_mixed_streams() {
         assert!(r.authenticated_prefix(&bad).is_err());
         assert!(r.finish().is_err());
         assert!(r.authenticated_prefix(last).is_err());
-        let mut other = Encoder::fixture_new(context.clone(), &base, 131061, &[99; 32]).unwrap();
+        let mut other = Encoder::new_with_entropy(context.clone(), &base, 131061, &mut |buf| {
+            buf.fill(99);
+            Ok(())
+        })
+        .unwrap();
         let n = other.next_body_len().unwrap();
-        let record = other.fixture_next(&vec![0; n], &[0; 24]).unwrap();
+        let record = other
+            .next_with_entropy(&vec![0; n], &mut |buf| {
+                buf.fill(1);
+                Ok(())
+            })
+            .unwrap();
         let mut r = Reader::new(context, &base, &header).unwrap();
         assert!(r.authenticated_prefix(&record).is_err());
         assert!(r.finish().is_err());

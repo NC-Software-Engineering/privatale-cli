@@ -15,22 +15,31 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 import init, { prepare, reply, coreApiVersion } from './privatale_wasm.js';
-import { attach, beginFiles, endFiles } from './host.mjs';
+import { attach, beginFiles, endFiles, hasJSPI } from './host.mjs';
 
 export async function connect(store, send, source) {
   const wasm = await init(source ? {module_or_path: source} : undefined);
   attach(wasm, store, send);
-  const run = WebAssembly.promising(wasm.execute);
+  const run = hasJSPI?WebAssembly.promising(wasm.execute):wasm.execute;
   let tail = Promise.resolve();
   let failed = false;
   function request(command,signal) {
     // Suspended Rust frames hold mutable session borrows until run resolves.
     const next = tail.then(async () => {
       if (failed) throw new Error('E_WORKER');
+      // Loro also asks the platform for entropy when creating a document.
+      // Detect a missing or failed host before entering infallible library calls.
+      if(!['lock','status','capabilities'].includes(command.op)){
+        try {
+          const probe=new Uint8Array(32);
+          crypto.getRandomValues(probe);
+          if(!probe.some(Boolean))throw Error();
+        } catch {return {ok:false,error:{code:'E_ENTROPY'},events:[]};}
+      }
       const fileError={ok:false,error:{code:'E_FILE'},events:[]};
       let result, input;
       try {
-        try {input=await beginFiles(command,signal);}
+        try {input=hasJSPI?await beginFiles(command,signal):command;}
         catch {return fileError;}
         prepare(JSON.stringify(input));
         await run();
