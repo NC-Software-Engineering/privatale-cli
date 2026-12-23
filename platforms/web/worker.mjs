@@ -16,34 +16,62 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 import { openStore } from './storage.mjs';
 
-let token;
+let readResponse;
+let token, renewal, active;
+async function refresh(){
+  active.canRenew=false;
+  token=await new Promise(resolve=>{
+    const timer=setTimeout(()=>finish(),10000);
+    function finish(value){clearTimeout(timer);renewal=undefined;resolve(value);}
+    renewal=finish;
+    postMessage({type:'renew',id:active.id});
+  });
+  if(!token)throw Error('E_SYNC_AUTH');
+}
 async function send(method, path, body) {
   if (!token || !path.startsWith('/') || new URL(path,location.origin).origin !== location.origin)
     throw new Error('E_SYNC_AUTH');
+  if(active.controller.signal.aborted)throw Error('E_CANCELLED');
   const res = await fetch(path, {
     method, redirect:'error', credentials:'omit', cache:'no-store', mode:'same-origin',
     headers:{Authorization:'Bearer '+token,'Content-Type':path.includes('/chunks/')?'application/octet-stream':'application/json'},
-    body:body === null ? undefined : Uint8Array.from(body),
-    signal:AbortSignal.timeout(60000)
+    body:body ?? undefined,
+    signal:AbortSignal.any([active.controller.signal,AbortSignal.timeout(60000)])
   });
-  return [res.status, Array.from(new Uint8Array(await res.arrayBuffer()))];
+  if(res.status===401 && active.canRenew && !active.controller.signal.aborted){
+    await res.body?.cancel();
+    await refresh();
+    return send(method,path,body);
+  }
+  return [res.status, await readResponse(res)];
 }
 function reject(code) { postMessage({type:'error',code}); }
-navigator.locks.request('privatale-journal-v1',{ifAvailable:true},async lock => {
+if(!navigator.locks || !navigator.storage?.getDirectory || !WebAssembly.Suspending || !WebAssembly.promising)
+  reject('E_UNSUPPORTED');
+else navigator.locks.request('privatale-journal-v1',{ifAvailable:true},async lock => {
   if (!lock) return reject('E_OTHER_TAB');
-  if (!WebAssembly.Suspending || !WebAssembly.promising) return reject('E_UNSUPPORTED');
+  ({readResponse}=await import('./host.mjs'));
   const {connect} = await import('./core.mjs');
   const core = await connect(await openStore(), send);
   let serial = Promise.resolve();
-  self.onmessage = ({data:{id,command,bearer}}) => {
+  self.onmessage = ({data:{id,command,bearer,type,canRenew}}) => {
+    if(type==='renew'){
+      if(active?.id===id)renewal?.(bearer);
+      return;
+    }
+    if(command.op==='lock' && active?.upload){
+      active.controller.abort();
+      renewal?.();
+    }
     serial = serial.then(async () => {
+      active={id,canRenew,upload:command.op==='attachment-add',controller:new AbortController()};
       token = bearer;
       try {
         if (command.op === 'takeover') command.origin = location.origin;
         const response = await core.request(command);
         postMessage({type:'reply', id, response});
         if (response.error?.code === 'E_WORKER') self.close();
-      } finally { token = undefined; }
+      } finally { token = active = undefined; }
     }).catch(() => { reject('E_WORKER'); self.close(); });
   };
   postMessage({type:'ready', coreApiVersion:core.coreApiVersion});

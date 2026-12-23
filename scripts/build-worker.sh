@@ -29,8 +29,12 @@ cp platforms/web/*.mjs platforms/web/client.d.mts "$out/"
 mkdir -p "$out/sqlite"
 cp platforms/web/vendor/sqlite-wasm/* "$out/sqlite/"
 wc -c "$out/privatale_wasm_bg.wasm" | tee "$out/size.txt"
+(cd "$out" && sha256sum privatale_wasm_bg.wasm | tee wasm.sha256)
 if [ "${1:-}" = --test ]; then
   cargo build --offline --locked --release -p privatale-sync --example b32-memory-server
+  node tests/web/worker-lifecycle.mjs
+  node tests/web/sqlite-adapter.mjs
+  node tests/web/binding.mjs "$out" "$target/release/examples/b32-memory-server" --public-fields
   node tests/web/binding.mjs "$out" "$target/release/examples/b32-memory-server"
   cargo build --offline --locked --target wasm32-unknown-unknown --release -p privatale-core --example web-archives --features documents
   "$tool" --target web --out-dir "$target/measure" "$target/wasm32-unknown-unknown/release/examples/web_archives.wasm"

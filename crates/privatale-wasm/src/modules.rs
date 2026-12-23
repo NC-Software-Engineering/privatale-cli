@@ -43,7 +43,7 @@ pub fn run(cmd: &str, v: &V, s: &mut WebStore, k: Key) -> Result<V> {
     } else {
         None
     };
-    s.with_module(
+    let result = s.with_module(
         label,
         Rc::new(Disk(label)),
         Box::new(Browser),
@@ -134,5 +134,11 @@ pub fn run(cmd: &str, v: &V, s: &mut WebStore, k: Key) -> Result<V> {
             ),
             _ => Err(Code::USAGE),
         },
-    )
+    );
+    if let Some(mut tags) = tags_store {
+        for event in tags.events().take() {
+            s.events().push(event);
+        }
+    }
+    result
 }

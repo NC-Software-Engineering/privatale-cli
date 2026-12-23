@@ -35,6 +35,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check Worker API and preserve published baselines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 -B scripts/web-types.py
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            git diff --exit-code --no-renames --diff-filter=MDT "$BASE" HEAD -- 'platforms/web/contract-v*'
+          fi
       - name: Check Rust formatting
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt

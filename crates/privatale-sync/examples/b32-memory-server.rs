@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{self, BufRead, Write};
 
     let mut server = MemoryServer::new();
+    let mut revoke_file = std::env::var_os("B32_TEST_REVOKE_FILE").map(std::path::PathBuf::from);
     let quota_file = std::env::var_os("B32_TEST_QUOTA_FILE");
     let mut owner = [7; 16];
     for token_file in std::env::args_os().skip(1) {
@@ -37,6 +38,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for line in io::stdin().lock().lines() {
         let (method, path, token, body): (String, String, String, Vec<u8>) =
             serde_json::from_str(&line?)?;
+        if let Some(path) = &revoke_file
+            && path.exists()
+        {
+            server.revoke_session(&std::fs::read_to_string(path)?);
+            revoke_file = None;
+        }
         if let Some(path) = &quota_file {
             let quota = std::fs::read_to_string(path)?.trim().parse()?;
             if !server.set_quota([7; 16], quota) {

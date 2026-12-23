@@ -88,7 +88,7 @@ pub fn reconcile(store: &mut impl ModuleStore, key: Key) -> Result<()> {
             Tag::alias(&mut item.entry, target).map_err(|_| Code::DOCUMENT)?;
             store
                 .local_commit(&item.entry, Some(item.revision), key)
-                .map_err(|_| Code::STORE)?;
+                .map_err(super::journal::store_code)?;
         }
     }
     Ok(())
@@ -289,7 +289,7 @@ pub fn change(
     }
     store
         .local_commit(&item.entry, Some(item.revision), key)
-        .map_err(|_| Code::STORE)?;
+        .map_err(super::journal::store_code)?;
     reconcile(store, key)?;
     Ok(view(&catalog(store, false)?, id))
 }

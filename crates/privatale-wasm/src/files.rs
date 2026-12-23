@@ -127,12 +127,18 @@ fn upload(c: &mut Client<Browser>, owner: Id, doc: Id, spec: &AttachmentSpec) ->
     }
     c.start_blob(blob, Purpose::Media, total, n.into(), &hash.finish())
         .map_err(remote)?;
-    chunk.resize(MAX_CHUNK_BYTES, 0);
-    for i in 0..n {
-        let len = cache(1, blob, i, &mut chunk)?;
-        c.put_chunk(blob, i.into(), &chunk[..len]).map_err(remote)?;
+    let result = (|| {
+        chunk.resize(MAX_CHUNK_BYTES, 0);
+        for i in 0..n {
+            let len = cache(1, blob, i, &mut chunk)?;
+            c.put_chunk(blob, i.into(), &chunk[..len]).map_err(remote)?;
+        }
+        c.commit_blob(blob).map_err(remote)
+    })();
+    if result.is_err() {
+        let _ = c.delete_blob(blob);
     }
-    c.commit_blob(blob).map_err(remote)
+    result
 }
 
 pub fn media(cmd: &str, v: &V, s: &mut WebStore, k: Key, c: &mut Client<Browser>) -> Result<V> {
@@ -170,15 +176,11 @@ pub fn media(cmd: &str, v: &V, s: &mut WebStore, k: Key, c: &mut Client<Browser>
             .add_with_preview(&spec, optional(v, "name")?, preview.as_deref())
             .map_err(|_| Code::DOCUMENT)?;
         let result = upload(c, s.account_id(), id, &spec);
-        cache(4, spec.blob_id, 0, &mut [])?;
+        let _ = cache(4, spec.blob_id, 0, &mut []);
         result?;
         if let Err(e) = s.local_commit(&row.entry, Some(rev), k) {
             let _ = c.delete_blob(spec.blob_id);
-            return Err(if matches!(e, Error::StaleRevision) {
-                Code::STALE_REVISION
-            } else {
-                Code::STORE
-            });
+            return Err(j::store_code(e));
         }
         return Ok(json!(op::format_id(&spec.id)));
     }
@@ -224,7 +226,10 @@ pub fn media(cmd: &str, v: &V, s: &mut WebStore, k: Key, c: &mut Client<Browser>
             id,
             &m,
             &mut input,
-            |_| Code::from("E_MEDIA"),
+            |_| {
+                let _ = cache(6, m.blob_id, 0, &mut []);
+                Code::from("E_MEDIA")
+            },
             |b| Output.write_all(b).map_err(|_| "E_FILE".into()),
         )?;
     }
@@ -236,6 +241,14 @@ use privatale_core::{
     operations::{backup, export},
     stream_v1::{CONTACTS, FINANCE, JOURNAL, TAGS},
 };
+struct CheckedMedia<R>(R, Id);
+impl<R: Read> Read for CheckedMedia<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.0.read(out).inspect_err(|_| {
+            let _ = cache(6, self.1, 0, &mut []);
+        })
+    }
+}
 struct ArchiveMedia<'a>(Id, &'a mut Client<Browser>);
 impl backup::Media for ArchiveMedia<'_> {
     fn open(
@@ -243,7 +256,10 @@ impl backup::Media for ArchiveMedia<'_> {
         doc: Id,
         m: &privatale_core::record::AttachmentMetadata,
     ) -> std::result::Result<Box<dyn Read + '_>, backup_v1::Error> {
-        let err = |_| backup_v1::Error::Source;
+        let err = |_| {
+            let _ = cache(6, m.blob_id, 0, &mut []);
+            backup_v1::Error::Source
+        };
         let total = blob_v1::sizes(m.size)
             .map_err(|_| backup_v1::Error::Source)?
             .2;
@@ -254,9 +270,10 @@ impl backup::Media for ArchiveMedia<'_> {
             offset: 0,
             data: vec![],
         };
-        Ok(Box::new(
+        Ok(Box::new(CheckedMedia(
             media_stream::Verified::new(input, self.0, doc, m).map_err(err)?,
-        ))
+            m.blob_id,
+        )))
     }
 }
 pub fn archive(cmd: &str, v: &V, s: &WebStore, c: &mut Client<Browser>) -> Result<V> {
@@ -272,9 +289,8 @@ pub fn archive(cmd: &str, v: &V, s: &WebStore, c: &mut Client<Browser>) -> Resul
     if cmd == "backup" {
         let p = load()?.ok_or("E_NO_ACCOUNT")?;
         let code = req(v, "code")?;
-        let mut verify = Session::default();
-        unlock(&mut verify, &p, Credential::Recovery(code)).map_err(|_| "E_RECOVERY_CODE")?;
-        verify.lock();
+        vault::verify_recovery(&p.sealed, p.owner, code, &mut Browser)
+            .map_err(|_| "E_RECOVERY_CODE")?;
         let keys =
             privatale_core::recovery_v1::writer_keys(&*account::parse_code(code)?, &p.envelope)
                 .map_err(|_| "E_RECOVERY_CODE")?;

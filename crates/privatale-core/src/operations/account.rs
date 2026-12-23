@@ -285,6 +285,9 @@ mod tests {
         }
         assert_eq!(password_policy(&"abя".repeat(256)), Ok(()));
         assert_eq!(password_policy("парола-12345"), Ok(()));
+        // Policy counts Unicode scalar values before any normalization.
+        assert_eq!(password_policy("0123456789é"), Err("E_WEAK_PASSWORD"));
+        assert_eq!(password_policy("0123456789e\u{301}"), Ok(()));
     }
 
     #[test]
@@ -299,7 +302,13 @@ mod tests {
         ] {
             assert_eq!(*parse_code(&text).unwrap(), secret);
         }
-        for bad in [&old[1..], &old.replace('-', "\t"), &old.replace('f', "ф")] {
+        for bad in [
+            &old[1..],
+            &old.replace('-', "\t"),
+            &old.replace('-', "\n"),
+            &old.replace('-', "\u{a0}"),
+            &old.replace('f', "ф"),
+        ] {
             assert_eq!(parse_code(bad).unwrap_err(), "E_RECOVERY_CODE");
         }
     }

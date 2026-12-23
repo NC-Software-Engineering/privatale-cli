@@ -2,8 +2,8 @@
 
 The public core owns serialization, cryptographic verification and, as those
 features are implemented, document/CRDT, synchronization, conflict and file
-policies. The public CLI consumes the same implementation. Platform bindings
-will be public; they are not implemented by the temporary test bridges.
+policies. The public CLI consumes the same implementation. The public browser binding is in
+`privatale-wasm` and `platforms/web`.
 
 UI applications and server implementation can live separately. Their builds
 must pin an identifiable public source revision or artifact digest, with valid
@@ -33,8 +33,14 @@ in `operations::store` and re-exported by the ports module with `documents`.
 maintenance using the typed client. Dropping a round leaves the next round
 to resume from durable store state. The Linux driver in `sync_engine`
 provides key installation, revocation checks, media and mailbox access.
-The WASM build includes the machine and client. A browser host must provide
-its own driver, storage and transport.
+The WASM build uses `privatale-sync::web::Web`, `WebStore` and the
+`Browser` exchange. The round performs I/O via its driver and client.
+The Worker serializes commands and uses JSPI for asynchronous HTTP and
+file streams. SQLite transactions and binary row transfers are synchronous.
+The browser consumes `operations::Host::now_ms` and `EntropySource`.
+`web_store::vault` uses `SecureKeyStore` for the local marker. The JS
+client supplies optional renewal on 401 independently of the Linux
+`SessionProvider`. A fixed Linux bearer cannot renew itself.
 
 The CLI's platform adapters belong here. App adapters may live with the UI but
 must not duplicate cryptography, conflict resolution or file policy. The server

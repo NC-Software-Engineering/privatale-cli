@@ -43,8 +43,8 @@ that the SQLite code is in the public domain under the SQLite blessing and
 that the Emscripten loader is under the MIT license and the University of
 Illinois/NCSA license; the published package does not include the text of
 those two. [Provenance and checks](platforms/web/vendor/README.md) records the
-registry archive and the hash of every kept file. Only the browser storage
-probe uses these files today; no built program includes them.
+registry archive and the hash of every kept file. The browser storage
+probe and the distributed browser Worker both use these files.
 
 ## IETF vectors
 

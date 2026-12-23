@@ -329,6 +329,15 @@ pub fn reconcile_self_revocations<E: Exchange>(
     client: &mut Client<E>,
     owner: [u8; 16],
 ) -> Result<Vec<String>, KeyError> {
+    reconcile_with_entropy(ring, root, client, owner, &mut privatale_core::os_fill)
+}
+pub(crate) fn reconcile_with_entropy<E: Exchange>(
+    ring: &mut Ring,
+    root: &[u8; 32],
+    client: &mut Client<E>,
+    owner: [u8; 16],
+    fill: &mut privatale_core::EntropySource<'_>,
+) -> Result<Vec<String>, KeyError> {
     let devices = client.devices()?;
     if devices
         .iter()
@@ -352,7 +361,15 @@ pub fn reconcile_self_revocations<E: Exchange>(
             .recovery_recipient
             .ok_or(KeyError::RecoveryRecipientMissing)?;
         let version = ring.max().checked_add(1).ok_or(KeyError::Missing)?;
-        rotate_listed(ring, root, client, owner, recovery, version, devices)?;
+        rotate_with_entropy(
+            ring,
+            root,
+            client,
+            owner,
+            recovery,
+            (version, devices),
+            fill,
+        )?;
     }
     Ok(warnings)
 }

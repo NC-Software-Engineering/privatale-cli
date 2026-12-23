@@ -42,7 +42,12 @@ export async function snapshot(run) {
     do {
       const result=await run('calendar',{page:{...filter,cursor}});
       for(const row of result.items) {
-        rows.push([row.id,row.date,(await run('show',{id:row.id})).body]);
+        const {id,date}=row;
+        const detail=await run('describe',{id});
+        const media=(await run('attachment-list',{id})).map(m=>
+          [m.id,m.name,m.mime,m.size,m.caption,m.preview]).sort();
+        rows.push([id,date,(await run('show',{id})).body,detail.parent,detail.deleted,
+          detail.copyOf,detail.needsReview,media]);
       }
       cursor=result.nextCursor;
     } while(cursor);
@@ -63,7 +68,7 @@ export async function recoverJournal(run,{password,code,original,tag,root},stage
     const result=summary[stream];
     check(result.parked==='0' && result.quarantined==='0' && !result.pendingDependencies);
   }
-  stage('restored IDs, dates and text');
+  stage('restored journal content, hierarchy and attachment metadata');
   check(await snapshot(run)===original);
   stage('restored tag lookup');
   check((await run('search',{query:'tag:'+tag})).ids.includes(root));
@@ -111,7 +116,7 @@ export async function journalCheck() {
     const marker='Kite'+randomBytes(12).toString('hex');
     const tag='Tag'+randomBytes(12).toString('hex');
     const day='2031-07-19';
-    const secrets=[marker,password,tag,day];
+    const secrets=[marker,password,tag,day,'Web Example','Native Example','Web Wallet','Native Wallet','2031-07-18'];
     const slots=new Map([['Bearer '+randomBytes(24).toString('hex'),'a'],['Bearer '+randomBytes(24).toString('hex'),'c']]);
     let bearer=[...slots.keys()][0].slice(7);
     phase='loopback';
@@ -160,7 +165,7 @@ export async function journalCheck() {
     async function start(){
       for(let i=0;i<40;i++){
         const result=await open(page);
-        if(result===4)return;
+        if(result===5)return;
         if(result!=='E_OTHER_TAB')throw new Error('Worker initialization '+result);
         await sleep(100);
       }

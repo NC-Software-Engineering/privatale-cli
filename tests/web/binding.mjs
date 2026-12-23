@@ -32,10 +32,13 @@ const second = 'second-session';
 writeFileSync(join(temp,'second'),second,{mode:0o600});
 const third='recovery-session';
 writeFileSync(join(temp,'third'),third,{mode:0o600});
-const server = spawn(process.argv[3],[join(temp,'token'),join(temp,'second'),join(temp,'third')],{stdio:['pipe','pipe','inherit']});
+const renewal='synthetic-replacement';
+const revokeFile=join(temp,'revoked');
+writeFileSync(join(temp,'renewal'),renewal,{mode:0o600});
+const server = spawn(process.argv[3],[join(temp,'token'),join(temp,'second'),join(temp,'third'),join(temp,'renewal')],{env:{...process.env,B32_TEST_REVOKE_FILE:revokeFile},stdio:['pipe','pipe','inherit']});
 const lines = createInterface({input:server.stdout})[Symbol.asyncIterator]();
 const db = new DatabaseSync(':memory:');
-const adapter = db => storage({
+const wrap = db => ({
   exec(q) {
     if(typeof q === 'string') return db.exec(q);
     const s = db.prepare(q.sql);
@@ -47,19 +50,55 @@ const adapter = db => storage({
     return row && Object.values(row)[0];
   }
 });
+const adapter=(db,media=db)=>storage(wrap(db),media===db?undefined:wrap(media));
+const media=new DatabaseSync(':memory:');
 const password='Only for synthetic tests 2026!';
 let trace='';
 try {
   const transport = token => async(method,path,body)=>{
+    if(body)body=Array.from(body);
     trace+=JSON.stringify([method,path,body]);
     server.stdin.write(JSON.stringify([method,path,token,body??[]])+'\n');
     return JSON.parse((await lines.next()).value);
   };
   const bytes = readFileSync(join(out,'privatale_wasm_bg.wasm'));
-  const core = await connect(adapter(db),transport(token),bytes);
-  assert.equal(core.coreApiVersion,4);
+  const {readResponse,beginFiles,endFiles}=await import(join(out,'host.mjs'));
+  assert.deepEqual(await readResponse(new Response(Uint8Array.of(7))),Uint8Array.of(7));
+  const large=new ReadableStream({start(controller){
+    controller.enqueue(new Uint8Array(16<<20));
+    controller.enqueue(Uint8Array.of(0));
+  }});
+  await assert.rejects(readResponse(new Response(large)),/E_SYNC_PROTOCOL/);
+  const decoder=globalThis.createImageBitmap;
+  globalThis.createImageBitmap=async()=>{throw Error('invalid image');};
+  const command=await beginFiles({op:'attachment-add',file:new Blob(['abc'],{type:'image/png'})});
+  assert.equal(command.size,'3');
+  assert.equal(command.preview,undefined);
+  await endFiles(true);
+  globalThis.createImageBitmap=decoder;
+  const old=adapter(db);
+  old('cache',2,'1/0',Uint8Array.of(7));
+  const disk=adapter(db,media);
+  assert.equal(disk('cache',3,'1/0')[0],7);
+  assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='chunks'").get().n,0);
+  media.exec("CREATE TRIGGER unchanged BEFORE INSERT ON chunks BEGIN SELECT RAISE(ABORT,'rewritten'); END");
+  assert.equal(disk('cache',3,'1/0')[0],7);
+  media.exec('DROP TRIGGER unchanged');
+  disk('cache',6,'1/0');
+  disk('begin','synthetic','0');
+  disk('put',new Uint8Array(16),Uint8Array.of(9));
+  disk('rollback');
+  assert.equal(disk('begin','synthetic',null),'0');
+  assert.equal(disk('next'),null);
+  disk('finish','synthetic');
+  let current=transport(token);
+  const core = await connect(disk,(...args)=>current(...args),bytes);
+  assert.equal(core.coreApiVersion,5);
   async function run(op,args={},error) {
     const response=await core.request({op,...args});
+    const changes=response.events.filter(e=>e.type==='documentChanged');
+    assert.equal(new Set(changes.map(e=>e.stream+'/'+e.id)).size,changes.length);
+    if(op==='set-tag')assert.deepEqual(changes.map(e=>e.stream),error?[]:['journal']);
     if (error) {
       assert(!response.ok && response.error.code===error,op+' '+response.error?.code);
       assert.deepEqual(Object.keys(response.error),['code']);
@@ -67,10 +106,27 @@ try {
     return response.value;
   }
   await run('list',{},'E_LOCKED');
+  assert((await run('capabilities')).includes('set-tag'));
   const {code}=await run('create',{password});
+  await run('list',{},'E_PROFILE_CONFIRM_REQUIRED');
   await run('confirm',{code:'a'.repeat(64)},'E_RECOVERY_CODE');
+  assert.equal((await run('profile-status')).confirmed,false);
   await run('confirm',{code});
-  if(process.argv[4]==='--fields'){
+  assert.equal((await run('profile-status')).formatChecked,true);
+  const updated='New local synthetic password 2026!';
+  await run('change-password',{password:'incorrect',newPassword:updated},'E_UNLOCK');
+  db.exec("CREATE TRIGGER broken BEFORE UPDATE ON profile BEGIN SELECT RAISE(ABORT,'failure'); END");
+  await run('change-password',{password,newPassword:updated},'E_STORE');
+  db.exec('DROP TRIGGER broken');
+  await run('lock');
+  await run('unlock',{password});
+  await run('change-password',{password,newPassword:updated});
+  await run('lock');
+  await run('unlock',{password},'E_UNLOCK');
+  await run('unlock',{password:updated});
+  await run('change-password',{password:updated,newPassword:password});
+  if(['--fields','--public-fields'].includes(process.argv[4])){
+    const visible=process.argv[4]==='--public-fields';
     const date='2026-03-21';
     const name='SyntheticSecret8242';
     const amount='79138.24';
@@ -78,24 +134,36 @@ try {
     const account=await run('finance-account',{date,name,currency:'EUR',scale:2});
     const income=await run('finance-posting',{date,credit:account.id,amount});
     const contains=(v,x)=>JSON.stringify(v).includes(x);
-    assert(!contains(person,name)&&!contains(account,name)&&!contains(income,amount));
+    for(const [item,secret] of [[person,name],[account,name],[income,amount]])assert.equal(contains(item,secret),visible);
     for(const [op,id,secret] of [
       ['contact-show',person.id,name],['contact-list',person.id,name],
       ['finance-show',account.id,name],['finance-list',account.id,name],
       ['finance-show',income.id,amount],['finance-balance',account.id,amount]]){
       for(const showSensitive of [undefined,false,'true',true]){
         const view=await run(op,{id,showSensitive});
-        assert.equal(contains(view,secret),showSensitive===true,op);
+        // Ordinary list rows are metadata-only. The test descriptors add
+        // sensitive projections only on explicit boolean consent.
+        const expected=visible?!op.endsWith('-list'):showSensitive===true;
+        assert.equal(contains(view,secret),expected,op);
       }
     }
     for(const includeSensitive of [false,true]){
       const chunks=[];
       await run('export-json',{confirmed:true,includeSensitive,output:new WritableStream({write:b=>chunks.push(b)})});
       const data=await new Blob(chunks).text();
-      for(const secret of [name,amount])assert.equal(data.includes(secret),includeSensitive);
+      for(const secret of [name,amount])assert.equal(data.includes(secret),visible||includeSensitive);
     }
-    console.log('PASS sensitive Worker fields, balances and export');
+    console.log('PASS',visible?'public':'sensitive','Worker fields, balances and export');
   } else {
+  assert.deepEqual(await run('markdown',{body:'**hi** and `code`'}),{
+    roots:[0],nodes:[
+      {node:{open:'paragraph'},children:[1,3,4]},
+      {node:{open:'strong'},children:[2]},
+      {node:{text:'hi'},children:[]},
+      {node:{text:' and '},children:[]},
+      {node:{code:'code'},children:[]}
+    ]
+  });
   const tree=await run('markdown',{body:'42. item'});
   assert.equal(tree.nodes[tree.roots[0]].node.open.list,'42');
   const body='BrowserCanary537b лято';
@@ -132,13 +200,17 @@ try {
   const hits=reads();
   await download(aid);
   assert.equal(reads(),hits);
+  media.exec('UPDATE chunks SET body=zeroblob(length(body))');
+  await run('attachment-get',{id,attachment:aid,output:new WritableStream()},'E_MEDIA');
+  await download(aid);
+  assert(reads()>hits);
   const another=await run('attachment-add',{id,revision:'4',file,mime:'application/octet-stream'});
   await download(another);
   const before=reads();
   await download(aid);
   assert(reads()>before);
   await run('sync');
-  const budget=2*db.prepare('SELECT length(body) AS n FROM chunks').get().n;
+  const budget=2*media.prepare('SELECT length(body) AS n FROM chunks').get().n;
   await run('media-cache',{bytes:String(budget)});
   await download(another);
   await download(aid);
@@ -235,6 +307,28 @@ read(root/'export-json')
   await run('lock');
   await run('unlock',{password});
   await run('sync');
+  current=transport(renewal);
+  const takeover={origin:'https://reference.invalid'};
+  await run('takeover',takeover,'E_SYNC_DEVICE');
+  writeFileSync(revokeFile,token,{mode:0o600});
+  const now=Date.now;
+  Date.now=()=>1767225600000; // MemoryServer clock
+  try {
+    await run('takeover',{origin:'https://other.invalid'},'E_SYNC_PROTOCOL');
+    db.exec("CREATE TRIGGER lost BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'failure'); END");
+    await run('takeover',takeover,'E_STORE');
+    db.exec('DROP TRIGGER lost');
+    await run('takeover',takeover);
+    await run('takeover',takeover);
+  } finally {Date.now=now;}
+  await run('sync');
+  console.log('PASS takeover, active session refusal, wrong origin and local save retry');
+  const freshTag=await run('tag-create',{name:'AnotherTag'});
+  const revision=(await run('show',{id})).revision;
+  await run('set-tag',{id,revision:'0',tag:freshTag.id,present:true},'E_STALE_REVISION');
+  await run('set-tag',{id,revision,tag:freshTag.id,present:true});
+  assert((await run('search',{query:'tag:AnotherTag'})).ids.includes(id));
+  await run('sync');
   const original=await snapshot(run);
   const fresh=join(temp,'fresh');
   cpSync(out,fresh,{recursive:true});
@@ -247,14 +341,14 @@ read(root/'export-json')
       return r.value;
     },{password,code,original,tag:'NewTag',root},name=>console.log('recovery',name));
   } finally { restoredDB.close(); }
-  for(const secret of [body,password,code,'Синьо']) {
+  for(const secret of [body,password,updated,code,'Синьо']) {
     assert(!trace.includes(JSON.stringify(Array.from(Buffer.from(secret))).slice(1,-1)));
-    for(const {body:bytes} of db.prepare('select body from records union all select body from profile union all select body from chunks union all select body from stage').all())
+    for(const {body:bytes} of [...db.prepare('select body from records union all select body from profile').all(),...media.prepare('select body from chunks union all select body from stage').all()])
       assert(!Buffer.from(bytes).includes(secret));
   }
   console.log('PASS binding, SQLite, sync, lock and credential canaries');
   }
-} finally {db.close();server.stdin.end();server.kill();rmSync(temp,{recursive:true,force:true});}
+} finally {media.close();db.close();server.stdin.end();server.kill();rmSync(temp,{recursive:true,force:true});}
 
 // Exercise the deletion guard and a successful API call which left stale data.
 for(const [entries,retained,expected] of [

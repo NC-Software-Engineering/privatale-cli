@@ -27,7 +27,7 @@ type Row = Write & {date:string,deleted:boolean,needsReview:boolean,copyOf?:stri
   purgeEligibleAt?:Decimal,parent?:string|null,depth?:Decimal,storedParent?:string|null,parentState?:string|null}
 type PageRequest = {limit?:number, cursor?:string, parent?:string, tree?:boolean, undated?:boolean, since?:string, until?:string, tag?:string}
 type Page<T> = {items:T[],nextCursor:string|null}
-type Tag = Id & {name:string|null,status:string,parent?:string|null,aliasOf:string|null}
+type Tag = Id & {name:string|null,status:string,parent?:string|null,aliasOf?:string|null}
 type Device = Id & {this:boolean,status:string,lastSeenAt:string,stale:boolean}
 type Review = {source:string,revision:Decimal,sequence:Decimal,purge:boolean}
 type Sync = Record<'pushed'|'duplicates'|'rejected'|'held'|'mediaHeld'|'forgets'|'forgetsWaiting'|'received'|'applied'|
@@ -37,10 +37,13 @@ type Element = 'paragraph'|'quote'|'item'|'tableHead'|'tableRow'|'tableCell'|'em
   | {heading:number}|{codeBlock:string}|{list:Decimal|null}|{table:('left'|'right'|'center'|'none')[]}
   | {link:'blocked'|{internal:string}|{confirmationRequired:string}}
 export type Tree = {roots:number[],nodes:{node:'rule'|'softBreak'|'hardBreak'|{open:Element}|{text:string}|{code:string}|{checkbox:boolean},children:number[]}[]}
-export type JournalEvent = {type:'documentChanged',id:string}|{type:'syncChanged',state:'running'|'idle'|'interrupted'}|{type:'locked'|'unlocked'}
+export type JournalEvent = {type:'documentChanged',id:string,stream:'journal'|'tags'|'finance'|'contacts'}|{type:'syncChanged',state:'running'|'idle'|'interrupted'}|{type:'locked'|'unlocked'}
 export type Failure = {code:`E_${string}`}
 export type Reply<T> = ({ok:true,value:T}|{ok:false,error:Failure}) & {events:JournalEvent[]}
 export interface Inputs {
+  'change-password': {password:string,newPassword:string}
+  'profile-status': {}
+  'capabilities': {}
   'contact-create': {name:string,date:string}
   'contact-show': Id & {showSensitive?:boolean}
   'contact-list': {page?:PageRequest,showSensitive?:boolean}
@@ -103,6 +106,9 @@ export interface Inputs {
   'set-tag': Write & {tag:string,present:boolean}
 }
 export interface Results {
+  'change-password': true
+  'profile-status': {confirmed:boolean,rotationPending:boolean,formatChecked:boolean,quarantined:Decimal}
+  'capabilities': string[]
   'contact-create': Contact
   'contact-show': Contact
   'contact-list': Page<Row & Record<string,unknown>>
@@ -167,8 +173,9 @@ export interface Results {
 
 export type Command<K extends keyof Inputs = keyof Inputs> = K extends keyof Inputs ? {op:K} & Inputs[K] : never
 export interface Journal {
-  readonly coreApiVersion: 4
+  readonly coreApiVersion: 5
   request<C extends Command>(command:C,bearer?:string):Promise<Reply<Results[C['op']]>>
   close():void
 }
-export function openJournal():Promise<Journal>
+export function storagePersistence(request?:boolean):Promise<'persistent'|'best-effort'|'unknown'>
+export function openJournal(options?:{renew?:()=>Promise<string|undefined>}):Promise<Journal>

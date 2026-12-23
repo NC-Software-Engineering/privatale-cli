@@ -343,6 +343,33 @@ fn journal_search_vectors() {
                 "{q}"
             );
         }
+        for (i, text) in [
+            (7, "東京大学 12345 emoji🍀split"),
+            (8, "Straße İstanbul O'Neill"),
+            (9, "Добро-утро café"),
+            (10, "नमस्ते 中文测试"),
+        ] {
+            let entry =
+                Entry::create([i; 16], 1, s.replica(), LIMIT, 1, "2027-01-03", text).unwrap();
+            s.local_commit(&entry, None, cases::KEY).unwrap();
+        }
+        for (q, id) in [
+            ("東京*", 7),
+            ("12345", 7),
+            ("split", 7),
+            ("straße", 8),
+            ("istanbul", 8),
+            ("neill", 8),
+            ("утро", 9),
+            ("中文*", 10),
+            ("नमस्ते", 10),
+        ] {
+            assert_eq!(
+                s.search_query(&Query::parse(q).unwrap(), None).unwrap(),
+                [[id; 16]],
+                "{q}"
+            );
+        }
     }
     native(|s, _, _| check(s));
     let mut web = privatale_core::web_store::WebStore::open(

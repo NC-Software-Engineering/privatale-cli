@@ -28,7 +28,6 @@
 ))]
 compile_error!("build with --cfg getrandom_backend=\"linux_raw\" (see .cargo/config.toml)");
 
-#[cfg(target_os = "linux")]
 pub mod account_format;
 pub mod keyring;
 pub mod machine;

@@ -48,21 +48,21 @@ Crypto and WebAssembly JavaScript Promise Integration (JSPI). The host
 supplies a bearer per network command. Serve the sync routes at the same
 origin. Redirects and cookie authentication are disabled.
 
-Use the [typed commands](client.d.mts) and [operation contract](../../docs/architecture/core-operations-v1.md#worker-api-v1).
+Use the [typed commands](client.d.mts) and [operation contract](../../docs/architecture/core-operations-v1.md#worker-api-v1-and-later).
 Keep passwords, recovery codes, tokens and journal contents out of logs.
 The caller owns the recovery code returned at creation. Closing the Worker
 releases its lock. An origin eviction requires a new join with the recovery
 code and sync. Unsynced local edits cannot be recovered after eviction.
 
-Worker API v4 syncs contacts, finance, tags and the journal. Amounts use
+Worker API v5 syncs contacts, finance, tags and the journal. Amounts use
 decimal strings. Only the boolean value `true` enables `showSensitive` on
 reads or `includeSensitive` on an explicitly confirmed JSON export.
 
 Pass a Blob to `attachment-add` with the current document revision and a live
-session bearer. For PNG, JPEG, WebP and GIF images the Worker stores a bounded
+session bearer. For PNG, JPEG, WebP and GIF images the Worker attempts to store a bounded
 JPEG preview in the encrypted record. `attachment-preview` reads that local
 preview. Files uploaded without one can still be opened with `attachment-get`.
-Use `media-cache` to set the encrypted chunk budget for the current session.
+Use `media-cache` to set the encrypted chunk budget across sessions.
 This API does not yet support purging or making conflict copies with media.
 
 Use a transferable WritableStream for downloads, previews, `backup` and
@@ -70,3 +70,17 @@ Use a transferable WritableStream for downloads, previews, `backup` and
 both stream closure and a successful reply. A backup needs a recovery
 code and access to any missing media chunks. The JSON file includes
 attachment metadata. It contains plaintext and requires `confirmed: true`.
+
+Before using optional commands ask for `{op:'capabilities'}`. Use
+`storagePersistence(true)` from a user gesture to request persistent storage
+and display a warning for `best-effort` or `unknown`. Even a persistent
+origin can be cleared by its owner. A missing profile after login may mean
+that unsent local work has been lost.
+
+`openJournal({renew})` accepts an optional async callback returning a fresh
+bearer for the same session. A 401 can trigger one renewal per command with
+a ten-second deadline. The server must reject unauthorized requests before
+any effect. Never log the callback result. The public client terminates the
+Worker after successful lock and starts a fresh locked Worker on demand.
+A lock request aborts an in-flight upload fetch. Current uploads still require
+a live connection and callers must retain the original file until success.

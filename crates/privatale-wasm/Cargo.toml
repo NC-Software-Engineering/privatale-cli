@@ -26,8 +26,8 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-privatale-core = { path = "../privatale-core", features = ["documents"] }
-privatale-sync = { path = "../privatale-sync" }
+privatale-core = { path = "../privatale-core", version = "=0.1.0", features = ["documents"] }
+privatale-sync = { path = "../privatale-sync", version = "=0.1.0" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"
 zeroize = "=1.9.1"

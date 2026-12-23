@@ -37,7 +37,7 @@ pub mod release;
 pub mod store;
 pub mod tags;
 
-/// `coreApiVersion`: the version of the contract this layer implements.
+/// Version of the CLI agent protocol. The Worker API is versioned independently.
 pub const VERSION: u32 = 1;
 
 /// One error code of the contract, such as `E_NOT_FOUND`.

@@ -48,8 +48,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The most rows that the unpaged `list` returns.
 const LIST_LIMIT: usize = 10_000;
 
-fn store_code(_: StoreError) -> Code {
-    Code::STORE
+pub fn store_code(error: StoreError) -> Code {
+    match error {
+        StoreError::QueueFull => Code::QUEUE_FULL,
+        StoreError::StaleRevision => Code::STALE_REVISION,
+        StoreError::MigrationBackup => Code::MIGRATION_BACKUP,
+        _ => Code::STORE,
+    }
 }
 
 fn document_code(_: documents::Error) -> Code {
@@ -58,10 +63,7 @@ fn document_code(_: documents::Error) -> Code {
 
 /// A failed write whose store also reports a pre-migration copy problem.
 fn write_code(error: StoreError) -> Code {
-    match error {
-        StoreError::MigrationBackup => Code::MIGRATION_BACKUP,
-        _ => Code::STORE,
-    }
+    store_code(error)
 }
 
 /// A journal operation sees only journal entries; any other kind of record
@@ -255,6 +257,35 @@ pub fn show<S: Store>(store: &S, id: &str) -> Result<Text> {
         body: saved.entry.markdown(),
         revision: saved.revision,
     })
+}
+
+/// Change journal membership only after checking editability and revision.
+pub fn set_tag<S: Store>(
+    store: &mut S,
+    id: &str,
+    revision: Option<u64>,
+    key: Key,
+    catalog: impl FnOnce(&mut S) -> Result<Catalog>,
+    tag: Option<&str>,
+    present: Option<bool>,
+) -> Result<()> {
+    let (_, mut saved) = open(store, id)?;
+    saved
+        .entry
+        .plaintext_export()
+        .map_err(|_| Code::ENCRYPTED_ONLY)?;
+    not_in_trash(&saved.entry)?;
+    if revision != Some(saved.revision) {
+        return Err(Code::STALE_REVISION);
+    }
+    let tag = catalog(store)?
+        .resolve(parse_id(tag.ok_or(Code::USAGE)?)?)
+        .ok_or(Code::NOT_FOUND)?;
+    saved
+        .entry
+        .set_tag_id(tag, present.ok_or(Code::USAGE)?)
+        .map_err(document_code)?;
+    commit(store, &saved, key)
 }
 
 /// `begin-edit`: the text for an editor. A record in trash is not edited.

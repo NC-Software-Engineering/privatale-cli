@@ -2,7 +2,7 @@
 
 The portable implementation is in `privatale-core/src/web_store.rs`. The
 logical layout below is versioned. Browser measurements further down refer
-to a separate prototype. The Node acceptance host uses in-memory storage.
+to a separate prototype. The Node binding tests use in-memory SQLite.
 
 The native store is described in [storage-v1.md](storage-v1.md). The browser
 store is a second store with the same record formats on the wire
@@ -14,7 +14,8 @@ native one.
 The browser keeps only records that the core has already sealed. A copy of
 the browser's files shows:
 
-- random identifiers (document, item and device IDs);
+- random identifiers (document, item, envelope, owner and device IDs),
+  stream labels and the presence of individual modules;
 - the generation and page counts, and which row is the manifest;
 - the number of records and the size of each one, rounded up to a padding
   bucket.
@@ -45,9 +46,14 @@ mailbox handles. A binding must never export those buffers or the store.
 - The core runs in the same Worker. The page talks to the Worker with
   messages.
 
-## Storage port and layout 1
+## Storage port and layout 2
 
-Each stream has a separate database. Use the account ID for the journal
+The Worker stores all streams in one `journal.sqlite3`, keyed by stream
+label and record ID. The profile includes the owner, envelope ID and sealed
+profile bytes. Password replacement compares and swaps the profile in a
+single update. The journal undergoes an integrity check on open. The
+prototype timing section below describes a different implementation.
+Use the account ID for the journal
 and the derived tags stream ID for the tag catalogue. Use the standard
 stream item base and account-associated data for wire items.
 
@@ -57,6 +63,7 @@ stream item base and account-associated data for wire items.
 | control | stream | unsigned generation, initially zero |
 | records | 16 zero bytes | sealed manifest |
 | records | nonzero 16-byte document ID | sealed revision, epoch and Loro snapshot |
+| records | random nonzero auxiliary row ID | sealed section of the manifest |
 
 `Storage::read` reads one consistent generation and all records.
 `commit(expected, updates)` compares the generation and atomically applies
@@ -74,20 +81,48 @@ kind, epoch and key version 1. The item ID concatenates generation,
 zero-based u32 page number and u32 count. Snapshot plaintext starts
 with u64 revision and u64 epoch. Manifest plaintext is UTF-8 JSON
 (`Progress`). It holds the layout, peer, session binding, wrapped key
-versions, SHA-256 digests of sealed snapshots, applied and acknowledged
-cursors, pending pushes, delivered inbox, quarantine, waiting items,
-reviews, compaction, forget requests and retired IDs. An implementation
-rewrites the manifest on commit, so large offline queues increase write
-cost. Each direction admits at most 4,096 queued items and 64 MiB of
+versions, applied and acknowledged cursors, forget requests and retired IDs.
+The sealed directory lists the ID and SHA-256 of each sealed auxiliary row
+in order within its section. A row holds up to 128 document digests or
+compaction counters, or 16 queued pushes, deliveries, waiting items, reviews,
+quarantined items, provisional items or snapshots. The inbox uses descending
+sequence numbers. Document digests authenticate the sealed snapshot rows.
+Every auxiliary row uses the same generation framing as a snapshot. Missing,
+substituted, duplicate and unreferenced rows invalidate the store.
+
+The writer compares sections in memory and reseals changed rows and the
+manifest together. Editing a snapshot preserves its digest slot. Removing
+an item can shift subsequent slots. The directory and in-memory comparisons
+still grow with the number of records. The SQLite port exchanges binary
+rows one at a time inside the transaction. The core retains a consistent
+snapshot in memory. Each direction admits at most 4,096 queued items and 64 MiB of
 ciphertext. Ordinary changes waiting on dependencies have a separate
 1,024-item and 64 MiB budget. At capacity the blocked change stays in
 the inbox and its cursor does not advance. A complete rollback of the database cannot be detected from the
 manifest alone.
 
-Migration 0 → 1 authenticates the old records, computes the snapshot
-digest list, imports all snapshots, then commits the version once.
+The manifest also records the highest authenticated account format floor.
+A missing floor on an older device requires synchronization before editing.
+Opening layout 1 authenticates the manifest and all referenced snapshots,
+imports the snapshots, and publishes layout 2 and its auxiliary rows in a
+single generation change. A failed migration keeps the earlier generation,
+including its outbox. The synthetic layout 0 fixture lacks a digest list.
+Only that path reconstructs it from the authenticated rows.
 See [the previous manifest](../../test-vectors/storage-web-v1/layout-0.json).
-Unknown layouts, missing records and invalid frames fail closed.
+Layout 0 was never distributed. Unknown layouts, missing records and
+invalid frames fail closed. A recognized higher version returns
+`E_LAYOUT_OUTDATED`.
+
+The Worker uses a second SQLite file, `media.sqlite3`, for encrypted chunks
+and upload staging. Plaintext metadata includes opaque blob identifiers,
+chunk numbers, ciphertext lengths, access order and the configured byte
+budget. On upgrade, the adapter copies and verifies both tables in a media
+transaction before retiring the originals in a journal transaction. A
+failure leaves the journal usable and the original tables intact. A hit
+updates access metadata only. The byte limit applies to cached ciphertext,
+excluding staging and database overhead. On open it is capped at half the
+estimated free origin quota when available. Both files share the origin
+quota. Staging alone cannot resume an interrupted upload.
 Only generation zero with no rows initializes an empty stream.
 
 After origin eviction, authenticate again and use the recovery code to

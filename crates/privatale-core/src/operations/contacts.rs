@@ -111,7 +111,7 @@ pub fn create(
     )?;
     store
         .local_commit(&entry, None, key)
-        .map_err(|_| Code::STORE)?;
+        .map_err(super::journal::store_code)?;
     view(store, &format_id(&id), &entry, false)
 }
 
@@ -191,6 +191,6 @@ pub fn change(
     }
     store
         .local_commit(&saved.entry, Some(saved.revision), key)
-        .map_err(|_| Code::STORE)?;
+        .map_err(super::journal::store_code)?;
     view(store, id, &saved.entry, false)
 }

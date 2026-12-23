@@ -1,15 +1,17 @@
 # Core operations v1
 
 This document lists the operations that the Linux key agent serves today,
-with their inputs, results and error codes. It is the contract for the shared
-operations layer: the CLI agent and the browser binding are meant to expose
-the same operations with the same results and codes. The current carrier is
-the agent's local socket, described below; [the Linux CLI
+with their inputs, results and error codes. The CLI agent and Worker use shared
+domain rules through different request and response formats. For example,
+the CLI uses `rm`, `account-create` and `rotate` where the Worker uses
+`remove`, `create` and `rotate-key`. Worker revocation returns true.
+The CLI carrier is the agent's local socket. See [the Linux CLI
 guide](p3-linux-cli.md) and [the sync CLI guide](p4-sync-cli.md) describe the
 commands that use these operations.
 
-The contract version is `coreApiVersion` 1. It equals the request `version`
-that the agent accepts today.
+The CLI agent accepts request `version` 1. The Worker has its own
+`coreApiVersion`, currently 5. Earlier Worker sections describe the history
+of this separate API.
 
 ## Worker session and notifications
 
@@ -20,11 +22,14 @@ A successful unlock needs no transport. A later login with a new session
 uses [device takeover](../protocol/device-takeover-v1.md).
 
 Drain `Session::take_events` after each operation, including errors.
+Worker replies coalesce changes to the same stream and document. They
+deliver sync transitions together at completion. The CLI socket does
+not provide a live progress channel.
 Events are ordered within one session and carry no document body or key.
 
 | Event | Meaning |
 | --- | --- |
-| `{"type":"documentChanged","id":"…"}` | One per changed document after a successful transaction. Keeping a conflict copy changes two IDs. Replay, opening existing rows and rejected writes produce none. |
+| `{"type":"documentChanged","id":"…","stream":"journal"}` | One per stream and changed document in each Worker reply. Stream is journal, tags, finance or contacts. Keeping a conflict copy changes two IDs. Replay, opening existing rows and rejected writes produce none. |
 | `{"type":"syncChanged","state":"running"}` | A text sync round started. Its final state is `idle` on success or `interrupted` on failure. |
 | `{"type":"unlocked"}`, `{"type":"locked"}` | The session changed state. Repeating lock is a no-op. |
 
@@ -645,7 +650,7 @@ After an intended change, run the test or the script with
 recorded one. A change that alters a transcript is a contract change if it
 matches one of the cases under Versioning.
 
-## Worker API v1
+## Worker API v1 and later
 
 The public module is [client.mjs](../../platforms/web/client.mjs). Its
 [generated declarations](../../platforms/web/client.d.mts) specify all inputs
@@ -683,9 +688,18 @@ to open with `E_OTHER_TAB`. Call `close()` to terminate the Worker.
   numbers. Request text uses Unicode scalar values. No secrets are included
   in diagnostics. The recovery code is an intentional result of creation.
 
-The version lock covers this document and the generated types. After a
-contract change increment the binding and generator version and run
-`python3 scripts/web-types.py --generate`. Keep earlier version locks.
+In v5 call `journal.request({op:'capabilities'})` before using optional
+operations. It returns an array of supported operation names even when locked.
+A missing profile confirmation returns `E_PROFILE_CONFIRM_REQUIRED`.
+An operation requiring explicit consent returns `E_CONFIRM_REQUIRED`.
+After upgrading an existing profile, sync once if `E_FORMAT_CHECK_REQUIRED`
+is returned. `E_FORMAT_OUTDATED` requires a newer client. A closed or failed
+Worker returns `E_WORKER`. A live locked session returns `E_LOCKED`.
+
+The v5 baseline records shared types and operation signatures. Add operations
+without changing existing signatures. For incompatible changes increment
+the binding and generator version. Run `python3 scripts/web-types.py --generate`
+and keep all earlier baselines and hashes.
 
 ### Worker API v2 additions
 
@@ -704,3 +718,118 @@ backup requires a verified recovery code and writes a v1 archive including encry
 ### Worker API v4 additions
 
 sync includes contacts and finance alongside journal and tags. contact-create, contact-set, contact-link, contact-unlink, contact-delete, finance-account, finance-posting and finance-correct return the default filtered view. contact-show/list and finance-show/list/balance accept showSensitive (only literal true opts in). contact-resolve and finance-resolve require all current heads and a chosen version. Fields follow the same revision 2 descriptors as native. No existing field is marked sensitive. Dates are supplied by the caller and monetary values are decimal strings.
+
+### Worker API v5 profile operations
+
+In an unlocked session, `profile-status` reports confirmation, pending rotation,
+whether the format has been checked and the journal quarantine count.
+`change-password` takes `password` and `newPassword` and rewraps the local
+profile only. Passwords use exact UTF-8 bytes without normalization. The other
+devices, recovery code and records are unchanged. Invalid current credentials
+return `E_UNLOCK`. A failed atomic update returns `E_STORE` and keeps the
+previous envelope. A successful update returns true.
+
+### Worker failures and host actions
+
+The shared operation codes above also apply to Worker commands. The following
+table describes additional conditions and specializations. An error result
+does not establish that an earlier remote write was rolled back.
+
+| Code | Meaning and response |
+| --- | --- |
+| `E_UNSUPPORTED` | Required Worker capabilities are unavailable. Keep existing storage intact. |
+| `E_OTHER_TAB` | Another tab holds the journal Web Lock. |
+| `E_WORKER` | Closed or failed instance. Reopen and check state before retrying a write. |
+| `E_PROFILE_EXISTS` | Create or join would replace an existing profile. |
+| `E_PROFILE_CONFIRM_REQUIRED` | Re-enter the recovery code using confirm. |
+| `E_ROTATION_REQUIRED` | A pending revocation needs to finish rotating keys. |
+| `E_LAYOUT_OUTDATED` | A newer local layout requires a newer client. Preserve the files. |
+| `E_FORMAT_CHECK_REQUIRED` | Sync to authenticate the account minimum before proceeding. |
+| `E_MISSING_KEY` | A required account key version is unavailable. |
+| `E_RECOVERY_RECIPIENT` | Rotation needs an authenticated recovery recipient. |
+| `E_SYNC_AUTH` | The bearer is missing or invalid. Renew within the same login session. |
+| `E_SYNC_NETWORK` | Transient transport failure. Check connectivity. |
+| `E_SYNC_PROTOCOL` | Invalid, oversized or unexpected server response. |
+| `E_SYNC_QUOTA` | The server rejected a write for lack of space. |
+| `E_SYNC_DEVICE` | Device revoked or session binding mismatch. Verify device status. |
+| `E_SYNC` | Other synchronization failure. Keep the local store. |
+| `E_BACKUP` | The encrypted archive did not complete. Discard partial output. |
+| `E_EXPORT` | Plaintext export did not complete. Discard partial output. |
+| `E_MEDIA` | Media could not be verified. A subsequent read can fetch a fresh copy. |
+| `E_FILE` | The input or output stream failed. |
+
+Recovery codes allow ASCII hexadecimal digits, ASCII spaces and hyphens.
+Tabs, line breaks and nonbreaking spaces are rejected. Only display the code
+returned by create to its owner. JavaScript strings cannot be reliably wiped.
+
+### Worker signatures
+
+The types below are defined in [client.d.mts](../../platforms/web/client.d.mts).
+Every request also contains the operation name in `op`.
+
+| Operation | Input | Success value |
+| --- | --- | --- |
+| `add` | `{date:string,body:string,parent?:string,tags?:string[]}` | `string` |
+| `attachment-add` | `Write & {file:Blob,name?:string,mime:string,caption?:string}` | `string` |
+| `attachment-get` | `Id & {attachment:string,output:WritableStream<Uint8Array>}` | `true` |
+| `attachment-list` | `Id` | `Array<Id & {mime:string,size:Decimal,name:string\|null,caption:string,preview:boolean}>` |
+| `attachment-preview` | `Id & {attachment:string,output:WritableStream<Uint8Array>}` | `true` |
+| `backup` | `{code:string,output:WritableStream<Uint8Array>}` | `true` |
+| `begin-edit` | `Id` | `Text` |
+| `calendar` | `{page?:PageRequest}` | `Page<Row>` |
+| `capabilities` | `{}` | `string[]` |
+| `change-password` | `{password:string,newPassword:string}` | `true` |
+| `confirm` | `{code:string}` | `true` |
+| `contact-create` | `{name:string,date:string}` | `Contact` |
+| `contact-delete` | `Id` | `Contact` |
+| `contact-link` | `Id & {target:string}` | `Contact` |
+| `contact-list` | `{page?:PageRequest,showSensitive?:boolean}` | `Page<Row & Record<string,unknown>>` |
+| `contact-resolve` | `Id & {field:Field,heads:string[],choose:string}` | `Contact` |
+| `contact-set` | `Id & {field:Field,value:string}` | `Contact` |
+| `contact-show` | `Id & {showSensitive?:boolean}` | `Contact` |
+| `contact-unlink` | `Id & {target:string}` | `Contact` |
+| `create` | `{password:string}` | `{code:string}` |
+| `describe` | `Id` | `Row & {text:string}` |
+| `devices` | `{}` | `Device[]` |
+| `edit` | `Write & {body:string}` | `string` |
+| `edit-date` | `Write & {date:string}` | `string` |
+| `edit-replace` | `Write & {patch:{find:string,replace:string}}` | `string` |
+| `export-json` | `{confirmed:true,includeSensitive?:boolean,filters?:{since?:string,until?:string,tag?:string,module?:string},output:WritableStream<Uint8Array>}` | `true` |
+| `finance-account` | `{name:string,date:string,currency:string,scale:number,tag?:string}` | `Finance` |
+| `finance-balance` | `Id & {showSensitive?:boolean}` | `{account:string,currency:string,scale:Decimal,balance?:string,hiddenSensitive?:Decimal}` |
+| `finance-correct` | `Id & {base:string,value:string}` | `Finance` |
+| `finance-list` | `{page?:PageRequest,showSensitive?:boolean}` | `Page<Row & Record<string,unknown>>` |
+| `finance-posting` | `{date:string,debit?:string,credit?:string,amount:string,tag?:string}` | `Finance` |
+| `finance-resolve` | `Id & {heads:string[],choose:string}` | `Finance` |
+| `finance-show` | `Id & {showSensitive?:boolean}` | `Finance` |
+| `forget` | `Write` | `string` |
+| `join` | `{code:string, password:string}` | `true` |
+| `list` | `{}` | `Row[]` |
+| `lock` | `{}` | `true` |
+| `markdown` | `{body:string}` | `Tree` |
+| `media-cache` | `{bytes:Decimal}` | `true` |
+| `move` | `Write & {parent:string\|null}` | `string` |
+| `profile-status` | `{}` | `{confirmed:boolean,rotationPending:boolean,formatChecked:boolean,quarantined:Decimal}` |
+| `purge` | `Write` | `true` |
+| `purge-discard-unapplied` | `Write` | `true` |
+| `remove` | `Write` | `true` |
+| `resolve-sync-review` | `Write & {sequence:Decimal,choice:"accept-remote"\|"keep-copy"}` | `{copy:string\|null,followersDeferred:boolean}` |
+| `revoke` | `{id:string,confirmed:true}` | `true` |
+| `rotate-key` | `{confirmed:true}` | `true` |
+| `search` | `{query:string,mode?:"query"\|""}` | `{ids:string[]}` |
+| `set-tag` | `Write & {tag:string,present:boolean}` | `true` |
+| `show` | `Id` | `Text` |
+| `status` | `{}` | `"uninitialized" \| "locked" \| "unlocked"` |
+| `sync` | `{}` | `{journal:Sync,tags:Sync,contacts:Sync,finance:Sync}` |
+| `sync-reviews` | `{}` | `Review[]` |
+| `tag-create` | `{name:string,parent?:string}` | `Tag` |
+| `tag-delete` | `Id` | `Tag` |
+| `tag-move` | `Id & {parent:string\|null}` | `Tag` |
+| `tag-purge` | `Id & {confirmed:true}` | `Id & {purged:true}` |
+| `tag-rename` | `Id & {name:string}` | `Tag` |
+| `tags` | `{limit?:number,cursor?:string}` | `Page<Tag>` |
+| `takeover` | `{}` | `true` |
+| `trash-list` | `{page?:PageRequest}` | `Page<Row>` |
+| `trash-restore` | `Write` | `true` |
+| `unlock` | `({password:string,code?:never}\|{code:string,password?:never})` | `true` |
+<!-- end worker signatures -->

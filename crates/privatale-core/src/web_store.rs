@@ -36,6 +36,14 @@ use std::{
     rc::{Rc, Weak},
 };
 use zeroize::Zeroizing;
+fn open_error(e: Error) -> crate::operations::Code {
+    if e == Error::NewerLayout {
+        "E_LAYOUT_OUTDATED".into()
+    } else {
+        "E_STORE".into()
+    }
+}
+mod pages;
 mod replication;
 pub mod vault;
 
@@ -72,7 +80,7 @@ impl Storage for MemoryStorage {
     }
 }
 const META: Id = [0; 16];
-const LAYOUT: u32 = 1;
+const LAYOUT: u32 = 2;
 const PAGE: usize = 512 * 1024;
 const QUEUE_LIMIT: usize = 4096;
 const WAITING_LIMIT: usize = 1024;
@@ -92,6 +100,10 @@ fn fits<'a>(mut items: impl Iterator<Item = &'a EncryptedItem>, limit: usize) ->
 #[serde(deny_unknown_fields)]
 struct Progress {
     layout: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pages: pages::Directory,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    minimum_format: u32,
     #[serde(default)]
     binding: Option<Id>,
     #[serde(default)]
@@ -118,11 +130,15 @@ struct Progress {
     #[serde(default)]
     provisional: Vec<Delivery>,
 }
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
 impl Progress {
     fn waiting(&self, id: Id) -> bool {
         self.pending
             .iter()
             .chain(&self.reviews)
+            .chain(&self.provisional)
             .chain(self.inbox.values())
             .any(|d| d.item.context.doc_id == id)
     }
@@ -255,7 +271,7 @@ impl Ledger {
         }
         Ok(data)
     }
-    fn commit(&mut self, next: Progress, mut updates: Updates) -> Result<(), Error> {
+    fn commit(&mut self, mut next: Progress, mut updates: Updates) -> Result<(), Error> {
         // Refuse the transaction before publishing the snapshot or its event.
         if !fits(next.queue.iter().map(|q| &q.item), QUEUE_LIMIT)
             || !fits(next.inbox.values().map(|d| &d.item), QUEUE_LIMIT)
@@ -263,7 +279,7 @@ impl Ledger {
             return Err(Error::QueueFull);
         }
 
-        let data = Zeroizing::new(serde_json::to_vec(&next).map_err(|_| Error::InvalidSchema)?);
+        let data = self.pack(&mut next, &mut updates)?;
         updates.insert(META, Some(self.seal(META, &data)?));
         self.disk.commit(self.generation, updates)?;
         self.generation += 1;
@@ -381,6 +397,7 @@ impl Cached {
     }
 }
 pub struct WebStore {
+    label: String,
     ledger: Rc<RefCell<Ledger>>,
     replica: Replica,
     budget: Budget,
@@ -401,6 +418,9 @@ impl WebStore {
             return Err(Error::InvalidIdentity);
         }
         Self::open_stream(disk, owner, device, amk, budget, entropy, None)
+    }
+    pub fn fill_entropy(&mut self, buf: &mut [u8]) -> Result<(), wire::Error> {
+        self.ledger.borrow_mut().entropy.fill(buf)
     }
     pub fn account_id(&self) -> Id {
         self.ledger.borrow().owner
@@ -433,7 +453,7 @@ impl WebStore {
             entropy,
             Some(label),
         )
-        .map_err(|_| "E_STORE")?;
+        .map_err(open_error)?;
         for v in 2..=self.version() {
             store
                 .add_version(v, &*self.key(v).ok_or("E_LOCKED")?)
@@ -453,9 +473,9 @@ impl WebStore {
         entropy: Box<dyn EntropySource>,
         run: impl FnOnce(&mut WebStore) -> crate::operations::Result<T>,
     ) -> crate::operations::Result<T> {
-        let mut tags = self.module(label, disk, entropy)?;
-        let result = run(&mut tags);
-        for event in tags.events.take() {
+        let mut module = self.module(label, disk, entropy)?;
+        let result = run(&mut module);
+        for event in module.events.take() {
             self.events.push(event)
         }
         result
@@ -488,11 +508,26 @@ impl WebStore {
         };
         let mut migrate = false;
         if let Some(meta) = rows.remove(&META) {
-            let mut p: Progress = serde_json::from_slice(&ledger.unseal(META, &meta)?)
-                .map_err(|_| Error::InvalidSchema)?;
-            if p.layout == 0 {
+            let meta = ledger.unseal(META, &meta)?;
+            #[derive(Deserialize)]
+            struct Version {
+                layout: u32,
+            }
+            let version: Version =
+                serde_json::from_slice(&meta).map_err(|_| Error::InvalidSchema)?;
+            if version.layout > LAYOUT {
+                return Err(Error::NewerLayout);
+            }
+            let mut p: Progress =
+                serde_json::from_slice(&meta).map_err(|_| Error::InvalidSchema)?;
+            if version.layout < LAYOUT {
+                if !p.pages.is_empty() {
+                    return Err(Error::InvalidSchema);
+                }
                 p.layout = LAYOUT;
                 migrate = true;
+            } else {
+                ledger.unpack(&mut p, &mut rows)?;
             }
             if p.layout != LAYOUT || p.peer == 0 || p.peer == u64::MAX {
                 return Err(Error::InvalidSchema);
@@ -513,11 +548,12 @@ impl WebStore {
                     Zeroizing::new(body.as_slice().try_into().map_err(|_| Error::Crypto)?),
                 );
             }
-            if migrate {
+            if version.layout == 0 {
                 p.digests = rows.iter().map(|(id, b)| (*id, crate::sha256(b))).collect();
             }
             let expected: BTreeMap<_, _> = p.digests.iter().copied().collect();
-            if expected.len() != rows.len()
+            if expected.len() != p.digests.len()
+                || expected.len() != rows.len()
                 || rows
                     .iter()
                     .any(|(id, b)| expected.get(id) != Some(&crate::sha256(b)))
@@ -545,6 +581,7 @@ impl WebStore {
         };
         let mut store = Self {
             ledger: Rc::new(RefCell::new(ledger)),
+            label: module.unwrap_or(crate::stream_v1::JOURNAL).to_owned(),
             replica,
             budget,
             rows: BTreeMap::new(),
@@ -570,6 +607,20 @@ impl WebStore {
     }
     pub fn key(&self, v: u32) -> Option<Zeroizing<[u8; 32]>> {
         self.ledger.borrow().keys.get(&v).cloned()
+    }
+    pub fn minimum_format(&self) -> u32 {
+        self.ledger.borrow().progress.minimum_format
+    }
+    pub fn remember_format(&mut self, minimum: u32) -> Result<(), Error> {
+        if self.minimum_format() > minimum {
+            return Err(Error::InvalidSchema);
+        }
+        if self.minimum_format() == minimum {
+            return Ok(());
+        }
+        let mut next = self.progress();
+        next.minimum_format = minimum;
+        self.commit(next)
     }
     pub fn version(&self) -> u32 {
         *self.ledger.borrow().keys.last_key_value().unwrap().0
@@ -690,16 +741,22 @@ impl WebStore {
             updates.insert(id, value.as_ref().map(|s| s.row.bytes.clone()));
             staged.insert(id, value);
         }
-        next.digests.retain(|(id, _)| !updates.contains_key(id));
+        // Preserve the slot of edited snapshots so only their page changes.
         for (id, bytes) in &updates {
-            if let Some(b) = bytes {
-                next.digests.push((*id, crate::sha256(b)))
+            let at = next.digests.iter().position(|(key, _)| key == id);
+            match (at, bytes) {
+                (Some(i), Some(b)) => next.digests[i].1 = crate::sha256(b),
+                (Some(i), None) => {
+                    next.digests.swap_remove(i);
+                }
+                (None, Some(b)) => next.digests.push((*id, crate::sha256(b))),
+                (None, None) => {}
             }
         }
         self.ledger.borrow_mut().commit(next, updates)?;
         for (id, row) in staged {
             self.publish(id, row);
-            self.events.changed(id);
+            self.events.changed(id, &self.label);
         }
         Ok(())
     }
@@ -779,7 +836,7 @@ impl RecordStore for WebStore {
         expected: u64,
         key: Key,
         now: u64,
-        discard: bool,
+        _discard: bool,
     ) -> Result<(), Error> {
         let row = self.checked(id, expected)?;
         if !matches!(
@@ -789,15 +846,12 @@ impl RecordStore for WebStore {
             return Err(Error::InvalidDocument);
         }
         let mut p = self.progress();
-        if p.inbox
-            .values()
-            .chain(&p.reviews)
-            .any(|d| d.item.context.doc_id == id)
-            || !discard && p.waiting(id)
-        {
+        // A pending delivery may be an unseen restore, a missing key or a
+        // dependency. None is a positively classified refused/abandoned edit.
+        // Never widen discard consent to cover unknown (including legacy) rows.
+        if p.waiting(id) {
             return Err(Error::Unseen);
         }
-        p.pending.retain(|d| d.item.context.doc_id != id);
         p.retire(id);
         let item =
             self.ledger
@@ -1024,11 +1078,14 @@ mod tests {
         s.local_commit(&e, None, KEY).unwrap();
         let old = include_bytes!("../../../test-vectors/storage-web-v1/layout-0.json");
         let bytes = s.ledger.borrow_mut().seal(META, old).unwrap();
-        disk.commit(2, BTreeMap::from([(META, Some(bytes))]))
-            .unwrap();
+        let mut legacy = Updates::from([(META, Some(bytes))]);
+        for page in s.progress().pages.values().flatten() {
+            legacy.insert(page.0, None);
+        }
+        disk.commit(2, legacy).unwrap();
         let mut s = open(&disk).unwrap();
         let mut p = s.progress();
-        assert_eq!((p.layout, p.peer, p.cursor, p.own), (1, 91, 12, 7));
+        assert_eq!((p.layout, p.peer, p.cursor, p.own), (LAYOUT, 91, 12, 7));
         let reopened = open(&disk).unwrap();
         assert_eq!(reopened.ledger.borrow().generation, 4);
         assert_eq!(
@@ -1036,11 +1093,142 @@ mod tests {
             "old snapshot"
         );
         assert_eq!(p.digests.len(), 1);
-        p.layout = 2;
+        p.layout = LAYOUT + 1;
         s.commit(p).unwrap();
         let image = disk.read().unwrap();
-        assert!(matches!(open(&disk), Err(Error::InvalidSchema)));
+        assert!(matches!(open(&disk), Err(Error::NewerLayout)));
         assert_eq!(disk.read().unwrap(), image);
+    }
+    #[test]
+    fn layout_one_migrates_atomically_with_unpushed_data() {
+        struct Reject(Rc<MemoryStorage>);
+        impl Storage for Reject {
+            fn read(&self) -> Result<(u64, Rows), Error> {
+                self.0.read()
+            }
+            fn commit(&self, _: u64, _: Updates) -> Result<(), Error> {
+                Err(Error::Io)
+            }
+        }
+        let disk = Rc::new(MemoryStorage::default());
+        let mut s = open(&disk).unwrap();
+        let id = [8; 16];
+        let entry = Entry::create(id, 1, s.replica(), s.budget(), 1, "", "offline").unwrap();
+        s.local_commit(&entry, None, KEY).unwrap();
+        let mut p = s.progress();
+        p.layout = 1;
+        let mut legacy = Updates::new();
+        for (page, _) in std::mem::take(&mut p.pages).into_values().flatten() {
+            legacy.insert(page, None);
+        }
+        let data = serde_json::to_vec(&p).unwrap();
+        legacy.insert(META, Some(s.ledger.borrow_mut().seal(META, &data).unwrap()));
+        disk.commit(2, legacy).unwrap();
+        let before = disk.read().unwrap();
+        assert!(matches!(
+            WebStore::open(
+                Rc::new(Reject(disk.clone())),
+                [1; 16],
+                [2; 16],
+                &AMK,
+                s.budget(),
+                Box::new(crate::ports::OsEntropy)
+            ),
+            Err(Error::Io)
+        ));
+        assert_eq!(disk.read().unwrap(), before);
+        let reopened = open(&disk).unwrap();
+        assert_eq!(reopened.progress().layout, LAYOUT);
+        assert!(reopened.progress().queue == p.queue);
+        assert_eq!(
+            reopened.load(id).unwrap().unwrap().entry.markdown(),
+            "offline"
+        );
+        let page = reopened.progress().pages["queue"][0].0;
+        disk.0.borrow_mut().1.get_mut(&page).unwrap()[13] ^= 1;
+        assert!(open(&disk).is_err());
+        disk.0.borrow_mut().1.remove(&page);
+        assert!(open(&disk).is_err());
+    }
+    #[test]
+    fn a_single_changed_counter_rewrites_only_one_data_page() {
+        let disk = Rc::new(MemoryStorage::default());
+        let mut s = open(&disk).unwrap();
+        let mut p = s.progress();
+        for i in 1u128..=10_000 {
+            p.account_change(i.to_be_bytes(), 1, 1);
+        }
+        s.commit(p).unwrap();
+        let before = disk.read().unwrap().1;
+        let mut p = s.progress();
+        p.account_change(199u128.to_be_bytes(), 2, 15);
+        s.commit(p).unwrap();
+        let after = disk.read().unwrap().1;
+        assert_eq!(before.len(), after.len());
+        assert_eq!(
+            after
+                .iter()
+                .filter(|(id, bytes)| before.get(*id) != Some(*bytes))
+                .count(),
+            2
+        );
+        let restored = open(&disk).unwrap().progress();
+        assert_eq!(restored.changes.len(), 10_000);
+        assert_eq!(restored.changes[198], (199u128.to_be_bytes(), 2, 16, 2));
+    }
+
+    #[test]
+    fn remembered_format_survives_reopen_and_never_rolls_back() {
+        let disk = Rc::new(MemoryStorage::default());
+        let mut store = open(&disk).unwrap();
+        assert_eq!(store.minimum_format(), 0);
+        let future = crate::format_v1::SUPPORTED + 1;
+        store.remember_format(future).unwrap();
+        let mut reopened = open(&disk).unwrap();
+        assert_eq!(reopened.minimum_format(), future);
+        assert_eq!(reopened.remember_format(0), Err(Error::InvalidSchema));
+        assert_eq!(open(&disk).unwrap().minimum_format(), future);
+    }
+    #[test]
+    fn explicit_discard_never_authorizes_purging_unseen_changes() {
+        for bucket in ["pending", "inbox", "review", "checkpoint", "missing-key"] {
+            let disk = Rc::new(MemoryStorage::default());
+            let mut store = open(&disk).unwrap();
+            let id = [8; 16];
+            let mut e =
+                Entry::create(id, 1, store.replica(), store.budget(), 1, "", "private").unwrap();
+            e.mark_deleted(2).unwrap();
+            store.local_commit(&e, None, KEY).unwrap();
+            let rev = store.load(id).unwrap().unwrap().revision;
+            let mut state = store.progress();
+            let delivery = Delivery {
+                seq: 1,
+                item: state.queue[0].item.clone(),
+            };
+            match bucket {
+                "pending" => state.pending.push(delivery),
+                "review" => state.reviews.push(delivery),
+                "checkpoint" => state.provisional.push(delivery),
+                _ => {
+                    state.inbox.insert(1, delivery);
+                }
+            }
+            store.commit(state).unwrap();
+            if bucket == "missing-key" {
+                store.quarantine_next().unwrap();
+            }
+            let mut reopened = open(&disk).unwrap();
+            let before = disk.read().unwrap();
+            for discard in [false, true] {
+                assert_eq!(
+                    reopened.purge_confirmed(id, rev, KEY, 3, discard),
+                    Err(Error::Unseen),
+                    "{bucket}"
+                );
+                assert_eq!(disk.read().unwrap(), before);
+                assert!(reopened.load(id).unwrap().is_some());
+            }
+        }
     }
     #[test]
     fn queue_pressure_does_not_consume_the_blocked_delivery() {

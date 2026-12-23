@@ -14,12 +14,22 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-export function openJournal() {
+// Call from a user gesture. Absence of the API never implies durability.
+export async function storagePersistence(request=false) {
+  try {
+    const store=navigator.storage;
+    if(await store?.persisted?.())return 'persistent';
+    if(request && store?.persist)return await store.persist()?'persistent':'best-effort';
+    return store?.persisted?'best-effort':'unknown';
+  }catch{return 'unknown';}
+}
+
+function start(renew) {
   return new Promise((resolve,reject) => {
     const worker = new Worker(new URL('./worker.mjs',import.meta.url),{type:'module'});
     let serial = 0, closed = false;
     const pending = new Map();
-    function stop(code='E_LOCKED') {
+    function stop(code='E_WORKER') {
       closed = true;
       worker.terminate();
       for (const complete of pending.values()) complete({ok:false,error:{code},events:[]});
@@ -27,16 +37,24 @@ export function openJournal() {
       reject({code});
     }
     function request(command,bearer) {
-      if (closed) return Promise.resolve({ok:false,error:{code:'E_LOCKED'},events:[]});
+      if (closed) return Promise.resolve(failed());
       const id = ++serial;
       return new Promise(resolve => {
         pending.set(id,resolve);
-        try {worker.postMessage({id,command,bearer},command.output?[command.output]:[]);}
+        try {worker.postMessage({id,command,bearer,canRenew:!!renew},command.output?[command.output]:[]);}
         catch {pending.delete(id);resolve({ok:false,error:{code:'E_FILE'},events:[]});}
       });
     }
     worker.onerror = event => { event.preventDefault(); stop('E_WORKER'); };
+    worker.onmessageerror = () => stop();
     worker.onmessage = ({data}) => {
+      if (closed) return;
+      if (data.type === 'renew' && pending.has(data.id) && renew) {
+        Promise.resolve().then(()=>renew()).catch(()=>undefined).then(bearer=>{
+          if (!closed && pending.has(data.id))
+            worker.postMessage({type:'renew',id:data.id,bearer:typeof bearer==='string'?bearer:undefined});
+        }).catch(()=>stop());
+      }
       if (data.type === 'error') stop(data.code);
       if (data.type === 'ready') resolve({coreApiVersion:data.coreApiVersion, request, close:()=>stop()});
       if (data.type === 'reply') {
@@ -46,4 +64,43 @@ export function openJournal() {
       }
     };
   });
+}
+
+function failed(code='E_WORKER'){return {ok:false,error:{code},events:[]};}
+
+export async function openJournal({renew}={}) {
+  let active=await start(renew), closed=false, starting, locking;
+  const coreApiVersion=active.coreApiVersion;
+  async function restart(){
+    // Termination releases the old Worker's Web Lock asynchronously.
+    for(let i=0;!closed;i++){
+      try {
+        const next=await start(renew);
+        if(closed || next.coreApiVersion!==coreApiVersion){next.close();throw {code:'E_WORKER'};}
+        active=next;
+        return;
+      } catch(e){
+        if(e.code!=='E_OTHER_TAB'||i>=10)throw e;
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
+    }
+  }
+  async function request(command,bearer){
+    if(locking)await locking;
+    if(closed)return failed();
+    if(!active){
+      starting??=restart().finally(()=>{starting=undefined;});
+      try{await starting;}catch(e){return failed(e.code);}
+      if(closed)return failed();
+    }
+    const current=active;
+    const pending=current.request(command,bearer);
+    if(command.op!=='lock')return pending;
+    locking=pending.then(reply=>{
+      if(reply.ok){current.close();active=undefined;}
+      return reply;
+    }).finally(()=>{locking=undefined;});
+    return locking;
+  }
+  return {coreApiVersion,request,close(){closed=true;active?.close();}};
 }

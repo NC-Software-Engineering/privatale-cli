@@ -38,6 +38,7 @@ pub enum Error {
     ReleaseInProgress,
     RestoreRequired,
     InvalidSchema,
+    NewerLayout,
     /// A pre-migration copy could not be verified, published or removed.
     MigrationBackup,
     StaleRevision,
@@ -190,13 +191,13 @@ pub trait ReviewStore: Store {
 
 use crate::sync_item_v1;
 use std::collections::BTreeSet;
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EncryptedItem {
     pub context: sync_item_v1::Context,
     pub ciphertext: Vec<u8>,
 }
 /// One queued item ([`Outbox::queued`]).
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Queued {
     pub item: EncryptedItem,
     /// `baseSeq` of an `epoch` item (sync-v1 §3).
@@ -205,7 +206,7 @@ pub struct Queued {
     /// was never stored.
     pub sent: bool,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Delivery {
     pub seq: u64,
     pub item: EncryptedItem,

@@ -40,9 +40,57 @@ function write(value) {
 export function io(ptr, len) {
   try { return write(storage(...read(ptr, len))); } catch { return -1; }
 }
-export const exchange = new WebAssembly.Suspending(async (ptr, len) => {
-  try { return write(await transport(...read(ptr, len))); } catch { return -1; }
+export function row_io(action,id,ptr,len){
+  try{
+    if(action===0){
+      const row=storage('next');
+      if(!row)return 0;
+      bytes(id,16).set(row[0]);
+      response=row[1];
+      return response.byteLength;
+    }
+    storage('put',bytes(id,16).slice(),action===1?bytes(ptr,len).slice():null);
+    return 0;
+  }catch{return -1;}
+}
+export const exchange = new WebAssembly.Suspending(async (ptr,len,body,size,status) => {
+  try {
+    const [code,data]=await transport(...read(ptr,len),body?bytes(body,size).slice():null);
+    if(data.length>MAX_RESPONSE)return -3;
+    new DataView(memory.buffer).setUint16(status>>>0,code,true);
+    response=data instanceof Uint8Array?data:Uint8Array.from(data);
+    return response.byteLength;
+  } catch(error) {
+    if(error.message==='E_SYNC_AUTH')return -2;
+    if(error.message==='E_SYNC_PROTOCOL')return -3;
+    return -1;
+  }
 });
+
+// Match the native HTTP limit even without Content-Length or after decompression.
+const MAX_RESPONSE=16<<20;
+export async function readResponse(res){
+  if(!res.body)return new Uint8Array();
+  const reader=res.body.getReader();
+  let total=0;
+  const parts=[];
+  try {
+    for(;;){
+      const {done,value}=await reader.read();
+      if(done)break;
+      total+=value.byteLength;
+      if(total>MAX_RESPONSE){
+        await reader.cancel().catch(()=>{});
+        throw Error('E_SYNC_PROTOCOL');
+      }
+      parts.push(value);
+    }
+  }finally{reader.releaseLock();}
+  const out=new Uint8Array(total);
+  let offset=0;
+  for(const part of parts){out.set(part,offset);offset+=part.length;}
+  return out;
+}
 export function receive(ptr, len) {
   if (!response || len !== response.byteLength) return -1;
   bytes(ptr, len).set(response);
@@ -59,15 +107,19 @@ export async function beginFiles({file,output,...command}) {
   if(file) {
     command.size=String(file.size);
     if(/^image\/(png|jpeg|webp|gif)$/i.test(file.type||command.mime||'') && typeof createImageBitmap==='function'){
-      const image=await createImageBitmap(file,{resizeWidth:160,resizeQuality:'high'});
+      let image;
       try {
+        image=await createImageBitmap(file,{resizeWidth:160,resizeQuality:'high'});
         const height=Math.max(1,Math.min(160,image.height));
         const width=Math.max(1,Math.round(image.width*height/image.height));
         const canvas=new OffscreenCanvas(width,height);
         canvas.getContext('2d').drawImage(image,0,0,width,height);
         const preview=await canvas.convertToBlob({type:'image/jpeg',quality:0.72});
         command.preview=Array.from(new Uint8Array(await preview.arrayBuffer()));
-      } finally {image.close();}
+      } catch {
+        // Previews are optional. Keep the original file on decoder or canvas errors.
+        delete command.preview;
+      } finally {image?.close();}
     }
   }
   return command;

@@ -16,7 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Text-only replication in a Worker. A host supplies the authenticated exchange.
 use crate::{
-    keyring::{self, KeyError, RevocationState, Ring},
+    keyring::{self, KeyError, Ring},
     machine::{Driver, Failure, Machine, Summary},
     sync_v1::client::{Client, Exchange},
 };
@@ -65,20 +65,22 @@ impl<E: Exchange> Driver<E> for Web {
         Ok(())
     }
     fn fetch_keys(m: &mut Machine<'_, E, Self>) -> Result<bool, Failure> {
-        let n = keyring::fetch(m.ring, m.amk, m.client, m.owner).map_err(key_error)?;
+        let n = match keyring::fetch(m.ring, m.amk, m.client, m.owner) {
+            Err(KeyError::Missing) => return Ok(false),
+            other => other.map_err(key_error)?,
+        };
         Self::install(m)?;
         Ok(n > 0)
     }
     fn check_revocations(m: &mut Machine<'_, E, Self>) -> Result<Vec<String>, Failure> {
         Self::fetch_keys(m)?;
-        let mut warnings = vec![];
-        for d in m.client.devices()? {
-            match keyring::revocation_state(m.ring, m.amk, m.owner, &d) {
-                Some(RevocationState::Pending) => return Err(Failure::RecoveryRecipientMissing),
-                Some(RevocationState::Unverified) => warnings.push(d.device_id),
-                _ => {}
-            }
-        }
+        m.ring.recovery_recipient = m.store.recovery_recipient();
+        let warnings =
+            keyring::reconcile_with_entropy(m.ring, m.amk, m.client, m.owner, &mut |buf| {
+                m.store.fill_entropy(buf)
+            })
+            .map_err(key_error)?;
+        Self::install(m)?;
         Ok(warnings)
     }
     fn upload_media(

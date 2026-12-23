@@ -139,6 +139,85 @@ pub fn provision(
     .map_err(|_| "E_STORE".into())
 }
 
+type SessionKeys = Zeroizing<[u8; 64]>;
+fn open_keys(
+    profile: &[u8],
+    owner: Id,
+    credential: Credential<'_>,
+    entropy: &mut dyn EntropySource,
+) -> Result<(Id, SessionKeys)> {
+    let sealed: Profile = serde_json::from_slice(profile).map_err(|_| "E_UNLOCK")?;
+    if sealed.owner != owner {
+        return Err("E_UNLOCK".into());
+    }
+    let device = sealed.device;
+    let (password, blob, is_code) = match credential {
+        Credential::Password(s) => (Zeroizing::new(s.to_owned()), sealed.password, false),
+        Credential::Recovery(s) => (
+            account::format_code(&*account::parse_code(s)?),
+            sealed.recovery,
+            true,
+        ),
+    };
+    let key = amk_v1::password_open(
+        &envelope(owner, device, is_code),
+        password.as_bytes(),
+        &blob,
+    )
+    .map_err(|_| "E_UNLOCK")?;
+    let mut keys = Zeroizing::new([0; 64]);
+    Wrap {
+        context: context(owner, device),
+        key,
+        entropy: RefCell::new(entropy),
+    }
+    .unlock_into(&sealed.marker, &mut keys)
+    .map_err(|_| "E_UNLOCK")?;
+    Ok((device, keys))
+}
+/// Replace only the local password envelope. Authenticate the marker before
+/// handing the replacement to the caller for atomic compare-and-swap.
+pub fn change_password(
+    profile: &[u8],
+    owner: Id,
+    device: Id,
+    current: &str,
+    next: &str,
+    entropy: &mut impl EntropySource,
+) -> Result<Vec<u8>> {
+    account::password_policy(next)?;
+    let mut sealed: Profile = serde_json::from_slice(profile).map_err(|_| "E_UNLOCK")?;
+    if sealed.owner != owner || sealed.device != device {
+        return Err("E_UNLOCK".into());
+    }
+    let ctx = envelope(owner, device, false);
+    let key = amk_v1::password_open(&ctx, current.as_bytes(), &sealed.password)
+        .map_err(|_| "E_UNLOCK")?;
+    let wrap = Wrap {
+        context: context(owner, device),
+        key,
+        entropy: RefCell::new(entropy),
+    };
+    let mut keys = Zeroizing::new([0; 64]);
+    wrap.unlock_into(&sealed.marker, &mut keys)
+        .map_err(|_| "E_UNLOCK")?;
+    sealed.password =
+        amk_v1::password_seal_with_entropy(&ctx, next.as_bytes(), &wrap.key, false, &mut |buf| {
+            wrap.entropy.borrow_mut().fill(buf)
+        })
+        .map_err(|_| "E_KEY_WRAP")?;
+    serde_json::to_vec(&sealed).map_err(|_| "E_STORE".into())
+}
+
+/// Verify the sealed profile without opening the journal or emitting session events.
+pub fn verify_recovery(
+    profile: &[u8],
+    owner: Id,
+    code: &str,
+    entropy: &mut dyn EntropySource,
+) -> Result<()> {
+    open_keys(profile, owner, Credential::Recovery(code), entropy).map(|_| ())
+}
 struct Unlocked {
     keys: Zeroizing<[u8; 64]>,
     store: WebStore,
@@ -161,33 +240,7 @@ impl Session {
         if self.active.is_some() {
             return Err("E_ALREADY_UNLOCKED".into());
         }
-        let sealed: Profile = serde_json::from_slice(profile).map_err(|_| "E_UNLOCK")?;
-        if sealed.owner != owner {
-            return Err("E_UNLOCK".into());
-        }
-        let device = sealed.device;
-        let (password, blob, is_code) = match credential {
-            Credential::Password(s) => (Zeroizing::new(s.to_owned()), sealed.password, false),
-            Credential::Recovery(s) => (
-                account::format_code(&*account::parse_code(s)?),
-                sealed.recovery,
-                true,
-            ),
-        };
-        let key = amk_v1::password_open(
-            &envelope(owner, device, is_code),
-            password.as_bytes(),
-            &blob,
-        )
-        .map_err(|_| "E_UNLOCK")?;
-        let mut keys = Zeroizing::new([0; 64]);
-        Wrap {
-            context: context(owner, device),
-            key,
-            entropy: RefCell::new(entropy.as_mut()),
-        }
-        .unlock_into(&sealed.marker, &mut keys)
-        .map_err(|_| "E_UNLOCK")?;
+        let (device, keys) = open_keys(profile, owner, credential, entropy.as_mut())?;
         let store = WebStore::open(
             disk,
             owner,
@@ -196,7 +249,7 @@ impl Session {
             budget,
             entropy,
         )
-        .map_err(|_| "E_STORE")?;
+        .map_err(open_error)?;
         self.active = Some(Unlocked { keys, store });
         self.events.push(Event::Unlocked);
         Ok(())

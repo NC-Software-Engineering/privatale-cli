@@ -22,7 +22,7 @@ use serde::Serialize;
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Event {
-    DocumentChanged { id: String },
+    DocumentChanged { id: String, stream: String },
     SyncChanged { state: SyncState },
     Locked,
     Unlocked,
@@ -38,8 +38,11 @@ pub enum SyncState {
 #[derive(Default)]
 pub struct Events(Vec<Event>);
 impl Events {
-    pub fn changed(&mut self, id: DocumentId) {
-        self.0.push(Event::DocumentChanged { id: format_id(&id) })
+    pub fn changed(&mut self, id: DocumentId, stream: &str) {
+        self.0.push(Event::DocumentChanged {
+            id: format_id(&id),
+            stream: stream.to_owned(),
+        })
     }
     pub fn push(&mut self, event: Event) {
         self.0.push(event)
@@ -47,4 +50,26 @@ impl Events {
     pub fn take(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.0)
     }
+}
+
+/// A Worker command may apply multiple deliveries to the same document.
+/// Keep the first notification and preserve lifecycle events in order.
+pub fn for_reply(mut events: Vec<Event>) -> Vec<Event> {
+    let mut seen = std::collections::BTreeSet::new();
+    events.retain(|event| match event {
+        Event::DocumentChanged { id, stream } => seen.insert((stream.clone(), id.clone())),
+        _ => true,
+    });
+    events
+}
+#[test]
+fn one_change_per_stream_and_document_per_reply() {
+    let mut events = Events::default();
+    events.changed([1; 16], "journal");
+    events.changed([1; 16], "journal");
+    events.changed([1; 16], "tags");
+    events.push(Event::Locked);
+    let result = for_reply(events.take());
+    assert_eq!(result.len(), 3);
+    assert_eq!(result.last(), Some(&Event::Locked));
 }

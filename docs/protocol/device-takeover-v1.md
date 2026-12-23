@@ -6,6 +6,17 @@ identity checks and device updates under one server lock. Its session
 revocation hook simulates an authoritative end of the old session.
 Production deployment requires the same atomicity at the identity boundary.
 
+A session ID is a non-nil UUID for a single authenticated login. It is
+stable across access token refreshes and independent of bearer bytes. A new
+login receives a fresh ID that is never reused. Identity must persist the
+owner, session ID, binding and terminal revocation or expiry state. An old
+session qualifies as inactive only when it can neither authorize requests
+nor refresh credentials, including previously issued credentials. An
+unavailable identity service or an ambiguous state must prevent takeover.
+Verify this condition again atomically with confirmation. Treat the public
+application origin as configured by the host, including any nondefault port.
+Never derive it from untrusted forwarding headers.
+
 The web Worker stores the verified binding in the encrypted journal
 manifest. Offline unlock uses the existing device without a server call.
 After a new login the Worker uses the authenticated origin, previous

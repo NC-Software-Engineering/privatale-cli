@@ -215,7 +215,7 @@ fn exercise() {
     assert_eq!(
         events
             .iter()
-            .filter(|e| matches!(e,Event::DocumentChanged{id:changed} if *changed==id))
+            .filter(|e| matches!(e,Event::DocumentChanged{id:changed,..} if *changed==id))
             .count(),
         1
     );

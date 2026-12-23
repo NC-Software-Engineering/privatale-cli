@@ -49,7 +49,8 @@ unsafe extern "C" {
     fn entropy(ptr: *mut u8, len: usize) -> i32;
     fn clock_ms() -> f64;
     fn io(ptr: *const u8, len: usize) -> i32;
-    fn exchange(ptr: *const u8, len: usize) -> i32;
+    fn exchange(ptr: *const u8, len: usize, body: *const u8, size: usize, status: *mut u16) -> i32;
+    fn row_io(action: u32, id: *mut u8, data: *const u8, len: usize) -> i32;
     fn receive(ptr: *mut u8, len: usize) -> i32;
 }
 struct Browser;
@@ -81,48 +82,72 @@ impl Host for Browser {
         ports::new_id(&mut Browser).map_err(|_| "E_ENTROPY".into())
     }
 }
-fn call(input: impl Serialize, network: bool) -> std::result::Result<Vec<u8>, Error> {
-    let b = serde_json::to_vec(&input).map_err(|_| Error::Io)?;
-    // SAFETY: the import copies this input before suspension. Only one call is outstanding.
-    let n = unsafe {
-        if network {
-            exchange(b.as_ptr(), b.len())
-        } else {
-            io(b.as_ptr(), b.len())
-        }
-    };
-    if n < 0 {
-        return Err(Error::Io);
-    }
-    let mut out = vec![0; n as usize];
-    // SAFETY: the import verifies the size then copies into the live output.
+fn receive_bytes(n: i32) -> std::result::Result<Vec<u8>, Error> {
+    let mut out = vec![0; usize::try_from(n).map_err(|_| Error::Io)?];
+    // SAFETY: exactly one outstanding response, copied into the live allocation.
     if unsafe { receive(out.as_mut_ptr(), out.len()) } != 0 {
         return Err(Error::Io);
     }
     Ok(out)
 }
+fn call(input: impl Serialize) -> std::result::Result<Vec<u8>, Error> {
+    let b = serde_json::to_vec(&input).map_err(|_| Error::Io)?;
+    // SAFETY: io synchronously consumes the encoded control message.
+    receive_bytes(unsafe { io(b.as_ptr(), b.len()) })
+}
 struct Disk(&'static str);
+impl Disk {
+    fn transaction<T>(
+        &self,
+        expected: Option<u64>,
+        work: impl FnOnce(u64) -> std::result::Result<T, Error>,
+    ) -> std::result::Result<T, Error> {
+        let result = (|| {
+            let generation = call(("begin", self.0, expected.map(|g| g.to_string())))?;
+            let generation = serde_json::from_slice::<String>(&generation)
+                .map_err(|_| Error::InvalidSchema)?
+                .parse()
+                .map_err(|_| Error::InvalidSchema)?;
+            let value = work(generation)?;
+            call(("finish", self.0))?;
+            Ok(value)
+        })();
+        if result.is_err() {
+            let _ = call(("rollback", self.0));
+        }
+        result
+    }
+}
 impl Storage for Disk {
     fn read(&self) -> std::result::Result<(u64, Rows), Error> {
-        let data = call(("read", self.0), false)?;
-        let (g, rows): (String, Vec<(Id, Vec<u8>)>) =
-            serde_json::from_slice(&data).map_err(|_| Error::InvalidSchema)?;
-        Ok((
-            g.parse().map_err(|_| Error::InvalidSchema)?,
-            rows.into_iter().collect(),
-        ))
+        self.transaction(None, |generation| {
+            let mut rows = Rows::new();
+            loop {
+                let mut id = [0; 16];
+                // SAFETY: synchronous import writes one ID and retains no pointers.
+                let n = unsafe { row_io(0, id.as_mut_ptr(), std::ptr::null(), 0) };
+                if n == 0 {
+                    break;
+                }
+                if rows.insert(id, receive_bytes(n)?).is_some() {
+                    return Err(Error::InvalidSchema);
+                }
+            }
+            Ok((generation, rows))
+        })
     }
     fn commit(&self, g: u64, updates: Updates) -> std::result::Result<(), Error> {
-        call(
-            (
-                "commit",
-                self.0,
-                g.to_string(),
-                updates.into_iter().collect::<Vec<_>>(),
-            ),
-            false,
-        )?;
-        Ok(())
+        self.transaction(Some(g), |_| {
+            for (mut id, body) in updates {
+                let action = if body.is_some() { 1 } else { 2 };
+                let data = body.as_deref().unwrap_or_default();
+                // SAFETY: both slices stay live for the synchronous SQLite write.
+                if unsafe { row_io(action, id.as_mut_ptr(), data.as_ptr(), data.len()) } != 0 {
+                    return Err(Error::Io);
+                }
+            }
+            Ok(())
+        })
     }
 }
 impl Exchange for Browser {
@@ -133,8 +158,17 @@ impl Exchange for Browser {
         _: &str,
         body: Option<&[u8]>,
     ) -> std::result::Result<(u16, Vec<u8>), SyncError> {
-        let bytes = call((method, path, body), true).map_err(|_| SyncError::Transient)?;
-        serde_json::from_slice(&bytes).map_err(|_| SyncError::Protocol)
+        let request = serde_json::to_vec(&(method, path)).map_err(|_| SyncError::Protocol)?;
+        let mut status = 0;
+        let (ptr, len) = body.map_or((std::ptr::null(), 0), |b| (b.as_ptr(), b.len()));
+        // SAFETY: JS copies the request before suspension and writes the status
+        // into this live stack frame before resuming the serialized Worker.
+        let n = unsafe { exchange(request.as_ptr(), request.len(), ptr, len, &mut status) };
+        match n {
+            -2 => Err(SyncError::Unauthenticated),
+            -3 => Err(SyncError::Protocol),
+            _ => Ok((status, receive_bytes(n).map_err(|_| SyncError::Transient)?)),
+        }
     }
 }
 fn client(device: Id, owner: Id) -> Client<Browser> {
@@ -145,6 +179,7 @@ fn remote(e: SyncError) -> Code {
         SyncError::DeviceMismatch | SyncError::DeviceRevoked => "E_SYNC_DEVICE",
         SyncError::Unauthenticated => "E_SYNC_AUTH",
         SyncError::Transient => "E_SYNC_NETWORK",
+        SyncError::QuotaExceeded { .. } => "E_SYNC_QUOTA",
         _ => "E_SYNC_PROTOCOL",
     }
     .into()
@@ -154,6 +189,8 @@ fn failure(e: Failure) -> Code {
         Failure::Sync(s) => remote(s),
         Failure::RestoreRequired => "E_RESTORE_REQUIRED".into(),
         Failure::Store => "E_STORE".into(),
+        Failure::MissingKey => "E_MISSING_KEY".into(),
+        Failure::RecoveryRecipientMissing => "E_RECOVERY_RECIPIENT".into(),
         _ => "E_SYNC".into(),
     }
 }
@@ -168,7 +205,7 @@ struct State {
     session: Session,
 }
 fn load() -> Result<Option<Profile>> {
-    let bytes = call(("profile", "get"), false).map_err(|_| "E_STORE")?;
+    let bytes = call(("profile", "get")).map_err(|_| "E_STORE")?;
     serde_json::from_slice(&bytes).map_err(|_| "E_STORE".into())
 }
 fn req<'a>(v: &'a V, k: &str) -> Result<&'a str> {
@@ -235,13 +272,14 @@ impl State {
             envelope,
             sealed,
         };
-        call(("profile", "create", &p), false).map_err(|_| "E_STORE")?;
+        call(("profile", "create", &p)).map_err(|_| "E_STORE")?;
         unlock(&mut self.session, &p, Credential::Password(password))?;
         if join {
             self.session.run(|s, _, secret| {
                 let mut c = client(s.replica().device_id, owner);
                 web::resume_join(s, &mut c, envelope, &code).map_err(failure)?;
-                web::register(s, &mut c, secret).map_err(failure)
+                web::register(s, &mut c, secret).map_err(failure)?;
+                check_format(s, &mut c, secret)
             })?;
             Ok(json!(true))
         } else {
@@ -251,6 +289,10 @@ impl State {
     fn dispatch(&mut self, v: &V) -> Result<V> {
         let cmd = req(v, "op")?;
         match cmd {
+            "capabilities" => {
+                return serde_json::from_str(include_str!("operations.json"))
+                    .map_err(|_| Code::PROTOCOL);
+            }
             "create" => return self.provision(v, false),
             "join" => return self.provision(v, true),
             "lock" => {
@@ -282,16 +324,56 @@ impl State {
             .run(|s, k, secret| unlocked(cmd, v, s, k, secret))
     }
 }
+fn check_format(store: &mut WebStore, c: &mut Client<Browser>, secret: &[u8; 32]) -> Result<()> {
+    use privatale_sync::{account_format as format, keyring::Ring};
+    let root = store.key(1).ok_or("E_LOCKED")?;
+    let mut ring = Ring::new(&[], Some(*secret));
+    for v in 2..=store.version() {
+        ring.insert(v, &*store.key(v).ok_or("E_LOCKED")?);
+    }
+    let known = store.minimum_format();
+    format::writable(known)?;
+    let floor = format::reconcile_with_nonce(
+        c,
+        &store.account_id(),
+        &root,
+        &mut ring,
+        known,
+        op::migration::sync_floor(false),
+        || {
+            let mut nonce = [0; 24];
+            Browser
+                .fill(&mut nonce)
+                .map_err(|_| format::Error::Invalid)?;
+            Ok(nonce)
+        },
+    )
+    .map_err(|e| match e {
+        format::Error::Invalid => Code::from("E_FORMAT_RECORD"),
+        format::Error::Transport(SyncError::NotFound) if known == 0 => "E_FORMAT_ENDPOINT".into(),
+        format::Error::Transport(SyncError::NotFound) => "E_FORMAT_RECORD".into(),
+        format::Error::Transport(e) => remote(e),
+    })?;
+    store.remember_format(floor).map_err(|_| Code::STORE)?;
+    format::writable(floor)?;
+    Ok(())
+}
 fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Result<V> {
     use privatale_sync::sync_v1::wire::{parse_uuid, uuid_string};
     let device = s.replica().device_id;
     let mut c = client(s.replica().device_id, s.account_id());
+    if cmd == "profile-status" {
+        return Ok(
+            json!({"confirmed":s.binding().is_some(),"rotationPending":s.pending_revoke().is_some(),
+            "formatChecked":s.minimum_format()!=0,"quarantined":s.quarantine_count().to_string()}),
+        );
+    }
+    privatale_sync::account_format::writable(s.minimum_format())?;
     if cmd == "confirm" {
         let p = load()?.ok_or("E_NO_ACCOUNT")?;
         let code = req(v, "code")?;
-        let mut verify = Session::default();
-        unlock(&mut verify, &p, Credential::Recovery(code)).map_err(|_| "E_RECOVERY_CODE")?;
-        verify.lock();
+        vault::verify_recovery(&p.sealed, p.owner, code, &mut Browser)
+            .map_err(|_| "E_RECOVERY_CODE")?;
         let context = account::recovery_context(p.owner, p.envelope);
         let registration = account::confirm(
             code,
@@ -305,10 +387,19 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
         if s.binding().is_none() {
             web::register(s, &mut c, secret).map_err(failure)?;
         }
+        check_format(s, &mut c, secret)?;
         return Ok(json!(true));
     }
     if s.binding().is_none() {
-        return Err("E_CONFIRM_REQUIRED".into());
+        return Err("E_PROFILE_CONFIRM_REQUIRED".into());
+    }
+    if s.minimum_format() == 0
+        && !matches!(
+            cmd,
+            "sync" | "devices" | "takeover" | "rotate-key" | "revoke"
+        )
+    {
+        return Err("E_FORMAT_CHECK_REQUIRED".into());
     }
     if s.pending_revoke().is_some() && !matches!(cmd, "devices" | "revoke" | "rotate-key") {
         return Err("E_ROTATION_REQUIRED".into());
@@ -319,10 +410,32 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
         | "contact-link" | "contact-unlink" | "contact-delete" | "finance-account"
         | "finance-posting" | "finance-show" | "finance-list" | "finance-balance"
         | "finance-correct" | "finance-resolve" => modules::run(cmd, v, s, k),
+        "change-password" => {
+            let p = load()?.ok_or("E_NO_ACCOUNT")?;
+            if p.owner != s.account_id() {
+                return Err("E_UNLOCK".into());
+            }
+            let sealed = vault::change_password(
+                &p.sealed,
+                p.owner,
+                device,
+                req(v, "password")?,
+                req(v, "newPassword")?,
+                &mut Browser,
+            )?;
+            let replacement = Profile {
+                owner: p.owner,
+                envelope: p.envelope,
+                sealed,
+            };
+            call(("profile", "replace", &p, &replacement)).map_err(|_| Code::STORE)?;
+            Ok(json!(true))
+        }
         "backup" | "export-json" => files::archive(cmd, v, s, &mut c),
         "attachment-add" | "attachment-get" | "attachment-preview" | "attachment-list"
         | "media-cache" => files::media(cmd, v, s, k, &mut c),
         "sync" => {
+            check_format(s, &mut c, secret)?;
             let summary = web::sync(s, &mut c, secret, now).map_err(failure)?;
             let mut sync = |label| {
                 s.with_module(label, Rc::new(Disk(label)), Box::new(Browser), |m| {
@@ -365,6 +478,7 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
                 if s.pending_revoke().is_some_and(|p| p != id) {
                     return Err("E_ROTATION_REQUIRED".into());
                 }
+                check_format(s, &mut c, secret)?;
                 let devices = c.devices().map_err(remote)?;
                 let target = devices
                     .iter()
@@ -374,8 +488,11 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
                     s.set_pending_revoke(Some(id)).map_err(|_| Code::STORE)?;
                     c.revoke(id).map_err(remote)?;
                 }
+            } else {
+                check_format(s, &mut c, secret)?;
             }
             web::rotate(s, &mut c, secret, &mut |b| Browser.fill(b)).map_err(failure)?;
+            check_format(s, &mut c, secret)?;
             Ok(json!(true))
         }
         _ => journal(cmd, v, s, k),
@@ -552,22 +669,15 @@ fn journal(cmd: &str, v: &V, s: &mut WebStore, k: Key) -> Result<V> {
             tags::purge(t, &Browser, k, id()?, v["confirmed"] == true)
         }),
         "set-tag" => {
-            let text = j::begin_edit(s, id()?)?;
-            if rev()? != Some(text.revision) {
-                return Err(Code::STALE_REVISION);
-            }
-            let mut row = s
-                .load(op::parse_id(id()?)?)
-                .map_err(|_| Code::STORE)?
-                .ok_or(Code::NOT_FOUND)?;
-            let tag = catalog(s)?
-                .resolve(op::parse_id(req(v, "tag")?)?)
-                .ok_or(Code::NOT_FOUND)?;
-            row.entry
-                .set_tag_id(tag, v["present"].as_bool().ok_or(Code::USAGE)?)
-                .map_err(|_| Code::DOCUMENT)?;
-            s.local_commit(&row.entry, rev()?, k)
-                .map_err(|_| Code::STORE)?;
+            j::set_tag(
+                s,
+                id()?,
+                rev()?,
+                k,
+                catalog,
+                v["tag"].as_str(),
+                v["present"].as_bool(),
+            )?;
             Ok(json!(true))
         }
         _ => Err("E_COMMAND".into()),
@@ -587,7 +697,7 @@ thread_local! {
 }
 #[wasm_bindgen(js_name=coreApiVersion)]
 pub fn version() -> u32 {
-    4
+    5
 }
 #[wasm_bindgen]
 pub fn prepare(input: String) {
@@ -600,7 +710,7 @@ pub extern "C" fn execute() {
     let reply = STATE.with(|state| {
         let mut s = state.borrow_mut();
         let result = s.dispatch(&request);
-        let events = s.session.take_events();
+        let events = op::events::for_reply(s.session.take_events());
         match result {
             Ok(mut value) => {
                 if request["op"] != "markdown" {
@@ -612,7 +722,7 @@ pub extern "C" fn execute() {
         }
     });
     use zeroize::Zeroize;
-    for key in ["password", "code"] {
+    for key in ["password", "newPassword", "code"] {
         if let Some(V::String(text)) = request.get_mut(key) {
             text.zeroize()
         }

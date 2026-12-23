@@ -1,0 +1,257 @@
+{
+  "api": {
+    "add": [
+      "{date:string,body:string,parent?:string,tags?:string[]}",
+      "string"
+    ],
+    "attachment-add": [
+      "Write & {file:Blob,name?:string,mime:string,caption?:string}",
+      "string"
+    ],
+    "attachment-get": [
+      "Id & {attachment:string,output:WritableStream<Uint8Array>}",
+      "true"
+    ],
+    "attachment-list": [
+      "Id",
+      "Array<Id & {mime:string,size:Decimal,name:string|null,caption:string,preview:boolean}>"
+    ],
+    "attachment-preview": [
+      "Id & {attachment:string,output:WritableStream<Uint8Array>}",
+      "true"
+    ],
+    "backup": [
+      "{code:string,output:WritableStream<Uint8Array>}",
+      "true"
+    ],
+    "begin-edit": [
+      "Id",
+      "Text"
+    ],
+    "calendar": [
+      "{page?:PageRequest}",
+      "Page<Row>"
+    ],
+    "capabilities": [
+      "{}",
+      "string[]"
+    ],
+    "change-password": [
+      "{password:string,newPassword:string}",
+      "true"
+    ],
+    "confirm": [
+      "{code:string}",
+      "true"
+    ],
+    "contact-create": [
+      "{name:string,date:string}",
+      "Contact"
+    ],
+    "contact-delete": [
+      "Id",
+      "Contact"
+    ],
+    "contact-link": [
+      "Id & {target:string}",
+      "Contact"
+    ],
+    "contact-list": [
+      "{page?:PageRequest,showSensitive?:boolean}",
+      "Page<Row & Record<string,unknown>>"
+    ],
+    "contact-resolve": [
+      "Id & {field:Field,heads:string[],choose:string}",
+      "Contact"
+    ],
+    "contact-set": [
+      "Id & {field:Field,value:string}",
+      "Contact"
+    ],
+    "contact-show": [
+      "Id & {showSensitive?:boolean}",
+      "Contact"
+    ],
+    "contact-unlink": [
+      "Id & {target:string}",
+      "Contact"
+    ],
+    "create": [
+      "{password:string}",
+      "{code:string}"
+    ],
+    "describe": [
+      "Id",
+      "Row & {text:string}"
+    ],
+    "devices": [
+      "{}",
+      "Device[]"
+    ],
+    "edit": [
+      "Write & {body:string}",
+      "string"
+    ],
+    "edit-date": [
+      "Write & {date:string}",
+      "string"
+    ],
+    "edit-replace": [
+      "Write & {patch:{find:string,replace:string}}",
+      "string"
+    ],
+    "export-json": [
+      "{confirmed:true,includeSensitive?:boolean,filters?:{since?:string,until?:string,tag?:string,module?:string},output:WritableStream<Uint8Array>}",
+      "true"
+    ],
+    "finance-account": [
+      "{name:string,date:string,currency:string,scale:number,tag?:string}",
+      "Finance"
+    ],
+    "finance-balance": [
+      "Id & {showSensitive?:boolean}",
+      "{account:string,currency:string,scale:Decimal,balance?:string,hiddenSensitive?:Decimal}"
+    ],
+    "finance-correct": [
+      "Id & {base:string,value:string}",
+      "Finance"
+    ],
+    "finance-list": [
+      "{page?:PageRequest,showSensitive?:boolean}",
+      "Page<Row & Record<string,unknown>>"
+    ],
+    "finance-posting": [
+      "{date:string,debit?:string,credit?:string,amount:string,tag?:string}",
+      "Finance"
+    ],
+    "finance-resolve": [
+      "Id & {heads:string[],choose:string}",
+      "Finance"
+    ],
+    "finance-show": [
+      "Id & {showSensitive?:boolean}",
+      "Finance"
+    ],
+    "forget": [
+      "Write",
+      "string"
+    ],
+    "join": [
+      "{code:string, password:string}",
+      "true"
+    ],
+    "list": [
+      "{}",
+      "Row[]"
+    ],
+    "lock": [
+      "{}",
+      "true"
+    ],
+    "markdown": [
+      "{body:string}",
+      "Tree"
+    ],
+    "media-cache": [
+      "{bytes:Decimal}",
+      "true"
+    ],
+    "move": [
+      "Write & {parent:string|null}",
+      "string"
+    ],
+    "profile-status": [
+      "{}",
+      "{confirmed:boolean,rotationPending:boolean,formatChecked:boolean,quarantined:Decimal}"
+    ],
+    "purge": [
+      "Write",
+      "true"
+    ],
+    "purge-discard-unapplied": [
+      "Write",
+      "true"
+    ],
+    "remove": [
+      "Write",
+      "true"
+    ],
+    "resolve-sync-review": [
+      "Write & {sequence:Decimal,choice:\"accept-remote\"|\"keep-copy\"}",
+      "{copy:string|null,followersDeferred:boolean}"
+    ],
+    "revoke": [
+      "{id:string,confirmed:true}",
+      "true"
+    ],
+    "rotate-key": [
+      "{confirmed:true}",
+      "true"
+    ],
+    "search": [
+      "{query:string,mode?:\"query\"|\"\"}",
+      "{ids:string[]}"
+    ],
+    "set-tag": [
+      "Write & {tag:string,present:boolean}",
+      "true"
+    ],
+    "show": [
+      "Id",
+      "Text"
+    ],
+    "status": [
+      "{}",
+      "\"uninitialized\" | \"locked\" | \"unlocked\""
+    ],
+    "sync": [
+      "{}",
+      "{journal:Sync,tags:Sync,contacts:Sync,finance:Sync}"
+    ],
+    "sync-reviews": [
+      "{}",
+      "Review[]"
+    ],
+    "tag-create": [
+      "{name:string,parent?:string}",
+      "Tag"
+    ],
+    "tag-delete": [
+      "Id",
+      "Tag"
+    ],
+    "tag-move": [
+      "Id & {parent:string|null}",
+      "Tag"
+    ],
+    "tag-purge": [
+      "Id & {confirmed:true}",
+      "Id & {purged:true}"
+    ],
+    "tag-rename": [
+      "Id & {name:string}",
+      "Tag"
+    ],
+    "tags": [
+      "{limit?:number,cursor?:string}",
+      "Page<Tag>"
+    ],
+    "takeover": [
+      "{}",
+      "true"
+    ],
+    "trash-list": [
+      "{page?:PageRequest}",
+      "Page<Row>"
+    ],
+    "trash-restore": [
+      "Write",
+      "true"
+    ],
+    "unlock": [
+      "({password:string,code?:never}|{code:string,password?:never})",
+      "true"
+    ]
+  },
+  "types": "\nexport type Decimal = `${bigint}`\ntype Id = {id:string}\ntype Field = \"name\"|\"email\"|\"phone\"\ntype Contact = Id & {deleted:boolean,needsReview:boolean,fields?:Partial<Record<Field,Record<string,string>>>,links?:Record<string,string>,hiddenSensitive?:Decimal}\ntype Finance = Write & {date:string,header:Record<string,unknown>,needsReview:boolean,agreedVersion:string,heads:Array<Id & {value?:string}>,value?:string,hiddenSensitive?:Decimal}\ntype Write = Id & {revision:Decimal}\ntype Text = {body:string,revision:Decimal}\ntype Row = Write & {date:string,deleted:boolean,needsReview:boolean,copyOf?:string,copyOfRevision?:Decimal,\n  purgeEligibleAt?:Decimal,parent?:string|null,depth?:Decimal,storedParent?:string|null,parentState?:string|null}\ntype PageRequest = {limit?:number, cursor?:string, parent?:string, tree?:boolean, undated?:boolean, since?:string, until?:string, tag?:string}\ntype Page<T> = {items:T[],nextCursor:string|null}\ntype Tag = Id & {name:string|null,status:string,parent?:string|null,aliasOf?:string|null}\ntype Device = Id & {this:boolean,status:string,lastSeenAt:string,stale:boolean}\ntype Review = {source:string,revision:Decimal,sequence:Decimal,purge:boolean}\ntype Sync = Record<'pushed'|'duplicates'|'rejected'|'held'|'mediaHeld'|'forgets'|'forgetsWaiting'|'received'|'applied'|\n  'quarantined'|'parked'|'resets'|'compacted'|'purged'|'mediaUploaded'|'mediaReleased'|'notices'|'cursor',Decimal>\n  & {unverifiedRevocations?:string[], needsReview:boolean,pendingDependencies:boolean}\ntype Element = 'paragraph'|'quote'|'item'|'tableHead'|'tableRow'|'tableCell'|'emphasis'|'strong'|'strikethrough'|'imageAlt'|'plain'\n  | {heading:number}|{codeBlock:string}|{list:Decimal|null}|{table:('left'|'right'|'center'|'none')[]}\n  | {link:'blocked'|{internal:string}|{confirmationRequired:string}}\nexport type Tree = {roots:number[],nodes:{node:'rule'|'softBreak'|'hardBreak'|{open:Element}|{text:string}|{code:string}|{checkbox:boolean},children:number[]}[]}\nexport type JournalEvent = {type:'documentChanged',id:string,stream:'journal'|'tags'|'finance'|'contacts'}|{type:'syncChanged',state:'running'|'idle'|'interrupted'}|{type:'locked'|'unlocked'}\nexport type Failure = {code:`E_${string}`}\nexport type Reply<T> = ({ok:true,value:T}|{ok:false,error:Failure}) & {events:JournalEvent[]}\nexport type Command<K extends keyof Inputs = keyof Inputs> = K extends keyof Inputs ? {op:K} & Inputs[K] : never\nexport interface Journal {\n  readonly coreApiVersion: 5\n  request<C extends Command>(command:C,bearer?:string):Promise<Reply<Results[C['op']]>>\n  close():void\n}\nexport function storagePersistence(request?:boolean):Promise<'persistent'|'best-effort'|'unknown'>\nexport function openJournal(options?:{renew?:()=>Promise<string|undefined>}):Promise<Journal>\n"
+}
