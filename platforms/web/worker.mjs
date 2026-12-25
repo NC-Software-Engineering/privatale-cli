@@ -46,6 +46,25 @@ async function send(method, path, body) {
   }
   return [res.status, await readResponse(res)];
 }
+// Require an acknowledgement after every write. At most one chunk is in flight.
+function portOutput(port,signal){
+  function send(type,chunk){
+    return new Promise((resolve,reject)=>{
+      const abort=()=>finish(false);
+      function finish(ok){
+        signal.removeEventListener('abort',abort);
+        port.onmessage=null;
+        if(!ok||type!=='write')port.close();
+        if(ok)resolve();else reject(Error('E_FILE'));
+      }
+      port.onmessage=({data})=>finish(data===true);
+      if(signal.aborted)return abort();
+      signal.addEventListener('abort',abort,{once:true});
+      port.postMessage({type,chunk});
+    });
+  }
+  return new WritableStream({write:chunk=>send('write',chunk),close:()=>send('close'),abort:()=>send('abort')});
+}
 function reject(code) { postMessage({type:'error',code}); }
 const jspi=typeof WebAssembly.Suspending==='function' && typeof WebAssembly.promising==='function';
 if(!navigator.locks || !navigator.storage?.getDirectory || (!jspi && (typeof SharedArrayBuffer!=='function'||!self.crossOriginIsolated)))
@@ -64,17 +83,18 @@ else navigator.locks.request('privatale-journal-v1',{ifAvailable:true},async loc
     }
     if(command.op==='lock'){
       epoch++;
-      if(active?.upload){active.controller.abort(); renewal?.();}
+      if(active?.interruptible){active.controller.abort(); renewal?.();}
     }
     const queued=epoch;
     serial = serial.then(async () => {
-      active={id,canRenew,upload:['attachment-add','sync'].includes(command.op),controller:new AbortController()};
+      active={id,canRenew,interruptible:!!command.output||['attachment-add','sync','attachment-get','attachment-preview','backup','export-json'].includes(command.op),controller:new AbortController()};
       token = bearer;
       try {
-        if(active.upload && queued!==epoch){
+        if(active.interruptible && queued!==epoch){
           postMessage({type:'reply',id,response:{ok:false,error:{code:'E_LOCKED'},events:[]}});
           return;
         }
+        if(command.output instanceof MessagePort)command.output=portOutput(command.output,active.controller.signal);
         if (command.op === 'takeover') command.origin = location.origin;
         const response = await core.request(command,active.controller.signal);
         postMessage({type:'reply', id, response});

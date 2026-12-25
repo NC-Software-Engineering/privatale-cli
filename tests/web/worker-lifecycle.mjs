@@ -28,8 +28,17 @@ try{
     await copyFile(new URL('../../platforms/web/'+name+'.mjs',import.meta.url),join(temp,name+'.mjs'));
   await writeFile(join(temp,'storage.mjs'),'export async function openStore(){}');
   await writeFile(join(temp,'core.mjs'),`
+    import {beginFiles,endFiles,filePort} from './host.mjs';
     export async function connect(store,send){
-      return {coreApiVersion:6,async request({op}){
+      return {coreApiVersion:6,async request({op,output},signal){
+        if(output){
+          await beginFiles({op,output},signal);
+          try{
+            try{await filePort(1,0,1,new Uint8Array(1));}
+            finally{await endFiles(!signal.aborted);}
+            return {ok:true,events:[]};
+          }catch{return {ok:false,error:{code:'E_FILE'},events:[]};}
+        }
         if(op==='lock')return {ok:true,value:true,events:[{type:'locked'}]};
         if(op==='status')return {ok:true,value:'locked',events:[]};
         try{
@@ -44,15 +53,18 @@ try{
     locks:{request:(_name,_opts,run)=>run({})},
     storage:{getDirectory(){},persisted:async()=>false,persist:async()=>true}
   }});
+  let portsOnly=false;
   globalThis.Worker=class {
     constructor(){
       globalThis.postMessage=data=>queueMicrotask(()=>this.onmessage({data}));
       const endpoint={};
       globalThis.self=endpoint;
-      this.postMessage=data=>queueMicrotask(()=>{
+      this.postMessage=data=>{
+        if(portsOnly&&data.command?.output instanceof WritableStream)throw new DOMException('','DataCloneError');
+        queueMicrotask(()=>{
         if(data.command?.op==='crash')this.onerror({preventDefault(){}});
         else endpoint.onmessage({data});
-      });
+      });};
       import(join(temp,'worker.mjs')+'?instance='+(++launches)).catch(error=>{throw error;});
     }
     terminate(){stops++;}
@@ -74,6 +86,8 @@ try{
     {persistence:'persistent',unsent:null,warnings:['possible-data-loss']});
   const pending={request:async({op})=>({ok:true,value:op==='status'?'unlocked':{unsent:'2'}})};
   assert.deepEqual((await storageStatus(pending)).warnings,['eviction-risk','unsent-changes']);
+  const newer={request:async({op})=>op==='status'?{ok:true,value:'unlocked'}:{ok:false,error:{code:'E_FORMAT_OUTDATED'}}};
+  assert.equal((await storageStatus(newer)).unsent,null);
   const app=await openJournal({renew:async()=>++renewals===1?'fresh':'expired'});
   assert.equal((await app.request({op:'foreign'},'expired')).error.code,'E_SYNC_AUTH');
   assert.equal(calls,0);
@@ -97,6 +111,22 @@ try{
   assert((await app.request({op:'lock'})).ok);
   assert.equal((await sync).ok,false);
   assert.equal(stops,2);
+  for(portsOnly of [false,true]){
+    const received=[];
+    const sink=new WritableStream({write:chunk=>received.push(...chunk),close:()=>received.push('closed')});
+    assert((await app.request({op:'backup',output:sink})).ok);
+    assert.deepEqual(received,[0,'closed']);
+    const broken=new WritableStream({write(){throw Error('disk full');}});
+    assert.equal((await app.request({op:'backup',output:broken})).error.code,'E_FILE');
+    for(const method of ['write','close']){
+      const {promise,resolve}=Promise.withResolvers();
+      const output=new WritableStream({[method](){resolve();return new Promise(()=>{});}});
+      const exporting=app.request({op:'backup',output});
+      await promise;
+      assert((await app.request({op:'lock'})).ok);
+      assert.equal((await exporting).error.code,'E_FILE');
+    }
+  }
   assert.equal((await app.request({op:'crash'})).error.code,'E_WORKER');
   assert.equal((await app.request({op:'status'})).error.code,'E_WORKER');
   app.close();

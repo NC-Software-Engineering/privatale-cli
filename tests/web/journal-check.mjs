@@ -23,6 +23,8 @@ import {once} from 'node:events';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {createInterface} from 'node:readline';
+import {Driver,Firefox} from './webdriver.mjs';
+import {browserBatch,verifyScale} from './scale.mjs';
 import {Chrome} from './chrome.mjs';
 
 const target=resolve(process.env.CARGO_TARGET_DIR||'target');
@@ -53,7 +55,17 @@ export async function snapshot(run) {
     } while(cursor);
   }
   check(rows.length>0);
-  return JSON.stringify(rows.sort(([a],[b])=>a<b?-1:a>b?1:0));
+  const tags=[];
+  let cursor;
+  do{
+    const page=await run('tags',{limit:100,cursor});
+    tags.push(...page.items);
+    cursor=page.nextCursor;
+  }while(cursor);
+  const byId=(a,b)=>a.id.localeCompare(b.id);
+  const trash=(await run('trash-list')).items.map(({id,date,parent})=>({id,date,parent})).sort(byId);
+  const reviews=(await run('sync-reviews')).map(({source,purge})=>({source,purge})).sort((a,b)=>a.source.localeCompare(b.source));
+  return JSON.stringify([rows.sort(([a],[b])=>a.localeCompare(b)),tags.sort(byId),trash,reviews]);
 }
 
 export async function recoverJournal(run,{password,code,original,tag,root},stage) {
@@ -63,7 +75,7 @@ export async function recoverJournal(run,{password,code,original,tag,root},stage
   await run('join',{password,code});
   stage('restore journal and tags');
   const summary=await run('sync');
-  for(const stream of ['journal','tags']) {
+  for(const stream of ['journal','tags','contacts','finance']) {
     stage('recovery queue '+stream);
     const result=summary[stream];
     check(result.parked==='0' && result.quarantined==='0' && !result.pendingDependencies);
@@ -88,10 +100,41 @@ export async function evictJournal(storage,locks) {
   });
 }
 
+// Local revisions can differ after a remote join. Compare the canonical
+// exported documents, tag associations, files and module fields.
+export function content(bytes){
+  const {entries,entriesByModule,files}=JSON.parse(Buffer.from(bytes).toString());
+  check(['contacts','finance'].every(k=>entriesByModule[k]?.length));
+  check(entries.some(e=>e.tags.length));
+  return JSON.stringify({entries,entriesByModule,files},(key,value)=>key==='revision'?undefined:value);
+}
+
 export async function journalCheck() {
-  let phase='build', chrome, peer, server, profile;
+  let phase='build', chrome, peer, server, profile, sampler;
   const stage=name=>{phase=name;console.log('CHECK',name);};
-  const timeout=setTimeout(()=>{console.error('FAIL timeout',phase);peer?.kill();void chrome?.close();},900000);
+  const stressOnly=process.env.WEB_STRESS_ONLY==='1';
+  const scaleMode=process.env.WEB_SCALE==='1';
+  if(stressOnly&&!scaleMode)throw Error('stress requires scale mode');
+  let stopping;
+  function cleanup(){
+    return stopping??=(async()=>{
+      clearInterval(sampler);
+      clearTimeout(timeout);
+      server?.close();
+      server?.closeAllConnections();
+      peer?.stdin.end();
+      try{await chrome?.close();}
+      finally{if(profile)await rm(profile,{recursive:true,force:true});}
+    })();
+  }
+  function stop(reason){
+    console.error('FAIL',reason,phase);
+    setTimeout(()=>process.exit(1),15000);
+    cleanup().then(()=>process.exit(1),()=>process.exit(1));
+  }
+  const timeout=setTimeout(()=>stop('timeout'),scaleMode?14400000:900000);
+  process.once('SIGINT',()=>stop('interrupted'));
+  process.once('SIGTERM',()=>stop('terminated'));
   try {
     const custom=process.env.PRIVATALE_WEB_PEER;
     if(!custom) {
@@ -116,7 +159,9 @@ export async function journalCheck() {
     const marker='Kite'+randomBytes(12).toString('hex');
     const tag='Tag'+randomBytes(12).toString('hex');
     const day='2031-07-19';
-    const secrets=[marker,password,tag,day,'Web Example','Native Example','Web Wallet','Native Wallet','2031-07-18'];
+    const secrets=[marker,password,tag,day,'NativeTag','from-cli.bin','CanaryUpload891.bin',
+      'LeftFixture891','RightFixture891','CaptionFixture891','CanaryTrash891','audit891@example.invalid','+359888000891',
+      '8123456.34','8421056.10','8155000.50','8180000.00','Web Example','Native Example','Web Wallet','Native Wallet','2031-07-18'];
     const slots=new Map([['Bearer '+randomBytes(24).toString('hex'),'a'],['Bearer '+randomBytes(24).toString('hex'),'c']]);
     let bearer=[...slots.keys()][0].slice(7);
     phase='loopback';
@@ -138,6 +183,7 @@ export async function journalCheck() {
         if(assets.has(file)) {
           res.setHeader('Content-Type',file.endsWith('.wasm')?'application/wasm':'text/javascript');
           const asset=await readFile(join(folder,file));
+          if(process.env.WEB_SCALE==='1')return res.end(asset);
           if(fallback && ['worker.mjs','host.mjs','engine.mjs'].includes(file)){
             if(file==='engine.mjs')engineLoaded=true;
             return res.end('WebAssembly.Suspending=WebAssembly.promising=undefined;\n'+asset.toString());
@@ -156,10 +202,14 @@ export async function journalCheck() {
               }
             `+marker));
           }
-          if(file==='worker.mjs' && req.url.endsWith('?interrupt')){
-            return res.end(asset.toString()+`
+          if(file==='bridge.mjs'){
+            return res.end(asset.toString().replace('if(data.buffer)',
+              "if(data.type==='beforeCommit')self.postMessage(data);else if(data.buffer)"));
+          }
+          if(['worker.mjs','engine.mjs'].includes(file) && req.url.endsWith('?interrupt')){
+            return res.end(asset.toString().replace('./engine.mjs','./engine.mjs?interrupt')+`
               self.addEventListener('message',e=>{
-                if(e.data.command?.op==='add')self.interrupt=true;
+                if((e.data.command||e.data).op==='add')self.interrupt=true;
               });
             `);
           }
@@ -178,14 +228,23 @@ export async function journalCheck() {
         res.end(reply);
       }catch{res.writeHead(500);res.end();}
     });
-    server.listen(0,'127.0.0.1');
+    const port=Number(process.env.WEB_FIXTURE_PORT||0);
+    check(Number.isInteger(port)&&(port===0||(port>=1024&&port<=65535)));
+    server.listen(port,'127.0.0.1');
     await once(server,'listening');
     url='http://127.0.0.1:'+server.address().port;
     phase='browser';
     profile=await mkdtemp(join(tmpdir(),'journal-browser-'));
-    chrome=await Chrome.launch(profile);
+    chrome=process.env.WEB_DRIVER==='firefox'&&!process.env.WEB_DRIVER_PORT
+      ? await Firefox.launch(profile)
+      : process.env.WEB_DRIVER ? await Driver.launch(process.env.WEB_DRIVER) : await Chrome.launch(profile);
     console.log('Browser',chrome.version);
     let page=await chrome.page(url);
+    stage('verify disposable empty origin');
+    check(await chrome.evaluate(page,`(async()=>{
+      for await(const _ of (await navigator.storage.getDirectory()).keys())return false;
+      return true;
+    })()`));
     const open=tab=>chrome.evaluate(tab,`import('/client.mjs').then(async m=>{
       try { globalThis.journal=await m.openJournal(); return journal.coreApiVersion; }
       catch(e){ return e.code; }
@@ -210,18 +269,106 @@ export async function journalCheck() {
     const second=await chrome.page(url);
     check(await open(second)==='E_OTHER_TAB');
     await chrome.closePage(second);
+    check(await run('status')==='uninitialized');
     stage('create profile');
     const {code}=await run('create',{password});
     secrets.push(code);
     stage('confirm recovery code');
     await run('confirm',{code});
+    if(process.env.WEB_SCALE==='1'){
+      check(await native('scale'));
+      if(chrome.memory){
+        let max=0;
+        sampler=setInterval(()=>{
+          const {peak}=chrome.memory();
+          if(peak>max){
+            max=peak;
+            console.log(JSON.stringify({phase,rendererPeakBytes:max}));
+          }
+        },1000);
+      }
+      const sample=async()=>console.log('memory sample',await chrome.evaluate(page,`(async()=>{
+        if(!performance.measureUserAgentSpecificMemory)return 'unavailable';
+        try{
+          const {breakdown}=await Promise.race([
+            performance.measureUserAgentSpecificMemory(),
+            new Promise((_,reject)=>setTimeout(reject,5000))
+          ]);
+          return breakdown.filter(x=>x.attribution.length===1&&x.attribution[0].scope==='DedicatedWorkerGlobalScope')
+            .map(x=>({dedicatedWorkerSampleBytes:x.bytes,types:x.types}));
+        }catch{return 'unavailable';}
+      })()`));
+      const metrics=(from,to,seedOnly)=>{
+        stage((seedOnly?'seed ':'measure ')+(from+1)+'..'+to);
+        return browserBatch(script=>chrome.evaluate(page,script),from,to,seedOnly,{password,code,bearer});
+      };
+      const verify=async(count,summary)=>check(await chrome.evaluate(page,`(${verifyScale})(async(op,args={})=>{
+        const reply=await journal.request({op,...args},${JSON.stringify(bearer)});
+        if(!reply.ok)throw Error('verification failed');
+        return reply.value;
+      },${count},${JSON.stringify(summary)})`)===count);
+      let startAt=0;
+      for(const end of stressOnly?[50000]:[10000,50000]){
+        stage('seed '+end);
+        const began=Date.now();
+        while(end-startAt>256){
+          await metrics(startAt,startAt+256,true);
+          startAt+=256;
+          console.log('seeded',startAt,'elapsed ms',Date.now()-began);
+        }
+        stage('measure '+end);
+        const {id,rows}=await metrics(startAt,end,false);
+        for(const row of rows)console.log(JSON.stringify(row));
+        console.log('elapsed including seed and measurement ms',Date.now()-began);
+        startAt=end;
+        await sample();
+        stage('verify calendar '+end);
+        await verify(end,await run('sync'));
+        console.log('verified calendar',end);
+        if(end===10000){
+          stage('recover 10000 and large attachment on fresh device');
+          await run('lock');
+          await chrome.closePage(page);
+          page=await chrome.page(url);
+          check(await chrome.evaluate(page,`(${evictJournal})(navigator.storage,navigator.locks)`)==='empty');
+          await start();
+          check(await run('status')==='uninitialized');
+          bearer=[...slots.keys()][1].slice(7);
+          const since=Date.now();
+          await run('join',{password,code});
+          const summary=await run('sync');
+          check((await run('search',{query:'ScaleToken10000'})).ids.includes(id));
+          const [file]=await run('attachment-list',{id});
+          check(await chrome.evaluate(page,`(async()=>{
+            let bytes=0;
+            const {resolve,promise}=Promise.withResolvers();
+            const output=new WritableStream({async write(chunk){
+              if(chunk.some(b=>b!==0))throw Error('unexpected bytes');
+              bytes+=chunk.byteLength;
+              await new Promise(r=>setTimeout(r,1));
+            },close:()=>resolve(true),abort:()=>resolve(false)});
+            const result=await journal.request({op:'attachment-get',id:${JSON.stringify(id)},
+              attachment:${JSON.stringify(file.id)},output},${JSON.stringify(bearer)});
+            return result.ok&&await promise&&bytes===8*1024*1024;
+          })()`));
+          console.log(JSON.stringify({operation:'recovery-with-download',records:end,ms:Date.now()-since}));
+          await verify(end,summary);
+          console.log('verified restored calendar',end);
+        }
+      }
+      check(requests>0&&!exposed);
+      await run('lock');
+      console.log(stressOnly?'PASS browser stress only':'PASS browser scale',chrome.version);
+      console.log('OPEN dedicated Worker peak requires external profiling');
+      return 0;
+    }
     stage('CLI join');
     await native('join',{code,markers:secrets});
     const root=await exchangeJournal(run,native,{marker,day,tag},stage);
     stage('offline browser attachment and restart');
     const revision=(await run('show',{id:root})).revision;
     const upload=await chrome.evaluate(page,`journal.request({op:'attachment-add',id:${JSON.stringify(root)},
-      revision:${JSON.stringify(revision)},mime:'application/octet-stream',
+      revision:${JSON.stringify(revision)},mime:'application/octet-stream',name:'CanaryUpload891.bin',caption:'CaptionFixture891',
       file:new Blob([${JSON.stringify(marker)}.repeat(5000)])})`);
     check(upload.ok);
     await run('lock');
@@ -270,7 +417,7 @@ export async function journalCheck() {
       const thumb=await createImageBitmap(new Blob(chunks,{type:'image/jpeg'}));
       const valid=thumb.width===160 && thumb.height===80;
       thumb.close();
-      return valid;
+      return valid && added.value;
     })()`);
     check(picture);
     await run('sync');await native('sync');
@@ -278,6 +425,10 @@ export async function journalCheck() {
     // The CLI synchronizes the whole profile through its own command.
     const modulePeer=(op,args)=>op==='sync' ? native('sync') : native('module',{op,...args});
     await exchangeModules(run,modulePeer,stage);
+    const trashed=await run('add',{date:day,body:'CanaryTrash891'});
+    await run('remove',{id:trashed,revision:'1'});
+    await run('sync');
+    check((await run('trash-list')).items.some(r=>r.id===trashed));
     stage('CLI backup verify, Python decryptor and export oracle');
     const capture=op=>chrome.evaluate(page,`(async()=>{
       const chunks=[];
@@ -289,6 +440,22 @@ export async function journalCheck() {
     })()`);
     const backup=await capture('backup'), exported=await capture('export-json');
     check(backup && exported && await native('archives',{backup,export:exported,code}));
+    const mediaHashes=()=>chrome.evaluate(page,`(async()=>{
+      const hashes=[];
+      for(const attachment of ${JSON.stringify([upload.value,attachment,picture])}){
+        const chunks=[];
+        const {promise,resolve}=Promise.withResolvers();
+        const output=new WritableStream({write:b=>chunks.push(b),close:()=>resolve(true),abort:()=>resolve(false)});
+        const r=await journal.request({op:'attachment-get',id:${JSON.stringify(root)},attachment,output},${JSON.stringify(bearer)});
+        if(!r.ok||!await promise)throw Error('missing media');
+        const blob=new Blob(chunks);
+        if(!r.ok||!blob.size)throw Error('missing media');
+        hashes.push(Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))));
+      }
+      return JSON.stringify(hashes);
+    })()`);
+    const originalMedia=await mediaHashes();
+    const originalExport=content(exported);
     stage('traffic before reload');
     check(requests>0&&!exposed);
     check(await native('verify'));
@@ -370,6 +537,10 @@ export async function journalCheck() {
     await start();
     bearer=[...slots.keys()][1].slice(7);
     await recoverJournal(run,{password,code,original,tag,root},stage);
+    stage('compare restored modules, tags and media');
+    check(await mediaHashes()===originalMedia);
+    check(content(await capture('export-json'))===originalExport);
+    check((await run('trash-list')).items.some(r=>r.id===trashed));
     stage('CLI traffic canaries');
     check(await native('verify'));
     stage('browser traffic canaries');
@@ -377,16 +548,15 @@ export async function journalCheck() {
     console.log('PASS browser and CLI, two-way reviews, search, OPFS, reload and recovery',chrome.version);
     return 0;
   } catch (e) {
-    const reason=/^(Worker initialization E_[A-Z_]+|Worker lock|Browser exited|Browser command failed|Page expression failed|fixture assertion)$/.test(e?.message)
+    const reason=/^(WebDriver (?:GET|DELETE|POST) \/[a-z/]+ [a-zA-Z0-9 _]+|batch (?:page lost|already active|(?:failed|stalled) [0-9]+ [a-z-]+(?: E_[A-Z0-9_]+| check)?)|Worker initialization E_[A-Z_]+|Worker lock|Browser exited|Browser command failed|Page expression failed|fixture assertion)$/.test(e?.message)
       ? e.message : 'fixture error';
     console.error('FAIL browser and CLI at',phase,reason);
     return 1;
   } finally {
-    clearTimeout(timeout);
-    if(chrome) await chrome.close();
-    if(server) server.close();
-    if(peer) peer.stdin.end();
-    if(profile) await rm(profile,{recursive:true,force:true});
+    const watchdog=setTimeout(()=>{console.error('FAIL cleanup deadline');process.exit(1);},15000);
+    try{await cleanup();}
+    catch{console.error('FAIL browser cleanup');return 1;}
+    finally{clearTimeout(watchdog);}
   }
 }
 
@@ -454,33 +624,35 @@ export async function exchangeModules(run,peer,stage){
   const create=async(op,name,call)=>call(op,op==='contact-create'?{date,name}:{date,name,currency:'EUR',scale:2});
   stage('contacts and finance both directions');
   const person=await create('contact-create','Web Example',run);
+  for(const [field,value] of [['email','audit891@example.invalid'],['phone','+359888000891']])
+    await run('contact-set',{id:person.id,field,value});
   const account=await create('finance-account','Web Wallet',run);
-  const posting=await run('finance-posting',{date,credit:account.id,amount:'12.34'});
+  const posting=await run('finance-posting',{date,credit:account.id,amount:'8123456.34'});
   const contact=await create('contact-create','Native Example',peer);
   const nativeAccount=await create('finance-account','Native Wallet',peer);
-  const income=await peer('finance-posting',{date,credit:nativeAccount.id,amount:'42.10'});
+  const income=await peer('finance-posting',{date,credit:nativeAccount.id,amount:'8421056.10'});
   const sync=async()=>{await run('sync');await peer('sync');await run('sync');};
   stage('sync new contacts and financial records');
   await sync();
   stage('read contacts and financial records on both devices');
   for(const [read,who,what,name,value] of [
-    [peer,person,posting,'Web Example','12.34'],[run,contact,income,'Native Example','42.10']]){
+    [peer,person,posting,'Web Example','8123456.34'],[run,contact,income,'Native Example','8421056.10']]){
     check(Object.values((await read('contact-show',{id:who.id})).fields.name).includes(name));
     check((await read('finance-show',{id:what.id})).value===value);
   }
   check((await run('contact-list')).items.some(r=>r.id===person.id));
   check((await run('finance-list')).items.some(r=>r.id===posting.id));
   stage('concurrent field and amount versions');
-  for(const [call,value,amount] of [[run,'left','15.50'],[peer,'right','18.00']]){
+  for(const [call,value,amount] of [[run,'LeftFixture891','8155000.50'],[peer,'RightFixture891','8180000.00']]){
     await call('contact-set',{id:person.id,field:'name',value});
     await call('finance-correct',{id:posting.id,base:posting.id,value:amount});
   }
   await sync();
   for(const call of [run,peer]){
     const names=(await call('contact-show',{id:person.id})).fields.name;
-    check(Object.values(names).sort().join(',')==='left,right');
+    check(Object.values(names).sort().join(',')==='LeftFixture891,RightFixture891');
     const versions=await call('finance-show',{id:posting.id});
-    check(versions.needsReview && versions.heads.map(h=>h.value).sort().join(',')==='15.50,18.00');
+    check(versions.needsReview && versions.heads.map(h=>h.value).sort().join(',')==='8155000.50,8180000.00');
   }
   stage('resolve concurrent contact and finance versions');
   const names=(await run('contact-show',{id:person.id})).fields.name;

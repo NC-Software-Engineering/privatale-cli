@@ -37,6 +37,11 @@ def serve(host, pv, account, password, tokens, root):
 
     def dispatch(q):
         action = q["action"]
+        if action == "scale":
+            # The scale test scans each HTTP exchange in the fixture server.
+            # Do not keep a second copy of the entire synthetic account.
+            host.observe = lambda *frames: None
+            return True
         if action == "relay":
             conn = http.client.HTTPSConnection("127.0.0.1", host.server_port, context=tls, timeout=60)
             try:

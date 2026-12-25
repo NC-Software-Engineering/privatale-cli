@@ -739,10 +739,12 @@ locally. `upload-status` returns pending document and attachment IDs.
 the document. Retry sync after interruptions. A damaged pending chunk
 returns `E_MEDIA` and retains the queue. A storage failure before acceptance
 leaves the document revision unchanged. Lock may interrupt preparation
-with `E_FILE` or cancel queued network work with `E_LOCKED`.
+with `E_FILE` or cancel queued network work with `E_LOCKED`. Lock also cancels pending
+file output. Discard incomplete files on failure.
 
 `profile-status.unsent` counts queued changes across the four streams of an
-active, format-compatible profile. Pending uploads are reported separately.
+active, format-compatible profile. A newer unsupported format returns
+`E_FORMAT_OUTDATED` and the host reports an unknown count. Pending uploads are reported separately.
 A count represents operations, so multiple edits may refer to one document.
 The CLI protocol remains v1.
 

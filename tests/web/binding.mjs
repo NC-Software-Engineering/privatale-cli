@@ -15,7 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 import {contract,extraCommands} from './contract.mjs';
-import {exchangeJournal,exchangeModules,snapshot,recoverJournal,evictJournal} from './journal-check.mjs';
+import {content,exchangeJournal,exchangeModules,snapshot,recoverJournal,evictJournal} from './journal-check.mjs';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {sqliteAdapter,checkInterrupt} from './interrupt.mjs';
@@ -49,7 +49,7 @@ let trace='';
 try {
   const transport = token => async(method,path,body)=>{
     if(body)body=Array.from(body);
-    if(!process.argv.includes('--measure'))trace+=JSON.stringify([method,path,body]);
+    if(!process.argv.includes('--measure')&&!process.argv.includes('--scale'))trace+=JSON.stringify([method,path,body]);
     server.stdin.write(JSON.stringify([method,path,token,body??[]])+'\n');
     return JSON.parse((await lines.next()).value);
   };
@@ -162,7 +162,46 @@ try {
   }
   await run('confirm',{code:' -'+code.toUpperCase()+'- '});
   assert.equal((await run('profile-status')).formatChecked,true);
-  if(process.argv.includes('--measure')){
+  if(process.argv.includes('--scale')){
+    const {scale,verifyScale}=await import('./scale.mjs');
+    const report=row=>console.log(JSON.stringify({...row,processPeakKiB:process.resourceUsage().maxRSS}));
+    let start=0;
+    const recovery=process.argv.includes('--recover');
+    for(const end of recovery?[10000]:[10000,50000]){
+      const root=await scale(run,password,code,start,end,report);
+      report({operation:'verified',records:await verifyScale(run,end,await run('sync'))});
+      if(recovery){
+        await run('lock');
+        const fresh=join(temp,'restore');
+        cpSync(out,fresh,{recursive:true});
+        const restoredDB=new DatabaseSync(':memory:');
+        try {
+          const restored=await (await import(join(fresh,'core.mjs'))).connect(adapter(restoredDB),transport(third),bytes);
+          const read=async(op,args={})=>{
+            const r=await restored.request({op,...args});
+            assert(r.ok,op+' '+r.error?.code);
+            return r.value;
+          };
+          const since=performance.now();
+          await read('join',{password,code});
+          const summary=await read('sync');
+          assert((await read('search',{query:'ScaleToken10000'})).ids.includes(root));
+          const [file]=await read('attachment-list',{id:root});
+          let received=0;
+          const output=new WritableStream({async write(chunk){
+            assert(chunk.every(b=>b===0));
+            received+=chunk.byteLength;
+            await new Promise(resolve=>setTimeout(resolve,1));
+          }});
+          await read('attachment-get',{id:root,attachment:file.id,output});
+          assert.equal(received,8*1024*1024);
+          report({records:end,operation:'recovery-with-download',ms:Math.round(performance.now()-since),received});
+          report({operation:'verified-recovery',records:await verifyScale(read,end,summary)});
+        } finally {restoredDB.close();}
+      }
+      start=end;
+    }
+  }else if(process.argv.includes('--measure')){
     let records=0;
     async function measure(op,args={}){
       written=0;
@@ -191,6 +230,7 @@ try {
     rmSync(temp,{recursive:true,force:true});
     process.exit(0);
   }
+  if(process.argv.includes('--scale')){server.stdin.end();server.kill();rmSync(temp,{recursive:true,force:true});process.exit(0);}
   if(!process.argv[4])await checkInterrupt(db,out,password);
   const date='2026-03-20', name='Write failure';
   for(const [stream,op,args] of [
@@ -228,6 +268,11 @@ try {
     const name='SyntheticSecret8242';
     const amount='79138.24';
     const person=await run('contact-create',{date,name});
+    const details=['sensitive938@example.invalid','+359888000938'];
+    for(const [i,field] of ['email','phone'].entries()){
+      const changed=await run('contact-set',{id:person.id,field,value:details[i]});
+      assert.equal(JSON.stringify(changed).includes(details[i]),visible);
+    }
     const account=await run('finance-account',{date,name,currency:'EUR',scale:2});
     const income=await run('finance-posting',{date,credit:account.id,amount});
     const contains=(v,x)=>JSON.stringify(v).includes(x);
@@ -242,13 +287,14 @@ try {
         // sensitive projections only on explicit boolean consent.
         const expected=visible?!op.endsWith('-list'):showSensitive===true;
         assert.equal(contains(view,secret),expected,op);
+        if(op.startsWith('contact-'))for(const v of details)assert.equal(contains(view,v),expected,op);
       }
     }
     for(const includeSensitive of [false,true]){
       const chunks=[];
       await run('export-json',{confirmed:true,includeSensitive,output:new WritableStream({write:b=>chunks.push(b)})});
       const data=await new Blob(chunks).text();
-      for(const secret of [name,amount])assert.equal(data.includes(secret),visible||includeSensitive);
+      for(const secret of [name,amount,...details])assert.equal(data.includes(secret),visible||includeSensitive);
     }
     console.log('PASS',visible?'public':'sensitive','Worker fields, balances and export');
   } else {
@@ -502,18 +548,26 @@ read(root/'export-json')
   await run('set-tag',{id,revision,tag:freshTag.id,present:true});
   assert((await run('search',{query:'tag:AnotherTag'})).ids.includes(id));
   await run('sync');
+  async function exported(call){
+    const chunks=[];
+    await call('export-json',{confirmed:true,output:new WritableStream({write:b=>chunks.push(b)})});
+    return content(Buffer.concat(chunks));
+  }
+  const originalExport=await exported(run);
   const original=await snapshot(run);
   const fresh=join(temp,'fresh');
   cpSync(out,fresh,{recursive:true});
   const restoredDB=new DatabaseSync(':memory:');
   try {
     const restored=await (await import(join(fresh,'core.mjs'))).connect(adapter(restoredDB),transport(third),bytes);
-    await recoverJournal(async(op,args={})=>{
+    const read=async(op,args={})=>{
       const r=await restored.request({op,...args});
       schema.reply(op,r,args);
       assert(r.ok,op+' '+r.error?.code);
       return r.value;
-    },{password,code,original,tag:'NewTag',root},name=>console.log('recovery',name));
+    };
+    await recoverJournal(read,{password,code,original,tag:'NewTag',root},name=>console.log('recovery',name));
+    assert(await exported(read)===originalExport);
   } finally { restoredDB.close(); }
   await extraCommands(run,date);
   schema.complete();

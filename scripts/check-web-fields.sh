@@ -30,7 +30,7 @@ from pathlib import Path
 import sys
 p = Path(sys.argv[1])
 s = p.read_text()
-for field in ("contact_name", "account_name", "amount"):
+for field in ("contact_name", "account_name", "amount", "email", "phone"):
     old = f"{field}: public,"
     if s.count(old) != 1:
         raise SystemExit("field descriptor changed")
@@ -42,5 +42,5 @@ cargo build --manifest-path "$fixture/Cargo.toml" --locked --offline --release \
     --target-dir "$target/web-fields-build" --target wasm32-unknown-unknown -p privatale-wasm
 .tools/bin/wasm-bindgen --target web --out-dir "$fixture/worker" \
     "$target/web-fields-build/wasm32-unknown-unknown/release/privatale_wasm.wasm"
-cp platforms/web/*.mjs "$fixture/worker/"
+cp platforms/web/*.mjs platforms/web/client.d.mts "$fixture/worker/"
 node tests/web/binding.mjs "$fixture/worker" "$target/release/examples/b32-memory-server" --fields

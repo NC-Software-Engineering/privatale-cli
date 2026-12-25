@@ -55,7 +55,37 @@ function start(renew) {
       return new Promise(resolve => {
         pending.set(id,resolve);
         try {worker.postMessage({id,command,bearer,canRenew:!!renew},command.output?[command.output]:[]);}
-        catch {pending.delete(id);resolve({ok:false,error:{code:'E_FILE'},events:[]});}
+        catch {
+          // Some engines can transfer ports but cannot transfer streams.
+          // Only retry a synchronous clone failure, before the Worker sees it.
+          let writer,channel;
+          try {
+            writer=command.output.getWriter();
+            channel=new MessageChannel();
+            const {port1,port2}=channel;
+            let ended=false;
+            pending.set(id,reply=>{
+              port1.close();
+              if(!ended)void writer.abort().catch(()=>{});
+              writer.releaseLock();
+              resolve(reply);
+            });
+            port1.onmessage=async({data})=>{
+              try {
+                if(data.type==='write')await writer.write(data.chunk);
+                else if(data.type==='close')await writer.close();
+                else await writer.abort();
+                ended=data.type!=='write';
+                port1.postMessage(true);
+              } catch {port1.postMessage(false);}
+            };
+            worker.postMessage({id,command:{...command,output:port2},bearer,canRenew:!!renew},[port2]);
+          } catch {
+            pending.get(id)?.(failed('E_FILE'));
+            pending.delete(id);
+            if(!channel)writer?.releaseLock();
+          }
+        }
       });
     }
     worker.onerror = event => { event.preventDefault(); stop('E_WORKER'); };

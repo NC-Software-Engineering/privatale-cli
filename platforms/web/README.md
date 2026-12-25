@@ -71,11 +71,14 @@ preview. Files uploaded without one can still be opened with `attachment-get`.
 Use `media-cache` to set the encrypted chunk budget across sessions.
 This API does not yet support purging or making conflict copies with media.
 
-Use a transferable WritableStream for downloads, previews, `backup` and
+Use a WritableStream for downloads, previews, `backup` and
 `export-json`. Write into a temporary destination and publish only after
 both stream closure and a successful reply. A backup needs a recovery
 code and access to any missing media chunks. The JSON file includes
 attachment metadata. It contains plaintext and requires `confirmed: true`.
+
+If the browser cannot transfer a WritableStream, the client relays one chunk
+at a time through a MessagePort and waits for the receiver to finish each write.
 
 Before using optional commands ask for `{op:'capabilities'}`. Use
 `storagePersistence(true)` from a user gesture to request persistent storage

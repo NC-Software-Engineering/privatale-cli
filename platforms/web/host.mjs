@@ -155,12 +155,14 @@ export async function beginFiles({file,output,...command},abortSignal) {
 }
 export async function endFiles(ok){
   const stream=sink;
-  source=sink=signal=undefined;
+  source=sink=undefined;
   response?.fill(0);
   response=null;
-  if(stream) {
-    try { if(ok&&!cancelled)await stream.close();else await stream.abort(); }
-    finally {stream.releaseLock();}
+  try {
+    if(stream)await interruptible(ok&&!cancelled?stream.close():stream.abort());
+  } finally {
+    signal=undefined;
+    stream?.releaseLock();
   }
 }
 export async function filePort(mode,offset,len,data){
@@ -170,7 +172,7 @@ export async function filePort(mode,offset,len,data){
       if(chunk.byteLength!==len)throw Error('E_FILE');
       return new Uint8Array(chunk);
     }
-    await sink.write(data);
+    await interruptible(sink.write(data));
     return new Uint8Array();
   }catch(e){cancelled=true;throw e;}
 }

@@ -407,11 +407,10 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
     use privatale_sync::sync_v1::wire::{parse_uuid, uuid_string};
     let device = s.replica().device_id;
     let mut c = client(s.replica().device_id, s.account_id());
+    privatale_sync::account_format::writable(s.minimum_format())?;
     if cmd == "profile-status" {
         let mut unsent = s.unsent_count();
-        if s.binding().is_some()
-            && privatale_sync::account_format::writable(s.minimum_format()).is_ok()
-        {
+        if s.binding().is_some() {
             for label in ["tags", "contacts", "finance"] {
                 unsent += s.with_module(label, Rc::new(Disk(label)), Box::new(Browser), |m| {
                     Ok(m.unsent_count())
@@ -423,7 +422,6 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
             "unsent":unsent.to_string(),"formatChecked":s.minimum_format()!=0,"quarantined":s.quarantine_count().to_string()}),
         );
     }
-    privatale_sync::account_format::writable(s.minimum_format())?;
     if cmd == "confirm" {
         let p = load()?.ok_or("E_NO_ACCOUNT")?;
         let code = req(v, "code")?;
