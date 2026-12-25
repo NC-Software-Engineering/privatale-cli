@@ -36,7 +36,7 @@ use std::{
         },
     },
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 mod access;
 pub(crate) mod allocation;
@@ -125,11 +125,7 @@ fn refresh_format_on<E: crate::sync_v1::client::Exchange>(
         &a.keys,
         remote,
         &mut a.ring,
-        if a.read_only_handle {
-            0
-        } else {
-            privatale_core::format_v1::CONTACT_LINKS
-        },
+        privatale_core::operations::migration::sync_floor(a.read_only_handle),
     ) {
         if !format_unavailable(reason) {
             a.format_block = Some(reason);
@@ -150,7 +146,8 @@ impl operations::Host for Clock {
         now_ms().map_err(Code::from)
     }
     fn new_id(&self) -> operations::Result<[u8; 16]> {
-        crate::uuid().map_err(Code::from)
+        privatale_core::ports::new_id(&mut privatale_core::ports::OsEntropy)
+            .map_err(|_| Code::from("E_ENTROPY"))
     }
 }
 
@@ -168,8 +165,12 @@ fn json_body(result: &impl serde::Serialize) -> Result<String> {
 /// The journal's attachment files, opened when an operation needs them.
 struct JournalMedia<'a>(&'a Paths);
 impl journal::Media for JournalMedia<'_> {
-    fn note_purge(&mut self, id: [u8; 16], blobs: &[[u8; 16]]) -> operations::Result<()> {
-        Ok(crate::media::Media::open(&self.0.root())?.note_purge(id, blobs)?)
+    fn note_purge(
+        &mut self,
+        id: [u8; 16],
+        blobs: impl FnOnce() -> operations::Result<Vec<[u8; 16]>>,
+    ) -> operations::Result<()> {
+        Ok(crate::media::Media::open(&self.0.root())?.note_purge(id, &blobs()?)?)
     }
     fn discard_purged(&mut self, id: [u8; 16]) -> operations::Result<()> {
         Ok(crate::media::Media::open(&self.0.root())?.discard_retired_local(id)?)
@@ -690,12 +691,8 @@ fn call_with(p: &Paths, request: &Request, fd: Option<std::os::fd::BorrowedFd>) 
     Ok(r)
 }
 fn now_ms() -> Result<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .safe("E_CLOCK")?
-        .as_millis()
-        .try_into()
-        .safe("E_CLOCK")
+    use privatale_core::ports::{Clock as _, SystemClock};
+    SystemClock.unix_ms().safe("E_CLOCK")
 }
 fn deep_doctor(p: &Paths, c: &Config, a: &Active) -> Result<Reply> {
     use privatale_core::native_store::{Error as StoreError, IntegrityStatus, database_integrity};
@@ -1113,42 +1110,49 @@ fn dispatch(
             last: Instant::now(),
             last_trash_check: None,
         };
-        let journal_done = tags::migrate(p, c, &mut unlocked, None)?;
-        if !journal_done {
-            status.push_str("; pending tag migration");
-        }
-        for label in [
-            privatale_core::stream_v1::FINANCE,
-            privatale_core::stream_v1::CONTACTS,
-        ] {
-            let result = module_store(p, c, &unlocked, label, false).and_then(|mut module| {
+        use privatale_core::operations::migration::{self, Notice, Step};
+        let upgrade = migration::unlock(|step| match step {
+            Step::JournalTags => tags::migrate(p, c, &mut unlocked, None),
+            Step::Module(label) => {
+                let mut module = module_store(p, c, &unlocked, label, false)?;
                 if label == privatale_core::stream_v1::FINANCE {
                     tags::migrate(p, c, &mut unlocked, Some(&mut module))
                 } else {
                     Ok(true)
                 }
-            });
-            match result {
-                Ok(true) | Err("E_NOT_FOUND" | "E_MODULE_RELEASED" | "E_RELEASE_IN_PROGRESS") => (),
-                Ok(false) => status.push_str("; finance pending tag migration"),
-                Err(code) => status.push_str(&format!("; {label} unavailable ({code})")),
+            }
+        })?;
+        for notice in upgrade.notices {
+            match notice {
+                Notice::PendingTags(privatale_core::stream_v1::JOURNAL) => {
+                    status.push_str("; pending tag migration")
+                }
+                Notice::PendingTags(label) => {
+                    status.push_str(&format!("; {label} pending tag migration"))
+                }
+                Notice::Unavailable(label, code) => {
+                    status.push_str(&format!("; {label} unavailable ({code})"))
+                }
             }
         }
-        let required = privatale_core::format_v1::CONTACT_LINKS;
+        let required = upgrade.required;
         let mut format_block = None;
-        if let Some(account) = &account {
-            // An offline account retains its last server observation. Its
-            // migrated layout requests publication again before the next push.
-            if account.pending_recovery.is_none()
-                && profile::format_floor(p, c, &unlocked.keys)? < required
-                && let Err(e) =
-                    crate::account::check_format(p, c, &unlocked.keys, account, required)
-                && !format_unavailable(e)
-            {
-                format_block = Some(e);
+        match migration::floor_action(
+            required,
+            account.as_ref().map(|a| a.pending_recovery.is_some()),
+            || profile::format_floor(p, c, &unlocked.keys),
+        )? {
+            migration::Floor::Remember => profile::remember_floor(p, c, &unlocked.keys, required)?,
+            migration::Floor::Publish => {
+                if let Some(account) = &account
+                    && let Err(e) =
+                        crate::account::check_format(p, c, &unlocked.keys, account, required)
+                    && !format_unavailable(e)
+                {
+                    format_block = Some(e);
+                }
             }
-        } else {
-            profile::remember_floor(p, c, &unlocked.keys, required)?;
+            migration::Floor::Unchanged => {}
         }
         if let Some(reason) = format_block {
             drop(unlocked.store);
@@ -1164,7 +1168,7 @@ fn dispatch(
             .map_err(|e| profile::store_error(e, "E_STORE"))?;
             unlocked.read_only_handle = true;
             status.push_str(&format!("; read-only ({reason})"));
-        } else if journal_done {
+        } else if upgrade.journal_done {
             unlocked
                 .store
                 .finish_profile_open()
@@ -1211,7 +1215,12 @@ fn dispatch(
             }
             let selected = r.op == "journal-enable";
             if selected {
-                tags::select_dependency(p, config.as_ref().ok_or("E_PROFILE")?, a)?;
+                tags::select_dependency(
+                    p,
+                    config.as_ref().ok_or("E_PROFILE")?,
+                    a,
+                    privatale_core::stream_v1::JOURNAL,
+                )?;
             }
             a.store.set_sync_selected(selected).safe("E_STORE")?;
             Reply::success(if selected { "enabled" } else { "disabled" }.into())
@@ -1233,21 +1242,23 @@ fn dispatch(
         }
         "calendar" | "trash-list" => {
             let query = journal::PageRequest::parse(&r.body)?;
-            let filter = query
-                .tag
-                .as_deref()
-                .map(|name| tags::filter(p, config.as_ref().ok_or("E_PROFILE")?, a, name))
-                .transpose()?;
             let list = if r.op == "calendar" {
                 journal::List::Journal
             } else {
                 journal::List::Trash
             };
-            Reply::success(json_body(&journal::page(
+            Reply::success(json_body(&journal::filtered_page(
                 &a.store,
                 &query,
                 list,
-                filter.as_ref(),
+                |name| {
+                    Ok(tags::filter(
+                        p,
+                        config.as_ref().ok_or("E_PROFILE")?,
+                        a,
+                        name,
+                    )?)
+                },
             )?)?)
         }
         "trash-revision" => {
@@ -1319,13 +1330,13 @@ fn dispatch(
                             serde_json::json!({"status":"disabled"})
                         }
                         Ok(store) => {
-                            let state = contacts::target_status(&store, &id)?;
+                            let state = operations::contacts::target_status(&store, &id)?;
                             if state == "available" {
                                 let target = store
                                     .load(crate::id(&id)?)
                                     .safe("E_STORE")?
                                     .ok_or("E_NOT_FOUND")?;
-                                serde_json::json!({"status":state,"contact":contacts::view(&store,&id,&target.entry)?})
+                                serde_json::json!({"status":state,"contact":operations::contacts::view(&store,&id,&target.entry,false)?})
                             } else {
                                 serde_json::json!({"status":state})
                             }
@@ -1462,36 +1473,19 @@ fn dispatch(
         }
         "sync-reviews" => Reply::success(json_body(&journal::reviews(&a.store)?)?),
         "resolve-sync-review" => {
-            use crate::media::{Media, ReviewAction};
             let c = config.as_ref().ok_or("E_PROFILE")?;
-            let key = current_key(&a.ring, &a.keys);
-            let resolved = journal::resolve_review(
+            let (review, action) =
+                journal::select_review(&a.store, &r.id, r.revision, r.sequence, &r.choice)?;
+            let now = now_ms()? / 1000;
+            let resolved = crate::media::Media::open(&p.root())?.resolve_review(
                 &mut a.store,
-                &Clock,
-                &r.id,
-                r.revision,
-                r.sequence,
-                &r.choice,
-                |store, review, action, now| {
-                    let action = match action {
-                        journal::ReviewAction::AcceptRemote => ReviewAction::AcceptRemote,
-                        journal::ReviewAction::KeepCopy => ReviewAction::KeepCopy,
-                        journal::ReviewAction::KeepCopyWithoutUnreadable => {
-                            ReviewAction::KeepCopyWithoutUnreadable
-                        }
-                    };
-                    // The copy's attachments are resealed from this profile's files.
-                    Ok(Media::open(&p.root())?.resolve_review(
-                        store,
-                        c.owner,
-                        review,
-                        action,
-                        (key.amk, key.version),
-                        now,
-                    )?)
-                },
+                c.owner,
+                review,
+                action,
+                a.ring.current(a.keys.amk()),
+                now,
             )?;
-            Reply::success(json_body(&resolved)?)
+            Reply::success(json_body(&journal::Resolved::from(resolved))?)
         }
         "show-json" => {
             let described = journal::describe(&a.store, &r.id, &r.choice, |id, requested| {
@@ -1507,22 +1501,21 @@ fn dispatch(
         }
         "revision" => return Ok(revision_reply(journal::revision(&a.store, &r.id)?)),
         "show" | "view" | "begin-edit" => {
-            let text = match r.op.as_str() {
+            let mut text = match r.op.as_str() {
                 "show" => journal::show(&a.store, &r.id)?,
                 "begin-edit" => journal::begin_edit(&a.store, &r.id)?,
-                _ => journal::view(&a.store, &r.id, |label, docs| {
-                    Ok(module_link_states(
-                        p,
-                        config.as_ref().ok_or("E_PROFILE")?,
-                        a,
-                        label,
-                        docs,
-                    )?)
-                })?,
+                _ => journal::view_text(&a.store, &r.id)?,
             };
+            a.last = Instant::now();
+            if r.op == "view" {
+                let c = config.as_ref().ok_or("E_PROFILE")?;
+                text = journal::render_links(&a.store, text, |label, docs| {
+                    Ok(module_link_states(p, c, a, label, docs)?)
+                })?;
+            }
             let mut reply = Reply::success(text.body);
             reply.revision = Some(text.revision);
-            reply
+            return Ok(reply);
         }
         "edit" | "edit-replace" | "edit-date" | "move" | "rm" => {
             let key = current_key(&a.ring, &a.keys);
@@ -1534,6 +1527,9 @@ fn dispatch(
                 "move" => journal::move_to(store, &Clock, key, id, revision, r.parent.as_deref())?,
                 _ => journal::remove(store, &Clock, key, id, revision)?,
             };
+            if saved == journal::Saved::Unchanged {
+                return Ok(Reply::success(saved.as_str().into()));
+            }
             Reply::success(saved.as_str().into())
         }
         "forget" => {
@@ -1552,7 +1548,7 @@ fn dispatch(
                     Ok(synced)
                 },
             )?;
-            Reply::success(forgotten.as_str().into())
+            return Ok(Reply::success(forgotten.as_str().into()));
         }
         "purge" | "purge-discard-unapplied" => {
             journal::purge(
@@ -1574,8 +1570,13 @@ fn dispatch(
             &r.body,
         )?,
         "account-takeover" => {
-            crate::account::takeover(p, config.as_ref().ok_or("E_PROFILE")?, &a.keys, &r.token)?;
-            Reply::success("confirmed".into())
+            let result = crate::account::takeover(
+                p,
+                config.as_ref().ok_or("E_PROFILE")?,
+                &a.keys,
+                &r.token,
+            )?;
+            Reply::success(result.into())
         }
         "account-confirm" => {
             let c = config.as_ref().ok_or("E_PROFILE")?;
@@ -2218,6 +2219,63 @@ mod tests {
         let mut confirm = Request::new("profile-confirm");
         confirm.code = reply.body.clone();
         dispatch(&f.paths, &mut cfg, &mut active, &confirm, None).unwrap();
+        // Send the expiry directly over the agent protocol, bypassing CLI validation.
+        let mut grant = Request::new("mcp");
+        let grant_body = |seconds| {
+            serde_json::to_string(&crate::access::Command::Grant(crate::access::GrantSpec {
+                module: "journal".into(),
+                tag: None,
+                since: None,
+                until: None,
+                seconds,
+                tools: vec![privatale_core::native_store::AccessTool::Read],
+            }))
+            .unwrap()
+        };
+        grant.body = grant_body(90 * 86400 + 1);
+        assert!(matches!(
+            dispatch(&f.paths, &mut cfg, &mut active, &grant, None),
+            Err("E_USAGE")
+        ));
+        grant.body = grant_body(90 * 86400);
+        assert!(
+            dispatch(&f.paths, &mut cfg, &mut active, &grant, None)
+                .unwrap()
+                .ok
+        );
+
+        let mut add = Request::new("add");
+        add.date = "2026-11-12".into();
+        add.body = "see [contact](privatale:contacts/11111111111111111111111111111111)".into();
+        let added = dispatch(&f.paths, &mut cfg, &mut active, &add, None).unwrap();
+        let mut command = Request::new("revision");
+        command.id = added.body.clone();
+        command.revision = dispatch(&f.paths, &mut cfg, &mut active, &command, None)
+            .unwrap()
+            .revision;
+        command.body = add.body.clone();
+        command.date = add.date.clone();
+        let last = Instant::now() - Duration::from_secs(30);
+        active.as_mut().unwrap().last = last;
+        for op in ["edit", "edit-date", "move"] {
+            command.op = op.into();
+            assert_eq!(
+                dispatch(&f.paths, &mut cfg, &mut active, &command, None)
+                    .unwrap()
+                    .body,
+                "unchanged"
+            );
+            assert_eq!(active.as_ref().unwrap().last, last);
+        }
+        // A successful local read counts as activity even if a linked store cannot open.
+        let modules = f.paths.root().join("modules");
+        secure::directory(&modules).unwrap();
+        let contacts = modules.join("contacts");
+        std::fs::write(&contacts, b"not a module directory").unwrap();
+        command.op = "view".into();
+        assert!(dispatch(&f.paths, &mut cfg, &mut active, &command, None).is_err());
+        assert!(active.as_ref().unwrap().last > last);
+        std::fs::remove_file(contacts).unwrap();
         let a = active.as_mut().unwrap();
         let frame = std::fs::read(f.paths.root().join("recovery.pte")).unwrap();
         let config = Config::read(&f.paths).unwrap();

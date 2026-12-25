@@ -1,8 +1,8 @@
-# Browser storage v1 (draft)
+# Browser storage v1
 
-This is a draft. It records what a probe in a real browser showed and which
-rules follow from it. No table, record layout or number here is a frozen
-format yet. Points that are still to be decided are marked **Open**.
+The portable implementation is in `privatale-core/src/web_store.rs`. The
+logical layout below is versioned. Browser measurements further down refer
+to a separate prototype. The Node binding tests use in-memory SQLite.
 
 The native store is described in [storage-v1.md](storage-v1.md). The browser
 store is a second store with the same record formats on the wire
@@ -14,8 +14,9 @@ native one.
 The browser keeps only records that the core has already sealed. A copy of
 the browser's files shows:
 
-- random identifiers (document, item and device IDs);
-- the kind of each record and its counters;
+- random identifiers (document, item, envelope, owner and device IDs),
+  stream labels and the presence of individual modules;
+- the generation and page counts, and which row is the manifest;
 - the number of records and the size of each one, rounded up to a padding
   bucket.
 
@@ -24,9 +25,16 @@ screens need (the journal list, the calendar, the tree, the trash, the tag
 lists and the search index) is built in memory after unlocking and is gone
 when the session ends.
 
-The account key is stored sealed with a key derived from the password
-(Argon2id, 64 MiB, the parameters of crypto-v1). The open key exists only in
-memory.
+A profile contains the owner and device IDs, two PTW1 wraps of a random
+wrapping key and a PTI1 marker sealing the first AMK and device secret.
+The two inputs are a policy-checked password and the canonical confirmed
+recovery code. Each wrap uses independent salts, nonces and context labels,
+with the crypto-v1 Argon2id parameters encoded in PTW1 (64 MiB, three
+passes). The account recovery envelope on the server is a separate PTR1.
+An unlock authenticates the wrap and marker before opening storage.
+`Session::run` gates data operations. A new or locked session returns
+`E_LOCKED`. Lock drops the indexes and zeroizing key buffers and invalidates
+mailbox handles. A binding must never export those buffers or the store.
 
 ## Where it lives
 
@@ -34,34 +42,119 @@ memory.
   [platforms/web/vendor](../../platforms/web/vendor/README.md).
 - The origin private file system, through the SQLite VFS `opfs-sahpool`. This
   VFS needs no cross-origin isolation headers. It works only inside a Worker
-  and allows one connection.
+  and uses one connection per file.
 - The core runs in the same Worker. The page talks to the Worker with
   messages.
 
-## Storage port
+## Storage port and layout 3
 
-The core reaches the store through a small port. The host implements it and
-never looks inside a record.
+The Worker stores all streams in one `journal.sqlite3`, keyed by stream
+label and record ID. The profile includes the owner, envelope ID and sealed
+profile bytes. Password replacement compares and swaps the profile in a
+single update. The journal undergoes an integrity check on open. The
+prototype timing section below describes a different implementation.
+Use the account ID for the journal
+and the derived tags stream ID for the tag catalogue. Use the standard
+stream item base and account-associated data for wire items.
 
-| Operation | Meaning |
-| --- | --- |
-| begin, commit | All writes between the two are applied together or not at all. A write outside a transaction is refused. |
-| put(table, key, value) | Stores or replaces one opaque record. |
-| get(table, key) | Returns one record, or reports that the key is absent. |
-| scan(table, after, limit) | Returns the records that follow `after` in key order, as many as fit in the caller's buffer and at most `limit`. |
-| entropy(bytes) | Fills a buffer from the browser's random source. A failure is an error; there is no fallback. |
-| now | Milliseconds on a clock that never goes back. |
+| Logical table | Key | Value |
+| --- | --- | --- |
+| profile | active profile | JSON with owner and envelope IDs and serialized profile bytes containing owner, device, password wrap, recovery wrap and sealed marker |
+| outgoing | opaque blob ID and part number | encrypted blob-v1 chunk |
+| control | stream | unsigned generation, initially zero |
+| records | 16 zero bytes | sealed manifest |
+| records | nonzero 16-byte document ID | sealed revision, epoch and Loro snapshot |
+| records | random nonzero auxiliary row ID | sealed section of the manifest |
 
-The port is this small on purpose: tables of opaque records with atomic
-writes are enough for a store that keeps nothing readable. Conflict handling,
-queues and the lists stay in the core.
+`Storage::read` reads one consistent generation and all records.
+`commit(expected, updates)` compares the generation and atomically applies
+replacements and deletions, including a new manifest, then increments
+the generation once. A mismatch or failed transaction leaves all rows
+unchanged. Publish projections and change events only after success.
+The profile is supplied separately and survives ordinary lock and reload.
 
-`scan` returns many rows for each call. Reading 10 000 snapshots one row for
-each call took about three times as long as reading them in buffers of 2 MiB
-(980 ms against 335 ms; 11 002 calls against 19).
+All integers in a records row are big endian. A u64 generation and u32
+page count precede that many u32 length-prefixed PTI1 pages, each with
+at most 512 KiB of plaintext. Derive a local root from AMK 1 via the
+crypto-v1 HKDF with stream ID salt and `privatale/storage-web/v1` info.
+Use a fresh nonce per page. Authenticate owner, device, row ID, Change
+kind, epoch and key version 1. The item ID concatenates generation,
+zero-based u32 page number and u32 count. Snapshot plaintext starts
+with u64 revision and u64 epoch. Manifest plaintext is UTF-8 JSON
+(`Progress`). It holds the layout, peer, session binding, wrapped key
+versions, applied and acknowledged cursors, forget requests and retired IDs.
+The sealed directory lists the ID and SHA-256 of each sealed auxiliary row
+in order within its section. A row holds up to 128 document digests or
+compaction counters, or 16 queued pushes, deliveries, waiting items, reviews,
+quarantined items, provisional items, upload descriptors or snapshots. The inbox uses ascending
+sequence numbers. The manifest authenticates the offsets of the first
+outbox and inbox pages. Advancing either queue head leaves subsequent
+pages in place. Document digests authenticate the sealed snapshot rows.
+Every auxiliary row uses the same generation framing as a snapshot. Missing,
+substituted, duplicate and unreferenced rows invalidate the store.
 
-A port for deleting records and for the size of the store is still missing.
-**Open.**
+The writer compares sections in memory and reseals changed rows and the
+manifest together. Editing a snapshot preserves its digest slot. Removing
+an item can shift subsequent slots. The directory and in-memory comparisons
+still grow with the number of records. The SQLite port exchanges binary
+rows one at a time inside the transaction. The core retains a consistent
+snapshot in memory. Each direction admits at most 4,096 queued items and 64 MiB of
+ciphertext. Ordinary changes waiting on dependencies have a separate
+1,024-item and 64 MiB budget. At capacity the blocked change stays in
+the inbox and its cursor does not advance. A complete rollback of the database cannot be detected from the
+manifest alone.
+
+The manifest also records the highest authenticated account format floor.
+A missing floor on an older device requires synchronization before editing.
+Opening layout 1 authenticates the manifest and all referenced snapshots.
+Layout 2 additionally verifies every auxiliary row and reads its descending
+inbox into sequence order. Both paths import the snapshots and publish
+layout 3 and its auxiliary rows in a single generation change. A failed migration keeps the earlier generation,
+including its outbox. The synthetic layout 0 fixture lacks a digest list.
+Only that path reconstructs it from the authenticated rows.
+See [the previous manifest](../../test-vectors/storage-web-v1/layout-0.json).
+Layout 0 was never distributed. Unknown layouts, missing records and
+invalid frames fail closed. A recognized higher version returns
+`E_LAYOUT_OUTDATED`.
+
+The Worker uses a second SQLite file, `media.sqlite3`, for encrypted chunks
+and legacy transient staging rows. Plaintext metadata includes opaque blob identifiers,
+chunk numbers, ciphertext lengths, access order and the configured byte
+budget. On upgrade, the adapter copies and verifies both tables in a media
+transaction before retiring the originals in a journal transaction. A
+failure leaves the journal usable and the original tables intact. A hit
+updates access metadata only. The byte limit applies to cached ciphertext,
+excluding staging and database overhead. On open it is capped at half the
+estimated free origin quota when available. Both files share the origin
+quota. The journal enables SQLite secure_delete. Deleted ciphertext can
+still survive in rollback files, backups and underlying storage. Physical
+erasure is not guaranteed.
+
+The outgoing table in journal.sqlite3 holds encrypted chunks outside the
+evictable cache. Its row keys reveal the opaque blob ID, part index and
+ciphertext length. The authenticated descriptor contains document and
+attachment IDs, blob ID, total encrypted size and SHA-256 digests of the
+stream and each chunk. Commit that descriptor with the document and outbox
+after staging all chunks. At authenticated unlock remove unreferenced
+staging rows. A crash before local acceptance leaves no published change.
+A crash after acceptance permits retry with identical ciphertext. After
+remote commit, remove the descriptor before reclaiming its chunks. Losing
+an acknowledgement can repeat a request with the same blob ID. No remote
+upload begins for a rejected local transaction. Cache eviction never
+removes outgoing rows. All streams share the session's exclusive Web Lock.
+Opened modules reuse their authenticated state until lock or termination.
+Only generation zero with no rows initializes an empty stream.
+
+After origin eviction, authenticate again and use the recovery code to
+open the account envelope, provision a fresh device and pull each stream
+from zero (including any checkpoint). Only changes previously uploaded
+are recoverable. Warn that unsent local work may have been lost. The
+cleared store cannot report its count. A failed open of an existing
+store must never trigger deletion or automatic re-enrollment.
+
+`sh scripts/check-web-journal.sh` exercises the portable implementation in
+Node. It includes a real two-device review and replay after a fresh join.
+The browser prototype below used buffered scans and different tables.
 
 ## Rules for the browser adapter
 
@@ -86,7 +179,7 @@ These follow from what the probe saw.
 5. **No integrity check on every start.** `pragma integrity_check` on a store
    of 10 000 entries took about 0.2 s. It belongs in a diagnostic command.
 
-## Records
+## Prototype records
 
 The probe used these tables. Every value is a sealed sync item with the
 fields that its authentication covers and that the table key does not give.
@@ -102,17 +195,13 @@ exist only to measure the alternatives described under Unlocking: a sealed
 row for each document with what the lists show, and a sealed copy of each
 document's current text.
 
-Still to be specified: the inbox, the cursors, the version of the layout, and
-a record type of its own for records that never leave the device, so that a
-record of one table cannot be accepted in another. **Open.**
-
 The probe's database file was about 2.2 times the size of the records in it
 (108 MiB for 49 MiB). The table layout and the page size are not tuned.
 **Open.**
 
 ## Unlocking
 
-1. Read the sealed account key and open it with the password.
+1. Read the sealed account key and open it with the password or recovery code.
 2. Read the records and open them.
 3. Build the lists.
 
@@ -157,12 +246,13 @@ Chrome profile with 1 000 synthetic entries. Add `--measure` to time 1 000 and
   open transaction to the file. After a restart every transaction is there as
   a whole or not at all: no transaction has fewer records than it should, no
   record belongs to a transaction later than the stored counter, and
-  `pragma integrity_check` reports `ok`. In every run so far each of the five
-  rounds left a journal behind, and all were rolled back.
+  `pragma integrity_check` reports `ok`. Each invocation runs 5–14 rounds. A passing run observes a leftover journal
+  in at least one round and a committed transaction in at least one round.
 - **Nothing readable in a copy of the files.** After the browser exits, the
   check copies the whole profile and searches every file for a random word
   that every entry's text and some tags contain, for the password, and for a
-  date that every tenth entry has. None is found. The search does find a
+  date that every tenth entry has. The word and password must be absent
+  throughout the profile. The date must be absent from OPFS. The search does find a
   control file that the check wrote in the clear on purpose, and the database
   header, so it looks in the right place.
 
@@ -197,7 +287,11 @@ fit into the space that Argon2id leaves free. The renderer process holds
 about 33 MiB of its own before the store is opened. Counting the pages of the
 browser program as well, its resident size peaked at 278 MiB.
 
-## Not covered
+The renderer increase above is measured relative to the process before unlock.
+The absolute peak memory of the Worker alone at 10 000 entries has not been
+measured; the original 200 MB Worker target remains unverified.
+
+## Not covered by the browser prototype
 
 - Firefox, Safari and Chrome on Android.
 - Loss of power or a crash of the operating system. Stopping the process

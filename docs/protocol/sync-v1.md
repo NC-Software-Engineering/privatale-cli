@@ -33,8 +33,15 @@ server acceptance is not cryptographic verification.
 
 ## 2. Identity, owner and device
 
-Every request carries `Authorization: Bearer <native access token>` from the
-account session flow. The server derives `ownerId` **only** from that session.
+Every request carries `Authorization: Bearer <access token>`. The token can be
+a native access token or a short-lived web token. The browser obtains its
+token through its cookie session and keeps it only in memory. Sync endpoints
+accept bearer authorization only. On HTTP 401 the client asks
+its session provider to renew authorization for the **same session and device**.
+If renewal succeeds, it repeats the same method, target and bytes once.
+A failed renewal or a second 401 ends the attempt. A 403 never triggers renewal.
+
+The server derives `ownerId` **only** from that session.
 No request field names an owner. A client that encrypted items for a different
 owner simply produces items that other devices of this owner fail to decrypt.
 
@@ -642,6 +649,8 @@ The registered tuple (1, 1, 1) uses a Loro payload in the `test-record` module
 stream derived from the owner's version-one AMK. Tuple (2, 1, 1) is registered
 for the finance stream and carries a Loro payload with module-owned posting and
 version fields. Finance requires this typed body for each Change and Snapshot.
+The tag catalogue (label `tags`) requires tuple (5, 1, 1) on every Change and
+Snapshot. Both native and web clients use this header before the Loro payload.
 Tuple (4, 1, 1) identifies the journal (label `journal`, stream ID equal to
 owner ID). New journal Change and Snapshot bodies use this tuple. Unmarked
 legacy journal and test records use the existing decoder. The journal identity's

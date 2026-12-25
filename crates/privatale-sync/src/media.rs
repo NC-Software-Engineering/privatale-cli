@@ -31,10 +31,10 @@ use crate::{
 };
 use privatale_core::{
     Sha256Stream,
-    blob_v1::{self, Context, Encoder, Reader},
+    blob_v1::{self, Encoder},
     native_store::{
         AttachmentOmission, Error as StoreError, PreparedReviewCopy, ReviewAttachment, ReviewBlob,
-        SyncReview, SyncReviewChoice, SyncReviewResolution, SyncStore,
+        SyncReview, SyncReviewResolution, SyncStore,
     },
     record::{AttachmentMetadata, DocumentId, FileKey},
 };
@@ -47,8 +47,8 @@ use std::{
 use zeroize::Zeroizing;
 
 /// One record of the stream: nonce, 64 KiB of padded plaintext, tag.
+#[cfg(test)]
 const RECORD: usize = 24 + blob_v1::CHUNK + 16;
-const HEADER: usize = 45;
 
 /// An upload still due: the record, the blob and its ciphertext SHA-256.
 pub struct Pending {
@@ -106,15 +106,7 @@ fn review_store_error(e: StoreError) -> &'static str {
     }
 }
 
-fn context(owner: [u8; 16], doc: DocumentId, blob: [u8; 16]) -> Context {
-    Context::Media {
-        owner_id: owner,
-        doc_id: doc,
-        blob_id: blob,
-        format_version: 1,
-    }
-}
-
+use crate::media_stream::context;
 /// Ciphertext length of a `size`-byte file and its number of records.
 fn stream_size(size: u64) -> Result<(u64, u64)> {
     let (_, records, total) = blob_v1::sizes(size).safe("E_LIMIT")?;
@@ -172,46 +164,31 @@ fn open_stream(
     doc: DocumentId,
     m: &AttachmentMetadata,
     file: &mut File,
-    mut consume: impl FnMut(&[u8]) -> std::result::Result<(), Fetch>,
+    consume: impl FnMut(&[u8]) -> std::result::Result<(), Fetch>,
 ) -> std::result::Result<(), Fetch> {
-    let (total, records) = stream_size(m.size).map_err(|_| Fetch::Crypto)?;
+    let (total, _) = stream_size(m.size).map_err(|_| Fetch::Crypto)?;
     if file.metadata().map_err(|_| Fetch::Io("E_MEDIA"))?.len() != total {
         return Err(Fetch::Crypto);
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|_| Fetch::Io("E_MEDIA"))?;
-    let mut header = [0; HEADER];
-    if !fill(file, &mut header).map_err(Fetch::Io)? {
-        return Err(Fetch::Crypto);
-    }
-    let mut reader = Reader::new(
-        context(owner, doc, m.blob_id),
-        m.file_key.as_bytes(),
-        &header,
+    crate::media_stream::read(
+        owner,
+        doc,
+        m,
+        file,
+        |io| {
+            if io {
+                Fetch::Io("E_INPUT")
+            } else {
+                Fetch::Crypto
+            }
+        },
+        consume,
     )
-    .map_err(|_| Fetch::Crypto)?;
-    let padded = total - HEADER as u64 - 40 * records;
-    let mut buf = Zeroizing::new(vec![0; RECORD]);
-    for i in 0..records {
-        let len = 40 + (padded - i * blob_v1::CHUNK as u64).min(blob_v1::CHUNK as u64) as usize;
-        if !fill(file, &mut buf[..len]).map_err(Fetch::Io)? {
-            return Err(Fetch::Crypto);
-        }
-        let body = reader
-            .authenticated_prefix(&buf[..len])
-            .map_err(|_| Fetch::Crypto)?;
-        consume(&body)?;
-    }
-    reader.finish().map_err(|_| Fetch::Crypto)
 }
 
-/// Explicit user decision when resolving a pending record transition.
-#[derive(Clone, Copy)]
-pub enum ReviewAction {
-    AcceptRemote,
-    KeepCopy,
-    KeepCopyWithoutUnreadable,
-}
+pub use privatale_core::operations::journal::ReviewAction;
 
 // Only verification of the source can identify corruption. Output sealing
 // can also return E_CRYPTO (e.g. on entropy failure) and must never be skipped.
@@ -600,39 +577,18 @@ impl Media {
         (amk, version): (&[u8; 32], u32),
         now: u64,
     ) -> Result<SyncReviewResolution> {
-        if store
-            .sync_review(review.document)
-            .map_err(review_store_error)?
-            != Some(review)
-        {
-            return Err("E_STALE_REVISION");
-        }
-        let choice = match action {
-            ReviewAction::AcceptRemote => SyncReviewChoice::AcceptRemote,
-            ReviewAction::KeepCopy | ReviewAction::KeepCopyWithoutUnreadable => {
-                SyncReviewChoice::KeepCopy(self.prepare_review_copy(
-                    store,
-                    owner,
-                    review,
-                    now,
-                    matches!(action, ReviewAction::KeepCopyWithoutUnreadable),
-                )?)
-            }
-        };
-        if review.purge {
-            // Include locally known references for which this device has no
-            // file. The sync round releases them only after DB retirement.
-            let blobs = store
-                .attached_blobs(review.document)
-                .map_err(review_store_error)?
-                .ok_or("E_STALE_REVISION")?;
-            self.note_purge(review.document, &blobs)?;
-        }
-        // On failure (or process interruption), the upload sweep clears
-        // sealed blobs that did not acquire an owning record.
-        store
-            .resolve_sync_review(review, choice, amk, version, now)
-            .map_err(review_store_error)
+        privatale_core::operations::journal::resolve_review(
+            store,
+            review,
+            action,
+            privatale_core::operations::Key { amk, version },
+            now,
+            |store, allow_corrupt| {
+                Ok(self.prepare_review_copy(store, owner, review, now, allow_corrupt)?)
+            },
+            |blobs| Ok(self.note_purge(review.document, blobs)?),
+        )
+        .map_err(Into::into)
     }
 
     /// Forget a sealed stream that no record references (failed attach).

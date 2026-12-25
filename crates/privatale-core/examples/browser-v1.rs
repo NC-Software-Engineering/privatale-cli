@@ -99,6 +99,15 @@ fn blob(b: &[u8]) -> Result<b::Context, s::Error> {
 impl Bridge {
     fn run(&mut self, op: u32, arg: u64) -> Result<Vec<u8>, s::Error> {
         let [key, c, extra, data, entropy] = &self.fields;
+        let mut bytes = entropy.as_slice();
+        let mut fill = |dst: &mut [u8]| {
+            let (part, rest) = bytes
+                .split_at_checked(dst.len())
+                .ok_or(s::Error::InvalidContext)?;
+            dst.copy_from_slice(part);
+            bytes = rest;
+            Ok(())
+        };
         match op {
             1 => s::seal_with_nonce(arr(key)?, &sync(c)?, arr(entropy)?, data),
             2 => s::open(arr(key)?, &sync(c)?, data),
@@ -106,28 +115,31 @@ impl Bridge {
                 if extra.len() != 48 {
                     return Err(s::Error::InvalidContext);
                 }
-                a::fixture_device_seal(
+                a::device_seal_with_entropy(
                     &amk(c)?,
                     arr(&extra[..16])?,
                     arr(&extra[16..])?,
                     arr(data)?,
-                    arr(entropy)?,
+                    &mut fill,
                 )
             }
             4 => Ok(a::device_open(&amk(c)?, arr(extra)?, arr(key)?, data)?.to_vec()),
-            5 => a::fixture_recovery_seal(&amk(c)?, arr(key)?, arr(data)?, arr(entropy)?),
+            5 => a::recovery_seal_with_entropy(&amk(c)?, arr(key)?, arr(data)?, &mut fill),
             6 => Ok(a::recovery_open(&amk(c)?, arr(key)?, data)?.to_vec()),
             7 => {
                 if entropy.len() != 40 {
                     return Err(s::Error::InvalidContext);
                 }
-                a::fixture_password_seal(
+                a::password_seal_with_entropy(
                     &amk(c)?,
                     key,
                     arr(data)?,
-                    arr(&entropy[..16])?,
-                    arr(&entropy[16..])?,
-                    u32::try_from(arg).map_err(|_| s::Error::InvalidContext)?,
+                    match arg {
+                        3 => false,
+                        4 => true,
+                        _ => return Err(s::Error::InvalidContext),
+                    },
+                    &mut fill,
                 )
             }
             8 => Ok(a::password_open(&amk(c)?, key, data)?.to_vec()),
@@ -143,7 +155,7 @@ impl Bridge {
                     }
                 };
                 if op == 9 {
-                    let encoder = b::Encoder::fixture_new(context, &base, arg, arr(entropy)?)?;
+                    let encoder = b::Encoder::new_with_entropy(context, &base, arg, &mut fill)?;
                     let h = encoder.header().to_vec();
                     self.encoder = Some(encoder);
                     Ok(h)
@@ -156,7 +168,7 @@ impl Bridge {
                 .encoder
                 .as_mut()
                 .ok_or(s::Error::InvalidFrame)?
-                .fixture_next(data, arr(entropy)?),
+                .next_with_entropy(data, &mut fill),
             11 => {
                 self.encoder
                     .as_mut()

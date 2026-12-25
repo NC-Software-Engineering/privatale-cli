@@ -35,6 +35,7 @@ mod import;
 pub use import::{ImportMetadata, ImportOrigin};
 pub mod links;
 pub mod query;
+pub mod search;
 pub mod tags;
 pub mod tree;
 pub use dates::valid_date;
@@ -42,7 +43,10 @@ mod epochs;
 mod hlc;
 mod lifecycle;
 pub use crate::record::{AttachmentId, AttachmentMetadata, Budget, DocumentId, FileKey};
-pub use attachments::{AttachmentSpec, Privacy, PrivacyFlag, attachment_file_name};
+pub use attachments::{
+    AttachmentSpec, PREVIEW_EDGE, PREVIEW_LIMIT, PREVIEW_MIMES, PREVIEW_QUALITY_PERCENT,
+    PREVIEW_TYPE, Privacy, PrivacyFlag, attachment_file_name,
+};
 pub use epochs::{
     CopyIdentity, EpochRecovery, RecoveryBase, RecoveryNotice, RecoveryReason, TextEdit,
 };

@@ -81,6 +81,7 @@ EXAMPLES = {
      "| privatale --json search --query"): {"profile": ""},
     ("platforms/android-media-test/README.md", "bash scripts/check-android-media.sh"):
         {"skip": "it needs a connected Android device"},
+    ("platforms/web/README.md", "bash scripts/build-worker.sh --test"): {"skip": CHECKS},
     ("platforms/web/vendor/README.md",
      "python3 scripts/vendor_integrity.py --npm-archive sqlite-wasm-3.54.1-build1.tgz"):
         {"skip": "it needs the published archive, which is downloaded first"},

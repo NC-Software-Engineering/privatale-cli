@@ -57,6 +57,12 @@ pub struct Document {
     id: DocumentId,
 }
 
+#[cfg(feature = "documents")]
+impl serde::Serialize for Document {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.markdown())
+    }
+}
 impl Document {
     pub fn new(module: &str, id: DocumentId) -> Result<Self, Error> {
         if module.is_empty() {

@@ -25,10 +25,19 @@
 //! the random source through [`Host`]. It opens no file and no connection.
 use crate::documents::DocumentId;
 
+pub mod account;
+pub mod backup;
+pub mod contacts;
+pub mod events;
+pub mod export;
+pub mod finance;
 pub mod journal;
+pub mod migration;
+pub mod release;
 pub mod store;
+pub mod tags;
 
-/// `coreApiVersion`: the version of the contract this layer implements.
+/// Version of the CLI agent protocol. The Worker API is versioned independently.
 pub const VERSION: u32 = 1;
 
 /// One error code of the contract, such as `E_NOT_FOUND`.
@@ -36,6 +45,11 @@ pub const VERSION: u32 = 1;
 pub struct Code(&'static str);
 
 impl Code {
+    pub const CONFLICT: Self = Self("E_CONFLICT");
+    pub const CURRENCY: Self = Self("E_CURRENCY");
+    pub const FINANCE: Self = Self("E_FINANCE");
+    pub const MODULE_REQUIRED: Self = Self("E_MODULE_REQUIRED");
+    pub const MONEY: Self = Self("E_MONEY");
     pub const DATE: Self = Self("E_DATE");
     pub const DELETED: Self = Self("E_DELETED");
     pub const DOCUMENT: Self = Self("E_DOCUMENT");
@@ -58,9 +72,18 @@ impl Code {
     pub const TRASH_REVIEW_REQUIRED: Self = Self("E_TRASH_REVIEW_REQUIRED");
     pub const USAGE: Self = Self("E_USAGE");
 
+    pub const QUEUE_FULL: Self = Self("E_QUEUE_FULL");
+    pub const TAG_CYCLE: Self = Self("E_TAG_CYCLE");
+    pub const TAG_NAME_TAKEN: Self = Self("E_TAG_NAME_TAKEN");
+
     /// Every code that this layer itself returns. A host port can return
     /// others; they pass through unchanged.
-    pub const OWN: [Self; 21] = [
+    pub const OWN: [Self; 29] = [
+        Self::CONFLICT,
+        Self::CURRENCY,
+        Self::FINANCE,
+        Self::MODULE_REQUIRED,
+        Self::MONEY,
         Self::DATE,
         Self::DELETED,
         Self::DOCUMENT,
@@ -82,6 +105,9 @@ impl Code {
         Self::TRASH_ENTRY_REVIEW_REQUIRED,
         Self::TRASH_REVIEW_REQUIRED,
         Self::USAGE,
+        Self::QUEUE_FULL,
+        Self::TAG_CYCLE,
+        Self::TAG_NAME_TAKEN,
     ];
 
     pub const fn as_str(self) -> &'static str {

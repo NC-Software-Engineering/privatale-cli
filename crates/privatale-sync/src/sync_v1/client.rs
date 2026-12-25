@@ -17,87 +17,31 @@
 
 //! Typed `/sync/v1` client over any [`Exchange`]: the same JSON code path talks
 //! to the in-memory reference server and to a real HTTPS server.
-use super::{server::MemoryServer, wire::*};
-use privatale_core::native_store::{Delivery, EncryptedItem};
+#[cfg(any(target_os = "linux", feature = "reference-server"))]
+use super::server::MemoryServer;
+use super::wire::*;
+use privatale_core::operations::store::{Delivery, EncryptedItem};
 use serde::{Serialize, de::DeserializeOwned};
+#[cfg(any(target_os = "linux", feature = "reference-server"))]
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SyncError {
-    Unauthenticated,
-    DeviceMismatch,
-    DeviceRevoked,
-    CursorExpired {
-        min_seq: u64,
-    },
-    QuotaExceeded {
-        used: u64,
-        quota: u64,
-    },
-    BatchTooLarge,
-    /// `413 envelope_limit`: storing the envelopes would exceed the owner's
-    /// envelope limits (§6); retrying does not help.
-    EnvelopeLimit,
-    StreamLimit,
-    InvalidRequest,
-    NotFound,
-    DocPurged,
-    StaleEpoch,
-    /// `409 cursor_ahead`: the server knows less than this device (restored
-    /// from a backup?); pulling on would skip what it assigns next.
-    CursorAhead,
-    /// `blobRef` names no committed, unreferenced blob of this owner.
-    BlobMissing,
-    /// `blob_mismatch`: the uploaded chunks do not match the manifest.
-    BlobMismatch,
-    /// `410 blob_deleted`: a media blob that a client deleted (final, §7).
-    BlobDeleted,
-    Conflict,
-    /// Connection failure, `429` or `5xx`: safe to retry with backoff.
-    Transient,
-    /// No connection to the remote service. Scheduled work waits for connectivity.
-    Offline,
-    /// The TLS handshake failed (wrong CA, bad certificate): retrying does
-    /// not help, the configuration must change.
-    Tls,
-    /// The server broke the contract (malformed or inconsistent response).
-    Protocol,
-}
+use privatale_core::ports::SessionProvider;
+pub use privatale_core::ports::{SyncError, SyncTransport as Exchange};
 
-/// One HTTP-shaped request/response exchange. Implementations never log the
-/// bearer token or bodies.
-pub trait Exchange {
-    fn send(
-        &mut self,
-        method: &str,
-        target: &str,
-        bearer: &str,
-        body: Option<&[u8]>,
-    ) -> Result<(u16, Vec<u8>), SyncError>;
-    /// Like [`Exchange::send`] with an `application/octet-stream` body (blob
-    /// chunks, §7). Transports without content types reuse `send`.
-    fn send_octets(
-        &mut self,
-        method: &str,
-        target: &str,
-        bearer: &str,
-        body: &[u8],
-    ) -> Result<(u16, Vec<u8>), SyncError> {
-        self.send(method, target, bearer, Some(body))
-    }
-}
-
+#[cfg(any(target_os = "linux", feature = "reference-server"))]
 /// The reference server shared between simulated devices (and threads).
 #[derive(Clone, Default)]
 pub struct Shared(pub Arc<Mutex<MemoryServer>>);
 
+#[cfg(any(target_os = "linux", feature = "reference-server"))]
 impl Shared {
     pub fn new() -> Self {
         Self(Arc::new(Mutex::new(MemoryServer::new())))
     }
 }
 
+#[cfg(any(target_os = "linux", feature = "reference-server"))]
 impl Exchange for Shared {
     fn send(
         &mut self,
@@ -180,7 +124,7 @@ pub struct CheckpointPage {
 pub struct Client<E: Exchange> {
     stream: Option<[u8; 16]>,
     ex: E,
-    token: Zeroizing<String>,
+    session: Box<dyn SessionProvider + Send + Sync>,
     device: [u8; 16],
     owner: [u8; 16],
 }
@@ -225,10 +169,19 @@ fn status_error(status: u16, body: &[u8]) -> SyncError {
 
 impl<E: Exchange> Client<E> {
     pub fn new(ex: E, token: Zeroizing<String>, device: [u8; 16], owner: [u8; 16]) -> Self {
+        Self::with_session(ex, token, device, owner)
+    }
+
+    pub fn with_session(
+        ex: E,
+        session: impl SessionProvider + Send + Sync + 'static,
+        device: [u8; 16],
+        owner: [u8; 16],
+    ) -> Self {
         Self {
             ex,
             stream: None,
-            token,
+            session: Box::new(session),
             device,
             owner,
         }
@@ -331,6 +284,27 @@ impl<E: Exchange> Client<E> {
         format!("deviceId={}", uuid_string(&self.device))
     }
 
+    // Keep ownership of the serialized request across renewal. A transport
+    // interruption is ambiguous and must go back to the durable sync loop.
+    fn request(
+        &mut self,
+        method: &str,
+        target: &str,
+        body: Body<'_>,
+    ) -> Result<(u16, Vec<u8>), SyncError> {
+        let mut send = |token: &str| match body {
+            Body::Json(bytes) => self.ex.send(method, target, token, bytes),
+            Body::Octets(bytes) => self.ex.send_octets(method, target, token, bytes),
+        };
+        match send(self.session.bearer()) {
+            Ok((401, _)) | Err(SyncError::Unauthenticated) => {
+                self.session.refresh()?;
+                send(self.session.bearer())
+            }
+            result => result,
+        }
+    }
+
     fn call<T: DeserializeOwned>(
         &mut self,
         method: &str,
@@ -340,9 +314,7 @@ impl<E: Exchange> Client<E> {
     ) -> Result<Option<T>, SyncError> {
         let target = self.route(target);
         let bytes = body.map(|b| serde_json::to_vec(b).expect("serializable"));
-        let (status, out) = self
-            .ex
-            .send(method, &target, &self.token, bytes.as_deref())?;
+        let (status, out) = self.request(method, &target, Body::Json(bytes.as_deref()))?;
         if status != expect {
             return Err(status_error(status, &out));
         }
@@ -685,7 +657,7 @@ impl<E: Exchange> Client<E> {
             || parse(&c.old_session_id)? != old
             || parse(&c.new_session_id)? != new
             || c.expires_at <= now
-            || c.expires_at > now + 120
+            || c.expires_at > now.saturating_add(120)
         {
             return Err(SyncError::Protocol);
         }
@@ -790,7 +762,7 @@ impl<E: Exchange> Client<E> {
     }
 
     pub fn self_revoke(&mut self, amk: &[u8; 32], version: u32) -> Result<(), SyncError> {
-        let proof = crate::keyring::self_revocation_proof(amk, version, self.owner, self.device);
+        let proof = self_revocation_proof(amk, version, self.owner, self.device);
         let req = SelfRevokeRequest {
             device_id: uuid_string(&self.device),
             self_revocation: SelfRevocation {
@@ -887,7 +859,7 @@ impl<E: Exchange> Client<E> {
             self.device_query()
         );
         let target = self.route(&target);
-        let (status, out) = self.ex.send_octets("PUT", &target, &self.token, bytes)?;
+        let (status, out) = self.request("PUT", &target, Body::Octets(bytes))?;
         if status != 204 {
             return Err(status_error(status, &out));
         }
@@ -910,7 +882,7 @@ impl<E: Exchange> Client<E> {
             self.device_query()
         );
         let target = self.route(&target);
-        let (status, out) = self.ex.send("GET", &target, &self.token, None)?;
+        let (status, out) = self.request("GET", &target, Body::Json(None))?;
         if status != 200 {
             return Err(status_error(status, &out));
         }
@@ -957,5 +929,113 @@ impl<E: Exchange> Client<E> {
             out.extend(chunk);
         }
         Ok(out)
+    }
+}
+
+enum Body<'a> {
+    Json(Option<&'a [u8]>),
+    Octets(&'a [u8]),
+}
+pub fn self_revocation_proof(
+    amk: &[u8; 32],
+    version: u32,
+    owner: [u8; 16],
+    device: [u8; 16],
+) -> Zeroizing<[u8; 32]> {
+    let mut info = b"privatale/self-revoke/v1\0".to_vec();
+    info.extend(owner);
+    info.extend(device);
+    info.extend(version.to_le_bytes());
+    privatale_core::amk_v1::hkdf_key(amk, None, &info)
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    struct Session(bool);
+    impl SessionProvider for Session {
+        fn bearer(&self) -> &str {
+            if self.0 { "new" } else { "old" }
+        }
+        fn refresh(&mut self) -> Result<(), SyncError> {
+            assert!(!self.0);
+            self.0 = true;
+            Ok(())
+        }
+    }
+    struct Script {
+        calls: usize,
+        reply: Result<u16, SyncError>,
+    }
+    impl Exchange for Script {
+        fn send(
+            &mut self,
+            method: &str,
+            target: &str,
+            bearer: &str,
+            body: Option<&[u8]>,
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            assert_eq!(method, "POST");
+            self.check(target, bearer, body.unwrap())
+        }
+        fn send_octets(
+            &mut self,
+            method: &str,
+            target: &str,
+            bearer: &str,
+            body: &[u8],
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            assert_eq!(method, "PUT");
+            self.check(target, bearer, body)
+        }
+    }
+    impl Script {
+        fn check(
+            &mut self,
+            target: &str,
+            bearer: &str,
+            body: &[u8],
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            assert_eq!(target, "/same");
+            assert_eq!(body, b"{}");
+            assert_eq!(bearer, ["old", "new"][self.calls]);
+            self.calls += 1;
+            self.reply.clone().map(|status| (status, vec![]))
+        }
+    }
+    #[test]
+    fn only_authentication_failure_replays_the_same_body_once() {
+        for reply in [
+            Ok(401),
+            Err(SyncError::Unauthenticated),
+            Ok(403),
+            Err(SyncError::Offline),
+        ] {
+            for octets in [true, false] {
+                let mut client = Client::with_session(
+                    Script {
+                        calls: 0,
+                        reply: reply.clone(),
+                    },
+                    Session(false),
+                    [1; 16],
+                    [2; 16],
+                );
+                let result = if octets {
+                    client.request("PUT", "/same", Body::Octets(b"{}"))
+                } else {
+                    client.request("POST", "/same", Body::Json(Some(b"{}")))
+                };
+                assert_eq!(result.map(|r| r.0), reply);
+                assert_eq!(
+                    client.ex.calls,
+                    if matches!(reply, Ok(401) | Err(SyncError::Unauthenticated)) {
+                        2
+                    } else {
+                        1
+                    }
+                );
+            }
+        }
     }
 }

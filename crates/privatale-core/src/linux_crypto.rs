@@ -52,6 +52,9 @@ fn seal_from_entropy(
     }
     let mut nonce = [0; 24];
     fill(&mut nonce).map_err(|_| SealError::EntropyUnavailable)?;
+    if nonce == [0; 24] {
+        return Err(SealError::EntropyUnavailable);
+    }
     envelope::seal_with_nonce(key, &nonce, context, payload).map_err(SealError::Envelope)
 }
 
@@ -69,6 +72,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zero_source_fails_closed() {
+        assert!(matches!(
+            seal_from_entropy(&[3; 32], &context(), b"synthetic", |_| Ok(())),
+            Err(SealError::EntropyUnavailable)
+        ));
+    }
     #[test]
     fn entropy_error_and_partial_write_fail_closed() {
         for partial in [false, true] {

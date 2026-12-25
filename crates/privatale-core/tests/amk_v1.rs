@@ -43,6 +43,13 @@ pub fn amk_full_vectors() {
         let t = f[1].parse().unwrap();
         let secret = hex(f[2]);
         let coins = hex(f[3]);
+        let mut rest = coins.as_slice();
+        let mut fill = |out: &mut [u8]| {
+            let (bytes, next) = rest.split_at(out.len());
+            out.copy_from_slice(bytes);
+            rest = next;
+            Ok(())
+        };
         let c = context(&hex(f[4]));
         let extra = hex(f[5]);
         let amk = hex(f[6]).try_into().unwrap();
@@ -53,14 +60,7 @@ pub fn amk_full_vectors() {
                 let device = extra[..16].try_into().unwrap();
                 let pk = extra[16..].try_into().unwrap();
                 (
-                    a::fixture_device_seal(
-                        &c,
-                        device,
-                        pk,
-                        &amk,
-                        coins.as_slice().try_into().unwrap(),
-                    )
-                    .unwrap(),
+                    a::device_seal_with_entropy(&c, device, pk, &amk, &mut fill).unwrap(),
                     a::device_open(&c, device, secret.as_slice().try_into().unwrap(), &expected)
                         .unwrap(),
                 )
@@ -68,11 +68,11 @@ pub fn amk_full_vectors() {
             "recovery" => {
                 assert_eq!(&*a::hkdf_key(&secret, None, &hex(f[7])), &hex(f[8])[..]);
                 (
-                    a::fixture_recovery_seal(
+                    a::recovery_seal_with_entropy(
                         &c,
                         secret.as_slice().try_into().unwrap(),
                         &amk,
-                        coins.as_slice().try_into().unwrap(),
+                        &mut fill,
                     )
                     .unwrap(),
                     a::recovery_open(&c, secret.as_slice().try_into().unwrap(), &expected).unwrap(),
@@ -84,20 +84,13 @@ pub fn amk_full_vectors() {
                     &hex(f[8])[..]
                 );
                 (
-                    a::fixture_password_seal(
-                        &c,
-                        &secret,
-                        &amk,
-                        coins[..16].try_into().unwrap(),
-                        coins[16..].try_into().unwrap(),
-                        t,
-                    )
-                    .unwrap(),
+                    a::password_seal_with_entropy(&c, &secret, &amk, t == 4, &mut fill).unwrap(),
                     a::password_open(&c, &secret, &expected).unwrap(),
                 )
             }
             _ => panic!(),
         };
+        assert!(rest.is_empty());
         assert_eq!(sealed, expected);
         assert_eq!(*opened, amk);
         count += 1;
@@ -183,7 +176,11 @@ pub fn amk_refusals_and_rewrap() {
     };
     let secret = [3; 32];
     let amk = [4; 32];
-    let e = a::fixture_recovery_seal(&c, &secret, &amk, &[5; 24]).unwrap();
+    let e = a::recovery_seal_with_entropy(&c, &secret, &amk, &mut |buf| {
+        buf.fill(5);
+        Ok(())
+    })
+    .unwrap();
     for i in 0..e.len() {
         let mut bad = e.clone();
         bad[i] ^= 1;
@@ -204,14 +201,36 @@ pub fn amk_refusals_and_rewrap() {
     }
     let mut invalid = c.clone();
     invalid.amk_version = 0;
-    assert!(a::fixture_recovery_seal(&invalid, &secret, &amk, &[5; 24]).is_err());
+    assert!(
+        a::recovery_seal_with_entropy(&invalid, &secret, &amk, &mut |buf| {
+            buf.fill(5);
+            Ok(())
+        })
+        .is_err()
+    );
     assert!(a::recovery_open(&c, &[9; 32], &e).is_err());
     let sk = <X as Kem>::PrivateKey::from_bytes(&secret).unwrap();
     let pk: [u8; 32] = X::sk_to_pk(&sk).to_bytes().as_slice().try_into().unwrap();
     let dev = [8; 16];
-    let d = a::fixture_device_seal(&c, &dev, &pk, &amk, &[6; 32]).unwrap();
-    assert!(a::fixture_device_seal(&c, &dev, &[0; 32], &amk, &[6; 32]).is_err());
-    assert!(a::fixture_device_seal(&c, &dev, &[1; 32], &amk, &[6; 32]).is_ok());
+    let d = a::device_seal_with_entropy(&c, &dev, &pk, &amk, &mut |buf| {
+        buf.fill(6);
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        a::device_seal_with_entropy(&c, &dev, &[0; 32], &amk, &mut |buf| {
+            buf.fill(6);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(
+        a::device_seal_with_entropy(&c, &dev, &[1; 32], &amk, &mut |buf| {
+            buf.fill(6);
+            Ok(())
+        })
+        .is_ok()
+    );
     for i in [0, 4, 35, 36, 307] {
         let mut bad = d.clone();
         bad[i] ^= 1;
@@ -221,11 +240,21 @@ pub fn amk_refusals_and_rewrap() {
     assert!(a::device_open(&c, &dev, &[9; 32], &d).is_err());
     let mut weak_pk = [0; 32];
     weak_pk[0] = 1;
-    assert!(a::fixture_device_seal(&c, &dev, &weak_pk, &amk, &[6; 32]).is_err());
+    assert!(
+        a::device_seal_with_entropy(&c, &dev, &weak_pk, &amk, &mut |buf| {
+            buf.fill(6);
+            Ok(())
+        })
+        .is_err()
+    );
     let mut weak = d.clone();
     weak[4..36].fill(0);
     assert!(a::device_open(&c, &dev, &secret, &weak).is_err());
-    let p = a::fixture_password_seal(&c, b"old pass", &amk, &[7; 16], &[8; 24], 3).unwrap();
+    let p = a::password_seal_with_entropy(&c, b"old pass", &amk, false, &mut |buf| {
+        buf.fill(if buf.len() == 16 { 7 } else { 8 });
+        Ok(())
+    })
+    .unwrap();
     for (offset, v) in [
         (20, 65535u32),
         (20, 65537),
@@ -240,7 +269,13 @@ pub fn amk_refusals_and_rewrap() {
     }
     for password in [vec![], vec![b'a'; 1025], vec![255]] {
         assert!(a::password_open(&c, &password, &p).is_err());
-        assert!(a::fixture_password_seal(&c, &password, &amk, &[7; 16], &[8; 24], 3).is_err());
+        assert!(
+            a::password_seal_with_entropy(&c, &password, &amk, false, &mut |buf| {
+                buf.fill(if buf.len() == 16 { 7 } else { 8 });
+                Ok(())
+            })
+            .is_err()
+        );
     }
     assert!(a::password_open(&c, b"wrong pass", &p).is_err());
     for offset in [4, 32, 327] {
@@ -255,8 +290,11 @@ pub fn amk_refusals_and_rewrap() {
 
     let mut new = c.clone();
     new.envelope_id = [10; 16];
-    let rewrapped =
-        a::fixture_password_seal(&new, b"new pass", &amk, &[11; 16], &[12; 24], 4).unwrap();
+    let rewrapped = a::password_seal_with_entropy(&new, b"new pass", &amk, true, &mut |buf| {
+        buf.fill(if buf.len() == 16 { 11 } else { 12 });
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(
         *a::password_open(&new, b"new pass", &rewrapped).unwrap(),
         amk

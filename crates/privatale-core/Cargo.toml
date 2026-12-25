@@ -28,7 +28,7 @@ documents = ["dep:loro", "dep:pulldown-cmark", "dep:serde", "dep:serde_json"]
 native-store = ["documents", "dep:rusqlite"]
 
 [dependencies]
-serde = { version = "=1.0.229", features = ["derive"], optional = true }
+serde = { version = "=1.0.229", features = ["derive", "rc"], optional = true }
 serde_json = { version = "=1.0.157", optional = true }
 loro = { version = "=1.17.1", default-features = false, optional = true }
 pulldown-cmark = { version = "=0.13.6", default-features = false, optional = true }
@@ -93,3 +93,13 @@ name = "web-store-probe"
 crate-type = ["cdylib"]
 required-features = ["documents"]
 test = false
+
+[[example]]
+name = "web-archives"
+crate-type = ["cdylib"]
+required-features = ["documents"]
+test = false
+
+[[example]]
+name = "search-cost"
+required-features = ["documents"]

@@ -43,13 +43,14 @@ mod sync;
 pub use migration::{discard_migration_backup, migration_backup_version};
 pub use sync::*;
 
-pub use crate::operations::store::{Commit, Error, StoredEntry};
+pub use crate::operations::store::{Error, StoredEntry};
 
-#[derive(Clone)]
-pub struct EncryptedItem {
-    pub context: sync_item_v1::Context,
-    pub ciphertext: Vec<u8>,
+pub struct Commit {
+    pub revision: u64,
+    pub item_id: [u8; 16],
 }
+
+pub use crate::operations::store::EncryptedItem;
 
 pub struct Store {
     db: Connection,
@@ -646,15 +647,7 @@ impl LockedMailbox {
         Ok(result)
     }
 }
-/// One queued item ([`LockedMailbox::queued`]).
-pub struct Queued {
-    pub item: EncryptedItem,
-    /// `baseSeq` of an `epoch` item (sync-v1 §3).
-    pub base_seq: Option<u64>,
-    /// It was part of a push request, whatever the answer: an item never sent
-    /// was never stored.
-    pub sent: bool,
-}
+pub use crate::operations::store::Queued;
 
 fn valid_identity(owner: [u8; 16], device: [u8; 16], marker: [u8; 32]) -> Result<(), Error> {
     if owner == [0; 16] || device == [0; 16] || marker == [0; 32] {

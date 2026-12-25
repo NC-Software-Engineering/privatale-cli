@@ -21,11 +21,14 @@
 //!
 //! Version 1 is the profile's own AMK, kept in the agent's locked memory.
 //! Later versions live here and in the sealed account file.
+use crate::sync_v1::wire::b64_encode;
 use crate::sync_v1::{
     client::{Client, Exchange, SyncError},
-    wire::{DeviceInfo, Envelope, b64_decode, b64_encode, parse_uuid, uuid_string},
+    wire::{DeviceInfo, Envelope, b64_decode, parse_uuid, uuid_string},
 };
-use privatale_core::{amk_v1, native_store::SyncStore};
+use privatale_core::amk_v1;
+#[cfg(target_os = "linux")]
+use privatale_core::native_store::SyncStore;
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
@@ -82,6 +85,7 @@ impl Ring {
         self.newer.iter().map(|(v, k)| (*v, **k)).collect()
     }
     /// Let the store open items of every version this ring holds.
+    #[cfg(target_os = "linux")]
     pub fn install(&self, store: &mut SyncStore, root: &[u8; 32]) -> crate::Result<()> {
         store.add_key(1, root).map_err(|_| "E_STORE")?;
         for (v, k) in &self.newer {
@@ -108,19 +112,7 @@ pub fn key_proof(
     amk_v1::hkdf_key(amk, None, &info)
 }
 
-pub fn self_revocation_proof(
-    amk: &[u8; 32],
-    version: u32,
-    owner: [u8; 16],
-    device: [u8; 16],
-) -> Zeroizing<[u8; 32]> {
-    let mut info = b"privatale/self-revoke/v1\0".to_vec();
-    info.extend(owner);
-    info.extend(device);
-    info.extend(version.to_le_bytes());
-    amk_v1::hkdf_key(amk, None, &info)
-}
-
+pub use crate::sync_v1::client::self_revocation_proof;
 pub fn proof_matches(a: &[u8; 32], b: &[u8]) -> bool {
     if b.len() != 32 {
         return false;
@@ -282,6 +274,7 @@ pub struct Rotation {
 
 /// KEY-07/CONF-13 (§6.1): pick up versions others created, then rotate to the
 /// next one. `recovery` is (recoveryId, recovery public key).
+#[cfg(target_os = "linux")]
 pub fn rotate<E: Exchange>(
     ring: &mut Ring,
     root: &[u8; 32],
@@ -329,11 +322,21 @@ pub fn revocation_state(
 
 /// Check the authenticated account version before the round's first upload.
 /// Concurrent readers target the same deterministic successor envelopes.
+#[cfg(target_os = "linux")]
 pub fn reconcile_self_revocations<E: Exchange>(
     ring: &mut Ring,
     root: &[u8; 32],
     client: &mut Client<E>,
     owner: [u8; 16],
+) -> Result<Vec<String>, KeyError> {
+    reconcile_with_entropy(ring, root, client, owner, &mut privatale_core::os_fill)
+}
+pub(crate) fn reconcile_with_entropy<E: Exchange>(
+    ring: &mut Ring,
+    root: &[u8; 32],
+    client: &mut Client<E>,
+    owner: [u8; 16],
+    fill: &mut privatale_core::EntropySource<'_>,
 ) -> Result<Vec<String>, KeyError> {
     let devices = client.devices()?;
     if devices
@@ -358,13 +361,22 @@ pub fn reconcile_self_revocations<E: Exchange>(
             .recovery_recipient
             .ok_or(KeyError::RecoveryRecipientMissing)?;
         let version = ring.max().checked_add(1).ok_or(KeyError::Missing)?;
-        rotate_listed(ring, root, client, owner, recovery, version, devices)?;
+        rotate_with_entropy(
+            ring,
+            root,
+            client,
+            owner,
+            recovery,
+            (version, devices),
+            fill,
+        )?;
     }
     Ok(warnings)
 }
 
 /// One rotation attempt to `version`; on a concurrent winner its AMK is
 /// adopted. Public for tests of that race.
+#[cfg(target_os = "linux")]
 pub fn rotate_to<E: Exchange>(
     ring: &mut Ring,
     root: &[u8; 32],
@@ -377,14 +389,35 @@ pub fn rotate_to<E: Exchange>(
     rotate_listed(ring, root, client, owner, recovery, version, devices)
 }
 
+#[cfg(target_os = "linux")]
 fn rotate_listed<E: Exchange>(
     ring: &mut Ring,
     root: &[u8; 32],
     client: &mut Client<E>,
     owner: [u8; 16],
-    (recovery_id, recovery_key): ([u8; 16], [u8; 32]),
+    recovery: ([u8; 16], [u8; 32]),
     version: u32,
     devices: Vec<DeviceInfo>,
+) -> Result<Rotation, KeyError> {
+    rotate_with_entropy(
+        ring,
+        root,
+        client,
+        owner,
+        recovery,
+        (version, devices),
+        &mut privatale_core::os_fill,
+    )
+}
+
+pub(crate) fn rotate_with_entropy<E: Exchange>(
+    ring: &mut Ring,
+    root: &[u8; 32],
+    client: &mut Client<E>,
+    owner: [u8; 16],
+    (recovery_id, recovery_key): ([u8; 16], [u8; 32]),
+    (version, devices): (u32, Vec<DeviceInfo>),
+    fill: &mut privatale_core::EntropySource<'_>,
 ) -> Result<Rotation, KeyError> {
     // Every envelope of `version` is sealed with the AMK of `version - 1`.
     if ring.device_secret.is_none() || version != ring.max() + 1 {
@@ -392,16 +425,17 @@ fn rotate_listed<E: Exchange>(
     }
     let previous = Zeroizing::new(*ring.get(root, version - 1).ok_or(KeyError::Missing)?);
     let mut amk = Zeroizing::new([0u8; 32]);
-    getrandom::fill(amk.as_mut()).map_err(|_| KeyError::Crypto)?;
+    fill(amk.as_mut()).map_err(|_| KeyError::Crypto)?;
     let mut envelopes = Vec::new();
     let mut skipped = 0;
-    let seal = |id: [u8; 16], recipient: [u8; 16], pk: &[u8; 32]| {
-        amk_v1::chained_device_seal(
+    let mut seal = |id: [u8; 16], recipient: [u8; 16], pk: &[u8; 32]| {
+        amk_v1::chained_device_seal_with_entropy(
             &context(owner, id, version),
             &recipient,
             pk,
             &amk,
             &previous,
+            fill,
         )
         .map_err(|_| KeyError::Crypto)
     };

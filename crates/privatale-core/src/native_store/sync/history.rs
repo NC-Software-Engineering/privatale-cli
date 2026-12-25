@@ -49,10 +49,7 @@ pub(super) fn set_base(db: &Connection, p: &Packet) -> Result<(), Error> {
     db.execute("INSERT INTO sync_bases VALUES(?1,?2,?3) ON CONFLICT(doc) DO UPDATE SET epoch=excluded.epoch,snapshot=excluded.snapshot",params![p.doc_id.as_slice(),p.epoch.to_be_bytes().as_slice(),bytes]).map_err(|_|Error::Database)?;
     Ok(())
 }
-pub(super) fn is_shallow(bytes: &[u8]) -> bool {
-    let shallow = loro::LoroDoc::new();
-    shallow.import(bytes).is_ok() && shallow.is_shallow()
-}
+pub(super) use crate::operations::store::payload::is_shallow;
 /// Merge one pulled item into the document's recovery base. A base that lacks
 /// the item's dependencies (it lagged behind earlier local work) stays as it
 /// is: recovery then treats a little more as local, never less.

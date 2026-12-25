@@ -485,3 +485,18 @@ After device self-revocation a remaining device checks the receipt and rotates
 before pushing. Inspect the devices view for rotation state and the sync
 result's `unverifiedRevocations` for receipts lacking verifiable proof.
 See the [device and key protocol](../protocol/sync-v1.md).
+
+## Browser interoperability
+
+Run `node scripts/check-browser.mjs --journal` for the
+[Worker and CLI fixture](../../platforms/web/README.md). It serves a
+temporary origin on IPv4 loopback and relays authenticated requests to the
+same in-memory reference server as the isolated CLI. Session tokens are
+synthetic. The test compares both clients after concurrent edits, resolves
+reviews in both directions and checks recovery after loss of local OPFS data.
+The test removes only the journal directory on its throwaway origin under
+the journal Web Lock. A new tab verifies empty storage before opening the
+Worker. A fresh session must restore IDs, dates, text and the tag lookup.
+The test does not model browser quota policy or deletion of cookies.
+The Node test uses two independent Wasm instances for the same mutations.
+Only the Chrome run exercises the real tab lock, OPFS and browser CSP.

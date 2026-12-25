@@ -15,6 +15,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 """Check publishable paths, full source headers, public fixtures and local links."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -29,10 +30,29 @@ web_vendor_files = verified_web_vendor_files(ROOT)
 vendor_files = verified_vendor_files(ROOT) | web_vendor_files
 files = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=ROOT).split(b"\0")
 failures = []
+private_reference = re.compile(r"(?<![a-z0-9])(?:PLAN[0-9]+[A-Z]?|PRD[0-9]+|IDEA[0-9]+)(?![a-z0-9])", re.I)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--pull-request-event", type=Path)
+args = parser.parse_args()
+if args.pull_request_event:
+    pr = json.loads(args.pull_request_event.read_text())["pull_request"]
+    base, head = pr["base"]["sha"], pr["head"]["sha"]
+    if not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (base, head)):
+        raise ValueError("invalid pull request commit")
+    messages = subprocess.check_output(
+        ["git", "log", "--format=%B", f"{base}..{head}"], cwd=ROOT, text=True
+    )
+    for field, value in (("branch", pr["head"]["ref"]), ("title", pr["title"]),
+                         ("description", pr.get("body") or ""), ("commit messages", messages)):
+        if private_reference.search(value):
+            failures.append((field, "private-plan-reference"))
+
 for raw in sorted(set(files)):
     if not raw:
         continue
     rel = Path(raw.decode())
+    if private_reference.search(rel.as_posix()):
+        failures.append((str(rel), "private-plan-reference"))
     path = ROOT / rel
     if not path.exists():
         continue
@@ -60,7 +80,7 @@ for raw in sorted(set(files)):
     for category, pattern in {
         "private-workstation-path": r"/(?:home|Users)/[A-Za-z][A-Za-z0-9_.-]+",
         "operational-endpoint": r"https?://[a-z0-9.-]+\.(?:azurewebsites\.net|mongo\.cosmos\.azure\.com|blob\.core\.windows\.net|internal)\b",
-        "private-plan-reference": r"\b(?:PLAN[0-9]+[A-Z]?|PRD[0-9]+|IDEA[0-9]+)\b",
+        "private-plan-reference": private_reference.pattern,
     }.items():
         if re.search(pattern, data, re.I):
             failures.append((str(rel), category))

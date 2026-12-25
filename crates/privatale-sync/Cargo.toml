@@ -22,19 +22,27 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+reference-server = []
+
 [dependencies]
-privatale-core = { path = "../privatale-core", version = "=0.1.0" }
+privatale-core = { path = "../privatale-core", version = "=0.1.0", features=["documents"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.157"
+zeroize = "=1.9.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 privatale-core = { path = "../privatale-core", version = "=0.1.0", features = ["native-store"] }
 getrandom = "=0.4.3"
 libc = "=0.2.191"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.157"
 # HTTPS /sync/v1 transport: rustls + ring only, trusting an explicitly supplied CA
 # (no bundled webpki-roots). Approved together with the ISC license.
 ureq = { version = "=3.5.0", default-features = false, features = ["rustls-no-provider", "_ring"] }
-zeroize = "=1.9.1"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(getrandom_backend, values("linux_raw"))'] }
+
+[[example]]
+name="web-journal"
+crate-type=["cdylib"]
+required-features=["reference-server"]

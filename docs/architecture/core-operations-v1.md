@@ -1,41 +1,95 @@
 # Core operations v1
 
 This document lists the operations that the Linux key agent serves today,
-with their inputs, results and error codes. It is the contract for the shared
-operations layer: the CLI agent and the browser binding are meant to expose
-the same operations with the same results and codes. The current carrier is
-the agent's local socket, described below; [the Linux CLI
+with their inputs, results and error codes. The CLI agent and Worker use shared
+domain rules through different request and response formats. For example,
+the CLI uses `rm`, `account-create` and `rotate` where the Worker uses
+`remove`, `create` and `rotate-key`. Worker revocation returns true.
+The CLI carrier is the agent's local socket. See [the Linux CLI
 guide](p3-linux-cli.md) and [the sync CLI guide](p4-sync-cli.md) describe the
 commands that use these operations.
 
-The contract version is `coreApiVersion` 1. It equals the request `version`
-that the agent accepts today.
+The CLI agent accepts request `version` 1. The Worker has its own
+`coreApiVersion`, currently 6. Earlier Worker sections describe the history
+of this separate API.
+
+## Worker session and notifications
+
+The portable Worker session is `operations::account::web::Session`.
+A fresh or locked session returns `E_LOCKED` before invoking a data
+operation. Password and recovery unlock use the encrypted profile.
+A successful unlock needs no transport. A later login with a new session
+uses [device takeover](../protocol/device-takeover-v1.md).
+
+Drain `Session::take_events` after each operation, including errors.
+Worker replies coalesce changes to the same stream and document. They
+deliver sync transitions together at completion. The CLI socket does
+not provide a live progress channel.
+Events are ordered within one session and carry no document body or key.
+
+| Event | Meaning |
+| --- | --- |
+| `{"type":"documentChanged","id":"…","stream":"journal"}` | One per stream and changed document in each Worker reply. Stream is journal, tags, finance or contacts. Keeping a conflict copy changes two IDs. Replay, opening existing rows and rejected writes produce none. |
+| `{"type":"syncChanged","state":"running"}` | A text sync round started. Its final state is `idle` on success or `interrupted` on failure. |
+| `{"type":"unlocked"}`, `{"type":"locked"}` | The session changed state. Repeating lock is a no-op. |
+
+`Markdown::tree()` returns `roots` and a flat `nodes` array. Each root
+and child is a zero-based node index. Visit the node, visit its children
+in order and emit a close event for an opening node to recover the event
+stream. Treat HTML as text. Internal links are canonical document addresses.
+An external link requires confirmation. Image nodes contain alt children
+only. These notifications and views do not change the Linux socket format.
 
 ## Where an operation is implemented
 
 The shared layer is the module `operations` of `privatale-core`. It compiles
 for every target, the browser included, and reaches the data only through a
-store trait that the native store implements. A host turns a request into
+set of store traits implemented by the native and [browser stores](../protocol/storage-web-v1.md). `RecordStore` provides
+record access, `ModuleStore` adds ID pagination, and `Store` adds journal
+projections and synchronization. A host turns a request into
 one call of the layer and serializes the result. The checks of an operation,
 their order and the code of each failure are in the layer.
 
 | Operations | Implemented in |
 | --- | --- |
 | [Journal](#journal), and `sync-reviews` and `resolve-sync-review` | the shared layer, `operations::journal` |
+| [Tags](#tags) | catalogue reads and writes, alias reconciliation and conversion of legacy tag names in `operations::tags`; the core decides catalogue dependencies and the host opens stores, checks the profile and updates sync selection |
+| `finance` | `operations::finance` reads records, computes balances and commits postings, corrections and conflict resolutions; the agent opens the finance store, supplies access to tags and handles enable/disable |
+| `contacts` | `operations::contacts` reads and writes contacts, checks links and resolves competing edits to a field. Restore uses the journal revision checks. |
+| `modules-release` | `operations::release` validates selection and builds the group result. The host checks readiness, synchronizes and releases the files. |
+| unlock and restore migrations | `operations::migration` orders journal tags, finance and contacts and supplies the required floor. The host opens stores and records or publishes the floor. |
+| Password policy and recovery codes | `operations::account` validates new passwords and formats and reads recovery codes. |
+| `account-create`, `account-confirm`, `account-join`, `rotate`, `account-takeover` | `operations::account` checks recovery recipients, authenticates the recovery key, orders key adoption and rotation, and validates the device binding before exchange. The agent supplies storage, credentials, the clock and the sync client. |
 | every other operation | the agent |
 
 The agent still does these parts of a journal operation, because they need
 something outside the journal's own store:
 
 - the [checks before an operation](#checks-before-an-operation);
-- the tag catalogue, which is another module's store: the tag of `add`, the
-  tag filter of `calendar` and `trash-list`, and the tag terms of `search`;
+- opening the tag catalogue store for `add`, the tag filters of `calendar`
+  and `trash-list`, and the tag terms of `search`;
 - the other modules' stores: the link states of `view` and the backlinks of
   `show-json`;
-- the attachment files of `purge` and of `resolve-sync-review`;
+- the attachment files of `purge` and `resolve-sync-review`. The shared
+  operation chooses whether to prepare a copy and register purged files,
+  then asks the store to commit the exact selected transition;
 - whether the profile has an account, for `forget`.
 
 The layer decides when each of these is needed and what its result means.
+
+### Account operation order
+
+- Creation checks for an existing profile before allocating a device. A recovery recipient on the account prevents provisioning. The code is returned only after saving the pending credential.
+- Confirmation parses the code before checking pending state. A retry after a conflicting upload must authenticate the stored envelope and recover the same key before clearing the pending credential.
+- Joining selects the first authenticated version-one recovery envelope. Another full page is fetched only if the adopted key version advanced. The host checks the format floor before creating the profile.
+- Rotation persists adopted keys before declaring them, including after a failed rotation. A failed save prevents declaration.
+- Takeover checks the device in the authenticated binding, exchanges the previous session, saves the new token and writes the replacement binding in that order. Only then does it return `confirmed`.
+
+The recovery code contains 32 bytes printed as 16 lowercase groups of four
+hex digits separated by dashes. Parsing accepts either case and ignores
+ASCII spaces and dashes. Sealing operations take an `EntropySource` that must
+fill each request completely. Linux uses the OS source. A browser host must
+supply Web Crypto and propagate failures.
 
 ## Versioning
 
@@ -121,7 +175,8 @@ Unless an operation below says otherwise, the agent checks in this order:
 6. For `add`, `begin-new`, `begin-edit`, `edit`, `edit-replace`, `edit-date`,
    `move` and `mcp`: the recovery code was confirmed, else
    `E_PROFILE_CONFIRM_REQUIRED`.
-7. `module` is empty, else `E_PROTOCOL`.
+7. `module` is empty, else `E_PROTOCOL`. `begin-new` skips this check. After step 6 it validates
+   the optional parent and returns.
 
 An unknown operation fails with `E_COMMAND` after these checks; a locked agent
 therefore answers it with `E_LOCKED`.
@@ -228,15 +283,27 @@ and `pendingDependencies`. A notice reason is null or one of `MissingBase`,
 
 ## Journal
 
+A record lookup can fail with `E_ID`, `E_STORE`, `E_NOT_FOUND` or
+`E_DOCUMENT` (unreadable record kind). A mutation that reads the host clock
+can return `E_CLOCK` before committing. This includes `resolve-sync-review`.
+Creating an ID can return `E_ENTROPY`. These are socket errors; the
+[error codes](#error-codes) section describes CLI translation.
+
+For `calendar` and `trash-list`, parse the page JSON, resolve its tag if
+present, then validate the remaining page arguments. For `purge`, check
+the revision and deletion flag, open the media directory, read attachment
+metadata, register the files, then commit the purge. A local profile
+discards its retired files after commit.
+
 | Operation | Input | Success body | Errors | Host |
 | --- | --- | --- | --- | --- |
-| `add` | `body` Markdown, `date`, optional `parent`, optional tag name in `choice` | the new ID | `E_DATE`, `E_DOCUMENT`, `E_ID`, `E_NOT_FOUND`, `E_DELETED`, `E_USAGE` (tag name), `E_QUEUE_FULL`, *module*, `E_STORE` | store, files |
+| `add` | `body` Markdown, `date`, optional `parent`, optional tag name in `choice` | the new ID | `E_ENTROPY`, `E_CLOCK`, `E_DATE`, `E_DOCUMENT`, `E_ID`, `E_NOT_FOUND`, `E_DELETED`, `E_USAGE` (tag name), `E_QUEUE_FULL`, *module*, `E_STORE` | store, files |
 | `begin-new` | optional `parent` | empty | `E_PROFILE_CONFIRM_REQUIRED`, parent errors as `add` | store |
 | `revision` | `id` | empty; the reply's `revision` is set | `E_ID`, `E_NOT_FOUND`, `E_STORE` | store |
 | `show` | `id` | the Markdown; `revision` set | `E_ID`, `E_NOT_FOUND`, `E_STORE`, `E_ENCRYPTED_ONLY` | store |
 | `view` | `id` | the Markdown, then one line `[<module>/<ID>: active\|trashed\|purged\|unknown]` per internal link; `revision` set | `E_ID`, `E_NOT_FOUND`, `E_STORE`, *module* | files |
-| `show-json` | `id`; `choice`: comma-separated fields, of which `text` and `backlinks` matter | `{"id","revision","date","deleted","needsReview"}`, optional `copyOf` and `copyOfRevision`, `backlinks` (`[{"id","state"}]`, when requested or not empty), `text` (when requested) | `E_ID`, `E_NOT_FOUND`, `E_STORE`, `E_DOCUMENT`, `E_ENCRYPTED_ONLY`, *module*, `E_RESTORE_REQUIRED` | files |
-| `begin-edit` | `id` | the Markdown; `revision` set | `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DELETED`, `E_DOCUMENT` | store |
+| `show-json` | `id`; `choice`: comma-separated fields, of which `text` and `backlinks` matter | `{"id","revision","date","deleted","needsReview"}`, optional `copyOf` and `copyOfRevision`, `backlinks` (objects with `id` and optional `state`, when requested or not empty), `text` (when requested) | `E_ID`, `E_NOT_FOUND`, `E_STORE`, `E_DOCUMENT`, `E_ENCRYPTED_ONLY`, *module*, `E_RESTORE_REQUIRED` | files |
+| `begin-edit` | `id` | the Markdown; `revision` set | `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DELETED`, `E_DOCUMENT`, `E_STORE` | store |
 | `edit` | `id`, `revision`, `body` (whole Markdown) | `saved` or `unchanged` | revision check, `E_ENCRYPTED_ONLY`, `E_DOCUMENT`, `E_STORE` | store |
 | `edit-replace` | `id`, `revision`, `body` `{"find","replace"}` | `saved` | revision check, `E_ENCRYPTED_ONLY`, `E_USAGE`, `E_FIND_MATCH`, `E_DOCUMENT`, `E_STORE` | store |
 | `edit-date` | `id`, `revision`, `date` | `saved` or `unchanged` | revision check, `E_DATE`, `E_DOCUMENT`, `E_STORE` | store |
@@ -289,8 +356,8 @@ result. A write needs a confirmed profile (`E_PROFILE_CONFIRM_REQUIRED`).
 | `{"Purge":{"id","yes":true}}` | `{"id","purged":true}` | `E_USAGE`, `E_NOT_FOUND`, `E_NOT_DELETED`, `E_MIGRATION_BACKUP` |
 
 A tag is `{"id","name","aliasOf","parent","status":"available"}` or
-`{"id","name":null,"status":"unknown"}`. All commands can also fail with
-`E_STORE`, `E_DOCUMENT` and *module*. Host: files; `Enable` can need net.
+`{"id","name":null,"status":"unknown"}`. Creating a tag can return `E_ENTROPY`. Create, delete and purge can return
+`E_CLOCK`. All commands can also fail with `E_STORE`, `E_DOCUMENT` and *module*. Host: files; `Enable` can need net.
 
 ## Contacts and finance
 
@@ -303,14 +370,14 @@ Host: files; `Enable` can need net.
 | Operation and command | Success body | Errors |
 | --- | --- | --- |
 | `contacts` `"Enable"`, `"Disable"` | `{"enabled":true\|false}` | *module* |
-| `contacts` `"Create"` (`body` name), `{"Show":{"id"}}`, `{"Link":{"id","target"}}`, `{"Unlink":{"id","target"}}`, `{"Delete":{"id"}}`, `{"Set":{"id","field"}}` (`body` value; field `name`, `email` or `phone`), `{"Resolve":{"id","field","heads","choose"}}` | contact | `E_USAGE`, `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DELETED`, `E_DOCUMENT`, `E_CONFLICT`, `E_STORE`, *module* |
-| `contacts` `{"List":page request}` | page of rows `{"id","date","revision","deleted","needsReview"}` | `E_USAGE`, `E_ID`, `E_STORE`, *module* |
+| `contacts` `"Create"` (`body` name), `{"Show":{"id"}}`, `{"Link":{"id","target"}}`, `{"Unlink":{"id","target"}}`, `{"Delete":{"id"}}`, `{"Set":{"id","field"}}` (`body` value; field `name`, `email` or `phone`), `{"Resolve":{"id","field","heads","choose"}}` | contact | `E_CLOCK`, `E_ENTROPY`, `E_USAGE`, `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DELETED`, `E_DOCUMENT`, `E_CONFLICT`, `E_STORE`, *module* |
+| `contacts` `{"List":page request}` | page of rows `{"id","date","revision","deleted","needsReview"}` | `E_USAGE`, `E_ID`, `E_ENCRYPTED_ONLY`, `E_DOCUMENT`, `E_STORE`, *module* |
 | `contacts-restore-revision` with `{"Restore":{"id"}}` | empty; `revision` set | `E_PROTOCOL`, `E_ID`, `E_NOT_FOUND`, `E_PURGED` |
 | `contacts` `{"Restore":{"id"}}` with `revision` | `{"id","deleted":false}` | `E_STALE_REVISION`, `E_PURGED`, `E_TRASH_REVIEW_REQUIRED`, `E_TRASH_ENTRY_REVIEW_REQUIRED`, `E_STORE` |
 | `finance` `"Enable"`, `"Disable"` | `{"enabled":true\|false}` | *module* |
-| `finance` `{"Account":{"name","currency","scale"}}`, `{"Income":{"account","amount"}}`, `{"Expense":{"account","amount"}}`, `{"Transfer":{"from","to","amount"}}`, `{"Show":{"id"}}`, `{"Correct":{"id","value","base"}}`, `{"Resolve":{"id","choose","heads"}}` (optional tag name in `choice`) | finance record | `E_USAGE`, `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DOCUMENT`, `E_FINANCE`, `E_CURRENCY`, `E_MONEY`, `E_CONFLICT`, `E_QUEUE_FULL`, `E_STORE`, *module* |
+| `finance` `{"Account":{"name","currency","scale"}}`, `{"Income":{"account","amount"}}`, `{"Expense":{"account","amount"}}`, `{"Transfer":{"from","to","amount"}}`, `{"Show":{"id"}}`, `{"Correct":{"id","value","base"}}`, `{"Resolve":{"id","choose","heads"}}` (optional tag name in `choice`) | finance record | `E_CLOCK`, `E_ENTROPY`, `E_USAGE`, `E_ID`, `E_NOT_FOUND`, `E_ENCRYPTED_ONLY`, `E_DOCUMENT`, `E_FINANCE`, `E_CURRENCY`, `E_MONEY`, `E_CONFLICT`, `E_QUEUE_FULL`, `E_STORE`, *module* |
 | `finance` `{"Balance":{"account"}}` | `{"account","balance","currency","scale"}` | as above |
-| `finance` `{"List":page request}` | page of rows `{"id","date","revision","deleted","needsReview"}` | `E_USAGE`, `E_ID`, `E_STORE`, *module* |
+| `finance` `{"List":page request}` | page of rows `{"id","date","revision","deleted","needsReview"}` | `E_USAGE`, `E_ID`, `E_ENCRYPTED_ONLY`, `E_DOCUMENT`, `E_FINANCE`, `E_MONEY`, `E_STORE`, *module* |
 
 A contact is `{"id","deleted":false,"fields":{<field>:{<version ID>:value}},"links":{<ID>:state},"needsReview"}`
 with optional `hiddenSensitive`, or `{"id","deleted":true,"needsReview":false}`.
@@ -319,6 +386,10 @@ record is `{"id","date","revision","header","value","heads":[{"id","value"}],"ag
 with optional `hiddenSensitive`. `balance` is a decimal string. Module pages
 accept only exact days for `since` and `until` and no `undated`, `tree` or
 `parent`.
+
+For a conflict resolution, `choose` must identify a current head and the
+request must cover all current heads. Contacts reject duplicate IDs. Finance
+treats the supplied IDs as a set, so repeats do not change the choice.
 
 ## Modules
 
@@ -332,12 +403,13 @@ With `all`, `selected` and `sync-one` a failure of one module is reported as
 ## Access grants
 
 One operation, `mcp`, with the command as JSON in `body` (`{"op":…}`). Every
-command needs a confirmed profile, reads included. The CLI guide describes
+command needs a confirmed profile, reads included. Every command can return
+`E_CLOCK` when reading the current time. The CLI guide describes
 [scoped access](p3-linux-cli.md#scoped-cli-and-mcp-access).
 
 | Command | Input | Success body | Errors |
 | --- | --- | --- | --- |
-| `grant` | `module` (`journal`, `contacts`, `finance` or `tags`), `tag`, `since`, `until`, `seconds` (1–7,776,000), `tools` (`find`, `read`, `propose_entry`, `propose_edit`) | the grant ID as a JSON string | `E_USAGE`, `E_ID`, `E_STORE` |
+| `grant` | `module` (`journal`, `contacts`, `finance` or `tags`), `tag`, `since`, `until`, `seconds` (1–7,776,000), `tools` (`find`, `read`, `propose_entry`, `propose_edit`) | the grant ID as a JSON string | `E_USAGE`, `E_ID`, `E_STORE`, `E_ENTROPY`, `E_CLOCK` |
 | `grants` | — | array of `{"id","module","tag","since","until","expires","tools","revoked"}`; `tools` is a bit set (1 find, 2 read, 4 propose_entry, 8 propose_edit) | `E_STORE` |
 | `revoke` | `grant` | `"revoked"` | `E_GRANT` |
 | `log` | `grant` or null | array of `{"time","grant","tool","doc","reason","result"}`; `doc` is the document ID, or null when the call named no document | `E_STORE` |
@@ -566,13 +638,229 @@ devices in the order of their random IDs; the recorder puts the calling device
 first and marks those rows. Siblings in a tree and rows of a scoped listing
 are ordered by random values too, so those steps show one root or one row.
 
-Not recorded: a non-empty `sync-reviews` list and a successful
-`resolve-sync-review` (no command sequence creates a review; core tests cover
-them), a successful `account takeover` (it needs a device binding that an
-enrolled device lacks), and a module release that completes (it needs an
-account).
+The operations tests prepare a pending sync review and a completed module
+release directly in the store. They check the JSON for the non-empty
+`sync-reviews` list, successful `resolve-sync-review` and completed
+`modules-release`. These cases are outside the CLI transcripts. The account operation test supplies a synthetic device binding and records
+the successful `account takeover` result in plain text and JSON. The CLI
+transcripts cover the refusal for an enrolled device without a binding.
 
 After an intended change, run the test or the script with
 `PRIVATALE_WRITE_OUTPUT=<directory>`, review the new file and replace the
 recorded one. A change that alters a transcript is a contract change if it
 matches one of the cases under Versioning.
+
+## Worker API v1 and later
+
+The public module is [client.mjs](../../platforms/web/client.mjs). Its
+[generated declarations](../../platforms/web/client.d.mts) specify all inputs
+and results. Use `await openJournal()`, then `await journal.request(command,
+bearer)`. The command discriminant is `op`. A successful reply has
+`{ok:true,value,events}`. Failure has `{ok:false,error:{code},events}`.
+Read `journal.coreApiVersion` before sending commands. A second tab fails
+to open with `E_OTHER_TAB`. Call `close()` to terminate the Worker.
+
+- Create with a password, display the returned recovery code once and use
+  `confirm` with the re-entered code. A saved but unconfirmed profile can
+  be unlocked to retry confirmation. Use `join` with a code and a new local
+  password after eviction. An existing profile is never replaced by join.
+- Unlock takes exactly one of password and code. Lock clears the session.
+  Network commands require a current bearer for the same origin. The
+  Worker supplies the takeover origin and retains no bearer across calls.
+  `devices` lists IDs, status, last seen time and staleness. Revoke needs
+  explicit confirmation. The boolean `this` identifies the calling device.
+  Revoking it returns `E_REVOKE_SELF`. Revocation rotates the account key.
+  If interrupted, retry the same revoke. `E_ROTATION_REQUIRED` blocks
+  journal access while it is pending. A confirmed `rotate-key` can also
+  rotate independently. Sync returns separate journal and tag summaries.
+- Use `add`, `show`, `describe`, `begin-edit`, `edit`, `edit-replace`,
+  `edit-date`, `move`, `remove`, `trash-restore`, `forget`, `purge` and
+  `purge-discard-unapplied` with the journal semantics above. Document writes
+  require the revision read by the caller. A null move parent means root.
+  `list`, `calendar`, `trash-list`, `search`, `sync-reviews` and
+  `resolve-sync-review` share the journal selectors and cursors. The
+  text-only Worker refuses operations requiring media deletion or copying.
+- Use `tags`, `tag-create`, `tag-rename`, `tag-move`, `tag-delete`,
+  `tag-purge` and `set-tag` for catalogue and membership changes.
+  `markdown` returns the safe tree described above.
+- IDs are strings. Revisions, sequences, counters and Unix seconds are
+  unsigned decimal strings. Ordered list starts are decimal strings. Page limits and Markdown child indexes are
+  numbers. Request text uses Unicode scalar values. No secrets are included
+  in diagnostics. The recovery code is an intentional result of creation.
+
+From v5 call `journal.request({op:'capabilities'})` before using optional
+operations. It returns an array of supported operation names even when locked.
+A missing profile confirmation returns `E_PROFILE_CONFIRM_REQUIRED`.
+An operation requiring explicit consent returns `E_CONFIRM_REQUIRED`.
+After upgrading an existing profile, sync once if `E_FORMAT_CHECK_REQUIRED`
+is returned. `E_FORMAT_OUTDATED` requires a newer client. A closed or failed
+Worker returns `E_WORKER`. A live locked session returns `E_LOCKED`.
+
+Each version baseline records shared types and operation signatures. Add operations
+without changing existing signatures. For incompatible changes increment
+the binding and generator version. Run `python3 scripts/web-types.py --generate`
+and keep all earlier baselines and hashes.
+
+### Worker API v2 additions
+
+Upload a Blob with attachment-add under a live bearer. The encrypted stream
+is committed before the record references it. A small JPEG preview for browser
+image uploads travels with the encrypted record. Files without a preview return
+E_NOT_FOUND from attachment-preview. Get and preview transfer a WritableStream.
+Publish output only after success, discard it on abort. Reads fetch missing
+encrypted chunks on demand. media-cache sets the Worker cache budget in bytes
+(default 500000000, zero disables it). Upload staging is separate from the cache.
+
+### Worker API v3 additions
+
+backup requires a verified recovery code and writes a v1 archive including encrypted media. export-json requires confirmed=true and emits single-file v1 with attachment metadata and optional filters. Sensitive fields require includeSensitive=true. Both accept a transferable WritableStream with backpressure. Discard partial output on failure (E_BACKUP, E_EXPORT or E_FILE).
+
+### Worker API v4 additions
+
+sync includes contacts and finance alongside journal and tags. contact-create, contact-set, contact-link, contact-unlink, contact-delete, finance-account, finance-posting and finance-correct return the default filtered view. contact-show/list and finance-show/list/balance accept showSensitive (only literal true opts in). contact-resolve and finance-resolve require all current heads and a chosen version. Fields follow the same revision 2 descriptors as native. No existing field is marked sensitive. Dates are supplied by the caller and monetary values are decimal strings.
+
+### Worker API v5 profile operations
+
+In an unlocked session, `profile-status` reports confirmation, pending rotation,
+whether the format has been checked and the journal quarantine count.
+`change-password` takes `password` and `newPassword` and rewraps the local
+profile only. Passwords use exact UTF-8 bytes without normalization. The other
+devices, recovery code and records are unchanged. Invalid current credentials
+return `E_UNLOCK`. A failed atomic update returns `E_STORE` and keeps the
+previous envelope. A successful update returns true.
+
+### Worker API v6 local attachments
+
+`attachment-add` returns the attachment ID after a durable local commit.
+The v2 requirement for an active connection no longer applies. A bearer
+allows immediate delivery. Network failure leaves the upload available
+locally. `upload-status` returns pending document and attachment IDs.
+`sync` retries encrypted chunks and commits the blob before publishing
+the document. Retry sync after interruptions. A damaged pending chunk
+returns `E_MEDIA` and retains the queue. A storage failure before acceptance
+leaves the document revision unchanged. Lock may interrupt preparation
+with `E_FILE` or cancel queued network work with `E_LOCKED`. Lock also cancels pending
+file output. Discard incomplete files on failure.
+
+`profile-status.unsent` counts queued changes across the four streams of an
+active, format-compatible profile. A newer unsupported format returns
+`E_FORMAT_OUTDATED` and the host reports an unknown count. Pending uploads are reported separately.
+A count represents operations, so multiple edits may refer to one document.
+The CLI protocol remains v1.
+
+### Worker failures and host actions
+
+The shared operation codes above also apply to Worker commands. The following
+table describes additional conditions and specializations. An error result
+does not establish that an earlier remote write was rolled back.
+
+| Code | Meaning and response |
+| --- | --- |
+| `E_UNSUPPORTED` | Required Worker capabilities are unavailable. Keep existing storage intact. |
+| `E_OTHER_TAB` | Another tab holds the journal Web Lock. |
+| `E_WORKER` | Closed or failed instance. Reopen and check state before retrying a write. |
+| `E_PROFILE_EXISTS` | Create or join would replace an existing profile. |
+| `E_PROFILE_CONFIRM_REQUIRED` | Re-enter the recovery code using confirm. |
+| `E_ROTATION_REQUIRED` | A pending revocation needs to finish rotating keys. |
+| `E_LAYOUT_OUTDATED` | A newer local layout requires a newer client. Preserve the files. |
+| `E_FORMAT_CHECK_REQUIRED` | Sync to authenticate the account minimum before proceeding. |
+| `E_MISSING_KEY` | A required account key version is unavailable. |
+| `E_RECOVERY_RECIPIENT` | Rotation needs an authenticated recovery recipient. |
+| `E_SYNC_AUTH` | The bearer is missing or invalid. Renew within the same login session. |
+| `E_SYNC_NETWORK` | Transient transport failure. Check connectivity. |
+| `E_SYNC_PROTOCOL` | Invalid, oversized or unexpected server response. |
+| `E_SYNC_QUOTA` | The server rejected a write for lack of space. |
+| `E_SYNC_DEVICE` | Device revoked or session binding mismatch. Verify device status. |
+| `E_SYNC` | Other synchronization failure. Keep the local store. |
+| `E_BACKUP` | The encrypted archive did not complete. Discard partial output. |
+| `E_EXPORT` | Plaintext export did not complete. Discard partial output. |
+| `E_MEDIA` | Media could not be verified. A subsequent read can fetch a fresh copy. |
+| `E_FILE` | The input or output stream failed. |
+
+Recovery codes allow ASCII hexadecimal digits, ASCII spaces and hyphens.
+Tabs, line breaks and nonbreaking spaces are rejected. Only display the code
+returned by create to its owner. JavaScript strings cannot be reliably wiped.
+
+### Credential bytes and capabilities
+
+Passwords use the exact UTF-8 bytes of the supplied Unicode string, with
+no trimming, normalization or case folding. For example, U+00E9 and
+U+0065 U+0301 are different passwords. Recovery codes contain 64 ASCII
+hex digits in either case. Only ASCII spaces and hyphens are ignored,
+including repeated separators at either end. Tabs, line breaks, NBSP
+and typographical dashes are invalid. An unknown tag can omit `aliasOf`.
+The CLI protocol stays at v1. Check Worker `coreApiVersion` for breaking
+changes and query `capabilities` for additive operations before use.
+
+### Worker signatures
+
+The types below are defined in [client.d.mts](../../platforms/web/client.d.mts).
+Every request also contains the operation name in `op`.
+
+| Operation | Input | Success value |
+| --- | --- | --- |
+| `add` | `{date:string,body:string,parent?:string,tags?:string[]}` | `string` |
+| `attachment-add` | `Write & {file:Blob,name?:string,mime:string,caption?:string}` | `string` |
+| `attachment-get` | `Id & {attachment:string,output:WritableStream<Uint8Array>}` | `true` |
+| `attachment-list` | `Id` | `Array<Id & {mime:string,size:Decimal,name:string\|null,caption:string,preview:boolean}>` |
+| `attachment-preview` | `Id & {attachment:string,output:WritableStream<Uint8Array>}` | `true` |
+| `backup` | `{code:string,output:WritableStream<Uint8Array>}` | `true` |
+| `begin-edit` | `Id` | `Text` |
+| `calendar` | `{page?:PageRequest}` | `Page<Row>` |
+| `capabilities` | `{}` | `string[]` |
+| `change-password` | `{password:string,newPassword:string}` | `true` |
+| `confirm` | `{code:string}` | `true` |
+| `contact-create` | `{name:string,date:string}` | `Contact` |
+| `contact-delete` | `Id` | `Contact` |
+| `contact-link` | `Id & {target:string}` | `Contact` |
+| `contact-list` | `{page?:PageRequest,showSensitive?:boolean}` | `Page<Row & Record<string,unknown>>` |
+| `contact-resolve` | `Id & {field:Field,heads:string[],choose:string}` | `Contact` |
+| `contact-set` | `Id & {field:Field,value:string}` | `Contact` |
+| `contact-show` | `Id & {showSensitive?:boolean}` | `Contact` |
+| `contact-unlink` | `Id & {target:string}` | `Contact` |
+| `create` | `{password:string}` | `{code:string}` |
+| `describe` | `Id` | `Row & {text:string}` |
+| `devices` | `{}` | `Device[]` |
+| `edit` | `Write & {body:string}` | `string` |
+| `edit-date` | `Write & {date:string}` | `string` |
+| `edit-replace` | `Write & {patch:{find:string,replace:string}}` | `string` |
+| `export-json` | `{confirmed:true,includeSensitive?:boolean,filters?:{since?:string,until?:string,tag?:string,module?:string},output:WritableStream<Uint8Array>}` | `true` |
+| `finance-account` | `{name:string,date:string,currency:string,scale:number,tag?:string}` | `Finance` |
+| `finance-balance` | `Id & {showSensitive?:boolean}` | `{account:string,currency:string,scale:Decimal,balance?:string,hiddenSensitive?:Decimal}` |
+| `finance-correct` | `Id & {base:string,value:string}` | `Finance` |
+| `finance-list` | `{page?:PageRequest,showSensitive?:boolean}` | `Page<Row & Record<string,unknown>>` |
+| `finance-posting` | `{date:string,debit?:string,credit?:string,amount:string,tag?:string}` | `Finance` |
+| `finance-resolve` | `Id & {heads:string[],choose:string}` | `Finance` |
+| `finance-show` | `Id & {showSensitive?:boolean}` | `Finance` |
+| `forget` | `Write` | `string` |
+| `join` | `{code:string, password:string}` | `true` |
+| `list` | `{}` | `Row[]` |
+| `lock` | `{}` | `true` |
+| `markdown` | `{body:string}` | `Tree` |
+| `media-cache` | `{bytes:Decimal}` | `true` |
+| `move` | `Write & {parent:string\|null}` | `string` |
+| `profile-status` | `{}` | `{confirmed:boolean,rotationPending:boolean,formatChecked:boolean,quarantined:Decimal,unsent:Decimal}` |
+| `purge` | `Write` | `true` |
+| `purge-discard-unapplied` | `Write` | `true` |
+| `remove` | `Write` | `true` |
+| `resolve-sync-review` | `Write & {sequence:Decimal,choice:"accept-remote"\|"keep-copy"}` | `{copy:string\|null,followersDeferred:boolean}` |
+| `revoke` | `{id:string,confirmed:true}` | `true` |
+| `rotate-key` | `{confirmed:true}` | `true` |
+| `search` | `{query:string,mode?:"query"\|""}` | `{ids:string[]}` |
+| `set-tag` | `Write & {tag:string,present:boolean}` | `true` |
+| `show` | `Id` | `Text` |
+| `status` | `{}` | `"uninitialized" \| "locked" \| "unlocked"` |
+| `sync` | `{}` | `{journal:Sync,tags:Sync,contacts:Sync,finance:Sync}` |
+| `sync-reviews` | `{}` | `Review[]` |
+| `tag-create` | `{name:string,parent?:string}` | `Tag` |
+| `tag-delete` | `Id` | `Tag` |
+| `tag-move` | `Id & {parent:string\|null}` | `Tag` |
+| `tag-purge` | `Id & {confirmed:true}` | `Id & {purged:true}` |
+| `tag-rename` | `Id & {name:string}` | `Tag` |
+| `tags` | `{limit?:number,cursor?:string}` | `Page<Tag>` |
+| `takeover` | `{}` | `true` |
+| `trash-list` | `{page?:PageRequest}` | `Page<Row>` |
+| `trash-restore` | `Write` | `true` |
+| `unlock` | `({password:string,code?:never}\|{code:string,password?:never})` | `true` |
+| `upload-status` | `{}` | `Array<Id & {attachment:string,state:'pending'}>` |
+<!-- end worker signatures -->

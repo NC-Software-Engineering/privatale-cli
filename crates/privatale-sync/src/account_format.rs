@@ -38,6 +38,7 @@ impl From<SyncError> for Error {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn reconcile<E: Exchange>(
     client: &mut Client<E>,
     owner: &[u8; 16],
@@ -45,6 +46,19 @@ pub fn reconcile<E: Exchange>(
     ring: &mut Ring,
     remembered: u32,
     publish: u32,
+) -> std::result::Result<u32, Error> {
+    reconcile_with_nonce(client, owner, root, ring, remembered, publish, || {
+        crate::random().map_err(|_| Error::Invalid)
+    })
+}
+pub fn reconcile_with_nonce<E: Exchange>(
+    client: &mut Client<E>,
+    owner: &[u8; 16],
+    root: &[u8; 32],
+    ring: &mut Ring,
+    remembered: u32,
+    publish: u32,
+    mut nonce: impl FnMut() -> std::result::Result<[u8; 24], Error>,
 ) -> std::result::Result<u32, Error> {
     for _ in 0..8 {
         let state = client.account_format()?;
@@ -71,7 +85,10 @@ pub fn reconcile<E: Exchange>(
         }
         let (key, version) = ring.current(root);
         let publish = publish.max(remote);
-        let nonce = crate::random().map_err(|_| Error::Invalid)?;
+        let nonce = nonce()?;
+        if nonce == [0; 24] {
+            return Err(Error::Invalid);
+        }
         let bytes =
             format_v1::seal(key, owner, version, publish, &nonce).map_err(|_| Error::Invalid)?;
         let record = FormatRecord {

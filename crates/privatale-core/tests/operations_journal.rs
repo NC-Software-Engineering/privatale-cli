@@ -81,6 +81,12 @@ struct Fake {
     clock_fails: Cell<bool>,
     ids_fail: Cell<bool>,
 }
+impl privatale_core::ports::EntropySource for &Fake {
+    fn fill(&mut self, bytes: &mut [u8]) -> Result<(), privatale_core::sync_item_v1::Error> {
+        bytes[0] = 1;
+        Err(privatale_core::sync_item_v1::Error::EntropyUnavailable)
+    }
+}
 impl Host for Fake {
     fn now_ms(&self) -> operations::Result<u64> {
         if self.clock_fails.get() {
@@ -91,7 +97,7 @@ impl Host for Fake {
     }
     fn new_id(&self) -> operations::Result<DocumentId> {
         if self.ids_fail.get() {
-            return Err("E_ENTROPY".into());
+            return privatale_core::ports::new_id(&mut { self }).map_err(|_| "E_ENTROPY".into());
         }
         self.ids.set(self.ids.get() + 1);
         Ok([self.ids.get(); 16])
@@ -132,11 +138,15 @@ struct Files {
     fail: bool,
 }
 impl journal::Media for Files {
-    fn note_purge(&mut self, id: DocumentId, blobs: &[[u8; 16]]) -> operations::Result<()> {
+    fn note_purge(
+        &mut self,
+        id: DocumentId,
+        blobs: impl FnOnce() -> operations::Result<Vec<DocumentId>>,
+    ) -> operations::Result<()> {
         if self.fail {
             return Err("E_MEDIA".into());
         }
-        self.noted.push((id, blobs.len()));
+        self.noted.push((id, blobs()?.len()));
         Ok(())
     }
     fn discard_purged(&mut self, id: DocumentId) -> operations::Result<()> {
@@ -516,6 +526,15 @@ fn a_store_with_an_account_queues_the_forget_and_keeps_purged_files_for_the_sync
 fn pages_follow_the_date_order_and_refuse_bad_requests() {
     let f = Fixture::new();
     let mut store = f.local();
+    let invalid = PageRequest {
+        limit: Some(0),
+        tag: Some("fruit".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        journal::filtered_page(&store, &invalid, List::Journal, |_| Err("E_PATH".into())),
+        Err("E_PATH".into())
+    );
     let host = Fake::default();
     let march = add(&mut store, &host, "2026-03-05", "march", None);
     let may = add(&mut store, &host, "2026-05", "may", None);
@@ -735,6 +754,25 @@ fn show_json_and_view_report_links_as_the_stores_know_them() {
 }
 
 #[test]
+fn entropy_failure_leaves_both_the_account_and_outbox_empty() {
+    let f = Fixture::new();
+    let store = f.account();
+    let host = Fake::default();
+    host.ids_fail.set(true);
+    assert_eq!(
+        journal::draft(&store, &host, "2026-03-06", "new", None).err(),
+        Some("E_ENTROPY".into())
+    );
+    assert!(store.document_ids(1).unwrap().is_empty());
+    assert!(
+        privatale_core::native_store::LockedMailbox::open(&f.0.join("db"), OWNER)
+            .unwrap()
+            .queued()
+            .unwrap()
+            .is_empty()
+    );
+}
+#[test]
 fn a_failing_clock_or_random_source_stops_the_operation_before_it_stores() {
     let f = Fixture::new();
     let mut store = f.local();
@@ -773,39 +811,17 @@ fn a_review_decision_names_the_review_it_was_made_about() {
     let host = Fake::default();
     let id = add(&mut store, &host, "2026-03-05", "text", None);
     let at = revision(&store, &id);
-    let unreachable =
-        |_: &mut SyncStore, _, _, _| -> operations::Result<_> { panic!("nothing to resolve") };
-
     assert_eq!(
-        journal::resolve_review(
-            &mut store,
-            &host,
-            "x",
-            at,
-            Some(1),
-            "keep-copy",
-            unreachable
-        )
-        .err(),
-        Some(Code::ID)
+        journal::select_review(&store, "x", at, Some(1), "keep-copy"),
+        Err(Code::ID)
     );
     assert_eq!(
-        journal::resolve_review(&mut store, &host, &id, at, Some(1), "keep", unreachable).err(),
-        Some(Code::PROTOCOL)
+        journal::select_review(&store, &id, at, Some(1), "keep"),
+        Err(Code::PROTOCOL)
     );
-    // No review waits for this record, so no decision applies to it.
     assert_eq!(
-        journal::resolve_review(
-            &mut store,
-            &host,
-            &id,
-            at,
-            Some(1),
-            "keep-copy",
-            unreachable
-        )
-        .err(),
-        Some(Code::STALE_REVISION)
+        journal::select_review(&store, &id, at, Some(1), "keep-copy"),
+        Err(Code::STALE_REVISION)
     );
     assert_eq!(
         ReviewAction::parse("accept-remote"),
@@ -828,4 +844,481 @@ fn a_review_decision_names_the_review_it_was_made_about() {
         json!({"source": id, "revision": 3, "sequence": 9_007_199_254_740_991_u64, "purge": true})
     );
     assert_eq!(json_of(&row(1 << 63))["sequence"], "9223372036854775808");
+}
+
+#[test]
+fn journal_tags_keep_stable_ids_and_refuse_conflicting_names_and_cycles() {
+    use operations::tags::{self, Change};
+    let fixture = Fixture::new();
+    let mut store = fixture.local();
+    let host = Fake::default();
+    let create = |store: &mut SyncStore, name: &str, parent: Option<&str>| {
+        tags::create(store, &host, KEY, name, parent)
+    };
+    assert_eq!(create(&mut store, "   ", None), Err(Code::USAGE));
+    assert_eq!(
+        create(&mut store, &"a".repeat(1025), None),
+        Err(Code::USAGE)
+    );
+    let first = create(&mut store, "  work   notes ", None).unwrap();
+    let id = first["id"].as_str().unwrap();
+    assert_eq!(first["name"], "work notes");
+    // An existing name wins before validation of an unused parent.
+    assert_eq!(
+        create(&mut store, "work notes", Some("bad")),
+        Ok(first.clone())
+    );
+    let child = create(&mut store, "child", Some(id)).unwrap();
+    let child_id = child["id"].as_str().unwrap();
+    assert_eq!(
+        tags::change(&mut store, &host, KEY, id, Change::Move(Some(child_id))),
+        Err(Code::TAG_CYCLE)
+    );
+    assert_eq!(
+        tags::change(
+            &mut store,
+            &host,
+            KEY,
+            child_id,
+            Change::Rename("work  notes")
+        ),
+        Err(Code::TAG_NAME_TAKEN)
+    );
+    let cat = tags::catalog(&store, false).unwrap();
+    assert_eq!(
+        tags::list(&cat, 1, None).unwrap(),
+        json!({"items":[first],"nextCursor":id})
+    );
+    assert_eq!(
+        tags::list(&cat, 1, Some(id)).unwrap(),
+        json!({"items":[child],"nextCursor":null})
+    );
+    assert_eq!(
+        tags::purge(&mut store, &host, KEY, "bad", false),
+        Err(Code::USAGE)
+    );
+    assert_eq!(
+        tags::purge(&mut store, &host, KEY, child_id, true),
+        Err(Code::NOT_DELETED)
+    );
+    let deleted = tags::change(&mut store, &host, KEY, child_id, Change::Delete).unwrap();
+    assert_eq!(
+        deleted,
+        json!({"id":child_id,"status":"unknown","name":null})
+    );
+    assert_eq!(
+        tags::purge(&mut store, &host, KEY, child_id, true).unwrap(),
+        json!({"id":child_id,"purged":true})
+    );
+}
+
+#[test]
+fn legacy_tag_migration_reuses_one_catalogue_id_and_can_resume_after_failure() {
+    use operations::tags;
+    let docs = Fixture::new();
+    let catalogue = Fixture::new();
+    let mut store = docs.account();
+    let mut catalogue = catalogue.account();
+    let host = Fake::default();
+    let mut records = Vec::new();
+    for name in ["work ", "work"] {
+        let id = add(&mut store, &host, "", "text", None);
+        let id = operations::parse_id(&id).unwrap();
+        let mut item = store.load(id).unwrap().unwrap();
+        item.entry.set_tag(name, true).unwrap();
+        store
+            .local_commit(&item.entry, Some(item.revision), &AMK, 1)
+            .unwrap();
+        records.push(id);
+    }
+    store.migrate_journal(&DB_KEY, &AMK).unwrap();
+    host.ids_fail.set(true);
+    assert_eq!(
+        tags::migrate_names(&mut store, &mut catalogue, &host, KEY),
+        Err("E_ENTROPY".into())
+    );
+    assert_eq!(store.pending_tag_names().unwrap(), records);
+    host.ids_fail.set(false);
+    tags::migrate_names(&mut store, &mut catalogue, &host, KEY).unwrap();
+    let cat = tags::catalog(&catalogue, false).unwrap();
+    let tag = cat.named("work").unwrap();
+    assert_eq!(cat.tags.len(), 1);
+    assert!(store.pending_tag_names().unwrap().is_empty());
+    let revisions = || {
+        records
+            .iter()
+            .map(|&id| store.load(id).unwrap().unwrap().revision)
+            .collect::<Vec<_>>()
+    };
+    let before = revisions();
+    for &id in &records {
+        let item = store.load(id).unwrap().unwrap();
+        assert!(item.entry.tags().unwrap().is_empty());
+        assert!(item.entry.tag_references().unwrap()[&tag].1);
+    }
+    tags::migrate_names(&mut store, &mut catalogue, &host, KEY).unwrap();
+    for (id, revision) in records.into_iter().zip(before) {
+        assert_eq!(store.load(id).unwrap().unwrap().revision, revision);
+    }
+}
+
+#[test]
+fn finance_postings_balance_across_accounts_and_reject_invalid_writes() {
+    use operations::finance::{self, Change, NewRecord};
+    use privatale_core::documents::finance::Unit;
+    let fixture = Fixture::new();
+    let mut store = fixture.local();
+    let host = Fake::default();
+    let create = |store: &mut SyncStore, new| {
+        finance::create(store, &host, KEY, new, "2026-03-05", |_| Ok(()))
+    };
+    let account = |store: &mut SyncStore, currency: &str, name: &str| {
+        create(
+            store,
+            NewRecord::Account {
+                name: name.into(),
+                unit: Unit {
+                    currency: currency.into(),
+                    scale: 2,
+                },
+            },
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let cash = account(&mut store, "EUR", "Cash");
+    let bank = account(&mut store, "EUR", "Bank");
+    let usd = account(&mut store, "USD", "USD");
+    let posting =
+        |debit: Option<&String>, credit: Option<&String>, amount: &str| NewRecord::Posting {
+            debit: debit.cloned(),
+            credit: credit.cloned(),
+            amount: amount.into(),
+        };
+    let income = create(&mut store, posting(None, Some(&cash), "100")).unwrap();
+    create(&mut store, posting(Some(&cash), None, "20.05")).unwrap();
+    create(&mut store, posting(Some(&cash), Some(&bank), "30.10")).unwrap();
+    assert_eq!(
+        create(&mut store, posting(Some(&cash), Some(&usd), "1")),
+        Err(Code::CURRENCY)
+    );
+    assert_eq!(
+        create(&mut store, posting(Some(&cash), Some(&cash), "1")),
+        Err(Code::FINANCE)
+    );
+    assert_eq!(
+        create(&mut store, posting(None, Some(&cash), "1.001")),
+        Err(Code::MONEY)
+    );
+    assert_eq!(
+        finance::balance(&store, &cash, true).unwrap()["balance"],
+        "49.85"
+    );
+    assert_eq!(
+        finance::balance(&store, &bank, true).unwrap()["balance"],
+        "30.10"
+    );
+    let id = income["id"].as_str().unwrap();
+    finance::change(
+        &mut store,
+        &host,
+        KEY,
+        id,
+        Change::Correct {
+            base: id,
+            value: "101.01",
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        finance::change(
+            &mut store,
+            &host,
+            KEY,
+            id,
+            Change::Correct {
+                base: id,
+                value: "25"
+            }
+        ),
+        Err("E_CONFLICT".into())
+    );
+    assert_eq!(
+        finance::balance(&store, &cash, true).unwrap()["balance"],
+        "50.86"
+    );
+    let page = finance::list(&store, &PageRequest::default(), true, |_| {
+        panic!("no tag filter")
+    })
+    .unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 6);
+    assert_eq!(page["nextCursor"], Value::Null);
+
+    // A concurrent correction names the original version as its parent.
+    // The balance uses the last agreed amount until both heads are reviewed.
+    let first = finance::show(&store, id, true).unwrap()["agreedVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = format_id(&[77; 16]);
+    let raw = operations::parse_id(id).unwrap();
+    let mut saved = store.load(raw).unwrap().unwrap();
+    let concurrent = json!({"parents":[id], "value":"80.00"}).to_string();
+    saved
+        .entry
+        .append_module_values(&[(&other, &concurrent)])
+        .unwrap();
+    store
+        .local_commit(&saved.entry, Some(saved.revision), &AMK, 1)
+        .unwrap();
+    assert_eq!(
+        finance::balance(&store, &cash, true).unwrap()["balance"],
+        "49.85"
+    );
+    assert_eq!(
+        finance::change(
+            &mut store,
+            &host,
+            KEY,
+            id,
+            Change::Resolve {
+                heads: std::slice::from_ref(&first),
+                choose: &first
+            }
+        ),
+        Err("E_CONFLICT".into())
+    );
+    finance::change(
+        &mut store,
+        &host,
+        KEY,
+        id,
+        Change::Resolve {
+            // Finance accepts repeats when every distinct head was reviewed.
+            heads: &[first.clone(), first, other.clone()],
+            choose: &other,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        finance::balance(&store, &cash, true).unwrap()["balance"],
+        "29.85"
+    );
+}
+
+#[test]
+fn contact_resolution_requires_each_current_head_and_a_current_choice() {
+    use operations::contacts::{self, Change};
+    use privatale_core::documents::contacts::{Field, append};
+    let fixture = Fixture::new();
+    let mut store = fixture.local();
+    let host = Fake::default();
+    let contact = contacts::create(&mut store, &host, KEY, "2026-03-05", "Ada").unwrap();
+    let id = contact["id"].as_str().unwrap();
+    let raw = operations::parse_id(id).unwrap();
+    let first = contact["fields"]["name"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let other = format_id(&[77; 16]);
+    let mut saved = store.load(raw).unwrap().unwrap();
+    append(
+        &mut saved.entry,
+        &other,
+        Field::Name,
+        "Adele",
+        Default::default(),
+    )
+    .unwrap();
+    store
+        .local_commit(&saved.entry, Some(saved.revision), &AMK, 1)
+        .unwrap();
+    let revision = store.load(raw).unwrap().unwrap().revision;
+    let both = vec![other.clone(), first.clone()];
+    for (heads, choose) in [
+        (vec![first.clone()], first.as_str()),
+        (vec![first.clone(), first.clone()], &first),
+        (both.clone(), "absent"),
+    ] {
+        assert_eq!(
+            contacts::change(
+                &mut store,
+                &host,
+                KEY,
+                id,
+                Change::Resolve {
+                    field: Field::Name,
+                    heads: &heads,
+                    choose
+                }
+            ),
+            Err(Code::CONFLICT)
+        );
+        assert_eq!(store.load(raw).unwrap().unwrap().revision, revision);
+    }
+    let chosen = contacts::change(
+        &mut store,
+        &host,
+        KEY,
+        id,
+        Change::Resolve {
+            field: Field::Name,
+            heads: &both,
+            choose: &other,
+        },
+    )
+    .unwrap();
+    assert_eq!(chosen["needsReview"], false);
+    assert_eq!(
+        chosen["fields"]["name"]
+            .as_object()
+            .unwrap()
+            .values()
+            .collect::<Vec<_>>(),
+        vec![&json!("Adele")]
+    );
+}
+
+#[test]
+fn completed_module_release_reports_the_selected_module() {
+    use operations::release::{Outcome, group};
+    use privatale_core::native_store::{ReleaseRecovery, recover_module_release};
+    let fixture = Fixture::new();
+    let mut journal = fixture.account();
+    let label = privatale_core::stream_v1::FINANCE;
+    let stream = privatale_core::stream_v1::module_id(&AMK, &OWNER, label);
+    let path = fixture.0.join(label);
+    let raw = Store::create(&path, &DB_KEY, OWNER, DEVICE, MARKER, BUDGET).unwrap();
+    let mut module = SyncStore::for_stream(raw, stream).unwrap();
+    module.set_sync_selected(false).unwrap();
+    let files = privatale_core::sha256(&[]);
+    assert!(
+        module
+            .mark_releasing(&DB_KEY, (0, 0), files, || Ok(true))
+            .unwrap()
+    );
+    drop(module);
+    let result = group(
+        "selected",
+        &[label.into()],
+        |selected, execute, _| {
+            assert_eq!(selected, label);
+            assert!(execute);
+            let ReleaseRecovery::Confirmed(proof) =
+                recover_module_release(&path, &DB_KEY, OWNER, DEVICE, MARKER, stream, || {
+                    Ok(Some(files))
+                })
+                .unwrap()
+            else {
+                panic!("release fence missing")
+            };
+            journal.record_release(&proof, 1, &[]).unwrap();
+            fs::remove_dir_all(&path).unwrap();
+            Outcome::after_cleanup(journal.finish_release_cleanup(&proof))
+                .unwrap()
+                .member()
+        },
+        |_| panic!("size not requested"),
+    )
+    .unwrap();
+    assert_eq!(result, json!({"finance":{"status":"released"}}));
+    assert!(
+        journal
+            .release_receipt(stream)
+            .unwrap()
+            .unwrap()
+            .remaining_manifest
+            .is_none()
+    );
+}
+
+#[test]
+fn catalogue_dependency_is_lazy() {
+    use operations::tags;
+    for (selected, local) in [(true, false), (false, true)] {
+        assert!(tags::required(selected, local, || panic!("unexpected finance access")).unwrap());
+    }
+    assert_eq!(
+        tags::required(false, false, || Err(Code::STORE)),
+        Err(Code::STORE)
+    );
+    for selected in [true, false] {
+        let needed = tags::required(false, false, || Ok(selected)).unwrap();
+        assert_eq!(needed, selected);
+        assert_eq!(
+            tags::check_disable(needed),
+            if selected {
+                Err(Code::MODULE_REQUIRED)
+            } else {
+                Ok(())
+            }
+        );
+    }
+    assert!(tags::uses_catalogue("journal"));
+    assert!(tags::uses_catalogue("finance"));
+    assert!(!tags::uses_catalogue("contacts"));
+}
+
+#[test]
+fn release_requires_a_committed_receipt() {
+    use operations::release::Outcome;
+    assert_eq!(Outcome::after_cleanup(Err(Code::STORE)), Err(Code::STORE));
+    for outcome in [Outcome::Cancelled, Outcome::Unmarked] {
+        assert_eq!(outcome.member(), Err("E_RELEASE_PENDING"));
+    }
+}
+
+#[test]
+fn module_lists_report_invalid_and_protected_entries_as_documented() {
+    use operations::{contacts, finance};
+    use privatale_core::documents::PrivacyFlag;
+    let fixture = Fixture::new();
+    let mut store = fixture.local();
+    let host = Fake::default();
+    let id = add(&mut store, &host, "2026-03-05", "", None);
+    let query = PageRequest::default();
+    let check = |store: &SyncStore, contact_error: Code, finance_error: Code| {
+        let contract = include_str!("../../../docs/architecture/core-operations-v1.md");
+        for (module, result, error) in [
+            (
+                "contacts",
+                contacts::list(store, &query, true),
+                contact_error,
+            ),
+            (
+                "finance",
+                finance::list(store, &query, true, |_| panic!("unexpected filter")),
+                finance_error,
+            ),
+        ] {
+            assert_eq!(result, Err(error));
+            let prefix = format!("| `{module}` `{{\"List\":");
+            let row = contract
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap();
+            assert!(
+                row.contains(error.as_str()),
+                "{module} list omitted {error}"
+            );
+        }
+    };
+    check(&store, Code::DOCUMENT, Code::FINANCE);
+    let mut saved = store
+        .load(operations::parse_id(&id).unwrap())
+        .unwrap()
+        .unwrap();
+    saved
+        .entry
+        .set_privacy(PrivacyFlag::EncryptedOnly, true)
+        .unwrap();
+    store
+        .local_commit(&saved.entry, Some(saved.revision), &AMK, 1)
+        .unwrap();
+    check(&store, Code::ENCRYPTED_ONLY, Code::ENCRYPTED_ONLY);
 }

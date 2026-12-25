@@ -166,9 +166,26 @@ impl RestoreStage for Import {
         drop(self.store.take());
         let keys = self.stage.keys();
         let config = self.stage.config();
-        for label in ["journal", privatale_core::stream_v1::FINANCE] {
-            if label != "journal" && !manifest.modules.iter().any(|m| m == label) {
-                continue;
+        use privatale_core::operations::migration::{self, Step};
+        let required = migration::run(|step| -> std::result::Result<(), Error> {
+            let label = match step {
+                Step::JournalTags => "journal",
+                Step::Module(label) if manifest.modules.iter().any(|m| m == label) => label,
+                Step::Module(_) => return Ok(()),
+            };
+            if label == privatale_core::stream_v1::CONTACTS {
+                let mut store = self.open_store(label, false).map_err(Error::Stage)?;
+                store
+                    .migrate_contacts(&config.module_dbkey(keys, label), keys.amk())
+                    .map_err(|e| Error::Stage(crate::profile::store_error(e, "E_STORE")))?;
+                store
+                    .normalize_contact_links(keys.amk(), 1)
+                    .safe("E_STORE")
+                    .map_err(Error::Stage)?;
+                privatale_core::native_store::discard_migration_backup(&self.media_root(label))
+                    .map_err(|e| Error::Stage(crate::profile::store_error(e, "E_STORE")))?;
+
+                return Ok(());
             }
             let mut store = self.open_store(label, false).map_err(Error::Stage)?;
             let migration = if label == "journal" {
@@ -196,27 +213,11 @@ impl RestoreStage for Import {
             };
             privatale_core::native_store::discard_migration_backup(&dir)
                 .map_err(|e| Error::Stage(crate::profile::store_error(e, "E_STORE")))?;
-        }
-        let contacts = privatale_core::stream_v1::CONTACTS;
-        if manifest.modules.iter().any(|label| label == contacts) {
-            let mut store = self.open_store(contacts, false).map_err(Error::Stage)?;
-            store
-                .migrate_contacts(&config.module_dbkey(keys, contacts), keys.amk())
-                .map_err(|e| Error::Stage(crate::profile::store_error(e, "E_STORE")))?;
-            store
-                .normalize_contact_links(keys.amk(), 1)
-                .safe("E_STORE")
-                .map_err(Error::Stage)?;
-            privatale_core::native_store::discard_migration_backup(&self.media_root(contacts))
-                .map_err(|e| Error::Stage(crate::profile::store_error(e, "E_STORE")))?;
-        }
-        crate::profile::remember_floor(
-            self.stage.paths(),
-            config,
-            keys,
-            privatale_core::format_v1::CONTACT_LINKS,
-        )
-        .map_err(Error::Stage)?;
+
+            Ok(())
+        })?;
+        crate::profile::remember_floor(self.stage.paths(), config, keys, required)
+            .map_err(Error::Stage)?;
         self.stage.publish().map_err(Error::Stage)?;
         Ok(manifest)
     }

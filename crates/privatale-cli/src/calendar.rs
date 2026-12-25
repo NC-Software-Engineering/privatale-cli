@@ -14,9 +14,6 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-use crate::{Result, Safe};
-use privatale_core::documents::tags::Filter;
-use privatale_core::native_store::SyncStore;
 use privatale_core::operations::journal;
 use serde::{Deserialize, Serialize};
 
@@ -47,7 +44,7 @@ pub(crate) struct Calendar {
 }
 
 impl Calendar {
-    fn request(&self) -> journal::PageRequest {
+    pub(crate) fn request(&self) -> journal::PageRequest {
         journal::PageRequest {
             undated: self.undated,
             tree: self.tree,
@@ -58,11 +55,5 @@ impl Calendar {
             cursor: self.cursor.clone(),
             limit: self.limit,
         }
-    }
-
-    /// The list of a module's records, as the reply body.
-    pub fn module_page(&self, store: &SyncStore, filter: Option<&Filter>) -> Result<String> {
-        let page = journal::page(store, &self.request(), journal::List::Module, filter)?;
-        Ok(serde_json::to_value(page).safe("E_PROTOCOL")?.to_string())
     }
 }

@@ -556,13 +556,18 @@ fn sealed_key_context() -> amk_v1::Context {
 fn setup(input: &Value) -> Res<Value> {
     let amk = Zeroizing::new(entropy::<32>()?);
     let started = now();
-    let sealed = amk_v1::fixture_password_seal(
+    let sealed = amk_v1::password_seal_with_entropy(
         &sealed_key_context(),
         text(input, "password")?.as_bytes(),
         &amk,
-        &entropy()?,
-        &entropy()?,
-        3,
+        false,
+        &mut |buf| {
+            if unsafe { port_entropy(buf.as_mut_ptr(), buf.len() as u32) } == 0 {
+                Ok(())
+            } else {
+                Err(privatale_core::sync_item_v1::Error::EntropyUnavailable)
+            }
+        },
     )
     .map_err(|_| "E_SEAL")?;
     let seal_ms = now() - started;

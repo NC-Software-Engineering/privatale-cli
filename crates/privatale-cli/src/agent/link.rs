@@ -427,7 +427,7 @@ pub(super) fn run(
         &tc,
         &sk,
         &account,
-        source_floor.max(privatale_core::format_v1::CONTACT_LINKS),
+        privatale_core::operations::migration::link_floor(source_floor),
     )?;
     drop(pending);
     drop(ring);

@@ -2357,3 +2357,99 @@ fn declared_key_versions_retire_device_envelopes<H: Harness>(h: &mut H) -> Outco
         .map_err(|e| format!("a retired id still conflicts: {e:?}"))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod takeover_tests {
+    use super::*;
+    use crate::sync_v1::server::{MemoryServer, REFERENCE_ORIGIN};
+    use std::sync::{Arc, Mutex};
+    const NOW: u64 = 1_767_225_600;
+    const CONFIRM: &str = "/devices/v1/takeover/confirm";
+    // Hold a valid proof so two sessions can race without relying on scheduling.
+    #[derive(Clone)]
+    struct Hold(Shared, Arc<Mutex<Vec<u8>>>);
+    impl Exchange for Hold {
+        fn send(
+            &mut self,
+            method: &str,
+            target: &str,
+            bearer: &str,
+            body: Option<&[u8]>,
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            if target == CONFIRM {
+                *self.1.lock().unwrap() = body.unwrap().to_vec();
+                return Err(SyncError::Transient);
+            }
+            self.0.send(method, target, bearer, body)
+        }
+    }
+    #[test]
+    fn binding_proof_expiry_consumption_and_race() {
+        let owner = [1; 16];
+        let device = [2; 16];
+        let sk = [3; 32];
+        let server = Shared(Arc::new(Mutex::new(MemoryServer::new())));
+        let issue = |token: &str, id| {
+            server.0.lock().unwrap().issue_session(id, token);
+            Zeroizing::new(token.to_owned())
+        };
+        let mut old = Client::new(server.clone(), issue("old", owner), device, owner);
+        crate::keyring::register(&mut old, owner, &sk, &AMK, 1).unwrap();
+        let binding = old.registered_binding().unwrap().unwrap();
+        let mut new = Client::new(server.clone(), issue("new", owner), device, owner);
+        let mut foreign = Client::new(server.clone(), issue("foreign", [4; 16]), device, [4; 16]);
+        assert!(matches!(
+            new.takeover(binding, &sk, REFERENCE_ORIGIN, NOW),
+            Err(SyncError::DeviceMismatch)
+        ));
+        server.0.lock().unwrap().revoke_session("old");
+        assert!(matches!(
+            foreign.takeover(binding, &sk, REFERENCE_ORIGIN, NOW),
+            Err(SyncError::DeviceMismatch)
+        ));
+        assert!(
+            new.takeover(binding, &[8; 32], REFERENCE_ORIGIN, NOW)
+                .is_err()
+        );
+        let hold = |token: &str, time| {
+            let saved = Arc::new(Mutex::new(Vec::new()));
+            let mut c = Client::new(
+                Hold(server.clone(), saved.clone()),
+                Zeroizing::new(token.into()),
+                device,
+                owner,
+            );
+            assert!(c.takeover(binding, &sk, REFERENCE_ORIGIN, time).is_err());
+            let body = saved.lock().unwrap().clone();
+            assert!(!body.is_empty());
+            body
+        };
+        let submit = |token: &str, b: &[u8]| {
+            server
+                .0
+                .lock()
+                .unwrap()
+                .handle("POST", CONFIRM, Some(token), b)
+                .status
+        };
+        let bad = hold("new", NOW);
+        let mut value: serde_json::Value = serde_json::from_slice(&bad).unwrap();
+        value["proof"] = serde_json::Value::String("A".repeat(43));
+        assert_eq!(submit("new", &serde_json::to_vec(&value).unwrap()), 403);
+        assert_eq!(submit("new", &bad), 403);
+        let stale = hold("new", NOW);
+        server.0.lock().unwrap().advance(120);
+        assert_eq!(submit("new", &stale), 403);
+        let _token = issue("rival", owner);
+        let superseded = hold("new", NOW + 120);
+        let first = hold("new", NOW + 120);
+        let second = hold("rival", NOW + 120);
+        assert_eq!(submit("new", &superseded), 403);
+        assert_eq!(submit("rival", &first), 403);
+        assert_eq!(submit("new", &first), 204);
+        assert_eq!(submit("new", &first), 403);
+        assert_eq!(submit("rival", &second), 403);
+        assert_ne!(new.registered_binding().unwrap(), Some(binding));
+        assert_eq!(new.devices().unwrap().len(), 1);
+    }
+}

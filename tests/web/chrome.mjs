@@ -43,9 +43,11 @@ export class Chrome {
       for (const waiting of chrome.#pending.values()) waiting.reject(new Error('Browser exited'));
       chrome.#pending.clear();
     };
+    for (const pipe of child.stdio.slice(2)) pipe.on('error', lost);
     child.once('error', lost);
     child.once('exit', lost);
     child.stderr.resume(); // Browser diagnostics are not the test result.
+    child.stdio[4].setEncoding('utf8');
     child.stdio[4].on('data', chunk => {
       chrome.#buffer += chunk.toString();
       let index;

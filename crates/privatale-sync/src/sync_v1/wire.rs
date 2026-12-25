@@ -18,7 +18,7 @@
 //! JSON wire types of `docs/protocol/sync-v1.md`. Request types reject unknown
 //! fields (a server must); response types ignore them (a client must).
 use privatale_core::{
-    native_store::{Delivery, EncryptedItem, large_join, large_parts},
+    operations::store::{Delivery, EncryptedItem, large_join, large_parts},
     sync_item_v1::{self, Context, Kind},
 };
 use serde::{Deserialize, Serialize};

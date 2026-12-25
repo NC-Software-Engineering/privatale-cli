@@ -82,12 +82,18 @@ def tls_files(root):
                 "-nodes", "-days", "1", "-subj", f"/CN=B32 fixture {name}",
                 "-addext", "basicConstraints=critical,CA:TRUE",
                 "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                "-addext", "subjectKeyIdentifier=hash",
                 "-keyout", f"{name}.key", "-out", f"{name}.pem")
     openssl("req", "-config", "req.cnf", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
             "-subj", "/CN=127.0.0.1", "-keyout", "leaf.key", "-out", "leaf.csr")
-    (root / "leaf.ext").write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
+    (root / "leaf.ext").write_text(
+        "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n"
+        "authorityKeyIdentifier=keyid:always\n")
     openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
             "-CAcreateserial", "-days", "1", "-extfile", "leaf.ext", "-out", "leaf.pem")
+    # Exercise strict chain validation even on older Python versions.
+    openssl("verify", "-x509_strict", "-purpose", "sslserver", "-verify_ip", "127.0.0.1",
+            "-CAfile", "ca.pem", "leaf.pem")
 
 
 class Host(HTTPServer):
@@ -181,6 +187,8 @@ class Handler(BaseHTTPRequestHandler):
                                  "account-format", "envelopes", "commit", "checkpoint"}:
                 operation = "other"
             print(f"B32 initial sync: {self.command} {operation} {status}", flush=True)
+        if hasattr(host, "observe"):
+            host.observe(self.path.encode(), body, response)
         self.send_response(status)
         self.send_header("Content-Length", str(len(response)))
         self.end_headers()
@@ -400,9 +408,16 @@ def output_scenario(root, commands, env, run, account, password, server, offline
     step("a", "sync")
     step("a", "--json", "list", "--since", "2026-02-04")
     step("a", "devices", rows=True)
-    # A takeover needs a device binding that an ordinary enrolled device lacks.
-    step("a", "account", "takeover", "--token-file", root / "a.token",
-         error="E_BINDING_REQUIRED")
+    # Reproduce a legacy profile which never saved a device binding.
+    # Current servers supply one during sync. Keep the sealed file intact.
+    binding = root / "a" / "data" / "a" / "device-binding.pte"
+    saved = binding.with_suffix(".held")
+    binding.rename(saved)
+    try:
+        step("a", "account", "takeover", "--token-file", root / "a.token",
+             error="E_BINDING_REQUIRED")
+    finally:
+        saved.rename(binding)
 
     section("Key rotation and revocation")
     step("a", "rotate-key")
@@ -614,12 +629,13 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
     link = legacy == "--link" or link_modules or tree_link
     replay = legacy == "--confirm-retry"
     outputs = legacy == "--outputs"
-    if outputs or mcp or sensitive or self_revoke or journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
+    web_peer = legacy == "--web-peer"
+    if web_peer or outputs or mcp or sensitive or self_revoke or journal_export or markdown_links or tree or tags or format_gate or backup or selection or stale_module or three or replay or link or calendar or finance or contacts or integration or search or memlock or doctor or timer or throttle:
         legacy = None
     stage("isolated TLS host and agents")
     tls_files(root)
     tokens = {p: secrets.token_hex(24) for p in ("a", "b")}
-    if format_gate or outputs:
+    if format_gate or outputs or web_peer:
         tokens["c"] = secrets.token_hex(24)
     if integration or backup or tags:
         tokens["work"] = secrets.token_hex(24)
@@ -631,7 +647,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         quota_file.write_text(str(64 * 1024 * 1024))
         bridge_env["B32_TEST_QUOTA_FILE"] = str(quota_file)
     bridge = subprocess.Popen([bridge_path, root / "a.token", root / "b.token",
-                               *([root / "c.token"] if format_gate or outputs else []),
+                               *([root / "c.token"] if format_gate or outputs or web_peer else []),
                                *(["--other-owner",root/"work.token"] if integration or backup or tags else [])],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, env=bridge_env)
@@ -749,6 +765,14 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
             return os.read(rd,256)
         finally:
             os.close(rd); os.close(wr)
+    if web_peer:
+        import runpy
+        stage("browser and CLI exchange")
+        host.v2 = True
+        peer = Path(__file__).resolve().parents[1] / "tests/web/peer.py"
+        runpy.run_path(str(peer))["serve"](host, pv, account, password, tokens, root)
+        require(not host.failed)
+        return
     if outputs:
         stage("account and sync command output")
         output_scenario(root, commands, env, run, account, password,
@@ -2896,6 +2920,8 @@ def main():
             print("PASS except UNVERIFIED: " + sys.argv[3] + " (" + "; ".join(UNVERIFIED) + ")")
         else:
             print("PASS: " + sys.argv[3])
+        return 0
+    if sys.argv[3:] == ["--web-peer"]:
         return 0
     if sys.argv[3:] == ["--outputs"]:
         if os.environ.get("PRIVATALE_WRITE_OUTPUT"):

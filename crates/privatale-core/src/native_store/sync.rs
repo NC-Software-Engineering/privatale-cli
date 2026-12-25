@@ -227,28 +227,8 @@ fn fence_queued(db: &Connection, id: DocumentId) -> Result<(), Error> {
 }
 type AckRow = (Vec<u8>, Vec<u8>, Vec<u8>, bool);
 type RoutingRow = (Vec<u8>, Vec<u8>, Vec<u8>, u32, u8, Vec<u8>, Option<Vec<u8>>);
-#[derive(Clone)]
-pub struct Delivery {
-    pub seq: u64,
-    pub item: EncryptedItem,
-}
-#[derive(Debug, PartialEq, Eq)]
-pub enum ApplyResult {
-    Applied(u64),
-    Quarantined(u64),
-    Gap,
-    /// The item cannot be applied yet and stays in the inbox; the cursor did
-    /// not move.
-    PendingDependencies,
-    /// The item cannot be applied yet (it depends on one not received, or
-    /// its content is not valid). It is kept apart and the cursor passed it;
-    /// only its document waits.
-    Waiting(u64),
-    /// A pulled epoch or purge needs the user's review. Notices were saved,
-    /// the item is kept apart and the cursor passed it: only its document
-    /// waits, and its later items queue behind it.
-    NeedsReview(u64),
-}
+pub use crate::operations::store::ApplyResult;
+pub use crate::operations::store::Delivery;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoticeToken {
     id: i64,
@@ -329,16 +309,7 @@ pub enum ResetResult {
     Installed,
     NeedsReview,
 }
-/// Why the server refused a pushed item (sync-v1 §5.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    DocPurged,
-    StaleEpoch,
-    StaleBase,
-    EpochAhead,
-    ItemConflict,
-    BlobMissing,
-}
+pub use crate::operations::store::Refusal;
 #[derive(Clone, Copy)]
 enum ReadPosition {
     Next,
@@ -2122,8 +2093,11 @@ impl SyncStore {
         if kind != sync_item_v1::Kind::Purge && queues(&tx, doc)? {
             // Rows a finished transition left behind go first.
             settle_quietly(&tx, doc, None, parts, keys, created_at)?;
-            let newer = !change && row(&tx, doc)?.is_some_and(|x| x.0 < packet.epoch);
-            if !newer && queues(&tx, doc)? {
+            if crate::operations::store::payload::waits_behind_transition(
+                &item.context,
+                row(&tx, doc)?.map(|x| x.0),
+            ) && queues(&tx, doc)?
+            {
                 if !keep_waiting(&tx, seq, &item, WAIT_BEHIND, !change)? {
                     return Ok(ApplyResult::PendingDependencies);
                 }
@@ -2200,11 +2174,13 @@ impl SyncStore {
         };
         // The document's epoch moved although the item itself waits.
         let mut moved = false;
+        use crate::operations::store::payload::{Admission, admission};
+        let route = admission(&item.context, retired, old.as_ref().map(|x| x.0));
         let step = if own_epoch == OwnEpoch::Completed {
             Step::Applied
         } else if own_epoch == OwnEpoch::Review {
             Step::Review
-        } else if kind == sync_item_v1::Kind::Purge {
+        } else if route == Admission::Purge {
             let at = created_at.ok_or(Error::WrongEpoch)?;
             if retired {
                 // Purged here too: a retired document queues nothing but its
@@ -2224,7 +2200,7 @@ impl SyncStore {
             } else {
                 Step::Review
             }
-        } else if retired || old.as_ref().is_some_and(|x| x.0 > packet.epoch) {
+        } else if route == Admission::Superseded {
             // CONF-08/CONF-06: superseded or purged text is not kept.
             tx.execute(
                 "INSERT INTO mailbox.quarantine(doc,item,device,version,kind,epoch,covers,ciphertext) VALUES(?1,?2,?3,?4,?5,?6,?7,X'')",
@@ -2245,7 +2221,7 @@ impl SyncStore {
                 &[],
             )?;
             Step::Quarantined
-        } else if let Some(current) = old.filter(|x| x.0 < packet.epoch) {
+        } else if let Some(current) = old.filter(|_| route == Admission::Advance) {
             let at = created_at.ok_or(Error::WrongEpoch)?;
             let start = if change {
                 epoch_start(&tx, &packet, seq, self.store.owner, keys)?
@@ -2410,9 +2386,7 @@ fn merge_whole(
 }
 /// True when the item's bytes are not a document update at all. Only then
 /// is a refused merge the item's own fault.
-fn undecodable(packet: &Packet) -> bool {
-    loro::LoroDoc::new().import(&packet.bytes).is_err()
-}
+use crate::operations::store::payload::undecodable;
 /// Keep a received item apart until it can be applied. False when there is
 /// no room (never when `must`). The first kept item moves both layout versions to 2, in the
 /// caller's transaction: a build from before this table reads the cursor as
@@ -3238,17 +3212,7 @@ impl SyncStore {
         tx.commit().map_err(|_| Error::Database)
     }
 }
-/// What [`SyncStore::checkpoint_document`] did with one document.
-#[derive(Debug, PartialEq, Eq)]
-pub enum DocumentReset {
-    Installed,
-    /// Authenticated ciphertext retained for a future reader.
-    Parked,
-    /// The document is unchanged; its review does not block the checkpoint.
-    NeedsReview,
-    /// The snapshot did not decrypt (KEY-03); nothing changed.
-    Unverified,
-}
+pub use crate::operations::store::DocumentReset;
 /// Preserve replay evidence for every received item superseded by a checkpoint,
 /// quarantine it, and move the cursor to `covers` (same transaction).
 fn finish_reset(
