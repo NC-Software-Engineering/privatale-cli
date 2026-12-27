@@ -598,7 +598,7 @@ def mcp_scenario(stack, root, base, env, pv, stage):
     require(child.wait(timeout=5) == 0)
 
 
-def scenario(root, stack, cli, bridge_path, stage, legacy=None):
+def scenario(root, runtime_root, stack, cli, bridge_path, stage, legacy=None):
     mcp = legacy == "--mcp"
     journal_export = legacy == "--journal-export"
     markdown_links = legacy == "--markdown-links"
@@ -689,7 +689,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
            "TMPDIR": str(root / "tmp"), "RUST_MIN_STACK": "262144"}
     commands = {}
     for p in [*tokens, *(["local"] if tags else [])]:
-        dirs = [root / p / name for name in ("data", "keys", "run")]
+        dirs = [root / p / "data", root / p / "keys", runtime_root / p]
         for directory in dirs:
             directory.mkdir(parents=True, mode=0o700)
         commands[p] = [legacy if legacy and p == "b" else cli, "--profile", p, "--data-dir", dirs[0], "--key-dir", dirs[1],
@@ -735,9 +735,11 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
 
     # Start the foreground agents ourselves so cleanup can reap exactly those children.
     def start_agent(p, timeout=900):
+        # An unnamed file cannot block the agent the way an unread pipe could.
+        errors = stack.enter_context(tempfile.TemporaryFile())
         child = subprocess.Popen([*commands[p], "agent", "run", "--timeout-seconds", str(timeout)],
                                  env=env, cwd=root, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                 stdout=subprocess.DEVNULL, stderr=errors)
         stack.callback(stop, child)
         deadline = time.monotonic() + 5
         # A status invocation also prepares the profile directories. Wait for
@@ -745,7 +747,14 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         runtime = Path(commands[p][commands[p].index("--runtime-dir") + 1])
         endpoint = runtime / f"{p}.sock"
         while not endpoint.exists() or run([*commands[p], "status"]).returncode:
-            require(child.poll() is None and time.monotonic() < deadline)
+            exited = child.poll()
+            if exited is not None or time.monotonic() >= deadline:
+                errors.seek(0)
+                # Only fixed error codes may leave the synthetic profile.
+                codes = re.findall(rb"^E_[A-Z0-9_]+$", errors.read(), re.M)
+                print(f"Agent did not start: exit={exited} codes=" +
+                      ",".join(code.decode() for code in codes), file=sys.stderr)
+                require(False)
             time.sleep(0.025)
 
         return child
@@ -1799,7 +1808,7 @@ def scenario(root, stack, cli, bridge_path, stage, legacy=None):
         agents["a"] = start_agent("a")
         pv("a", "unlock", "--password-stdin", stdin=password)
         commands["recovered"] = [cli, "--profile", "recovered", "--data-dir", rollback / "data",
-                                 "--key-dir", rollback / "keys", "--runtime-dir", rollback / "run"]
+                                 "--key-dir", rollback / "keys", "--runtime-dir", runtime_root / "recovered"]
         before = len(host.paths)
         agents["recovered"] = start_agent("recovered")
         pv("recovered", "profile", "restore", "--password-stdin", "--code-stdin", stdin=password + code)
@@ -2902,8 +2911,11 @@ def main():
 
     try:
         # A short base path avoids Linux Unix socket path-length limits.
-        with tempfile.TemporaryDirectory(prefix="pt-b32-", dir="/tmp") as tmp, ExitStack() as stack:
-            scenario(Path(tmp), stack, sys.argv[1], sys.argv[2], stage, *sys.argv[3:])
+        # The agent accepts only a tmpfs runtime directory, and /tmp may be on disk.
+        with (tempfile.TemporaryDirectory(prefix="pt-b32-", dir="/tmp") as tmp,
+              tempfile.TemporaryDirectory(prefix="pt-b32-", dir="/dev/shm") as runtime,
+              ExitStack() as stack):
+            scenario(Path(tmp), Path(runtime), stack, sys.argv[1], sys.argv[2], stage, *sys.argv[3:])
             stage("fixture cleanup")
     except Exception as exc:
         # Report the failed fixture line, never exception text or subprocess output.
