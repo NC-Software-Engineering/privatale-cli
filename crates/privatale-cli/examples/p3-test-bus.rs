@@ -22,7 +22,8 @@ fn main() {
         os::unix::fs::{MetadataExt, PermissionsExt},
         path::Path,
     };
-    let result: Result<(), ()> = futures_lite::future::block_on(async {
+    let runtime = zruntime::LocalRuntime::new().expect("runtime");
+    let result: Result<(), ()> = runtime.block_on(async {
         let path = std::env::args().nth(1).ok_or(())?;
         let p = Path::new(&path);
         if !p.is_absolute() || path.contains([',', '\n', ';']) {

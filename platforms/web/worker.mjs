@@ -28,10 +28,14 @@ async function refresh(){
   });
   if(!token)throw Error('E_SYNC_AUTH');
 }
+// Requests which leave confirmed work behind: the next attempt does not repeat it.
+const settled=/^\/(sync\/v\d+\/(.+\/)?(push|ack|snapshot)|blobs\/v\d+\/.+\/commit)$/;
 async function send(method, path, body) {
   if (!token || !path.startsWith('/') || new URL(path,location.origin).origin !== location.origin)
     throw new Error('E_SYNC_AUTH');
   if(active.controller.signal.aborted)throw Error('E_CANCELLED');
+  if(active.shouldYield())throw Error('E_YIELD');
+  active.sent++;
   const res = await fetch(path, {
     method, redirect:'error', credentials:'omit', cache:'no-store', mode:'same-origin',
     headers:{Authorization:'Bearer '+token,'Content-Type':path.includes('/chunks/')?'application/octet-stream':'application/json'},
@@ -42,8 +46,10 @@ async function send(method, path, body) {
     await res.body?.cancel();
     if(active.controller.signal.aborted)throw Error('E_CANCELLED');
     await refresh();
-    return send(method,path,body);
+    // The core repeats the request once it knows whose session this is.
+    return [401,new Uint8Array()];
   }
+  if(res.ok&&method==='POST'&&settled.test(path.split('?')[0]))active.progressed=true;
   return [res.status, await readResponse(res)];
 }
 // Require an acknowledgement after every write. At most one chunk is in flight.
@@ -75,7 +81,50 @@ else navigator.locks.request('privatale-journal-v1',{ifAvailable:true},async loc
   const core=jspi
     ?await (await import('./core.mjs')).connect(await openStore(),send)
     :await (await import('./bridge.mjs')).connectBridge(new Worker(new URL('./engine.mjs',import.meta.url),{type:'module'}),send);
-  let serial = Promise.resolve(), epoch=0;
+  let queue=[], running=false, epoch=0;
+  // A sync gives way to waiting commands at its next request and then starts
+  // again from what it has recorded. Every attempt may send more requests
+  // undisturbed than the one before, so that every sync ends: twice as many
+  // when it settled nothing, else a few more. New entries settle too, so
+  // settled work alone does not show that the end comes closer.
+  async function run(job) {
+    const {id,command,canRenew,queued}=job;
+    const op=command.op;
+    const sync=op==='sync';
+    active={id,canRenew,sent:0,controller:new AbortController(),
+      interruptible:!!command.output||['attachment-add','sync','attachment-get','attachment-preview','backup','export-json'].includes(op),
+      shouldYield(){return this.yielded||=sync&&this.sent>=job.undisturbed&&queue.some(next=>next.command.op!=='sync');}};
+    token = job.bearer;
+    try {
+      if(active.interruptible && queued!==epoch){
+        postMessage({type:'reply',id,response:{ok:false,error:{code:'E_LOCKED'},events:job.events}});
+        return;
+      }
+      if(command.output instanceof MessagePort)command.output=portOutput(command.output,active.controller.signal);
+      if (op === 'takeover') command.origin = location.origin;
+      const response = await core.request(command,active.controller.signal);
+      if(sync){
+        const seen=new Set();
+        response.events=job.events=[...job.events,...response.events]
+          .filter(event=>{const key=JSON.stringify(event);return !seen.has(key)&&seen.add(key);});
+        if(active.yielded&&!active.controller.signal.aborted&&response.error?.code!=='E_WORKER'){
+          job.undisturbed=Math.max(8,active.progressed?job.undisturbed+2:2*job.undisturbed);
+          job.bearer=token;
+          queue.push(job);
+          return;
+        }
+      }
+      postMessage({type:'reply', id, response});
+      if (response.error?.code === 'E_WORKER') self.close();
+    } finally { token = active = undefined; }
+  }
+  async function drain() {
+    if(running)return;
+    running=true;
+    try {while(queue.length)await run(queue.shift());}
+    catch {reject('E_WORKER'); self.close();}
+    finally {running=false;}
+  }
   self.onmessage = ({data:{id,command,bearer,type,canRenew}}) => {
     if(type==='renew'){
       if(active?.id===id)renewal?.(bearer);
@@ -85,22 +134,8 @@ else navigator.locks.request('privatale-journal-v1',{ifAvailable:true},async loc
       epoch++;
       if(active?.interruptible){active.controller.abort(); renewal?.();}
     }
-    const queued=epoch;
-    serial = serial.then(async () => {
-      active={id,canRenew,interruptible:!!command.output||['attachment-add','sync','attachment-get','attachment-preview','backup','export-json'].includes(command.op),controller:new AbortController()};
-      token = bearer;
-      try {
-        if(active.interruptible && queued!==epoch){
-          postMessage({type:'reply',id,response:{ok:false,error:{code:'E_LOCKED'},events:[]}});
-          return;
-        }
-        if(command.output instanceof MessagePort)command.output=portOutput(command.output,active.controller.signal);
-        if (command.op === 'takeover') command.origin = location.origin;
-        const response = await core.request(command,active.controller.signal);
-        postMessage({type:'reply', id, response});
-        if (response.error?.code === 'E_WORKER') self.close();
-      } finally { token = active = undefined; }
-    }).catch(() => { reject('E_WORKER'); self.close(); });
+    queue.push({id,command,bearer,canRenew,queued:epoch,undisturbed:0,events:[]});
+    void drain();
   };
   postMessage({type:'ready', coreApiVersion:core.coreApiVersion});
   // The dedicated Worker lifetime bounds the Web Lock and all OPFS handles.

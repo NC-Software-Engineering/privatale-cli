@@ -324,6 +324,11 @@ try {
   assert.equal((await run('show',{id})).revision,'1');
   assert.deepEqual((await run('search',{query:'tag:Синьо лят*'})).ids,[id]);
   await run('edit',{id,revision:'2',body},'E_STALE_REVISION');
+  const [summary]=await run('summaries',{ids:[id]});
+  assert.deepEqual([summary.id,summary.excerpt,summary.tags.map(t=>t.name)],[id,body,['Синьо']]);
+  assert(Math.abs(Number(summary.createdAt)-Date.now()/1000)<3600);
+  await run('summaries',{},'E_USAGE');
+  await run('summaries',{ids:Array(201).fill(id)},'E_USAGE');
   await run('sync');
   assert.equal((await run('devices')).length,1);
   await run('lock');
@@ -531,7 +536,7 @@ read(root/'export-json')
   Date.now=()=>1767225600000; // MemoryServer clock
   try {
     current=transport(foreign);
-    await run('takeover',takeover,'E_SYNC_PROTOCOL');
+    await run('takeover',takeover,'E_SYNC_ACCOUNT');
     current=transport(renewal);
     await run('takeover',{origin:'https://other.invalid'},'E_SYNC_PROTOCOL');
     db.exec("CREATE TRIGGER lost BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'failure'); END");
@@ -542,6 +547,41 @@ read(root/'export-json')
   } finally {Date.now=now;}
   await run('sync');
   console.log('PASS takeover, active session refusal, wrong origin and local save retry');
+  const privateDoc=await run('add',{date:'2026-03-24',body});
+  const paths=[];
+  const strangerTransport=transport(foreign);
+  current=(method,path,data)=>{paths.push(method+' '+path);return strangerTransport(method,path,data);};
+  for(const [op,args] of [['sync',{}],['devices',{}],['takeover',takeover],['rotate-key',{confirmed:true}],
+    ['revoke',{confirmed:true,id:otherId}]])await run(op,args,'E_SYNC_ACCOUNT');
+  await run('attachment-add',{id:privateDoc,revision:'1',file:new Blob(['private']),mime:'application/octet-stream'});
+  assert.deepEqual([...new Set(paths)],['GET /keys/v1/enrollment']);
+  // A renewal in the middle of a sync that answers with another login.
+  let requests=0,switched=false;
+  current=(method,path,data)=>{
+    if(switched){paths.push(method+' '+path);return strangerTransport(method,path,data);}
+    if(++requests===4){switched=true;paths.length=0;return [401,[]];}
+    return transport(renewal)(method,path,data);
+  };
+  await run('sync',{},'E_SYNC_ACCOUNT');
+  assert(switched);
+  assert.deepEqual(paths,['GET /keys/v1/enrollment']);
+  current=transport(renewal);
+  await run('sync');
+  assert.equal((await run('profile-status')).unsent,'0');
+  // The other account is still empty: a new profile can be made in it.
+  const strangerOut=join(temp,'stranger');
+  cpSync(out,strangerOut,{recursive:true});
+  const strangerDB=new DatabaseSync(':memory:');
+  try{
+    const core=await (await import(join(strangerOut,'core.mjs'))).connect(adapter(strangerDB),strangerTransport,bytes);
+    const ask=async(op,args={})=>{const r=await core.request({op,...args});assert(r.ok,op+' '+r.error?.code);return r.value;};
+    const made=await ask('create',{password});
+    await ask('confirm',{code:made.code});
+    await ask('sync');
+    assert.equal((await ask('devices')).length,1);
+    assert.deepEqual(await ask('list'),[]);
+  }finally{strangerDB.close();}
+  console.log('PASS a session of another account sends and registers nothing');
   const freshTag=await run('tag-create',{name:'AnotherTag'});
   const revision=(await run('show',{id})).revision;
   await run('set-tag',{id,revision:'0',tag:freshTag.id,present:true},'E_STALE_REVISION');

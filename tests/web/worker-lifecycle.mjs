@@ -31,6 +31,7 @@ try{
     import {beginFiles,endFiles,filePort} from './host.mjs';
     export async function connect(store,send){
       return {coreApiVersion:6,async request({op,output},signal){
+        const plan=globalThis.syncPlan;
         if(output){
           await beginFiles({op,output},signal);
           try{
@@ -41,8 +42,22 @@ try{
         }
         if(op==='lock')return {ok:true,value:true,events:[{type:'locked'}]};
         if(op==='status')return {ok:true,value:'locked',events:[]};
+        if(op==='show'&&plan?.slow)await new Promise(resolve=>setTimeout(resolve,20));
+        if(op==='show')return {ok:true,value:'shown',events:[]};
         try{
-          const [code]=await send('GET',op==='foreign'?'//other.invalid/path':'/sync');
+          if(plan&&op==='sync'){
+            const events=[{type:'documentChanged',id:'same'},{type:'attempt',id:String(++plan.attempts)}];
+            try{
+              // Work which stays done, then the fixed cost of an attempt.
+              while(plan.left){await send('POST',plan.path);plan.left--;}
+              for(let i=0;i<plan.overhead;i++)await send('GET','/sync');
+              return {ok:true,value:'synced',events};
+            }catch(e){return {ok:false,error:{code:'E_SYNC_NETWORK'},events};}
+          }
+          const path=op==='foreign'?'//other.invalid/path':'/sync';
+          let [code]=await send('GET',path);
+          // Like the core: a 401 is repeated once.
+          if(code===401)[code]=await send('GET',path);
           return {ok:true,value:code,events:[]};
         }catch(e){return {ok:false,error:{code:e.message},events:[]};}
       }};
@@ -53,7 +68,7 @@ try{
     locks:{request:(_name,_opts,run)=>run({})},
     storage:{getDirectory(){},persisted:async()=>false,persist:async()=>true}
   }});
-  let portsOnly=false;
+  let portsOnly=false, onCall;
   globalThis.Worker=class {
     constructor(){
       globalThis.postMessage=data=>queueMicrotask(()=>this.onmessage({data}));
@@ -72,6 +87,7 @@ try{
   globalThis.fetch=async(path,{headers,signal,redirect,mode,credentials,cache})=>{
     assert.deepEqual([redirect,mode,credentials,cache],['error','same-origin','omit','no-store']);
     calls++;
+    if(globalThis.syncPlan){onCall?.();return new Response(null,{status:200});}
     assert.equal(path,'/sync');
     if(headers.Authorization==='Bearer slow'){
       return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(Error('aborted'))));
@@ -131,5 +147,48 @@ try{
   assert.equal((await app.request({op:'status'})).error.code,'E_WORKER');
   app.close();
   assert.equal((await app.request({op:'status'})).error.code,'E_WORKER');
+  // Waiting commands do not wait for a whole sync, and constant use does not
+  // keep a sync from finishing, whether or not its work can be resumed.
+  for(const [path,left,writes] of [['/sync/v1/push',300],['/sync/v1/push',1,true],['/blobs/v1/x/chunks/0',0]]){
+    const plan=globalThis.syncPlan={overhead:20,left,path,attempts:0};
+    calls=0;
+    let shown=0,longest=0,done=false;
+    const live=await openJournal({renew:async()=>undefined});
+    const waiting=new Set();
+    onCall=()=>{
+      if(waiting.size)return;
+      const from=calls;
+      // Every command also leaves something new to send.
+      if(writes&&!done)plan.left++;
+      const p=live.request({op:'show'}).then(r=>{
+        assert.equal(r.value,'shown');
+        waiting.delete(p);
+        if(!done){shown++;longest=Math.max(longest,calls-from);}
+      });
+      waiting.add(p);
+    };
+    const result=await live.request({op:'sync'},'fresh');
+    done=true;
+    assert.equal(result.value,'synced');
+    assert(writes||plan.left===0);
+    assert(plan.attempts>1&&shown>=plan.attempts-1);
+    assert(longest<=65,'waited '+longest);
+    assert(calls<2000,'sent '+calls);
+    assert.equal(result.events.filter(e=>e.id==='same').length,1);
+    assert.equal(result.events.filter(e=>e.type==='attempt').length,plan.attempts);
+    onCall=undefined;
+    await Promise.all(waiting);
+    // Lock ends a sync that is waiting for its turn.
+    Object.assign(plan,{left:300,slow:true});
+    let locked;
+    onCall=()=>{locked??=[live.request({op:'show'}),
+      new Promise(resolve=>setTimeout(resolve,5)).then(()=>live.request({op:'lock'}))];};
+    const stopped=await live.request({op:'sync'},'fresh');
+    assert.equal(stopped.error.code,'E_LOCKED');
+    assert((await locked[1]).ok);
+    onCall=undefined;
+    live.close();
+    console.log('PASS sync gives way',{path,left,attempts:plan.attempts,shown,longest,requests:calls});
+  }
   console.log('PASS client lock, upload cancellation, renewal, persistence and origin checks');
 }finally{await rm(temp,{recursive:true,force:true});}

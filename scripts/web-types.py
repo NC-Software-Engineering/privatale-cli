@@ -69,6 +69,7 @@ api = {
     'begin-edit': ('Id','Text'),
     'describe': ('Id','Row & {text:string}'),
     'markdown': ('{body:string}','Tree'),
+    'summaries': ('{ids:string[]}','Array<Row & {createdAt:Decimal,excerpt:string|null,tags:Array<Id & {name:string|null}>}>'),
     'list': ('{}','Row[]'),
     'calendar': ('{page?:PageRequest}','Page<Row>'),
     'trash-list': ('{page?:PageRequest}','Page<Row>'),

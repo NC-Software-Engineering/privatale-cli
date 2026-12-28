@@ -50,6 +50,7 @@
   "set-tag",
   "show",
   "status",
+  "summaries",
   "sync",
   "sync-reviews",
   "tag-create",

@@ -52,7 +52,7 @@ fn cache(action: u32, key: Id, n: u32, buf: &mut [u8]) -> Result<usize> {
     usize::try_from(size).map_err(|_| Code::STORE)
 }
 pub struct Download<'a> {
-    pub client: &'a mut Client<Browser>,
+    pub client: &'a mut Client<Remote>,
     pub blob: Id,
     pub total: u64,
     pub offset: u64,
@@ -140,7 +140,7 @@ fn stage(owner: Id, doc: Id, spec: &AttachmentSpec) -> Result<Upload> {
     })
 }
 
-pub fn drain(s: &mut WebStore, c: &mut Client<Browser>) -> Result<()> {
+pub fn drain(s: &mut WebStore, c: &mut Client<Remote>) -> Result<()> {
     for pending in s.uploads() {
         if pending.chunks.len() as u64 != pending.total.div_ceil(MAX_CHUNK_BYTES as u64) {
             return Err("E_MEDIA".into());
@@ -170,7 +170,7 @@ pub fn drain(s: &mut WebStore, c: &mut Client<Browser>) -> Result<()> {
     Ok(())
 }
 
-pub fn media(cmd: &str, v: &V, s: &mut WebStore, k: Key, c: &mut Client<Browser>) -> Result<V> {
+pub fn media(cmd: &str, v: &V, s: &mut WebStore, k: Key, c: &mut Client<Remote>) -> Result<V> {
     if cmd == "media-cache" {
         let limit = u32::try_from(number(v, "bytes")?).map_err(|_| Code::USAGE)?;
         cache(5, [0; 16], limit, &mut [])?;
@@ -286,7 +286,7 @@ impl<R: Read> Read for CheckedMedia<R> {
         })
     }
 }
-struct ArchiveMedia<'a>(Id, &'a mut Client<Browser>);
+struct ArchiveMedia<'a>(Id, &'a mut Client<Remote>);
 impl backup::Media for ArchiveMedia<'_> {
     fn open(
         &mut self,
@@ -313,7 +313,7 @@ impl backup::Media for ArchiveMedia<'_> {
         )))
     }
 }
-pub fn archive(cmd: &str, v: &V, s: &mut WebStore, c: &mut Client<Browser>) -> Result<V> {
+pub fn archive(cmd: &str, v: &V, s: &mut WebStore, c: &mut Client<Remote>) -> Result<V> {
     for label in [TAGS, FINANCE, CONTACTS] {
         s.with_module(label, Rc::new(Disk(label)), Box::new(Browser), |_| Ok(()))?;
     }

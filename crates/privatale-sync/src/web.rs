@@ -18,7 +18,7 @@
 use crate::{
     keyring::{self, KeyError, Ring},
     machine::{Driver, Failure, Machine, Summary},
-    sync_v1::client::{Client, Exchange},
+    sync_v1::client::{Client, Exchange, SyncError},
 };
 use privatale_core::{
     operations::{
@@ -92,6 +92,87 @@ impl<E: Exchange> Driver<E> for Web {
                 m.now,
             )
             .map_err(|_| Failure::Store)
+    }
+}
+/// Confirms that the session belongs to the profile's account before the
+/// first request of a command. The first sync request of a session registers
+/// this device for the session's owner, so a login with another account must
+/// stop earlier. The enrollment lookup names no device and registers nothing
+/// (sync-v1 §5.4). Without a request there is no lookup.
+pub struct AccountGuard<E> {
+    exchange: E,
+    owner: [u8; 16],
+    confirmed: bool,
+}
+impl<E: Exchange> AccountGuard<E> {
+    pub fn new(exchange: E, owner: [u8; 16]) -> Self {
+        Self {
+            exchange,
+            owner,
+            confirmed: false,
+        }
+    }
+    /// A refusal of the lookup answers the request it stands before.
+    fn refused(&mut self, bearer: &str) -> Result<Option<(u16, Vec<u8>)>, SyncError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Session {
+            owner_id: String,
+        }
+        if self.confirmed {
+            return Ok(None);
+        }
+        let (status, body) = self
+            .exchange
+            .send("GET", "/keys/v1/enrollment", bearer, None)?;
+        match status {
+            200 => {}
+            401 | 403 | 429 | 500..=599 => return Ok(Some((status, body))),
+            _ => return Err(SyncError::Protocol),
+        }
+        let session: Session = serde_json::from_slice(&body).map_err(|_| SyncError::Protocol)?;
+        if parse_uuid(&session.owner_id).map_err(|_| SyncError::Protocol)? != self.owner {
+            return Err(SyncError::AccountMismatch);
+        }
+        self.confirmed = true;
+        Ok(None)
+    }
+    /// A renewed session can belong to another login, so it is checked again.
+    fn settled(&mut self, reply: (u16, Vec<u8>)) -> (u16, Vec<u8>) {
+        self.confirmed &= reply.0 != 401;
+        reply
+    }
+}
+impl<E: Exchange> Exchange for AccountGuard<E> {
+    fn send(
+        &mut self,
+        method: &str,
+        target: &str,
+        bearer: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), SyncError> {
+        match self.refused(bearer)? {
+            Some(refusal) => Ok(refusal),
+            None => {
+                let reply = self.exchange.send(method, target, bearer, body)?;
+                Ok(self.settled(reply))
+            }
+        }
+    }
+    fn send_octets(
+        &mut self,
+        method: &str,
+        target: &str,
+        bearer: &str,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), SyncError> {
+        match self.refused(bearer)? {
+            Some(refusal) => Ok(refusal),
+            None => {
+                let reply = self.exchange.send_octets(method, target, bearer, body)?;
+                Ok(self.settled(reply))
+            }
+        }
     }
 }
 fn check<E: Exchange>(store: &WebStore, client: &Client<E>) -> Result<(), Failure> {
@@ -347,4 +428,98 @@ pub fn recover<E: Exchange>(
         },
     )
     .map_err(|_| Failure::Crypto)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWNER: [u8; 16] = [7; 16];
+    #[derive(Default)]
+    struct Script {
+        replies: Vec<(u16, Vec<u8>)>,
+        sent: Vec<String>,
+    }
+    impl Exchange for &mut Script {
+        fn send(
+            &mut self,
+            method: &str,
+            target: &str,
+            _: &str,
+            _: Option<&[u8]>,
+        ) -> Result<(u16, Vec<u8>), SyncError> {
+            self.sent.push(format!("{method} {target}"));
+            Ok(self.replies.remove(0))
+        }
+    }
+    fn session(owner: [u8; 16]) -> (u16, Vec<u8>) {
+        let body = format!(r#"{{"ownerId":"{}","root":null}}"#, uuid_string(&owner));
+        (200, body.into_bytes())
+    }
+    fn exchange(script: &mut Script, targets: &[&str]) -> Vec<Result<u16, SyncError>> {
+        let mut guard = AccountGuard::new(script, OWNER);
+        targets
+            .iter()
+            .map(|t| guard.send("GET", t, "t", None).map(|r| r.0))
+            .collect()
+    }
+
+    #[test]
+    fn another_account_stops_before_any_other_request() {
+        let mut script = Script {
+            replies: vec![session([8; 16]), session([8; 16])],
+            ..Default::default()
+        };
+        assert_eq!(
+            exchange(&mut script, &["/devices/v1", "/sync/v1/account"]),
+            [
+                Err(SyncError::AccountMismatch),
+                Err(SyncError::AccountMismatch)
+            ]
+        );
+        assert_eq!(script.sent, ["GET /keys/v1/enrollment"; 2]);
+    }
+
+    #[test]
+    fn the_right_account_is_confirmed_once() {
+        let mut script = Script {
+            replies: vec![session(OWNER), (204, vec![]), (404, vec![])],
+            ..Default::default()
+        };
+        assert_eq!(exchange(&mut script, &["/a", "/b"]), [Ok(204), Ok(404)]);
+        assert_eq!(script.sent, ["GET /keys/v1/enrollment", "GET /a", "GET /b"]);
+    }
+
+    #[test]
+    fn a_renewed_session_is_checked_before_the_request_is_repeated() {
+        let mut script = Script {
+            replies: vec![session(OWNER), (401, vec![]), session([8; 16])],
+            ..Default::default()
+        };
+        assert_eq!(
+            exchange(&mut script, &["/a", "/a"]),
+            [Ok(401), Err(SyncError::AccountMismatch)]
+        );
+        assert_eq!(script.sent.len(), 3);
+    }
+
+    #[test]
+    fn a_failed_lookup_sends_nothing_else() {
+        for status in [401, 403, 429, 503] {
+            let mut script = Script {
+                replies: vec![(status, vec![])],
+                ..Default::default()
+            };
+            assert_eq!(exchange(&mut script, &["/a"]), [Ok(status)]);
+            assert_eq!(script.sent.len(), 1);
+        }
+        for reply in [(404, vec![]), (409, vec![]), (200, b"{}".to_vec())] {
+            let mut script = Script {
+                replies: vec![reply],
+                ..Default::default()
+            };
+            assert_eq!(exchange(&mut script, &["/a"]), [Err(SyncError::Protocol)]);
+            assert_eq!(script.sent.len(), 1);
+        }
+    }
 }

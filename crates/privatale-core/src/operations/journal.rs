@@ -39,11 +39,16 @@ use crate::{
         tags::{Catalog, Filter},
         tree,
     },
+    markdown::Markdown,
     references::{self, Document, TargetState},
     stream_v1::JOURNAL,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// `summaries`: the most records of one request and characters of a text.
+const SUMMARY_LIMIT: usize = 200;
+const EXCERPT: usize = 160;
 
 /// The most rows that the unpaged `list` returns.
 const LIST_LIMIT: usize = 10_000;
@@ -419,6 +424,68 @@ pub fn row(id: DocumentId, saved: &StoredEntry) -> Result<Row> {
     };
     copy_origin(&mut row, entry)?;
     Ok(row)
+}
+
+/// One tag of a record. A tag that is missing from the catalogue has no name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Label {
+    pub id: String,
+    pub name: Option<String>,
+}
+
+/// What a list or a search result shows about a record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Summary {
+    #[serde(flatten)]
+    pub row: Row,
+    /// Unix seconds, in decimal.
+    pub created_at: String,
+    /// The start of the visible text. None for a record whose text is not
+    /// disclosed.
+    pub excerpt: Option<String>,
+    pub tags: Vec<Label>,
+}
+
+/// `summaries`: the named records in the given order, also from trash. A
+/// record that does not exist (any more) is left out.
+pub fn summaries<S: Store>(store: &S, ids: &[&str], catalog: &Catalog) -> Result<Vec<Summary>> {
+    if ids.len() > SUMMARY_LIMIT {
+        return Err(Code::USAGE);
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let (id, saved) = match open(store, id) {
+            Err(Code::NOT_FOUND) => continue,
+            other => other?,
+        };
+        let entry = &saved.entry;
+        // Two references can lead to one tag after a merge of names.
+        let mut tags = BTreeMap::new();
+        for (tag, (_, present)) in entry.tag_references().map_err(document_code)? {
+            if !present {
+                continue;
+            }
+            let tag = catalog.resolve(tag).unwrap_or(tag);
+            tags.insert(tag, catalog.tags.get(&tag).map(|t| t.name.clone()));
+        }
+        out.push(Summary {
+            row: row(id, &saved)?,
+            created_at: entry.created_at().to_owned(),
+            excerpt: entry
+                .plaintext_export()
+                .is_ok()
+                .then(|| Markdown::new(&entry.markdown()).excerpt(EXCERPT)),
+            tags: tags
+                .into_iter()
+                .map(|(id, name)| Label {
+                    id: format_id(&id),
+                    name,
+                })
+                .collect(),
+        });
+    }
+    Ok(out)
 }
 
 /// A record that links to the shown one.
