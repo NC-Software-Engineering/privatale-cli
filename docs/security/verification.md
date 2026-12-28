@@ -83,7 +83,7 @@ synthetic data and do not establish production readiness or hosted CI success.
 `bash scripts/check-p3.sh` adds the new CLI agent's unit tests, actual headless
 frontend/agent CRUD/editor/restore/timeout/slowloris/crash lifecycle and an actual
 Secret Service run. Install the pinned test-only provider as CONTRIBUTING.md
-specifies. Its broker is compiled from `busd 0.7.0` with the workspace Cargo.lock
+specifies. Its broker is compiled from `busd 0.9.0` with the workspace Cargo.lock
 (including bytes1.12.1), not the standalone upstream CLI lock with the known
 bytes advisory. The latter was rejected/uninstalled, not ignored or suppressed.
 The root graph and separate provider lock are audited independently.

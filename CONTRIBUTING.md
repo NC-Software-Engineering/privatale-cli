@@ -66,7 +66,7 @@ bash scripts/check-p3.sh
 
 This runs actual agents, anonymous tmpfs editors and a real encrypted Secret
 Service on a private Unix broker with temporary HOME/XDG paths, never the user's
-keyring or real journals. `busd 0.7.0` is a test-only library built against the
+keyring or real journals. `busd 0.9.0` is a test-only library built against the
 audited workspace lock; the upstream CLI lock's vulnerable bytes package is not
 used. The installer checksum-verifies the published oo7-daemon 0.7.1 archive,
 updates its lockfile to use `serde_json 1.0.157` (RUSTSEC-2026-0649,
