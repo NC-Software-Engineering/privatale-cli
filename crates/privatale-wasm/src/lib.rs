@@ -24,7 +24,7 @@ use privatale_core::{
         store::{Error, RecordStore},
         tags,
     },
-    ports::{self, EntropySource},
+    ports::{self, EntropySource, SessionProvider},
     web_store::{
         Rows, Storage, Updates, WebStore,
         vault::{self, Credential, Session},
@@ -174,12 +174,29 @@ impl Exchange for Browser {
         }
     }
 }
-fn client(device: Id, owner: Id) -> Client<Browser> {
-    Client::new(Browser, Zeroizing::new("worker".to_owned()), device, owner)
+/// The host keeps the token. It answers 401 once it holds a renewed one, and
+/// the request is sent again after the account check.
+struct Bearer;
+impl SessionProvider for Bearer {
+    fn bearer(&self) -> &str {
+        "worker"
+    }
+    fn refresh(&mut self) -> std::result::Result<(), SyncError> {
+        Ok(())
+    }
+}
+/// Before a profile exists the session itself names the account.
+fn anonymous(owner: Id) -> Client<Browser> {
+    Client::with_session(Browser, Bearer, [0; 16], owner)
+}
+type Remote = web::AccountGuard<Browser>;
+fn client(device: Id, owner: Id) -> Client<Remote> {
+    Client::with_session(Remote::new(Browser, owner), Bearer, device, owner)
 }
 fn remote(e: SyncError) -> Code {
     match e {
         SyncError::DeviceMismatch | SyncError::DeviceRevoked => "E_SYNC_DEVICE",
+        SyncError::AccountMismatch => "E_SYNC_ACCOUNT",
         SyncError::Unauthenticated => "E_SYNC_AUTH",
         SyncError::Transient => "E_SYNC_NETWORK",
         SyncError::QuotaExceeded { .. } => "E_SYNC_QUOTA",
@@ -290,7 +307,7 @@ impl State {
         }
         let password = req(v, "password")?;
         account::password_policy(password)?;
-        let mut probe = client([0; 16], [0; 16]);
+        let mut probe = anonymous([0; 16]);
         let (owner, existing) = probe.enrollment().map_err(remote)?;
         let (amk, code, envelope) = if join {
             let mut c = client([0; 16], owner);
@@ -368,7 +385,7 @@ impl State {
             .run(|s, k, secret| unlocked(cmd, v, s, k, secret))
     }
 }
-fn check_format(store: &mut WebStore, c: &mut Client<Browser>, secret: &[u8; 32]) -> Result<()> {
+fn check_format(store: &mut WebStore, c: &mut Client<Remote>, secret: &[u8; 32]) -> Result<()> {
     use privatale_sync::{account_format as format, keyring::Ring};
     let root = store.key(1).ok_or("E_LOCKED")?;
     let mut ring = Ring::new(&[], Some(*secret));
@@ -624,6 +641,16 @@ fn journal(cmd: &str, v: &V, s: &mut WebStore, k: Key) -> Result<V> {
             Ok(tree)
         }
         "describe" => encode(j::describe(s, id()?, "text", |_, _| Ok(vec![]))?),
+        "summaries" => {
+            let ids: Vec<&str> = v["ids"]
+                .as_array()
+                .ok_or(Code::USAGE)?
+                .iter()
+                .map(|id| id.as_str().ok_or(Code::USAGE))
+                .collect::<Result<_>>()?;
+            let cat = catalog(s)?;
+            encode(j::summaries(s, &ids, &cat)?)
+        }
         "list" => encode(j::list(s)?),
         "calendar" | "trash-list" => {
             let request =

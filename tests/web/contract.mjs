@@ -61,6 +61,8 @@ const shapes={
   'Row[]':v=>Array.isArray(v)&&v.every(row),
   'Device[]':v=>Array.isArray(v)&&v.every(d=>id(d)&&bool(d.this)&&bool(d.stale)&&shapes.string(d.status)&&shapes.string(d.lastSeenAt)),
   'Review[]':v=>Array.isArray(v)&&v.every(r=>decimal(r.revision)&&decimal(r.sequence)&&bool(r.purge)&&shapes.string(r.source)),
+  'Array<Row & {createdAt:Decimal,excerpt:string|null,tags:Array<Id & {name:string|null}>}>':
+    v=>v.every(r=>row(r)&&decimal(r.createdAt)&&nullable(r.excerpt)&&r.tags.every(t=>id(t)&&nullable(t.name))),
   'Row & {text:string}':v=>row(v)&&shapes.string(v.text),
   '{code:string}':v=>shapes.string(v.code),
   '{ids:string[]}':v=>shapes['string[]'](v.ids),

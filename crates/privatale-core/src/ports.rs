@@ -94,6 +94,8 @@ pub enum SyncError {
     Unauthenticated,
     DeviceMismatch,
     DeviceRevoked,
+    /// The session belongs to another account than the local profile.
+    AccountMismatch,
     CursorExpired {
         min_seq: u64,
     },

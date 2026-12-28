@@ -28,7 +28,7 @@ use privatale_core::{
     references::TargetState,
 };
 use serde_json::{Value, json};
-use std::{cell::Cell, fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+use std::{cell::Cell, collections::BTreeMap, fs, os::unix::fs::DirBuilderExt, path::PathBuf};
 
 const DB_KEY: [u8; 32] = [17; 32];
 const OWNER: [u8; 16] = [42; 16];
@@ -910,6 +910,51 @@ fn journal_tags_keep_stable_ids_and_refuse_conflicting_names_and_cycles() {
         tags::purge(&mut store, &host, KEY, child_id, true).unwrap(),
         json!({"id":child_id,"purged":true})
     );
+}
+
+#[test]
+fn summaries_show_the_start_of_the_text_the_creation_time_and_the_tags() {
+    use operations::tags::{self, Change};
+    let fixture = Fixture::new();
+    let mut store = fixture.local();
+    let tag_files = Fixture::new();
+    let mut labels = tag_files.local();
+    let host = Fake::default();
+    let body = "# Ден\n\nпърви *важен*  ред\n\n- `код` [връзка](https://example.invalid)";
+    let mut names = BTreeMap::new();
+    let mut draft = journal::draft(&store, &host, "2026-03-20", body, None).unwrap();
+    for name in ["work", "home"] {
+        let tag = tags::create(&mut labels, &host, KEY, name, None).unwrap();
+        names.insert(name, tag["id"].as_str().unwrap().to_owned());
+        tags::set_named(&mut labels, &host, KEY, draft.entry_mut(), name).unwrap();
+    }
+    let first = format_id(&journal::add(&mut store, &host, KEY, draft).unwrap());
+    let long = add(&mut store, &host, "2026-03-21", &"дълъг ".repeat(100), None);
+    tags::change(&mut labels, &host, KEY, &names["home"], Change::Delete).unwrap();
+    let revision_now = revision(&store, &long);
+    journal::remove(&mut store, &host, KEY, &long, revision_now).unwrap();
+    let cat = tags::catalog(&labels, false).unwrap();
+    let ask = |ids: &[&str]| journal::summaries(&store, ids, &cat).map(|s| json_of(&s));
+    let found = ask(&[&long, MISSING, &first]).unwrap();
+    // The caller's order, a missing record left out, one from trash kept.
+    assert_eq!(found.as_array().unwrap().len(), 2);
+    assert_eq!(found[0]["id"], long.as_str());
+    assert_eq!(found[0]["deleted"], true);
+    assert!(found[0]["excerpt"].as_str().unwrap().chars().count() <= 160);
+    assert_eq!(found[1]["excerpt"], "Ден първи важен ред код връзка");
+    let created: u64 = found[1]["createdAt"].as_str().unwrap().parse().unwrap();
+    assert!((1_800_000_000..1_800_000_100).contains(&created));
+    let mut shown: Vec<_> = found[1]["tags"].as_array().unwrap().clone();
+    shown.sort_by_key(|t| t["name"].as_str().is_none());
+    assert_eq!(
+        shown,
+        [
+            json!({"id":names["work"],"name":"work"}),
+            json!({"id":names["home"],"name":null})
+        ]
+    );
+    assert_eq!(ask(&["bad"]), Err("E_ID".into()));
+    assert_eq!(ask(&vec![first.as_str(); 201]), Err(Code::USAGE));
 }
 
 #[test]

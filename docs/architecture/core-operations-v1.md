@@ -748,6 +748,33 @@ active, format-compatible profile. A newer unsupported format returns
 A count represents operations, so multiple edits may refer to one document.
 The CLI protocol remains v1.
 
+`summaries` returns what a list or a search result shows about up to 200
+records, in the order of `ids`: the row of `list`, the creation time in Unix
+seconds, the current tags and an `excerpt`. The excerpt is one line with at
+most 160 characters of the visible text, without Markdown syntax. It is null
+for a record whose text is not disclosed. A tag missing from the catalogue has
+the name null. Records in trash are included and missing records are left out.
+More than 200 IDs return `E_USAGE`. Take the IDs from `calendar`, `trash-list`,
+`search` or `describe`. It is an added operation, so ask `capabilities` first.
+
+Before the first request of a command that uses the network, the Worker asks
+the enrollment lookup whose session the bearer is. If it is not the profile's
+account the command fails with `E_SYNC_ACCOUNT`. Nothing else was sent and this
+device was not registered in the other account. The check is repeated after a
+renewal. `attachment-add` still accepts the file locally in this case.
+
+A running `sync` gives way to other waiting commands. It stops at its next
+network request, the waiting commands run, and it starts again from its recorded
+progress. The caller gets one reply at the end with the events of all attempts.
+The counters in the result describe the last attempt. Every attempt may
+send more requests than the one before without giving way, so constant use
+cannot keep a sync from finishing, even when each command adds an entry to send.
+The number doubles after an attempt that settled nothing on the server and
+otherwise grows by two. A command
+can therefore wait for one request or for that number of requests, but not for
+the whole synchronization of a large journal. Lock cancels a sync that is
+waiting for its turn with `E_LOCKED`.
+
 ### Worker failures and host actions
 
 The shared operation codes above also apply to Worker commands. The following
@@ -767,6 +794,7 @@ does not establish that an earlier remote write was rolled back.
 | `E_MISSING_KEY` | A required account key version is unavailable. |
 | `E_RECOVERY_RECIPIENT` | Rotation needs an authenticated recovery recipient. |
 | `E_SYNC_AUTH` | The bearer is missing or invalid. Renew within the same login session. |
+| `E_SYNC_ACCOUNT` | The session belongs to another account than the local profile. Nothing was sent. Sign in with the profile's account. |
 | `E_SYNC_NETWORK` | Transient transport failure. Check connectivity. |
 | `E_SYNC_PROTOCOL` | Invalid, oversized or unexpected server response. |
 | `E_SYNC_QUOTA` | The server rejected a write for lack of space. |
@@ -850,6 +878,7 @@ Every request also contains the operation name in `op`.
 | `set-tag` | `Write & {tag:string,present:boolean}` | `true` |
 | `show` | `Id` | `Text` |
 | `status` | `{}` | `"uninitialized" \| "locked" \| "unlocked"` |
+| `summaries` | `{ids:string[]}` | `Array<Row & {createdAt:Decimal,excerpt:string\|null,tags:Array<Id & {name:string\|null}>}>` |
 | `sync` | `{}` | `{journal:Sync,tags:Sync,contacts:Sync,finance:Sync}` |
 | `sync-reviews` | `{}` | `Review[]` |
 | `tag-create` | `{name:string,parent?:string}` | `Tag` |

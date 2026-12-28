@@ -83,6 +83,7 @@ export interface Inputs {
   'begin-edit': Id
   'describe': Id
   'markdown': {body:string}
+  'summaries': {ids:string[]}
   'list': {}
   'calendar': {page?:PageRequest}
   'trash-list': {page?:PageRequest}
@@ -149,6 +150,7 @@ export interface Results {
   'begin-edit': Text
   'describe': Row & {text:string}
   'markdown': Tree
+  'summaries': Array<Row & {createdAt:Decimal,excerpt:string|null,tags:Array<Id & {name:string|null}>}>
   'list': Row[]
   'calendar': Page<Row>
   'trash-list': Page<Row>

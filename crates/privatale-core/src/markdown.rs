@@ -128,6 +128,38 @@ impl<'a> Markdown<'a> {
         }
         tree
     }
+    /// The start of the visible text on one line, at most `limit` characters.
+    pub fn excerpt(&self, limit: usize) -> String {
+        use Element::{Emphasis, ImageAlt, Link, Strikethrough, Strong};
+        let mut out = String::new();
+        let mut left = limit;
+        let mut space = false;
+        for node in self.iter_nodes() {
+            let text = match &node {
+                Node::Text(text) | Node::Code(text) => text.as_str(),
+                Node::Close
+                | Node::Open(Emphasis | Strong | Strikethrough | Link(_) | ImageAlt) => continue,
+                _ => " ",
+            };
+            for c in text.chars() {
+                if c.is_whitespace() || c.is_control() {
+                    space = !out.is_empty();
+                    continue;
+                }
+                let needed = 1 + usize::from(space);
+                if left < needed {
+                    return out;
+                }
+                if std::mem::take(&mut space) {
+                    out.push(' ');
+                }
+                out.push(c);
+                left -= needed;
+            }
+        }
+        out
+    }
+
     pub fn nodes(&self) -> Vec<Node> {
         self.iter_nodes().collect()
     }
@@ -274,4 +306,25 @@ fn example(){}
     let text = serde_json::to_string(&tree).unwrap();
     assert!(text.contains("privatale:journal/0123456789abcdef0123456789abcdef"));
     assert!(!text.contains("tracker.invalid") && !text.contains("javascript:"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Markdown;
+
+    #[test]
+    fn an_excerpt_is_one_bounded_line_of_visible_text() {
+        let of = |text: &str, limit| Markdown::new(text).excerpt(limit);
+        assert_eq!(of("", 10), "");
+        assert_eq!(of("  \n\n---\n", 10), "");
+        assert_eq!(
+            of("a**b**c\nd\n\n> e\n\n```\nf\n  g\n```\n", 99),
+            "abc d e f g"
+        );
+        assert_eq!(of("| x | y |\n|---|---|\n| 1 | 2 |", 99), "x y 1 2");
+        // Characters, not bytes, and no space left at the cut.
+        assert_eq!(of("лято море", 4), "лято");
+        assert_eq!(of("лято море", 5), "лято");
+        assert_eq!(of("лято море", 6), "лято м");
+    }
 }
