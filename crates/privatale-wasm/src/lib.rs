@@ -702,6 +702,10 @@ fn journal(cmd: &str, v: &V, s: &mut WebStore, k: Key) -> Result<V> {
             Ok(json!(true))
         }
         "sync-reviews" => encode(j::reviews(s)?),
+        "resolve-entry-review" => {
+            j::resolve_entry_review(s, &Browser, k, id()?, rev()?, req(v, "choice")?)?;
+            Ok(json!(true))
+        }
         "resolve-sync-review" => {
             let (review, choice) = j::select_review(
                 s,

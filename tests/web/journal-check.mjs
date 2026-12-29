@@ -606,6 +606,27 @@ export async function exchangeJournal(run,native,{marker,day,tag},stage){
     check(held);
     await native('resolve',held);await native('sync');await run('sync');
     check(await native('read',{id:cliChild})==='replacement');
+    for(const [choice,deleted] of [['restore',false],['keep-deleted',true]]){
+      stage('deleted here and edited there, '+choice);
+      const both=await run('add',{date:day,body:'deleted here'});
+      await run('sync');await native('sync');
+      await run('remove',{id:both,revision:(await run('show',{id:both})).revision});
+      await native('edit',{id:both,find:'here',replace:'and edited'});
+      await native('sync');await run('sync');await native('sync');
+      const row=await run('describe',{id:both});
+      check(row.deleted&&row.needsReview&&row.text==='deleted and edited');
+      const write={id:both,revision:row.revision};
+      await run('trash-restore',write,'E_TRASH_ENTRY_REVIEW_REQUIRED');
+      await run('resolve-entry-review',{...write,revision:'1',choice},'E_STALE_REVISION');
+      await run('resolve-entry-review',{...write,choice});
+      const settled=await run('describe',{id:both});
+      check(settled.deleted===deleted&&!settled.needsReview&&settled.text===row.text);
+      await run('resolve-entry-review',{id:both,revision:settled.revision,choice},'E_REVIEW');
+      await run('sync');await native('sync');
+      const there=await native('state',{id:both});
+      check(there.deleted===deleted&&!there.needsReview);
+      check(await native('read',{id:both})===row.text);
+    }
     stage('search');
     for(const [date,body] of [['2026-02-11','Café au lait хвърчило'],['2026-02-12','CAFE\u0301 OR'],['2027-01-02','A.b Хвърчило'],['','undated']])
       await run('add',{date,body});

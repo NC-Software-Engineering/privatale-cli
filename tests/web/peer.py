@@ -117,6 +117,8 @@ def serve(host, pv, account, password, tokens, root):
             cli("sync")
         elif action == "read":
             return cli("show", q["id"]).rstrip("\n")
+        elif action == "state":
+            return json.loads(cli("--json", "show", q["id"]))
         elif action == "children":
             return json.loads(cli("--json", "list", "--parent", q["id"]))["items"]
         elif action == "search":

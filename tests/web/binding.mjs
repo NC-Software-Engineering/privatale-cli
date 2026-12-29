@@ -481,6 +481,7 @@ try {
     switch(action){
       case 'add':return peer('add',{...q,tags:q.tag?[q.tag]:[]});
       case 'read':return (await peer('show',{id})).body;
+      case 'state':return peer('describe',{id});
       case 'children':return (await peer('calendar',{page:{parent:id}})).items;
       case 'search':return (await peer('search',q)).ids;
       case 'edit':return peer('edit-replace',{...await write(),patch:{find:q.find,replace:q.replace}});

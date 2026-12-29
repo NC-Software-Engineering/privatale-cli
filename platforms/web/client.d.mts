@@ -98,6 +98,7 @@ export interface Inputs {
   'purge': Write
   'purge-discard-unapplied': Write
   'sync-reviews': {}
+  'resolve-entry-review': Write & {choice:"keep-deleted"|"restore"}
   'resolve-sync-review': Write & {sequence:Decimal,choice:"accept-remote"|"keep-copy"}
   'tags': {limit?:number,cursor?:string}
   'tag-create': {name:string,parent?:string}
@@ -165,6 +166,7 @@ export interface Results {
   'purge': true
   'purge-discard-unapplied': true
   'sync-reviews': Review[]
+  'resolve-entry-review': true
   'resolve-sync-review': {copy:string|null,followersDeferred:boolean}
   'tags': Page<Tag>
   'tag-create': Tag

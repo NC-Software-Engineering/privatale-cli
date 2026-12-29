@@ -84,6 +84,7 @@ api = {
     'purge': ('Write','true'),
     'purge-discard-unapplied': ('Write','true'),
     'sync-reviews': ('{}','Review[]'),
+    'resolve-entry-review': ('Write & {choice:"keep-deleted"|"restore"}','true'),
     'resolve-sync-review': ('Write & {sequence:Decimal,choice:"accept-remote"|"keep-copy"}','{copy:string|null,followersDeferred:boolean}'),
     'tags': ('{limit?:number,cursor?:string}','Page<Tag>'),
     'tag-create': ('{name:string,parent?:string}','Tag'),

@@ -66,6 +66,7 @@ impl Code {
     pub const PURGE_UNSEEN: Self = Self("E_PURGE_UNSEEN");
     pub const QUERY: Self = Self("E_QUERY");
     pub const RELOCK: Self = Self("E_RELOCK");
+    pub const REVIEW: Self = Self("E_REVIEW");
     pub const STALE_REVISION: Self = Self("E_STALE_REVISION");
     pub const STORE: Self = Self("E_STORE");
     pub const TRASH_ENTRY_REVIEW_REQUIRED: Self = Self("E_TRASH_ENTRY_REVIEW_REQUIRED");
@@ -78,7 +79,7 @@ impl Code {
 
     /// Every code that this layer itself returns. A host port can return
     /// others; they pass through unchanged.
-    pub const OWN: [Self; 29] = [
+    pub const OWN: [Self; 30] = [
         Self::CONFLICT,
         Self::CURRENCY,
         Self::FINANCE,
@@ -100,6 +101,7 @@ impl Code {
         Self::PURGE_UNSEEN,
         Self::QUERY,
         Self::RELOCK,
+        Self::REVIEW,
         Self::STALE_REVISION,
         Self::STORE,
         Self::TRASH_ENTRY_REVIEW_REQUIRED,
