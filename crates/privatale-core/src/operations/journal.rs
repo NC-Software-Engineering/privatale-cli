@@ -32,7 +32,7 @@ use super::{
 };
 use crate::{
     documents::{
-        self, DocumentId, Entry, PurgeEligibility, ai_access,
+        self, DocumentId, Entry, PurgeEligibility, ReviewChoice, ai_access,
         dates::{JournalDateKey, interval, valid_date},
         links,
         query::{Predicate, Query, Term},
@@ -856,6 +856,48 @@ pub fn trash_restore<S: Store>(
 ) -> Result<()> {
     let mut saved = recoverable(store, parse_id(id)?)?;
     restore(store, host, key, &mut saved, revision)
+}
+
+/// `resolve-entry-review` (CONF-05): settle a record that one device moved to
+/// trash while another edited it. `keep-deleted` leaves it in trash and
+/// `restore` takes it out; its text keeps the edits either way.
+///
+/// The revision binds the decision to the state the user saw. A change that
+/// arrives later needs a new decision.
+pub fn resolve_entry_review<S: Store>(
+    store: &mut S,
+    host: &impl Host,
+    key: Key,
+    id: &str,
+    revision: Option<u64>,
+    choice: &str,
+) -> Result<()> {
+    let id = parse_id(id)?;
+    let choice = match choice {
+        "keep-deleted" => ReviewChoice::KeepDeleted,
+        "restore" => ReviewChoice::Restore,
+        _ => return Err(Code::PROTOCOL),
+    };
+    let mut saved = recoverable(store, id)?;
+    if revision != Some(saved.revision) {
+        return Err(Code::STALE_REVISION);
+    }
+    // A pulled change that is not applied yet can still alter the record.
+    if store.sync_review(id).map_err(store_code)?.is_some() {
+        return Err(Code::TRASH_REVIEW_REQUIRED);
+    }
+    let review = saved
+        .entry
+        .review()
+        .map_err(document_code)?
+        .ok_or(Code::REVIEW)?;
+    saved
+        .entry
+        .edit_at(host.now_ms()?, |entry| {
+            entry.resolve_review(&review.token, choice)
+        })
+        .map_err(document_code)?;
+    commit(store, &saved, key)
 }
 
 /// The contract's page request.

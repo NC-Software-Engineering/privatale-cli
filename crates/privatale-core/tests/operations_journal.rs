@@ -19,7 +19,7 @@
 #![cfg(all(target_os = "linux", feature = "native-store"))]
 
 use privatale_core::{
-    documents::{Budget, DocumentId},
+    documents::{Budget, DocumentId, Entry, Replica},
     native_store::{Store, SyncStore},
     operations::{
         self, Code, Host, Key, format_id,
@@ -802,6 +802,113 @@ fn a_failing_clock_or_random_source_stops_the_operation_before_it_stores() {
     assert_eq!(journal::show(&store, &id).unwrap().body, "text");
     assert_eq!(revision(&store, &id), at);
     assert_eq!(journal::list(&store).unwrap().len(), 1);
+}
+
+/// Move the record to trash here and edit its text on another device at the
+/// same time, then receive that edit.
+fn delete_during_an_edit(store: &mut SyncStore, host: &Fake, id: &str) {
+    let raw = operations::parse_id(id).unwrap();
+    let base = store.load(raw).unwrap().unwrap().entry.snapshot().unwrap();
+    let replica = Replica {
+        device_id: [91; 16],
+        peer_id: 91,
+    };
+    let mut other = Entry::from_snapshot(&base, replica, BUDGET).unwrap();
+    other.splice(0, 0, "edited ").unwrap();
+    let at = revision(store, id);
+    journal::remove(store, host, KEY, id, at).unwrap();
+    let mut saved = store.load(raw).unwrap().unwrap();
+    saved.entry.apply(&other.snapshot().unwrap()).unwrap();
+    store
+        .local_commit(&saved.entry, Some(saved.revision), &AMK, 1)
+        .unwrap();
+}
+
+#[test]
+fn a_record_deleted_on_one_device_and_edited_on_another_is_settled_by_a_choice() {
+    for choice in ["keep-deleted", "restore"] {
+        let f = Fixture::new();
+        let mut store = f.account();
+        let host = Fake::default();
+        let id = add(&mut store, &host, "2026-03-05", "text", None);
+        delete_during_an_edit(&mut store, &host, &id);
+        let row = |store: &SyncStore| json_of(&journal::list(store).unwrap())[0].clone();
+        let before = row(&store);
+        assert_eq!(
+            (&before["deleted"], &before["needsReview"]),
+            (&json!(true), &json!(true))
+        );
+        let at = revision(&store, &id);
+        assert_eq!(
+            journal::trash_restore(&mut store, &host, KEY, &id, at),
+            Err(Code::TRASH_ENTRY_REVIEW_REQUIRED)
+        );
+
+        // A request that is wrong in several ways gets the first code.
+        let resolve = |store: &mut SyncStore, id: &str, at, choice: &str| {
+            journal::resolve_entry_review(store, &host, KEY, id, at, choice)
+        };
+        for (id, at, choice, code) in [
+            ("x", None, "other", Code::ID),
+            (MISSING, None, "other", Code::PROTOCOL),
+            (MISSING, None, choice, Code::NOT_FOUND),
+            (&id, None, choice, Code::STALE_REVISION),
+            (&id, at.map(|n| n - 1), choice, Code::STALE_REVISION),
+        ] {
+            assert_eq!(resolve(&mut store, id, at, choice), Err(code));
+        }
+        host.clock_fails.set(true);
+        assert_eq!(resolve(&mut store, &id, at, choice), Err("E_CLOCK".into()));
+        host.clock_fails.set(false);
+        assert_eq!(row(&store), before, "a refused decision stores nothing");
+
+        assert_eq!(resolve(&mut store, &id, at, choice), Ok(()));
+        let after = row(&store);
+        assert_eq!(after["deleted"], json!(choice == "keep-deleted"));
+        assert_eq!(after["needsReview"], json!(false));
+        assert_eq!(journal::show(&store, &id).unwrap().body, "edited text");
+
+        // The decision is made once. A record in trash can then be restored.
+        let at = revision(&store, &id);
+        assert_eq!(resolve(&mut store, &id, at, choice), Err(Code::REVIEW));
+        assert_eq!(revision(&store, &id), at);
+        assert_eq!(
+            journal::trash_restore(&mut store, &host, KEY, &id, at),
+            Ok(())
+        );
+        assert_eq!(row(&store)["deleted"], json!(false));
+    }
+}
+
+#[test]
+fn a_record_without_a_concurrent_edit_has_nothing_to_settle() {
+    let f = Fixture::new();
+    let mut store = f.local();
+    let host = Fake::default();
+    let id = add(&mut store, &host, "2026-03-05", "text", None);
+    for _ in 0..2 {
+        let at = revision(&store, &id);
+        assert_eq!(
+            journal::resolve_entry_review(&mut store, &host, KEY, &id, at, "restore"),
+            Err(Code::REVIEW)
+        );
+        journal::remove(&mut store, &host, KEY, &id, at).unwrap();
+    }
+    let at = revision(&store, &id);
+    journal::purge(
+        &mut store,
+        &host,
+        KEY,
+        &id,
+        at,
+        false,
+        &mut Files::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        journal::resolve_entry_review(&mut store, &host, KEY, &id, at, "restore"),
+        Err(Code::PURGED)
+    );
 }
 
 #[test]

@@ -43,6 +43,7 @@
   "purge",
   "purge-discard-unapplied",
   "remove",
+  "resolve-entry-review",
   "resolve-sync-review",
   "revoke",
   "rotate-key",

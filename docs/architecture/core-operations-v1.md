@@ -568,7 +568,7 @@ CLI user as `E_AGENT`. The agent reports `E_SYNC_OFFLINE` to clients as
 | `E_RESTORE_REQUIRED` | The local profile must be restored. |
 | `E_RESTORE_SAME_ACCOUNT` | A restored profile cannot link to its own account; use a different account. |
 | `E_RESTORE_STAGE` | The restore staging area is invalid. |
-| `E_REVIEW` | No attachment review is pending. |
+| `E_REVIEW` | No review of the attachment or, for the Worker, of the record is pending. |
 | `E_REVIEW_REQUIRED` | Resolve the attachment review first. |
 | `E_REVOKE_SELF` | This device cannot revoke itself this way. |
 | `E_SCHEMA` | The store schema is not the expected one (`doctor` field). |
@@ -677,6 +677,7 @@ to open with `E_OTHER_TAB`. Call `close()` to terminate the Worker.
   `edit-date`, `move`, `remove`, `trash-restore`, `forget`, `purge` and
   `purge-discard-unapplied` with the journal semantics above. Document writes
   require the revision read by the caller. A null move parent means root.
+  `resolve-entry-review` settles a record in trash that has `needsReview`.
   `list`, `calendar`, `trash-list`, `search`, `sync-reviews` and
   `resolve-sync-review` share the journal selectors and cursors. The
   text-only Worker refuses operations requiring media deletion or copying.
@@ -756,6 +757,18 @@ for a record whose text is not disclosed. A tag missing from the catalogue has
 the name null. Records in trash are included and missing records are left out.
 More than 200 IDs return `E_USAGE`. Take the IDs from `calendar`, `trash-list`,
 `search` or `describe`. It is an added operation, so ask `capabilities` first.
+
+`resolve-entry-review` settles a record that one device moved to trash while
+another edited it. Such a row has `deleted` and `needsReview` set, and
+`trash-restore` refuses it with `E_TRASH_ENTRY_REVIEW_REQUIRED`. The choice
+`keep-deleted` leaves the record in trash and `restore` takes it out. The text
+keeps the edits either way and the next sync sends the decision. The checks run
+in this order: `E_ID`, `E_PROTOCOL` for another choice, `E_PURGED` or
+`E_NOT_FOUND`, `E_STALE_REVISION`, `E_TRASH_REVIEW_REQUIRED` while
+`sync-reviews` lists the record, and `E_REVIEW` when nothing is pending.
+It can also return `E_CLOCK`, `E_DOCUMENT`, `E_QUEUE_FULL` and `E_STORE`.
+It is an added operation, so ask `capabilities` first. The CLI has no command
+for it.
 
 Before the first request of a command that uses the network, the Worker asks
 the enrollment lookup whose session the bearer is. If it is not the profile's
@@ -871,6 +884,7 @@ Every request also contains the operation name in `op`.
 | `purge` | `Write` | `true` |
 | `purge-discard-unapplied` | `Write` | `true` |
 | `remove` | `Write` | `true` |
+| `resolve-entry-review` | `Write & {choice:"keep-deleted"\|"restore"}` | `true` |
 | `resolve-sync-review` | `Write & {sequence:Decimal,choice:"accept-remote"\|"keep-copy"}` | `{copy:string\|null,followersDeferred:boolean}` |
 | `revoke` | `{id:string,confirmed:true}` | `true` |
 | `rotate-key` | `{confirmed:true}` | `true` |

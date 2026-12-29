@@ -2731,8 +2731,17 @@ fn legacy_tag_conversion_resumes_at_both_commit_boundaries() {
 
 #[test]
 fn operations_report_the_pending_review_and_its_resolution() {
-    use crate::operations::{Key, format_id, journal};
+    use crate::operations::{self, Code, Host, Key, format_id, journal};
     use serde_json::{json, to_value};
+    struct Unused;
+    impl Host for Unused {
+        fn now_ms(&self) -> operations::Result<u64> {
+            panic!("no decision to date")
+        }
+        fn new_id(&self) -> operations::Result<DocumentId> {
+            panic!("no record to create")
+        }
+    }
     let f = Fixture::new();
     let mut store = f.create();
     under_review(&f, &mut store);
@@ -2742,16 +2751,22 @@ fn operations_report_the_pending_review_and_its_resolution() {
         to_value(journal::reviews(&store).unwrap()).unwrap(),
         json!([{"source": id, "revision":revision, "sequence":2, "purge":false}])
     );
+    // The received change is settled before a conflict inside the record.
+    let key = Key {
+        amk: &A,
+        version: 1,
+    };
+    assert_eq!(
+        journal::resolve_entry_review(&mut store, &Unused, key, &id, Some(revision), "restore"),
+        Err(Code::TRASH_REVIEW_REQUIRED)
+    );
     let (review, action) =
         journal::select_review(&store, &id, Some(revision), Some(2), "accept-remote").unwrap();
     let result = journal::resolve_review(
         &mut store,
         review,
         action,
-        Key {
-            amk: &A,
-            version: 1,
-        },
+        key,
         9,
         |_, _| panic!("no copy selected"),
         |_| panic!("no purge"),
