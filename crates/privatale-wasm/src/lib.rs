@@ -471,7 +471,10 @@ fn unlocked(cmd: &str, v: &V, s: &mut WebStore, k: Key, secret: &[u8; 32]) -> Re
     {
         return Err("E_FORMAT_CHECK_REQUIRED".into());
     }
-    if s.pending_revoke().is_some() && !matches!(cmd, "devices" | "revoke" | "rotate-key") {
+    // A new login must bind this device again before it can finish the revocation.
+    if s.pending_revoke().is_some()
+        && !matches!(cmd, "devices" | "takeover" | "revoke" | "rotate-key")
+    {
         return Err("E_ROTATION_REQUIRED".into());
     }
     let now = Browser.now_ms()? / 1000;
