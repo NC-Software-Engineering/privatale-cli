@@ -70,8 +70,9 @@ keyring or real journals. `busd 0.9.0` is a test-only library built against the
 audited workspace lock; the upstream CLI lock's vulnerable bytes package is not
 used. The installer checksum-verifies the published oo7-daemon 0.7.1 archive,
 updates its lockfile to use `serde_json 1.0.157` (RUSTSEC-2026-0649,
-RUSTSEC-2026-0650), audits that lock, builds the tool with it and keeps it
-beside the tool; the check audits that exact lock again. Missing
+RUSTSEC-2026-0650) and `zbus 6.10.0` (RUSTSEC-2026-0724, RUSTSEC-2026-0740),
+audits that lock, builds the tool with it and keeps it beside the tool; the
+check audits that exact lock again. Missing
 provider/runtime support fails, never silently skips. See the
 [local CLI scope/limits](docs/architecture/p3-linux-cli.md). Root audit/deny,
 P1/P2/actual WASM, oracles and browser remain separate mandatory gates.
