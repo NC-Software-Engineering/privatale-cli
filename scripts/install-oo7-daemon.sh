@@ -21,9 +21,9 @@ root=$PWD
 
 # Pin the isolated Secret Service test provider. Patch its tool lock only, to
 # the versions the workspace lock uses: `serde_json` for RUSTSEC-2026-0649 and
-# RUSTSEC-2026-0650, and `zbus` for RUSTSEC-2026-0724 and RUSTSEC-2026-0740.
-# The audited lock is kept beside the tool, and scripts/check-p3.sh audits it
-# again.
+# RUSTSEC-2026-0650, `zbus` for RUSTSEC-2026-0724, RUSTSEC-2026-0740 and
+# RUSTSEC-2026-0752, and `zgvariant` for RUSTSEC-2026-0751. The audited lock is
+# kept beside the tool, and scripts/check-p3.sh audits it again.
 version=0.7.1
 archive_sha=0ccb4ae95c8c1551f2aad809eead8669939e04ede362ad3632e02b1419e275fb
 work=$(mktemp -d)

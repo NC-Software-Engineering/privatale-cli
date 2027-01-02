@@ -66,10 +66,10 @@
 + "windows-link 0.101.0",
 @@ -1561 +1576 @@
 -version = "6.2.1"
-+version = "6.10.0"
++version = "6.12.0"
 @@ -1563 +1578 @@
 -checksum = "0ddb2961d9587ef9f24ad14cde1c3bc4c5edc9f1525932a8cffdd5bd98886eb9"
-+checksum = "864b30029321e952c93213b115aa6d5f66380f0ae60d2b754acabcf5917cec74"
++checksum = "fd203c4e2f4b1ab4d0f23aa334d6efccbddb6d2b749602c57cf8a851a8fdc28f"
 @@ -1572 +1586,0 @@
 - "rustix",
 @@ -1575 +1588,0 @@
@@ -82,38 +82,49 @@
 + "zoter",
 @@ -1590 +1605 @@
 -version = "6.2.1"
-+version = "6.10.0"
++version = "6.12.0"
 @@ -1592 +1607 @@
 -checksum = "083b38add47c340fc12ec560124fb1d9c23acb584f7021099f85ec6587a03c54"
-+checksum = "f55c0c0c70a7ac72d0d9ce68feec806e52223157877989ec2ad2367500962b99"
++checksum = "bb4adef236520c0d218d9fa3bb383b48298a1b7e4985adca4c1645abf30065c5"
 @@ -1602 +1617 @@
 -version = "6.1.0"
-+version = "6.2.2"
++version = "6.3.0"
 @@ -1604 +1619 @@
 -checksum = "af55e52da295311b368c45bcae221f020e28e97a2420360170ce389218e76ec7"
-+checksum = "c5b2310dfa134c532b09cb7449ff9ffa9eae99b4bbfb405dc65d8a9e1dce0e9b"
++checksum = "3cdf7a966acbc1cdf6692f6c11bab4d3a014a0048f5c7bdd35cfe31a2be7c7b4"
 @@ -1615 +1630 @@
 -version = "1.2.0"
 +version = "1.4.0"
 @@ -1617 +1632 @@
 -checksum = "939f186d9ecebe044315a5cb6d6f78568bbc21152adc954d5a0c2f58bdbc9920"
 +checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
-@@ -1696 +1711 @@
--name = "zruntime"
+@@ -1664 +1679 @@
+-version = "2.0.0"
++version = "2.1.0"
+@@ -1666 +1681 @@
+-checksum = "5576e785f58266b3c26ef3b35d5914991981226733376d8ce34d185c0fccb240"
++checksum = "1dd2b698bea4c6217c505a57ec23de2e70d962a5a86e4cb1350c0a4d415a8150"
+@@ -1679 +1694 @@
+-version = "2.0.0"
++version = "2.1.0"
+@@ -1681 +1696 @@
+-checksum = "bd6ca94bb7097734710aa30f08cc9979045b220e743ca3a5d6cda1bed58396e9"
++checksum = "df55932184f645d5ae17102286d2a5bd5716388d5e91d836eae92faacbd1214c"
+@@ -1695,0 +1711,21 @@
 +name = "zocket"
-@@ -1699 +1714,22 @@
--checksum = "23ef5ed7d628cdf0af82f93dfe03330a8e37383bf7422a1d3d6eb72326680be5"
-+checksum = "17f93525a9098423fbb5e6106aec63a65c00ef72ead7e25b8c494b68ba6ce66c"
++version = "0.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "be8eafa6d56f6eb4297814ce6df32f8a08a4f48a045e6afcc64704ef7c5cb291"
 +dependencies = [
 + "libc",
-+ "windows-sys 0.61.2",
++ "windows-sys 0.101.0",
 +]
 +
 +[[package]]
 +name = "zoter"
-+version = "0.3.0"
++version = "0.3.1"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "f443372a23cd604c033c0ada0ac496fab76f72d77bc994ab6a25b71a293bb71b"
++checksum = "b726c9307cab4f40398255f35c4fcab7388ab2a842a1833cef0c33d25c7e35b8"
 +dependencies = [
 + "libc",
 + "tracing",
@@ -121,7 +132,9 @@
 +]
 +
 +[[package]]
-+name = "zruntime"
+@@ -1697 +1733 @@
+-version = "0.2.2"
 +version = "0.3.1"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1699 +1735 @@
+-checksum = "23ef5ed7d628cdf0af82f93dfe03330a8e37383bf7422a1d3d6eb72326680be5"
 +checksum = "e2cd8a3fd6e3ebdf7f59450972a15f22d86fb97c6e6b07b574f9c7391ec20e4f"
