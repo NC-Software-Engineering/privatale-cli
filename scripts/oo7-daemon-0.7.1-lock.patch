@@ -45,13 +45,13 @@
 @@ -1409 +1409 @@
 - "windows-sys",
 + "windows-sys 0.61.2",
-@@ -1533,0 +1534,6 @@
-+
-+[[package]]
+@@ -1535,0 +1536,6 @@
 +name = "windows-link"
 +version = "0.101.0"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
 +checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
++
++[[package]]
 @@ -1541 +1547,10 @@
 - "windows-link",
 + "windows-link 0.2.1",
@@ -66,10 +66,10 @@
 + "windows-link 0.101.0",
 @@ -1561 +1576 @@
 -version = "6.2.1"
-+version = "6.9.0"
++version = "6.10.0"
 @@ -1563 +1578 @@
 -checksum = "0ddb2961d9587ef9f24ad14cde1c3bc4c5edc9f1525932a8cffdd5bd98886eb9"
-+checksum = "e4adc72f1c326825fe21d3f56b348c70f0c300910f33154204b9b661f0803142"
++checksum = "864b30029321e952c93213b115aa6d5f66380f0ae60d2b754acabcf5917cec74"
 @@ -1572 +1586,0 @@
 - "rustix",
 @@ -1575 +1588,0 @@
@@ -82,16 +82,16 @@
 + "zoter",
 @@ -1590 +1605 @@
 -version = "6.2.1"
-+version = "6.9.0"
++version = "6.10.0"
 @@ -1592 +1607 @@
 -checksum = "083b38add47c340fc12ec560124fb1d9c23acb584f7021099f85ec6587a03c54"
-+checksum = "20a1d9475002d1c9c4384c132dc115c530a26780472885d271202e1c7366e375"
++checksum = "f55c0c0c70a7ac72d0d9ce68feec806e52223157877989ec2ad2367500962b99"
 @@ -1602 +1617 @@
 -version = "6.1.0"
-+version = "6.2.0"
++version = "6.2.2"
 @@ -1604 +1619 @@
 -checksum = "af55e52da295311b368c45bcae221f020e28e97a2420360170ce389218e76ec7"
-+checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
++checksum = "c5b2310dfa134c532b09cb7449ff9ffa9eae99b4bbfb405dc65d8a9e1dce0e9b"
 @@ -1615 +1630 @@
 -version = "1.2.0"
 +version = "1.4.0"
@@ -101,10 +101,10 @@
 @@ -1696 +1711 @@
 -name = "zruntime"
 +name = "zocket"
-@@ -1699 +1714 @@
+@@ -1699 +1714,22 @@
 -checksum = "23ef5ed7d628cdf0af82f93dfe03330a8e37383bf7422a1d3d6eb72326680be5"
 +checksum = "17f93525a9098423fbb5e6106aec63a65c00ef72ead7e25b8c494b68ba6ce66c"
-@@ -1700,0 +1716,21 @@
++dependencies = [
 + "libc",
 + "windows-sys 0.61.2",
 +]
@@ -122,7 +122,6 @@
 +
 +[[package]]
 +name = "zruntime"
-+version = "0.2.5"
++version = "0.3.1"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
-+dependencies = [
++checksum = "e2cd8a3fd6e3ebdf7f59450972a15f22d86fb97c6e6b07b574f9c7391ec20e4f"

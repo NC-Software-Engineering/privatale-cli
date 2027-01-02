@@ -12,9 +12,17 @@
 @@ -1507 +1507 @@
 -checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 +checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
-@@ -1795 +1795 @@
+@@ -1683 +1683 @@
+-version = "0.12.0"
++version = "0.12.2"
+@@ -1685 +1685 @@
+-checksum = "389915df6413a2e74fb181895f933386023c71110878cd0825588928e64cdc82"
++checksum = "22826deb6e42ee87fd85d2a0a786edcfe5038beadc483f9ad4b5c51dba37e215"
+@@ -1690 +1689,0 @@
+- "log",
+@@ -1795 +1794 @@
 -version = "2.5.8"
 +version = "2.5.9"
-@@ -1797 +1797 @@
+@@ -1797 +1796 @@
 -checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
 +checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"

@@ -523,13 +523,26 @@ read(root/'export-json')
   }
   console.log('PASS Python archive decryption and JSON export oracle');
   const otherId=(await run('devices')).find(d=>!d.this).id;
-  await run('revoke',{confirmed:true,id:otherId});
+  // The device is revoked, but the new account key is not stored.
+  const first=current;
+  current=async(method,path,data)=>{
+    if(method==='PUT'&&path==='/keys/v1/envelopes')throw Error('offline');
+    return first(method,path,data);
+  };
+  await run('revoke',{confirmed:true,id:otherId},'E_SYNC_NETWORK');
   assert.equal((await joined.request({op:'sync'})).error?.code,'E_SYNC_DEVICE');
   db2.close();
   await run('lock');
   await run('unlock',{password});
-  await run('sync');
+  const blocked=async()=>{
+    assert.equal((await run('profile-status')).rotationPending,true);
+    await run('sync',{},'E_ROTATION_REQUIRED');
+    await run('list',{},'E_ROTATION_REQUIRED');
+  };
+  await blocked();
+  // The next login finds the device bound to the previous one.
   current=transport(renewal);
+  await run('revoke',{confirmed:true,id:otherId},'E_SYNC_DEVICE');
   const takeover={origin:'https://reference.invalid'};
   await run('takeover',takeover,'E_SYNC_DEVICE');
   writeFileSync(revokeFile,token,{mode:0o600});
@@ -546,8 +559,13 @@ read(root/'export-json')
     await run('takeover',takeover);
     await run('takeover',takeover);
   } finally {Date.now=now;}
+  await blocked();
+  await run('revoke',{confirmed:true,id:otherId});
+  assert.equal((await run('profile-status')).rotationPending,false);
+  await run('list');
   await run('sync');
   console.log('PASS takeover, active session refusal, wrong origin and local save retry');
+  console.log('PASS a new login finishes an interrupted device removal');
   const privateDoc=await run('add',{date:'2026-03-24',body});
   const paths=[];
   const strangerTransport=transport(foreign);
@@ -609,6 +627,11 @@ read(root/'export-json')
     };
     await recoverJournal(read,{password,code,original,tag:'NewTag',root},name=>console.log('recovery',name));
     assert(await exported(read)===originalExport);
+    const restoredId=(await read('devices')).find(d=>d.this).id;
+    await run('revoke',{confirmed:true,id:restoredId});
+    assert.equal((await restored.request({op:'sync'})).error?.code,'E_SYNC_DEVICE');
+    await run('sync');
+    console.log('PASS uninterrupted device removal');
   } finally { restoredDB.close(); }
   await extraCommands(run,date);
   schema.complete();

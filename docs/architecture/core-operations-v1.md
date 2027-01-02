@@ -671,8 +671,10 @@ to open with `E_OTHER_TAB`. Call `close()` to terminate the Worker.
   explicit confirmation. The boolean `this` identifies the calling device.
   Revoking it returns `E_REVOKE_SELF`. Revocation rotates the account key.
   If interrupted, retry the same revoke. `E_ROTATION_REQUIRED` blocks
-  journal access while it is pending. A confirmed `rotate-key` can also
-  rotate independently. Sync returns separate journal and tag summaries.
+  journal access while it is pending. After a new login, `takeover` binds
+  the device first and leaves the revocation pending. A confirmed
+  `rotate-key` can also rotate independently. Sync returns separate journal
+  and tag summaries.
 - Use `add`, `show`, `describe`, `begin-edit`, `edit`, `edit-replace`,
   `edit-date`, `move`, `remove`, `trash-restore`, `forget`, `purge` and
   `purge-discard-unapplied` with the journal semantics above. Document writes
